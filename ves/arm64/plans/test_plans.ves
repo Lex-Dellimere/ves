@@ -1,0 +1,748 @@
+module Arm64::Plans::TestPlans {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Immediates
+    use Arm64::Plans::LogicPlans
+    use Arm64::Selection::Operands
+    use Arm64::Plans::SecondOperands
+    use Arm64::Selection::State
+    use Arm64::Plans::Uses
+    use IR::Arithmetic
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    equal: u8 = 0 $ {
+        public
+    }
+
+    not_equal: u8 = 1 $ {
+        public
+    }
+
+    code_of(condition: Program::Condition) = u8 {
+        when condition {
+            Equal -> 0
+            NotEqual -> 1
+            AboveOrEqual -> 2
+            Below -> 3
+            Above -> 8
+            BelowOrEqual -> 9
+            GreaterOrEqual -> 10
+            Less -> 11
+            Greater -> 12
+            LessOrEqual -> 13
+        }
+    } $ {
+        public
+    }
+
+    opposite(condition: u8) = u8 {
+        condition ^ 1
+    } $ {
+        public
+    }
+
+    is_truth(held: Program::Operation) = bool -> not held.negative and held.high <= 1
+
+    joins_truths(work: Work::Tables, operation: Program::Operation) = bool {
+        one = work.program.operations[operation.first]
+        two = work.program.operations[operation.second]
+
+        is_truth(one) and is_truth(two)
+    } $ {
+        public
+    }
+
+    is_pair(work: Work::Tables, value: u32) = bool {
+        held = work.program.operations[value]
+
+        when held.kind == AndBits or held.kind == OrBits {
+            true -> none
+            false -> ret false
+        }
+
+        one = work.program.operations[held.first]
+        two = work.program.operations[held.second]
+        has_number = Operands::is_number(work, held.first) or Operands::is_number(work, held.second)
+
+        when is_truth(one) and is_truth(two) and not has_number {
+            true -> is_member(work, held.first) or is_member(work, held.second)
+            false -> false
+        }
+    }
+
+    is_member(work: Work::Tables, operand: u32) = bool {
+        value = Shape::source(work, operand)
+
+        Uses::is_single(work, value) and work.program.operations[value].kind == Compare
+    }
+
+    absorb(change work: Work::Tables, operand: u32) = none {
+        value = Shape::source(work, operand)
+        index = Shape::index_of(work, value)
+        held = work.program.operations[value]
+
+        may_join = when held.kind {
+            Compare -> work.shape.values[index].use_count +% work.arm64.needs[index].joined <= 2
+            FloatCompare -> Uses::is_single(work, value)
+            _ -> Uses::is_single(work, value) and is_pair(work, value)
+        }
+
+        is_ours = may_join and work.shape.values[index].role != Dropped
+
+        when is_ours {
+            true -> {
+                amount = work.shape.values[index].use_count -% 1
+                work.shape.values[index].use_count = amount
+                work.arm64.needs[index].joined = work.arm64.needs[index].joined +% 1
+
+                when amount {
+                    0 -> work.shape.values[index].role = Joined
+                    _ -> none
+                }
+            }
+            false -> need_truth(work, value)
+        }
+    } $ {
+        public
+    }
+
+    need_truth(change work: Work::Tables, value: u32) = none {
+        _ = Uses::need(work, value, 32)
+    }
+
+    chain(change work: Work::Tables, operand: u32, kind: Program::OperationKind) = none {
+        value = Shape::source(work, operand)
+        index = Shape::index_of(work, value)
+        held = work.program.operations[value].kind
+        fits = held == Compare or held == kind
+
+        when fits and work.arm64.plans[index].form == NoPlan {
+            true -> {
+                absorb(work, value)
+                work.arm64.needs[index].is_chained = true
+            }
+            false -> need_truth(work, value)
+        }
+    }
+
+    plan_pair(change work: Work::Tables, number: u32, operation: Program::Operation) = bool {
+        index = Shape::index_of(work, number)
+
+        when work.shape.values[index].role {
+            Joined -> none
+            _ -> when is_pair(work, number) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        one = Operands::operation(work, operation.first)
+        starts_second = one.kind == Compare and not is_easy(work, operation.second)
+        var plan: State::Plan = State::empty_plan
+
+        plan.form = when operation.kind {
+            AndBits -> BothTest
+            _ -> EitherTest
+        }
+
+        (first, second) = when starts_second {
+            true -> (operation.second, operation.first)
+            false -> (operation.first, operation.second)
+        }
+
+        plan.first = Shape::source(work, first)
+        plan.second = Shape::source(work, second)
+        level = work.arm64.needs[index].level
+
+        when level < deepest {
+            true -> {
+                put_below(work, first, level)
+                put_below(work, second, level)
+
+                when work.arm64.needs[index].is_chained {
+                    true -> chain(work, first, operation.kind)
+                    false -> absorb(work, first)
+                }
+
+                chain(work, second, operation.kind)
+            }
+            false -> {
+                need_truth(work, first)
+                need_truth(work, second)
+            }
+        }
+
+        Uses::set_plan(work, number, plan)
+
+        true
+    } $ {
+        public
+    }
+
+    deepest: u32 = 150
+
+    put_below(change work: Work::Tables, operand: u32, level: u32) = none {
+        index = Shape::index_of(work, Shape::source(work, operand))
+        work.arm64.needs[index].level = level +% 1
+    }
+
+    is_easy(work: Work::Tables, operand: u32) = bool {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        inside = Operands::operation(work, held.first)
+
+        held.kind == Compare and Uses::is_single(work, value) and inside.kind != AndBits
+    }
+
+    type Question: record {
+        condition: Program::Condition
+        first: u32
+        second: u32
+    }
+
+    in_order(work: Work::Tables, held: Program::Operation) = Question {
+        when Operands::is_number(work, held.first) {
+            true -> Question {
+                condition = Arithmetic::mirrored(held.condition),
+                first = held.second,
+                second = held.first,
+            }
+            false -> Question {
+                condition = held.condition,
+                first = held.first,
+                second = held.second,
+            }
+        }
+    }
+
+    plan(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        question = in_order(work, operation)
+        is_chained = work.arm64.needs[Shape::index_of(work, number)].is_chained
+        is_fixed = Operands::is_number(work, question.first)
+
+        when Operands::number_of(work, question.second) {
+            Some(value) if not is_fixed -> {
+                (condition, simpler) = simpler(question.condition, value)
+                plan_number(work, number, question, condition, simpler, is_chained)
+            }
+            _ -> plan_registers(work, number, question, is_chained)
+        }
+    } $ {
+        public
+    }
+
+    simpler(condition: Program::Condition, value: u64) = (Program::Condition, u64) {
+        when (condition, value) {
+            (Below, 1) -> (Equal, 0)
+            (AboveOrEqual, 1) -> (NotEqual, 0)
+            (Above, 0) -> (NotEqual, 0)
+            (BelowOrEqual, 0) -> (Equal, 0)
+            (LessOrEqual, ^Immediates::all_ones) -> (Less, 0)
+            (Greater, ^Immediates::all_ones) -> (GreaterOrEqual, 0)
+            _ -> (condition, value)
+        }
+    }
+
+    is_word_question(
+        work: Work::Tables,
+        condition: Program::Condition,
+        first: u32,
+        second: u32,
+    ) = bool {
+        one = work.program.operations[first]
+        two = work.program.operations[second]
+        is_low = Uses::fits_low(one) and Uses::fits_low(two)
+        is_low_signed = Uses::fits_low_signed(one) and Uses::fits_low_signed(two)
+
+        when condition {
+            Equal -> is_low or is_low_signed
+            NotEqual -> is_low or is_low_signed
+            Below -> is_low
+            BelowOrEqual -> is_low
+            Above -> is_low
+            AboveOrEqual -> is_low
+            _ -> is_low_signed
+        }
+    }
+
+    bits_read(work: Work::Tables, operation: Program::Operation) = u32 {
+        when is_word_question(work, operation.condition, operation.first, operation.second) {
+            true -> 32
+            false -> 64
+        }
+    } $ {
+        public
+    }
+
+    plan_registers(
+        change work: Work::Tables,
+        number: u32,
+        question: Question,
+        is_chained: bool,
+    ) = none {
+        is_word = is_word_question(work, question.condition, question.first, question.second)
+
+        inner: u32 = when is_word {
+            true -> 32
+            false -> 64
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = FlagsTest
+        plan.is_wide = not is_word
+        plan.condition = code_of(question.condition)
+
+        when is_chained {
+            true -> {
+                plan.first = Uses::need(work, question.first, inner)
+                plan.second = Uses::need(work, question.second, inner)
+                Uses::set_plan(work, number, plan)
+
+                ret
+            }
+            false -> none
+        }
+
+        when with_shift(work, number, plan, question.first, question.second, inner) {
+            true -> ret
+            false -> none
+        }
+
+        plan.condition = code_of(Arithmetic::mirrored(question.condition))
+
+        when with_shift(work, number, plan, question.second, question.first, inner) {
+            true -> ret
+            false -> none
+        }
+
+        plan.condition = code_of(question.condition)
+        plan.code = Encoder::code(SubtractFlags, not is_word)
+        plan.first = Uses::need(work, question.first, inner)
+        plan.second = Uses::need(work, question.second, inner)
+        Uses::set_plan(work, number, plan)
+    }
+
+    with_shift(
+        change work: Work::Tables,
+        number: u32,
+        given: State::Plan,
+        first: u32,
+        second: u32,
+        inner: u32,
+    ) = bool {
+        found = when SecondOperands::shifted(work, second, number, inner) {
+            Some(shifted) -> shifted
+            Nothing -> when extended_beside(work, first, second, number, inner) {
+                Some(extended) -> extended
+                Nothing -> ret false
+            }
+        }
+
+        kind: Encoder::Code = when found.is_extended {
+            true -> SubtractExtendedFlags
+            false -> SubtractFlags
+        }
+
+        when is_cut(work, second, inner) {
+            true -> ret false
+            false -> none
+        }
+
+        var plan: State::Plan = given
+        plan.code = Encoder::code(kind, inner > 32) | found.extra
+        plan.second = SecondOperands::fold(work, second, found)
+        plan.first = Uses::need(work, first, inner)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    extended_beside(
+        work: Work::Tables,
+        first: u32,
+        second: u32,
+        user: u32,
+        inner: u32,
+    ) = Maybe<SecondOperands::Second> {
+        when Operands::is_number(work, first) {
+            true -> Nothing
+            false -> SecondOperands::extended(work, second, user, inner)
+        }
+    }
+
+    is_cut(work: Work::Tables, operand: u32, inner: u32) = bool {
+        held = Operands::operation(work, operand)
+
+        Uses::exact_bits(work, held) < inner
+    }
+
+    plan_number(
+        change work: Work::Tables,
+        number: u32,
+        question: Question,
+        condition: Program::Condition,
+        value: u64,
+        is_chained: bool,
+    ) = none {
+        var plan: State::Plan = State::empty_plan
+        plan.condition = code_of(condition)
+
+        when is_chained {
+            true -> {
+                chain_number(work, number, question, plan, value)
+
+                ret
+            }
+            false -> none
+        }
+
+        is_equality = condition == Equal or condition == NotEqual
+
+        when value == 0 and is_equality {
+            true -> {
+                plan_zero(work, number, question.first, plan)
+
+                ret
+            }
+            false -> none
+        }
+
+        held = work.program.operations[question.first]
+
+        sign_place: u32 = when Uses::fits_low_signed(held) {
+            true -> 31
+            false -> 63
+        }
+
+        when (value, condition) {
+            (0, Less) -> {
+                plan_bit(work, number, question.first, sign_place, not_equal)
+
+                ret
+            }
+            (0, GreaterOrEqual) -> {
+                plan_bit(work, number, question.first, sign_place, equal)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when held.negative {
+            true -> none
+            false -> when plan_high_bits(work, number, question.first, condition, value) {
+                true -> ret
+                false -> none
+            }
+        }
+
+        plan_plain_number(work, number, question, condition, value)
+    }
+
+    chain_number(
+        change work: Work::Tables,
+        number: u32,
+        question: Question,
+        given: State::Plan,
+        value: u64,
+    ) = none {
+        var plan: State::Plan = given
+        plan.form = FlagsTest
+
+        plan.is_wide = not is_word_question(
+            work,
+            question.condition,
+            question.first,
+            question.second,
+        )
+
+        plan.first = Uses::need(work, question.first, Encoder::width_of(plan.is_wide))
+        plan.number = value
+        Uses::set_plan(work, number, plan)
+    }
+
+    plan_bit(change work: Work::Tables, number: u32, first: u32, place: u32, condition: u8) = none {
+        var plan: State::Plan = State::empty_plan
+        plan.form = BitTest
+        plan.condition = condition
+        plan.number = place
+        plan.first = Uses::need(work, first, place +% 1)
+        Uses::set_plan(work, number, plan)
+    }
+
+    plan_zero(change work: Work::Tables, number: u32, first: u32, given: State::Plan) = none {
+        value = Shape::source(work, first)
+        held = work.program.operations[value]
+        var plan: State::Plan = given
+
+        when held.kind == AndBits and Uses::may_absorb(work, value, number) {
+            true -> none
+            false -> {
+                source = work.program.operations[first]
+                plan.form = ZeroTest
+                plan.is_wide = not (Uses::fits_low(source) or Uses::fits_low_signed(source))
+                plan.first = Uses::need(work, first, Encoder::width_of(plan.is_wide))
+                Uses::set_plan(work, number, plan)
+
+                ret
+            }
+        }
+
+        (inside, other) = SecondOperands::in_order(work, held)
+        plan.form = FlagsTest
+        plan.is_wide = not (Uses::fits_low(held) or Uses::fits_low_signed(held))
+        read = Encoder::width_of(plan.is_wide)
+
+        when Operands::number_of(work, other) {
+            Some(whole) -> when with_mask(
+                work,
+                number,
+                inside,
+                whole & Immediates::ones(read),
+                plan,
+            ) {
+                true -> {
+                    Uses::absorb(work, value)
+
+                    ret
+                }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        plan.code = Encoder::code(AndFlags, plan.is_wide)
+        plan.first = Uses::need_inside(work, inside, LogicPlans::bits_under(work, other, read))
+        plan.second = Uses::need_inside(work, other, read)
+        Uses::absorb(work, value)
+        Uses::set_plan(work, number, plan)
+    }
+
+    with_mask(
+        change work: Work::Tables,
+        number: u32,
+        inside: u32,
+        mask: u64,
+        given: State::Plan,
+    ) = bool {
+        var plan: State::Plan = given
+        power = Immediates::power_of(mask)
+
+        when power {
+            0..63 -> {
+                shifted = SecondOperands::right_step(work, inside, number)
+                plan.form = BitTest
+                plan.number = power
+                inner = Operands::operation(work, inside)
+                has_all = Uses::reads(work, inner.first, shifted +% power +% 1)
+
+                when shifted > 0 and shifted + power <= 63 and has_all {
+                    true -> {
+                        plan.number = shifted + power
+                        source = Operands::operation(work, inside)
+                        plan.first = Uses::need_inside(work, source.first, shifted +% power +% 1)
+                    }
+                    false -> plan.first = Uses::need_inside(work, inside, power +% 1)
+                }
+
+                Uses::set_plan(work, number, plan)
+
+                ret true
+            }
+            _ -> none
+        }
+
+        possible = LogicPlans::possible_bits(work.program.operations[inside])
+        is_wide = mask > 0xFFFF_FFFF and possible > 0xFFFF_FFFF
+
+        field = when LogicPlans::mask_field(mask, possible, is_wide) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        plan.is_wide = is_wide
+        plan.code = Encoder::code(AndNumberFlags, is_wide) | field
+        plan.first = Uses::need_inside(work, inside, LogicPlans::size_in_bits(mask))
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    plan_high_bits(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        condition: Program::Condition,
+        value: u64,
+    ) = bool {
+        chosen: (u64, bool) = when condition {
+            Above -> (value +% 1, true)
+            Greater -> (value +% 1, true)
+            AboveOrEqual -> (value, true)
+            GreaterOrEqual -> (value, true)
+            Below -> (value, false)
+            Less -> (value, false)
+            BelowOrEqual -> (value +% 1, false)
+            LessOrEqual -> (value +% 1, false)
+            _ -> ret false
+        }
+
+        (edge, is_above) = chosen
+
+        power = Immediates::power_of(edge)
+
+        when power {
+            1..63 -> none
+            _ -> ret false
+        }
+
+        holds: u8 = when is_above {
+            true -> not_equal
+            false -> equal
+        }
+
+        size = LogicPlans::size_in_bits(work.program.operations[first].high)
+
+        when size == power + 1 {
+            true -> {
+                plan_bit(work, number, first, power, holds)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when Immediates::sum_field(edge) {
+            Some(_) -> ret false
+            Nothing -> none
+        }
+
+        is_wide = size > 32
+        mask = Immediates::ones(Encoder::width_of(is_wide)) ^ Immediates::ones(power)
+
+        field = when Immediates::logic_field(mask, is_wide) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = FlagsTest
+        plan.is_wide = is_wide
+        plan.condition = holds
+        plan.code = Encoder::code(AndNumberFlags, is_wide) | field
+        plan.first = Uses::need(work, first, Encoder::width_of(is_wide))
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    number_code(value: u64, is_wide: bool) = Maybe<u32> {
+        mask = Immediates::ones(Encoder::width_of(is_wide))
+
+        when Immediates::sum_field(value & mask) {
+            Some(field) -> ret Some(Encoder::code(SubtractNumberFlags, is_wide) | field)
+            Nothing -> none
+        }
+
+        when Immediates::sum_field((0 -% value) & mask) {
+            Some(field) -> Some(Encoder::code(AddNumberFlags, is_wide) | field)
+            Nothing -> Nothing
+        }
+    }
+
+    next_question(condition: Program::Condition, value: u64) = Maybe<(Program::Condition, u64)> {
+        half: u64 = 0x8000_0000_0000_0000
+
+        when condition {
+            Above -> when value {
+                ^Immediates::all_ones -> Nothing
+                _ -> Some((AboveOrEqual, value +% 1))
+            }
+            BelowOrEqual -> when value {
+                ^Immediates::all_ones -> Nothing
+                _ -> Some((Below, value +% 1))
+            }
+            Greater -> when value == half -% 1 {
+                true -> Nothing
+                false -> Some((GreaterOrEqual, value +% 1))
+            }
+            LessOrEqual -> when value == half -% 1 {
+                true -> Nothing
+                false -> Some((Less, value +% 1))
+            }
+            AboveOrEqual -> when value {
+                0 -> Nothing
+                _ -> Some((Above, value -% 1))
+            }
+            Below -> when value {
+                0 -> Nothing
+                _ -> Some((BelowOrEqual, value -% 1))
+            }
+            GreaterOrEqual -> when value == half {
+                true -> Nothing
+                false -> Some((Greater, value -% 1))
+            }
+            Less -> when value == half {
+                true -> Nothing
+                false -> Some((LessOrEqual, value -% 1))
+            }
+            _ -> Nothing
+        }
+    }
+
+    plan_plain_number(
+        change work: Work::Tables,
+        number: u32,
+        question: Question,
+        condition: Program::Condition,
+        value: u64,
+    ) = none {
+        is_word = is_word_question(work, condition, question.first, question.second)
+        var plan: State::Plan = State::empty_plan
+        plan.form = FlagsTest
+        plan.is_wide = not is_word
+        plan.condition = code_of(condition)
+
+        when number_code(value, not is_word) {
+            Some(code) -> {
+                plan.code = code
+                plan.first = Uses::need(work, question.first, Encoder::width_of(not is_word))
+                Uses::set_plan(work, number, plan)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when next_question(condition, value) {
+            Some(next) -> {
+                (other, near) = next
+
+                when number_code(near, not is_word) {
+                    Some(code) -> {
+                        plan.code = code
+                        plan.condition = code_of(other)
+
+                        plan.first = Uses::need(
+                            work,
+                            question.first,
+                            Encoder::width_of(not is_word),
+                        )
+
+                        Uses::set_plan(work, number, plan)
+
+                        ret
+                    }
+                    Nothing -> none
+                }
+            }
+            Nothing -> none
+        }
+
+        plan.code = Encoder::code(SubtractFlags, not is_word)
+        plan.first = Uses::need(work, question.first, Encoder::width_of(not is_word))
+        plan.second = Uses::need(work, question.second, Encoder::width_of(not is_word))
+        Uses::set_plan(work, number, plan)
+    }
+}

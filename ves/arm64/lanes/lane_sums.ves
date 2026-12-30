@@ -1,0 +1,211 @@
+module Arm64::Lanes::LaneSums {
+    use Arm64::Lanes::LaneCodes
+    use Arm64::Lanes::LaneJoins
+    use Arm64::Lanes::LaneOperations
+    use Arm64::Lanes::LaneTotals
+    use Arm64::Lanes::VectorNumbers
+    use Arm64::Lanes::VectorState
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    add(change work: Work::Tables, step: VectorSteps::Step) = none {
+        index = step.constant & 7
+
+        for place in 1..VectorState::parts_of(work, step.from) {
+            part: u32 = place - 1
+            to = LaneTotals::register_for(work, step, part)
+            is_empty = work.arm64_vectors.totals[index].is_empty
+            work.arm64_vectors.totals[index].is_empty = false
+
+            when (is_empty, step.kind) {
+                (true, TotalSubtract) -> {
+                    LaneTotals::clear(work, to)
+                    add_part(work, step, part, to)
+                }
+                (true, TotalAdd) -> take_part(work, step, part, to)
+                (true, TotalOr) -> take_part(work, step, part, to)
+                (true, TotalXor) -> take_part(work, step, part, to)
+                (true, TotalProducts) -> add_products(work, step, part, to, true)
+                _ -> add_part(work, step, part, to)
+            }
+        }
+    } $ {
+        public
+    }
+
+    waits(work: Work::Tables, step: VectorSteps::Step) = bool {
+        work.arm64_vectors.homes[step.first].waits_for != 0
+    }
+
+    take_part(change work: Work::Tables, step: VectorSteps::Step, part: u32, to: u8) = none {
+        when (waits(work, step), step.from == step.width) {
+            (true, _) -> {
+                LaneJoins::begin(work, VectorState::step_of(work, step.first), part, to)
+            }
+            (false, true) -> take_source(work, step, part, to)
+            (false, false) -> add_narrow(work, step, part, to, true)
+        }
+    }
+
+    take_source(change work: Work::Tables, step: VectorSteps::Step, part: u32, to: u8) = none {
+        source = VectorNumbers::part(work, step.first, part)
+
+        when VectorState::take_over(work, step.first, part) {
+            ^VectorState::gone -> LaneOperations::move(work, to, source)
+            register -> {
+                VectorState::free(work, to)
+                work.arm64_vectors.totals[step.constant & 7].registers[0] = register
+            }
+        }
+    }
+
+    add_part(change work: Work::Tables, step: VectorSteps::Step, part: u32, to: u8) = none {
+        when step.kind {
+            TotalProducts -> {
+                add_products(work, step, part, to, false)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when (waits(work, step), step.from == step.width) {
+            (true, _) -> {
+                held = VectorState::step_of(work, step.first)
+                LaneJoins::accumulate(work, held, step.kind == TotalAdd, part, to)
+            }
+            (false, true) -> {
+                total = work.arm64_vectors.totals[step.constant & 7]
+                source = VectorNumbers::part(work, step.first, part)
+                LaneTotals::combine(work, total, step.kind, to, source)
+            }
+            (false, false) -> add_narrow(work, step, part, to, false)
+        }
+    }
+
+    pairs_kind(is_signed: bool, begins: bool) = LaneCodes::Code {
+        when (is_signed, begins) {
+            (true, true) -> WidenPairs
+            (true, false) -> AddWidenedPairs
+            (false, true) -> WidenPairsUnsigned
+            (false, false) -> AddWidenedPairsUnsigned
+        }
+    }
+
+    has_unread_lanes(work: Work::Tables, step: VectorSteps::Step) = bool {
+        total = work.arm64_vectors.totals[step.constant & 7]
+        bytes = VectorState::bytes_of(work, step.from)
+        is_whole = VectorState::step_of(work, step.first).kind == LoadLanes
+
+        bytes < max([total.bytes, step.width]) and not is_whole
+    }
+
+    settled_source(change work: Work::Tables, step: VectorSteps::Step, part: u32, spare: u8) = u8 {
+        source = VectorNumbers::part(work, step.first, part)
+
+        when has_unread_lanes(work, step) {
+            true -> {
+                bytes: u8 = VectorState::bytes_of(work, step.from) as u8
+                LaneOperations::put(work, LaneCodes::only_first(bytes), spare, source, 0)
+                spare
+            }
+            false -> source
+        }
+    }
+
+    add_narrow(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        part: u32,
+        to: u8,
+        is_empty: bool,
+    ) = none {
+        spare = VectorState::new_register(work)
+        var source: u8 = settled_source(work, step, part, spare)
+        var width: u8 = step.from
+
+        last = when step.kind {
+            TotalAdd -> step.width / 2
+            _ -> step.width
+        }
+
+        for _ in 1..3 {
+            when width < last {
+                true -> {
+                    code = LaneCodes::whole(pairs_kind(step.is_signed, true), width)
+                    LaneOperations::put(work, code, spare, source, 0)
+                    source = spare
+                    width = width *| 2
+                }
+                false -> none
+            }
+        }
+
+        sum = LaneCodes::whole(pairs_kind(step.is_signed, is_empty), width)
+
+        when step.kind {
+            TotalAdd -> LaneOperations::put(work, sum, to, source, 0)
+            _ -> LaneOperations::put(work, LaneCodes::whole(Subtract, width), to, to, source)
+        }
+
+        VectorState::free(work, spare)
+    }
+
+    add_products(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        part: u32,
+        to: u8,
+        is_empty: bool,
+    ) = none {
+        first = VectorNumbers::part(work, step.first, part)
+        second = VectorNumbers::part(work, step.second, part)
+        halves: u32 = VectorState::bytes_of(work, step.from) / 8
+
+        for half in 1..max([halves, 1]) {
+            begins = is_empty and half == 1
+            is_high = half == 2
+
+            when step.width {
+                4 -> {
+                    code = LaneCodes::of_half(product_kind(begins), 2, is_high)
+                    LaneOperations::put(work, code, to, first, second)
+                }
+                _ -> add_long_products(work, step, to, (first, second), is_high, begins)
+            }
+        }
+    }
+
+    product_kind(begins: bool) = LaneCodes::Code {
+        when begins {
+            true -> MultiplyWide
+            false -> AddProductWide
+        }
+    }
+
+    add_long_products(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        to: u8,
+        sources: (u8, u8),
+        is_high: bool,
+        begins: bool,
+    ) = none {
+        (first, second) = sources
+        spare = VectorState::new_register(work)
+
+        factor = when VectorState::bytes_of(work, step.from) {
+            4 -> {
+                LaneOperations::put(work, LaneCodes::only_first(4), spare, first, 0)
+                spare
+            }
+            _ -> first
+        }
+
+        product = LaneCodes::of_half(MultiplyWide, 2, is_high)
+        sum = LaneCodes::whole(pairs_kind(true, begins), 4)
+        LaneOperations::put(work, product, spare, factor, second)
+        LaneOperations::put(work, sum, to, spare, 0)
+        VectorState::free(work, spare)
+    }
+}

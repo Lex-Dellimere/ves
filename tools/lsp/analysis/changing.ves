@@ -1,0 +1,452 @@
+module LSP::Analysis::Changing {
+    use Kept::Columns
+    use Kept::Paths
+    use LSP::Protocol::Answers
+    use LSP::Desk
+    use LSP::Protocol::Documents
+    use LSP::Looking::Index
+    use LSP::Protocol::JSON
+    use LSP::Methods
+    use LSP::Protocol::Opening
+
+    notice(
+        change desk: Desk::Table,
+        index: Index::Table,
+        change out: Stdout,
+        disk: Files,
+        method: Methods::Method,
+        params: u32,
+    ) = none {
+        when method {
+            DidOpen -> open(desk, index, disk, params)
+            DidChange -> change_text(desk, index, params)
+            DidClose -> close(desk, params)
+            DidSave -> {
+                find_new_roots(desk, disk)
+                mark_changed(desk)
+            }
+            Initialized -> Opening::ask_for_files(desk, out)
+            FilesChanged -> when is_news(desk, params) {
+                true -> {
+                    desk.is_loaded = false
+                    find_new_roots(desk, disk)
+                    mark_changed(desk)
+                }
+                false -> none
+            }
+            Cancel -> cancel(desk, out, params)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    is_news(desk: Desk::Table, params: u32) = bool {
+        entries = desk.json.nodes[JSON::child(desk.json, params, "changes")]
+
+        _ = for _ in 1..entries.count, reduce at: u32 = entries.first {
+            address = JSON::child(desk.json, at, "uri")
+            is_written = JSON::number(desk.json, JSON::child(desk.json, at, "type")) == 2
+
+            is_open = when Documents::find(desk.documents, desk.json, address) {
+                Some(_) -> true
+                Nothing -> false
+            }
+
+            when is_open and is_written {
+                true -> none
+                false -> ret true
+            }
+
+            desk.json.nodes[at].next
+        }
+
+        entries.count == 0
+    }
+
+    mark_changed(change desk: Desk::Table) = none {
+        desk.is_changed = true
+        desk.text_changes = desk.text_changes +| 1
+    }
+
+    open(change desk: Desk::Table, index: Index::Table, disk: Files, params: u32) = none {
+        item = JSON::child(desk.json, params, "textDocument")
+        address = JSON::child(desk.json, item, "uri")
+        contents = JSON::child(desk.json, item, "text")
+        version = JSON::number(desk.json, JSON::child(desk.json, item, "version"))
+
+        when JSON::is_there(desk.json, address) {
+            true -> none
+            false -> ret
+        }
+
+        when Documents::open(desk.documents, desk.json, address, contents, version) {
+            Some(number) -> {
+                find_root(desk, disk, number)
+                find_new_roots(desk, disk)
+                _ = turn_root(desk, index, number)
+                keep_first(desk, number)
+                mark_changed(desk)
+            }
+            Nothing -> none
+        }
+    }
+
+    forget_extra(change desk: Desk::Table) = none {
+        when length(desk.held) {
+            0 -> none
+            _ -> ret
+        }
+
+        desk.extra.figures = false
+        desk.extra.tips = false
+        desk.extra.new_text = false
+        Bounded::clear(desk.extra.path)
+    }
+
+    keep_first(change desk: Desk::Table, number: u32) = none {
+        desk.is_tipped = false
+        forget_extra(desk)
+        Bounded::clear(desk.extra.first)
+
+        for at in 0..(length(desk.documents.list[number].path) - 1) {
+            letter = desk.documents.list[number].path[at]
+            Bounded::append(desk.extra.first, letter)
+        }
+    }
+
+    find_new_roots(change desk: Desk::Table, disk: Files) = none {
+        for number in 0..(desk.documents.used - 1) {
+            held = desk.documents.list[number]
+
+            when held.is_open {
+                true -> find_root(desk, disk, number as u32)
+                false -> none
+            }
+        }
+    }
+
+    find_root(change desk: Desk::Table, disk: Files, number: u32) = none {
+        Bounded::clear(desk.path)
+        each(desk.documents.list[number].path, (letter) -> Bounded::append(desk.path, letter))
+
+        for _ in 1..200 {
+            size = length(desk.path)
+            Paths::folder(desk.path)
+            count = length(desk.path)
+
+            when count == size or count == 0 {
+                true -> {
+                    desk.documents.list[number].root_count = 0
+
+                    ret
+                }
+                false -> none
+            }
+
+            when has_project(desk, disk) {
+                true -> {
+                    desk.documents.list[number].root_count = count
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    has_project(change desk: Desk::Table, disk: Files) = bool {
+        name: text = "build.ves"
+        size = length(desk.path)
+
+        when size < 4000 {
+            true -> none
+            false -> ret false
+        }
+
+        each(name, (letter) -> Bounded::append(desk.path, letter))
+        Bounded::clear(desk.probe)
+        found = Linux::read_file(disk, desk.path, desk.probe)
+        Bounded::shorten(desk.path, size)
+
+        found
+    }
+
+    turn_root(change desk: Desk::Table, index: Index::Table, number: u32) = bool {
+        size = length(desk.root)
+        fits = size > 0 and Index::has_word(index, index.root, desk.root, 0, size)
+
+        when fits and not has_nearer_root(desk, number) and holds_document(desk, index, number) {
+            true -> ret false
+            false -> none
+        }
+
+        var before: Bounded<u8, 4096> = Bounded()
+        each(desk.root, (letter) -> Bounded::append(before, letter))
+        Bounded::clear(desk.root)
+
+        count: u32 = when desk.documents.list[number].root_count {
+            0 -> length(desk.documents.list[number].path)
+            held -> held
+        }
+
+        for at in 0..(count - 1) {
+            letter = desk.documents.list[number].path[at]
+            Bounded::append(desk.root, letter)
+        }
+
+        end_folder(desk)
+
+        not Paths::is_same(before, desk.root, 0, length(desk.root))
+    }
+
+    has_nearer_root(desk: Desk::Table, number: u32) = bool {
+        size = length(desk.root)
+        path_size = length(desk.documents.list[number].path)
+        root_count = desk.documents.list[number].root_count
+
+        when size > path_size {
+            true -> ret root_count > 0
+            false -> none
+        }
+
+        is_below = all(0..(size - 1), (at) -> desk.root[at] == desk.documents.list[number].path[at])
+
+        root_count > size and is_below
+    }
+
+    holds_document(desk: Desk::Table, index: Index::Table, number: u32) = bool {
+        when Index::find_file(index, desk.documents.list[number].path) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    }
+
+    turn_to_named(change desk: Desk::Table, disk: Files) = none {
+        when length(desk.root) == 0 and length(desk.given_root) > 0 {
+            true -> none
+            false -> ret
+        }
+
+        each(desk.given_root, (letter) -> Bounded::append(desk.root, letter))
+        end_folder(desk)
+        Bounded::clear(desk.path)
+        each(desk.root, (letter) -> Bounded::append(desk.path, letter))
+
+        when has_project(desk, disk) {
+            true -> mark_changed(desk)
+            false -> Bounded::clear(desk.root)
+        }
+    } $ {
+        public
+    }
+
+    find_old_texts(change desk: Desk::Table, index: Index::Table, disk: Files) = none {
+        for number in 0..(length(index.files) - 1) {
+            file = index.files[number]
+
+            is_open = when Documents::find_path(
+                desk.documents,
+                index.letters,
+                file.path.start,
+                file.path.count,
+            ) {
+                Some(_) -> true
+                Nothing -> false
+            }
+
+            when (is_open or file.is_library or file.is_board or
+                is_as_on_disk(desk, index, file, disk)) {
+                true -> none
+                false -> {
+                    desk.is_loaded = false
+                    mark_changed(desk)
+
+                    ret
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_as_on_disk(
+        change desk: Desk::Table,
+        index: Index::Table,
+        file: Index::File,
+        disk: Files,
+    ) = bool {
+        Bounded::clear(desk.path)
+
+        for at in 0..(min([file.path.count, 4096]) - 1) {
+            Bounded::append(desk.path, index.letters[file.path.start + at])
+        }
+
+        Bounded::clear(desk.disk_text)
+        is_read = Linux::read_file(disk, desk.path, desk.disk_text)
+
+        when is_read and length(desk.disk_text) == file.count {
+            true -> all(
+                0..(file.count - 1),
+                (at) -> desk.disk_text[at] == index.bytes[file.start + at],
+            )
+            false -> false
+        }
+    }
+
+    turn_to(change desk: Desk::Table, index: Index::Table, params: u32) = none {
+        item = JSON::child(desk.json, params, "textDocument")
+
+        when Documents::find(desk.documents, desk.json, JSON::child(desk.json, item, "uri")) {
+            Some(number) -> {
+                is_turned = turn_root(desk, index, number)
+                is_waiting = desk.copied.is_running or is_indexed(desk, index)
+                desk.is_changed = desk.is_changed or is_turned or not is_waiting
+
+                when is_turned {
+                    true -> {
+                        keep_first(desk, number)
+                        desk.text_changes = desk.text_changes +| 1
+                    }
+                    false -> none
+                }
+            }
+            Nothing -> none
+        }
+    } $ {
+        public
+    }
+
+    is_indexed(desk: Desk::Table, index: Index::Table) = bool {
+        Index::has_word(index, index.root, desk.root, 0, length(desk.root))
+    } $ {
+        public
+    }
+
+    end_folder(change desk: Desk::Table) = none {
+        size = length(desk.root)
+
+        when size > 0 and size < 4096 {
+            true -> when desk.root[size - 1] {
+                0x2F -> none
+                _ -> Bounded::append(desk.root, 0x2F)
+            }
+            false -> none
+        }
+    }
+
+    change_text(change desk: Desk::Table, index: Index::Table, params: u32) = none {
+        item = JSON::child(desk.json, params, "textDocument")
+        version = JSON::number(desk.json, JSON::child(desk.json, item, "version"))
+        address = JSON::child(desk.json, item, "uri")
+
+        when Documents::find(desk.documents, desk.json, address) {
+            Some(number) -> {
+                changes = desk.json.nodes[JSON::child(desk.json, params, "contentChanges")]
+
+                _ = for _ in 1..changes.count, reduce at: u32 = changes.first {
+                    apply(desk, number, at)
+                    desk.json.nodes[at].next
+                }
+
+                desk.documents.list[number].version = version
+                _ = turn_root(desk, index, number)
+                keep_first(desk, number)
+                mark_changed(desk)
+            }
+            Nothing -> none
+        }
+    }
+
+    offset_of(desk: Desk::Table, number: u32, place: u32) = u32 {
+        start = desk.documents.list[number].start
+        end = start +| desk.documents.list[number].count
+        line = JSON::number(desk.json, JSON::child(desk.json, place, "line"))
+        column = JSON::number(desk.json, JSON::child(desk.json, place, "character"))
+
+        (Columns::offset_at(desk.documents.letters, start, end, line, column, desk.cursor.unit) -|
+            start)
+    } $ {
+        public
+    }
+
+    apply(change desk: Desk::Table, number: u32, change_node: u32) = none {
+        range = JSON::child(desk.json, change_node, "range")
+        given = desk.json.nodes[JSON::child(desk.json, change_node, "text")]
+
+        when given.kind {
+            LettersValue -> none
+            _ -> ret
+        }
+
+        whole = desk.documents.list[number].count
+
+        (start, end) = when JSON::is_there(desk.json, range) {
+            true -> {
+                first = offset_of(desk, number, JSON::child(desk.json, range, "start"))
+                last = offset_of(desk, number, JSON::child(desk.json, range, "end"))
+                (first, max([first, last]))
+            }
+            false -> (0, whole)
+        }
+
+        _ = Documents::splice(
+            desk.documents,
+            number,
+            start,
+            end -| start,
+            desk.json.letters,
+            given.start,
+            given.count,
+        )
+    }
+
+    close(change desk: Desk::Table, params: u32) = none {
+        item = JSON::child(desk.json, params, "textDocument")
+
+        when Documents::find(desk.documents, desk.json, JSON::child(desk.json, item, "uri")) {
+            Some(number) -> {
+                Documents::close(desk.documents, number)
+                desk.is_loaded = false
+                mark_changed(desk)
+            }
+            Nothing -> none
+        }
+    }
+
+    cancel(change desk: Desk::Table, change out: Stdout, params: u32) = none {
+        node = desk.json.nodes[JSON::child(desk.json, params, "id")]
+        count = (node.source_end - node.source_start) as u32
+
+        when count > 0 and count <= 4096 {
+            true -> none
+            false -> ret
+        }
+
+        for number in 0..(length(desk.held) - 1) {
+            held = desk.held[number]
+            size = held.id_end -| held.id_start
+
+            is_same = (size == count and
+                all(
+                    0..(count - 1),
+                    (at) -> (desk.held_letters[held.id_start + at] ==
+                        desk.frames.letters[node.source_start + at]),
+                ))
+
+            when is_same and not held.is_cancelled {
+                true -> {
+                    desk.held[number].is_cancelled = true
+                    Bounded::clear(desk.id)
+
+                    for at in held.id_start..(held.id_end - 1) {
+                        Bounded::append(desk.id, desk.held_letters[at])
+                    }
+
+                    Answers::fail(desk.page, out, desk.id, 32800, "this request was cancelled")
+                }
+                false -> none
+            }
+        }
+    }
+}

@@ -1,0 +1,317 @@
+module Machine::Halves::FloatCalls {
+    use Base::Wide
+    use Check::Naming::Names
+    use Check::Reactions::Order
+    use Image::Linking
+    use IR::Floats
+    use IR::Program
+    use Machine::Halves::HalfValues
+    use Project::Settings
+    use Source::Words
+    use Work
+
+    type Table: record {
+        helpers: [u32; 64]
+    } $ {
+        public
+    }
+
+    type Slot: u32 ? 0..31
+
+    find_unit(change work: Work::Tables) = none {
+        when chip_says(work, "has_float_unit") {
+            Some(answer) -> work.settings.has_single = answer
+            Nothing -> none
+        }
+
+        work.settings.has_double_helper = when chip_says(work, "uses_double_unit") {
+            Some(answer) -> answer
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    chip_says(change work: Work::Tables, question: [u8; ..32]) = Maybe<bool> {
+        word = Words::add_text(work.words, question)
+
+        when Names::find_in(work.names, work.names.chip, 0, word) {
+            Some(number) if work.names.chip != 0 -> {
+                Order::visit(work, number)
+                held = work.names.list[number]
+
+                Some(held.is_constant and held.constant == 1)
+            }
+            _ -> Nothing
+        }
+    }
+
+    helper_slots: [Slot; 5] = [1, 2, 3, 4, 13]
+
+    is_in_helper(slot: Slot) = bool -> any(helper_slots, (held) -> held == slot)
+
+    uses_helper(work: Work::Tables) = bool {
+        is_called = any(helper_slots, (slot) -> work.floats.helpers[slot + 32] != 0)
+
+        work.settings.has_double_helper and is_called
+    } $ {
+        public
+    }
+
+    has_root(settings: Settings::Table, bytes: u8) = bool {
+        has_unit(settings, bytes) or (bytes == 8 and settings.has_double_helper)
+    } $ {
+        public
+    }
+
+    lower_all(change work: Work::Tables) = none {
+        find_helpers(work)
+        each(1..(length(work.program.operations) - 1), (number) -> lower(work, number as u32))
+
+        for function in 1..(length(work.program.functions) - 1) {
+            widen_result(work, function as u32)
+        }
+
+        for number in 1..(length(work.program.operations) - 1) {
+            when work.program.operations[number].is_float {
+                true -> widen(work, number as u32)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    raw_end(bytes: u8) = u64 {
+        when bytes {
+            4 -> 0xFFFF_FFFF
+            _ -> 0xFFFF_FFFF_FFFF_FFFF
+        }
+    }
+
+    widen(change work: Work::Tables, number: u32) = none {
+        held = work.program.operations[number]
+        is_known = held.kind == Constant
+        work.program.operations[number].negative = false
+
+        work.program.operations[number].low = when is_known {
+            true -> held.constant
+            false -> 0
+        }
+
+        work.program.operations[number].high = when is_known {
+            true -> held.constant
+            false -> raw_end(held.width)
+        }
+    }
+
+    widen_result(change work: Work::Tables, number: u32) = none {
+        function = work.program.functions[number]
+
+        for index in 1..function.operation_count {
+            held = work.program.operations[(function.first_operation +% index) -% 1]
+
+            result: u32 = when held.kind {
+                Return -> held.first
+                _ -> 0
+            }
+
+            given = work.program.operations[result]
+
+            when result != 0 and given.is_float {
+                true -> {
+                    end = Wide::from_unsigned(raw_end(given.width))
+                    work.program.functions[number].low = Wide::zero
+                    work.program.functions[number].high = end
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    has_unit(settings: Settings::Table, bytes: u8) = bool {
+        when bytes {
+            4 -> settings.has_single
+            _ -> settings.has_double
+        }
+    } $ {
+        public
+    }
+
+    fits_word(held: Program::Operation) = bool {
+        HalfValues::fits_signed(held) or HalfValues::fits_unsigned(held)
+    }
+
+    slot_of(work: Work::Tables, held: Program::Operation) = Slot {
+        when held.kind {
+            FloatAdd -> 1
+            FloatSubtract -> 2
+            FloatMultiply -> 3
+            FloatDivide -> 4
+            FloatCompare -> when held.condition {
+                Less -> 5
+                LessOrEqual -> 6
+                _ -> 7
+            }
+            FloatResize -> 12
+            FloatRoot -> 13
+            FloatFromInteger -> {
+                number_slot(work.program.operations[held.first], held.width, 8)
+            }
+            FloatToInteger -> number_slot(held, Floats::operand_bytes(held), 10)
+            _ -> 0
+        }
+    }
+
+    number_slot(whole: Program::Operation, bytes: u8, first: u32) = Slot {
+        is_signed = when bytes {
+            4 -> whole.negative or HalfValues::fits_signed(whole)
+            _ -> whole.negative
+        }
+
+        plain: u32 = when is_signed {
+            true -> 0
+            false -> 1
+        }
+
+        beside: u32 = when bytes == 8 or fits_word(whole) {
+            true -> 0
+            false -> 6
+        }
+
+        clamp((first +% plain) +% beside, Slot)
+    }
+
+    is_lowered(work: Work::Tables, held: Program::Operation) = bool {
+        when slot_of(work, held) {
+            0 -> ret false
+            12 -> ret not has_unit(work.settings, 4) or not has_unit(work.settings, 8)
+            _ -> none
+        }
+
+        not has_unit(work.settings, Floats::operand_bytes(held)) or not takes_whole(work, held)
+    }
+
+    takes_whole(work: Work::Tables, held: Program::Operation) = bool {
+        whole = when held.kind {
+            FloatFromInteger -> work.program.operations[held.first]
+            FloatToInteger -> held
+            _ -> ret true
+        }
+
+        when (work.settings.machine, work.settings.address_bits) {
+            (X86Machine, _) -> whole.negative or whole.high <= 0x7FFF_FFFF_FFFF_FFFF
+            (RISCVMachine, 64) -> true
+            (Arm64Machine, _) -> true
+            _ -> fits_word(whole)
+        }
+    }
+
+    place_of(work: Work::Tables, held: Program::Operation) = u32 {
+        slot = slot_of(work, held)
+
+        bytes = when held.kind {
+            FloatResize -> held.width
+            _ -> Floats::operand_bytes(held)
+        }
+
+        when bytes {
+            4 -> slot
+            _ -> slot + 32
+        }
+    }
+
+    find_helpers(change work: Work::Tables) = none {
+        count = length(work.program.operations)
+
+        for number in 1..(count - 1) {
+            held = work.program.operations[number]
+
+            when is_lowered(work, held) {
+                true -> {
+                    place = place_of(work, held)
+
+                    when work.floats.helpers[place] {
+                        0 -> work.floats.helpers[place] = find(work, place)
+                        _ -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    find(change work: Work::Tables, place: u32) = u32 {
+        is_wide = place >= 32
+        beside = Words::add_text(work.words, "Float64")
+        slot = place & 31
+
+        home = when (is_wide, work.settings.has_double_helper and is_in_helper(slot)) {
+            (true, true) -> Words::add_text(work.words, "DoubleUnit")
+            (true, false) -> beside
+            (false, _) -> Words::add_text(work.words, "Float")
+        }
+
+        when slot {
+            1 -> named(work, home, "add")
+            2 -> named(work, home, "subtract")
+            3 -> named(work, home, "multiply")
+            4 -> named(work, home, "divide")
+            5 -> named(work, home, "is_less")
+            6 -> named(work, home, "is_at_most")
+            7 -> named(work, home, "is_equal")
+            8 -> named(work, home, "from_signed")
+            9 -> named(work, home, "from_unsigned")
+            10 -> named(work, home, "nearest_signed")
+            11 -> named(work, home, "nearest_unsigned")
+            12 -> when is_wide {
+                true -> named(work, beside, "from_32")
+                false -> named(work, beside, "to_32")
+            }
+            13 -> named(work, home, "square_root")
+            14 -> named(work, beside, "signed_to_32")
+            15 -> named(work, beside, "unsigned_to_32")
+            16 -> named(work, beside, "signed_from_32")
+            17 -> named(work, beside, "unsigned_from_32")
+            _ -> 0
+        }
+    }
+
+    named(change work: Work::Tables, home: u32, spelling: [u8; ..32]) = u32 {
+        word = Words::add_text(work.words, spelling)
+
+        Linking::library_function(work, home, word)
+    }
+
+    lower(change work: Work::Tables, number: u32) = none {
+        var held: Program::Operation = work.program.operations[number]
+
+        when is_lowered(work, held) {
+            true -> none
+            false -> ret
+        }
+
+        first: u32 = length(work.program.operands)
+        Bounded::append(work.program.operands, held.first)
+
+        count: u32 = when held.second {
+            0 -> 1
+            _ -> 2
+        }
+
+        when count {
+            2 -> Bounded::append(work.program.operands, held.second)
+            _ -> none
+        }
+
+        held.constant = work.floats.helpers[place_of(work, held)]
+        held.kind = Call
+        held.condition = Equal
+        held.first = first
+        held.second = count
+        held.third = 0
+        work.program.operations[number] = held
+    }
+}

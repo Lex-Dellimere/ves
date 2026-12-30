@@ -1,0 +1,248 @@
+@module """
+The first phase of the f64 logarithms: a step for each power of two, two table entries and a series.
+"""
+module Math::Kernel::Logarithm64 {
+    use Math::Float64::Rounding
+    use Math::Kernel::Logarithm
+    use Math::Kernel::LogarithmBase64
+    use Processor
+
+    type Index: u32 ? 0..63
+
+    @type """
+    1 + rest in units of 2^-76 is a fraction times two reciprocals. The first stands in row index,
+    and the second is 2 - turned / 8192.
+    """
+    type Cut: record {
+        index: Index
+        turned: u32
+        rest: u64
+    } $ {
+        public
+    }
+
+    @type """
+    A sum in two parts, where under counts units 2^32 times finer than whole. A sum below 0 wraps.
+    """
+    type Sum: record {
+        whole: u64
+        under: u32
+    } $ {
+        public
+    }
+
+    @type """
+    A size from 2^62 to 2^63 with half of the last place added, wrong by fewer units than error. The
+    lowest 12 bits of place are the sign and the exponent.
+    """
+    type Rough: record {
+        size: u64
+        place: u32
+        error: u32
+    } $ {
+        public
+    }
+
+    @doc """
+    More than the error of a sum in units of 2^-76. A sum below 2^-12 is always close with it.
+    """
+    sum_error: u32 = 1536 $ {
+        public
+    }
+
+    @function """
+    Gives the fraction of a normal f64 with its highest bit, 53 bits in all.
+    """
+    read_fraction(raw: u64) = u64 {
+        (raw & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000
+    } $ {
+        public
+    }
+
+    @function """
+    Multiplies a fraction of 53 bits with two reciprocals, which leaves 1 and a rest below 2^-13.4.
+    Complete adds to the rest what the fraction left out, times the product of the two.
+    """
+    cut_fraction(fraction: u64, base: LogarithmBase64::Base, complete: (u64, u32) -> u64) = Cut {
+        upper = wrap(fraction >> 32, u32)
+        index = (upper >> 14) & 63
+        reciprocal = base.rows[index].low & 2047
+        turned = ((upper *% reciprocal) +% 0x1_0000) >> 18
+        both = reciprocal *% (16_384 -% turned)
+
+        Cut { index = index, turned = turned, rest = complete(fraction *% both, both) }
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the parts of a scaled logarithm, in units of 2^-44. Find_near turns a rest into its part.
+    """
+    add_parts(exponent: u32, cut: Cut, base: LogarithmBase64::Base, find_near: (u64) -> i64) = Sum {
+        near = wrap(find_near(cut.rest), u64)
+        steps: u64 = exponent << 12
+        small: u64 = steps *% base.step.low
+        large: u64 = steps *% base.step.high
+        line: u64 = cut.turned as u64 * base.scale.line
+
+        high = (large +% base.rows[cut.index].high) +% line
+        low = ((small +% base.rows[cut.index].low) +% base.fine[cut.turned & 127]) +% near
+
+        join_sum(high, low)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds low, which has a sign and counts units 2^32 times finer, to high.
+    """
+    join_sum(high: u64, low: u64) = Sum {
+        Sum { whole = high +% wrap(wrap(low, i64) >> 32, u64), under = wrap(low, u32) }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the scaled ln(1 + rest), for a rest below 2^-13.4. Both count units of 2^-76.
+    """
+    find_near(rest: u64, scale: (i64) -> i64) = i64 {
+        signed = wrap(rest, i64)
+
+        bend: i64 = when Processor::has_wide_products {
+            true -> {
+                square = (signed * signed) >> 64
+                third = (signed * 0x5555_5555_5555_5555) >> 64
+
+                (square >> 13) -% ((square * (third -% (square >> 14))) >> 88)
+            }
+            false -> {
+                upper = wrap(signed >> 32, i32)
+                lower = wrap(wrap(rest, u32) >> 1, i32)
+                square: i64 = upper as i64 * upper
+                cross: i64 = upper as i64 * lower
+                short = wrap(square >> 32, i32)
+                third = wrap((upper as i64 * 0x5555_5555) >> 32, i32)
+                more = wrap((short as i64 * (third -% (short >> 14))) >> 32, i32)
+                fine: i64 = more -% wrap(cross >> 51, i32)
+
+                (square >> 13) -% (fine << 8)
+            }
+        }
+
+        scale(signed -% bend)
+    } $ {
+        public
+    }
+
+    @function """
+    Multiplies a natural logarithm with the scale of its base.
+    """
+    multiply_scale(value: i64, base: LogarithmBase64::Base) = i64 {
+        when Processor::has_wide_products {
+            true -> (value * base.scale.high) >> 64
+            false -> {
+                upper = wrap(value >> 32, i32)
+                lower = wrap(value, u32)
+                factor = wrap(base.scale.high >> 32, u32)
+                factor_rest = wrap(wrap(base.scale.high, u32) >> 1, i32)
+                first: i64 = upper as i64 * factor
+                second: i64 = (lower as i64 * factor) >> 32
+                third: i64 = (upper as i64 * factor_rest) >> 32
+
+                (first +% second) +% (third << 1)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Counts the zeros above a sum in units of 2^-44, up to 32. A sum of less than 2^-12 has 32.
+    """
+    count_zeros(sum: u64) = u32 {
+        high = wrap(sum >> 32, u32)
+
+        when (Processor::counts_zeros, Processor::has_wide_products) {
+            (true, true) -> Processor::leading_zeros_64(sum | 0x8000_0000)
+            (true, false) -> Processor::zeros_above_32(high)
+            (false, _) -> when high {
+                0..0x3F -> 32
+                0x40..0x3FFF -> 33 - Logarithm::places[high >> 6]
+                _ -> 25 - Logarithm::places[(high >> 14) & 255]
+            }
+        }
+    } $ {
+        public
+    }
+
+    type Shift: u32 ? 0..31
+
+    @function """
+    Moves a sum in units of 2^-44, with under in units of 2^-76 below it, up by shift.
+    """
+    move_up(sum: u64, under: u32, shift: Shift, back: Shift) = u64 {
+        when Processor::has_wide_products {
+            true -> (sum << shift) | (under >> back)
+            false -> {
+                sum_low = wrap(sum, u32)
+                high: u64 = (wrap(sum >> 32, u32) << shift) | (sum_low >> back)
+
+                (high << 32) | ((sum_low << shift) | (under >> back))
+            }
+        }
+    }
+
+    @function """
+    Makes a sum ready for its rounding. Its whole counts units of 2^-44 where place is that of the
+    base, and error counts units of its under. Count gives the zeros above a whole.
+    """
+    finish(sum: Sum, place: u32, error: u32, count: (u64) -> u32) = Rough {
+        flip = wrap(wrap(sum.whole, i64) >> 63, u64)
+        whole = sum.whole ^ flip
+        zeros = count(whole)
+        shift = (zeros -% 1) & 31
+        back = (33 -% zeros) & 31
+
+        Rough {
+            size = move_up(whole, sum.under ^ wrap(flip, u32), shift, back) +% Rounding::half,
+            place = (place -% shift) +% (wrap(flip, u32) & 2048),
+            error = (error >> back) +% 1,
+        }
+    } $ {
+        public
+    }
+
+    type LongShift: u32 ? 0..63 $ {
+        public
+    }
+
+    @type """
+    A size from 2^62 to 2^63, and how far it moved up for that.
+    """
+    type Raised: record {
+        size: u64
+        shift: LongShift
+    } $ {
+        public
+    }
+
+    @function """
+    Moves a sum below 2^63 up until bit 62 is its highest. The word low follows below the sum.
+    """
+    raise_sum(sum: u64, low: u64) = Raised {
+        shift: LongShift = (Processor::leading_zeros_64(sum | 1) -% 1) & 63
+
+        Raised { size = (sum << shift) | ((low >> 1) >> (63 - shift)), shift = shift }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the error of a result could change its rounding.
+    """
+    is_close(found: Rough) = bool {
+        ((wrap(found.size, u32) +% found.error) & 1023) < found.error *% 2
+    } $ {
+        public
+    }
+}

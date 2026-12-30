@@ -1,0 +1,803 @@
+module Translate::Study::Uses {
+    use Source::Words
+    use Translate::Reading::CTypes
+    use Translate::Source::CWords
+    use Translate::Failing
+    use Translate::Study::Forgetting
+    use Translate::Reading::Jumps
+    use Translate::Study::LoopShapes
+    use Translate::Reading::Nodes
+    use Translate::Study::Steadiness
+    use Translate::Store
+    use Translate::Study::Truths
+    use Translate::Study::Views
+    use Translate::Study::Walking
+
+    usual_length: u32 = 4096 $ {
+        public
+    }
+
+    type Way: choice -> u8 {
+        Read
+        Write
+        Change
+        Locate
+    } $ {
+        public
+    }
+
+    type Round: choice -> u8 {
+        KnownSizes
+        OpenSizes
+    }
+
+    touch(change store: Store::Table, function: u32, symbol: u32, changes: bool) = none {
+        when length(store.touches) < 262_144 {
+            true -> Bounded::append(
+                store.touches,
+                Store::Touch { function = function, symbol = symbol, changes = changes },
+            )
+            false -> store.is_full = true
+        }
+    }
+
+    give_reason(change store: Store::Table, symbol: u32, token: u32, reason: [u8; ..200]) = none {
+        when store.symbols[symbol].reason {
+            0 -> {
+                store.symbols[symbol].reason = Words::add_text(store.words, reason)
+                store.symbols[symbol].reason_token = token
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    use_name(change store: Store::Table, number: u32, way: Way, function: u32) = none {
+        symbol = store.nodes[number].symbol
+        store.symbols[symbol].is_used = true
+
+        when way {
+            Read -> store.symbols[symbol].reads = store.symbols[symbol].reads +| 1
+            Write -> store.symbols[symbol].writes = store.symbols[symbol].writes +| 1
+            Change -> {
+                store.symbols[symbol].reads = store.symbols[symbol].reads +| 1
+                store.symbols[symbol].writes = store.symbols[symbol].writes +| 1
+            }
+            Locate -> store.symbols[symbol].reads = store.symbols[symbol].reads +| 1
+        }
+
+        when store.symbols[symbol].kind {
+            GlobalSymbol -> touch(store, function, symbol, way == Write or way == Change)
+            _ -> none
+        }
+    }
+
+    mark_list(change store: Store::Table, pointer: u32) = none {
+        symbol = Walking::find_listed(store, pointer)
+        is_direct = not Views::has_change(store, pointer)
+
+        when symbol != 0 and is_direct and not store.symbols[symbol].is_list {
+            true -> {
+                store.symbols[symbol].is_list = true
+                store.has_news = true
+            }
+            false -> none
+        }
+    }
+
+    mark_target(change store: Store::Table, pointer: u32) = none {
+        symbol = Walking::root_symbol(store, pointer)
+        is_known = symbol == 0 or store.symbols[symbol].changes_target
+
+        when is_known {
+            true -> none
+            false -> {
+                store.symbols[symbol].changes_target = true
+                store.has_news = true
+            }
+        }
+    }
+
+    mark_change(change store: Store::Table, place: u32, function: u32) = none {
+        symbol = Walking::root_symbol(store, place)
+        c_type = store.symbols[symbol].c_type
+
+        when symbol {
+            0 -> ret
+            _ -> none
+        }
+
+        when Walking::is_pointer(store, c_type) {
+            true -> mark_target(store, place)
+            false -> when store.symbols[symbol].writes {
+                0 -> {
+                    store.symbols[symbol].writes = 1
+                    store.has_news = true
+                }
+                _ -> none
+            }
+        }
+
+        when store.symbols[symbol].kind {
+            GlobalSymbol -> touch(store, function, symbol, true)
+            _ -> none
+        }
+    }
+
+    visit_pointer(change store: Store::Table, pointer: u32, way: Way, function: u32) = none {
+        when way {
+            Read -> none
+            Locate -> none
+            _ -> mark_target(store, pointer)
+        }
+
+        is_moving = store.nodes[pointer].kind == StepNode
+
+        when is_moving {
+            true -> mark_list(store, pointer)
+            false -> none
+        }
+
+        visit(store, pointer, Read, function)
+    }
+
+    visit_children(change store: Store::Table, number: u32, way: Way, function: u32) = none {
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = store.nodes[number].first {
+            when held {
+                0 -> ret
+                _ -> none
+            }
+
+            visit(store, held, way, function)
+            store.nodes[held].next
+        }
+    }
+
+    keep_call(change store: Store::Table, number: u32, function: u32) = none {
+        callee = Walking::callee_of(store, number)
+        store.symbols[callee].is_called = true
+
+        when length(store.calls) < 262_144 {
+            true -> Bounded::append(
+                store.calls,
+                Store::Call { caller = function, callee = callee, node = number },
+            )
+            false -> store.is_full = true
+        }
+    }
+
+    is_label(kind: Store::NodeKind) = bool {
+        kind == CaseNode or kind == DefaultNode or kind == LabelNode
+    }
+
+    visit_lines(change store: Store::Table, first: u32, function: u32) = none {
+        var is_dead: bool = false
+        var before: u32 = 0
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = first {
+            when held {
+                0 -> ret
+                _ -> none
+            }
+
+            next_line = store.nodes[held].next
+            kind = store.nodes[held].kind
+            is_dead = is_dead and not is_label(kind)
+
+            when is_dead and kind != DeclareNode {
+                true -> store.nodes[before].next = next_line
+                false -> {
+                    visit(store, held, Read, function)
+                    is_dead = is_dead or Jumps::always_leaves(store, held)
+                    before = held
+                }
+            }
+
+            next_line
+        }
+    }
+
+    visit_kept(change store: Store::Table, number: u32, way: Way, function: u32) = none {
+        when Truths::find_kept(store, store.nodes[number]) {
+            0 -> when store.nodes[number].kind {
+                IfNode if Truths::find(store, store.nodes[number].first) != Open -> none
+                _ -> visit_children(store, number, Read, function)
+            }
+            kept -> visit(store, kept, way, function)
+        }
+    }
+
+    visit(change store: Store::Table, number: u32, way: Way, function: u32) = none {
+        node = store.nodes[number]
+        second = store.nodes[node.first].next
+
+        when Truths::is_fixed(store, number) {
+            true -> ret
+            false -> none
+        }
+
+        when node.kind {
+            BlockNode -> visit_lines(store, node.first, function)
+            IfNode -> visit_kept(store, number, Read, function)
+            ChooseNode -> visit_kept(store, number, Read, function)
+            NameNode -> use_name(store, number, way, function)
+            FieldNode -> visit(store, node.first, way, function)
+            StarNode -> visit_pointer(store, node.first, way, function)
+            AddressNode -> visit(store, node.first, Locate, function)
+            IndexNode -> {
+                visit(store, second, Read, function)
+
+                when Walking::is_pointer(store, store.nodes[node.first].c_type) {
+                    true -> {
+                        mark_list(store, node.first)
+                        visit_pointer(store, node.first, way, function)
+                    }
+                    false -> visit(store, node.first, way, function)
+                }
+            }
+            AssignNode -> {
+                visit(store, second, Read, function)
+
+                target_way: Way = when node.mark {
+                    NoMark -> Write
+                    _ -> Change
+                }
+
+                visit(store, node.first, target_way, function)
+                note_moving(store, number)
+            }
+            StepNode -> {
+                visit(store, node.first, Change, function)
+                note_moving(store, number)
+            }
+            BinaryNode -> {
+                when Walking::is_address(store, node.c_type) {
+                    true -> mark_list(store, Walking::pointer_side(store, number))
+                    false -> none
+                }
+
+                visit_children(store, number, Read, function)
+            }
+            CallNode -> {
+                keep_call(store, number, function)
+                visit_children(store, number, Read, function)
+            }
+            DeclareNode -> {
+                when Walking::is_pointer(store, store.symbols[node.symbol].c_type) {
+                    true -> note_base(store, node.symbol, node.first)
+                    false -> none
+                }
+
+                visit_children(store, number, Read, function)
+            }
+            _ -> visit_children(store, number, Read, function)
+        }
+    } $ {
+        public
+        depth 1024
+    }
+
+    note_moving(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+        target = store.nodes[node.first]
+
+        when target.kind == NameNode and Walking::is_pointer(store, target.c_type) {
+            true -> none
+            false -> ret
+        }
+
+        when (node.kind, node.mark) {
+            (AssignNode, NoMark) -> note_base(store, target.symbol, target.next)
+            _ -> {
+                store.symbols[target.symbol].is_moved = true
+                store.symbols[target.symbol].is_list = true
+            }
+        }
+    }
+
+    find_base(store: Store::Table, number: u32) = u32 {
+        for _ in 1..64, reduce held: u32 = number {
+            node = store.nodes[held]
+
+            when node.kind {
+                NameNode -> {
+                    symbol = store.symbols[node.symbol]
+
+                    when symbol.kind == LocalSymbol and Walking::is_pointer(store, node.c_type) {
+                        true -> symbol.base
+                        false -> ret held
+                    }
+                }
+                FieldNode -> ret held
+                BinaryNode -> when Walking::is_address(store, node.c_type) {
+                    true -> Walking::pointer_side(store, held)
+                    false -> ret 0
+                }
+                CastNode -> node.first
+                StepNode -> node.first
+                AssignNode -> node.first
+                AddressNode -> {
+                    inner = store.nodes[node.first]
+
+                    when inner.kind {
+                        IndexNode -> inner.first
+                        _ -> ret held
+                    }
+                }
+                IndexNode if CTypes::kind_of(store, node.c_type) == ListType -> ret held
+                _ -> ret 0
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_shift(store: Store::Table, number: u32) = bool {
+        _ = for _ in 1..64, reduce held: u32 = number {
+            node = store.nodes[held]
+
+            when node.kind {
+                BinaryNode -> ret true
+                CastNode -> node.first
+                AddressNode -> ret store.nodes[node.first].kind == IndexNode
+                NameNode -> {
+                    symbol = store.symbols[node.symbol]
+
+                    ret symbol.is_moved or symbol.has_offset
+                }
+                _ -> ret false
+            }
+        }
+
+        false
+    }
+
+    refuse_moving(change store: Store::Table, symbol: u32, value: u32) = none {
+        give_reason(
+            store,
+            symbol,
+            store.nodes[value].token,
+            "a pointer that moves from one list to another has no counterpart in Ves",
+        )
+    }
+
+    keep_base(change store: Store::Table, symbol: u32, value: u32, base: u32) = none {
+        is_single = store.nodes[base].kind == AddressNode
+
+        when store.symbols[symbol].base {
+            0 -> {
+                store.symbols[symbol].base = base
+                store.symbols[symbol].is_single = is_single
+                store.symbols[symbol].has_offset = has_shift(store, value)
+            }
+            held -> {
+                store.symbols[symbol].is_moved = true
+
+                when is_single or not Walking::is_same_place(store, held, base) {
+                    true -> refuse_moving(store, symbol, value)
+                    false -> none
+                }
+            }
+        }
+    }
+
+    note_base(change store: Store::Table, symbol: u32, value: u32) = none {
+        _ = value != 0 or ret
+        base = find_base(store, value)
+        is_own = store.nodes[base].kind == NameNode and store.nodes[base].symbol == symbol
+
+        when (store.symbols[symbol].kind, is_own) {
+            (ParameterSymbol, true) -> {
+                store.symbols[symbol].is_moved = true
+
+                ret
+            }
+            (ParameterSymbol, false) -> ret refuse_moving(store, symbol, value)
+            _ -> keep_base(store, symbol, value, base)
+        }
+
+        when Views::has_change(store, value) {
+            true -> give_reason(store, symbol, store.nodes[value].token, Views::reason)
+            false -> none
+        }
+
+        when base {
+            0 -> give_lost_reason(store, symbol, value)
+            _ -> none
+        }
+
+        when Steadiness::holds_still(store, symbol, base) {
+            true -> none
+            false -> give_reason(
+                store,
+                symbol,
+                store.nodes[value].token,
+                "the place this pointer points into moves while the pointer is in use",
+            )
+        }
+    }
+
+    called_word(store: Store::Table, given: u32) = u32 {
+        call = store.nodes[Walking::skip_casts(store, given)]
+        callee = store.nodes[call.first]
+
+        when (call.kind, callee.kind) {
+            (CallNode, GapNode) -> clamp(callee.value, u32)
+            (CallNode, NameNode) -> store.symbols[callee.symbol].word
+            _ -> 0
+        }
+    }
+
+    give_lost_reason(change store: Store::Table, symbol: u32, value: u32) = none {
+        token = store.nodes[value].token
+
+        when Failing::is_heap_word(called_word(store, value)) {
+            true -> give_reason(store, symbol, token, Failing::heap_reason)
+            false -> give_reason(
+                store,
+                symbol,
+                token,
+                "nothing says which list this pointer points into",
+            )
+        }
+    }
+
+    count_room(store: Store::Table, argument: u32) = u32 {
+        node = store.nodes[argument]
+
+        when node.kind {
+            QuotedNode -> ret store.words.spans[node.word].count +| 1
+            _ -> none
+        }
+
+        base = store.nodes[find_base(store, argument)]
+        held = store.types[base.c_type]
+
+        when (held.kind, base.kind) {
+            (ListType, _) -> held.count
+            (PointerType, NameNode) -> store.symbols[base.symbol].most
+            _ -> 0
+        }
+    }
+
+    is_open_list(store: Store::Table, argument: u32) = bool {
+        base = store.nodes[find_base(store, argument)]
+        symbol = store.symbols[base.symbol]
+
+        base.kind == NameNode and symbol.kind == ParameterSymbol and symbol.most == 0
+    }
+
+    find_room(store: Store::Table, argument: u32, most: u32, round: Round) = u32 {
+        when round {
+            KnownSizes -> count_room(store, argument)
+            OpenSizes -> when most != 0 and is_open_list(store, argument) {
+                true -> usual_length
+                false -> count_room(store, argument)
+            }
+        }
+    }
+
+    pass_argument(
+        change store: Store::Table,
+        argument: u32,
+        parameter: u32,
+        function: u32,
+        round: Round,
+    ) = none {
+        held = store.symbols[parameter]
+
+        when held.changes_target {
+            true -> mark_change(store, argument, function)
+            false -> none
+        }
+
+        when held.is_list {
+            true -> {
+                mark_list(store, argument)
+                room = find_room(store, argument, held.most, round)
+
+                when room > store.symbols[parameter].most {
+                    true -> {
+                        store.symbols[parameter].most = room
+                        store.has_news = true
+                    }
+                    false -> none
+                }
+            }
+            false -> none
+        }
+    }
+
+    lend_items(change store: Store::Table, argument: u32, size: u32) = none {
+        pointer = Walking::skip_casts(store, argument)
+        node = store.nodes[pointer]
+        count = Nodes::evaluate(store, size)
+        item_size = CTypes::size_of(store, CTypes::item_of(store, node.c_type))
+        is_one_item = count.is_good and count.value == item_size
+
+        when is_one_item or node.kind == AddressNode {
+            true -> none
+            false -> mark_list(store, pointer)
+        }
+    }
+
+    pass_copy(change store: Store::Table, call: Store::Call, target: u32) = none {
+        source = store.nodes[target].next
+        size = store.nodes[source].next
+        mark_change(store, target, call.caller)
+        lend_items(store, target, size)
+        lend_items(store, source, size)
+    }
+
+    pass_fill(change store: Store::Table, call: Store::Call, target: u32) = none {
+        size = store.nodes[store.nodes[target].next].next
+        mark_change(store, target, call.caller)
+        lend_items(store, target, size)
+    }
+
+    pass_known(change store: Store::Table, call: Store::Call) = none {
+        word = store.symbols[call.callee].word
+        name_node = store.nodes[store.nodes[call.node].first]
+        first = name_node.next
+
+        known = when word {
+            0 -> name_node.value
+            _ -> word
+        }
+
+        when known {
+            ^CWords::word_memset -> pass_fill(store, call, first)
+            ^CWords::word_memcpy -> pass_copy(store, call, first)
+            ^CWords::word_memmove -> pass_copy(store, call, first)
+            _ -> none
+        }
+    }
+
+    pass_call(change store: Store::Table, call: Store::Call, round: Round) = none {
+        when store.symbols[call.callee].is_defined {
+            true -> none
+            false -> {
+                pass_known(store, call)
+
+                ret
+            }
+        }
+
+        var parameter: u32 = store.symbols[call.callee].first_parameter
+        callee_node = store.nodes[store.nodes[call.node].first]
+
+        _ = for _ in 1..256, reduce argument: u32 = callee_node.next {
+            when argument == 0 or parameter == 0 {
+                true -> ret
+                false -> none
+            }
+
+            pass_argument(store, argument, parameter, call.caller, round)
+            parameter = store.symbols[parameter].next_parameter
+            store.nodes[argument].next
+        }
+    }
+
+    pass_bases(change store: Store::Table) = none {
+        for number in 1..(length(store.symbols) - 1) {
+            symbol = store.symbols[number]
+
+            when symbol.kind == LocalSymbol and symbol.base != 0 {
+                true -> {
+                    when symbol.changes_target {
+                        true -> mark_change(store, symbol.base, symbol.function)
+                        false -> none
+                    }
+
+                    when symbol.is_list and not symbol.is_single {
+                        true -> mark_list(store, symbol.base)
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    settle(change store: Store::Table, round: Round) = none {
+        for _ in 1..1000 {
+            store.has_news = false
+
+            for number in 0..(length(store.calls) - 1) {
+                call = store.calls[number]
+                pass_call(store, call, round)
+            }
+
+            pass_bases(store)
+
+            when store.has_news {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    no_need: Store::Need = Store::Need { module_number = 0, device = 0, next = 0, changes = false }
+
+    add_need(change store: Store::Table, function: u32, wanted: Store::Need) = none {
+        _ = for _ in 1..4096, reduce held: u32 = store.symbols[function].first_need {
+            when held {
+                0 -> 0
+                _ -> {
+                    need = store.needs[held]
+
+                    is_same = (need.module_number == wanted.module_number and
+                        need.device == wanted.device)
+
+                    when is_same {
+                        true -> {
+                            when wanted.changes and not need.changes {
+                                true -> {
+                                    store.needs[held].changes = true
+                                    store.has_news = true
+                                }
+                                false -> none
+                            }
+
+                            ret
+                        }
+                        false -> none
+                    }
+
+                    need.next
+                }
+            }
+        }
+
+        number: u32 = length(store.needs)
+
+        when number < 262_144 {
+            true -> Bounded::append(
+                store.needs,
+                Store::Need {
+                    module_number = wanted.module_number,
+                    device = wanted.device,
+                    next = store.symbols[function].first_need,
+                    changes = wanted.changes,
+                },
+            )
+            false -> {
+                store.is_full = true
+
+                ret
+            }
+        }
+
+        store.symbols[function].first_need = number
+        store.has_news = true
+    }
+
+    pass_needs(change store: Store::Table, call: Store::Call) = none {
+        _ = for _ in 1..4096, reduce held: u32 = store.symbols[call.callee].first_need {
+            when held {
+                0 -> ret
+                _ -> none
+            }
+
+            need = store.needs[held]
+            add_need(store, call.caller, need)
+            need.next
+        }
+    }
+
+    find_state(change store: Store::Table) = none {
+        for number in 1..(length(store.symbols) - 1) {
+            symbol = store.symbols[number]
+
+            is_state = (symbol.kind == GlobalSymbol and symbol.device == 0 and
+                (symbol.writes > 0 or symbol.is_volatile))
+
+            when is_state {
+                true -> {
+                    store.symbols[number].is_state = true
+                    store.modules[symbol.module_number].has_state = true
+                }
+                false -> none
+            }
+        }
+
+        Bounded::append(store.needs, no_need)
+
+        for number in 0..(length(store.touches) - 1) {
+            touched = store.touches[number]
+            symbol = store.symbols[touched.symbol]
+
+            var need: Store::Need = no_need
+            need.changes = touched.changes
+
+            need.device = symbol.device
+
+            need.module_number = when symbol.is_state {
+                true -> symbol.module_number
+                false -> 0
+            }
+
+            when symbol.is_state or symbol.device != 0 {
+                true -> add_need(store, touched.function, need)
+                false -> none
+            }
+        }
+
+        for _ in 1..1000 {
+            store.has_news = false
+
+            for number in 0..(length(store.calls) - 1) {
+                call = store.calls[number]
+                pass_needs(store, call)
+            }
+
+            when store.has_news {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    find_loop_names(change store: Store::Table, number: u32, body: u32) = none {
+        node = store.nodes[number]
+        counted = LoopShapes::find_count(store, number)
+
+        when counted.is_good {
+            true -> {
+                inside = Walking::count_names(store, number, counted.symbol)
+                rounds = store.symbols[counted.symbol].rounds +| inside
+                store.symbols[counted.symbol].rounds = rounds
+                whole = Walking::count_names(store, body, counted.symbol)
+                store.symbols[counted.symbol].is_loop_only = rounds == whole
+            }
+            false -> none
+        }
+
+        rounds = LoopShapes::find_rounds(store, number)
+
+        when rounds.kind {
+            OffRounds -> store.symbols[rounds.symbol].writes = 0
+            _ -> none
+        }
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = node.first {
+            when held {
+                0 -> ret
+                _ -> none
+            }
+
+            find_loop_names(store, held, body)
+            store.nodes[held].next
+        }
+    } $ {
+        depth 1024
+    }
+
+    study(change store: Store::Table) = none {
+        for number in 1..(length(store.symbols) - 1) {
+            symbol = store.symbols[number]
+
+            when symbol.kind == FunctionSymbol and symbol.node != 0 {
+                true -> visit(store, symbol.node, Read, number as u32)
+                false -> none
+            }
+        }
+
+        settle(store, KnownSizes)
+        settle(store, OpenSizes)
+        Forgetting::forget_all(store)
+        find_state(store)
+
+        for number in 1..(length(store.symbols) - 1) {
+            symbol = store.symbols[number]
+
+            when symbol.kind == FunctionSymbol and symbol.node != 0 {
+                true -> find_loop_names(store, symbol.node, symbol.node)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

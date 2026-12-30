@@ -1,0 +1,351 @@
+@module """
+Where each byte of a journal stands in flash. No other file knows it.
+
+A sector starts with a head and two units: the seal of the head and the mark that gives the sector
+up. Places of one size follow. A place holds one record: a unit with the mark and the generation,
+the body, whose last word is a check over all before it, and a unit with the seal. A seal is written
+after all it seals is done, so a seal that ever reads right proves that the rest was written whole.
+Numbers stand lowest byte first.
+
+The first records of a sector are copies from the sector before it, and a record that keeps no
+journal ends them. Once that one is sealed, the sector is complete and takes new values.
+"""
+module Journal::Format {
+    use Journal::Sum
+
+    @doc """
+    What an erased word reads as.
+    """
+    blank: u32 = 0xFFFF_FFFF $ {
+        public
+    }
+
+    head_mark: u32 = 0x5A
+    record_mark: u32 = 0xC3
+    seal_mark: u32 = 0xA5
+    number: u32 = 2
+
+    @doc """
+    The words of one unit. A driver whose chip writes less at once writes four bytes for each call.
+    """
+    unit_words: usize = Flash::unit / 4 $ {
+        public
+    }
+
+    @doc """
+    The words of a head, which takes whole units.
+    """
+    head_words: usize = ((15 + Flash::unit) / Flash::unit) * unit_words $ {
+        public
+    }
+
+    @doc """
+    The byte of a sector where the seal of its head stands.
+    """
+    head_seal: usize = head_words * 4 $ {
+        public
+    }
+
+    @doc """
+    The byte of a sector where the mark stands that gives it up.
+    """
+    retired: usize = (head_words + unit_words) * 4 $ {
+        public
+    }
+
+    @doc """
+    The byte of a sector where its first place starts.
+    """
+    first_place: usize = (head_words + (2 * unit_words)) * 4 $ {
+        public
+    }
+
+    @doc """
+    The byte of a place where the fields start.
+    """
+    fields: usize = Flash::unit + 8 $ {
+        public
+    }
+
+    @doc """
+    The words of a place up to the end of its label.
+    """
+    label_end: usize = unit_words + 2 $ {
+        public
+    }
+
+    @doc """
+    The last generation. A sector that has it is erased no more, so that no two sectors share one.
+    """
+    last_generation: u32 = 0x00FF_FFFF $ {
+        public
+    }
+
+    @doc """
+    What a record adds to its fields before it is cut into units: its label and its check, and the
+    rest of a unit. A place takes (fields + around) / unit + 1 units.
+    """
+    around: usize = fields + 3 + Flash::unit $ {
+        public
+    }
+
+    @function """
+    The places of a sector.
+    """
+    places(sector_size: usize, place_size: usize) = usize {
+        (sector_size -| first_place) / max([place_size, 1])
+    } $ {
+        public
+    }
+
+    @type """
+    What the head of a sector says.
+    """
+    type Head: record {
+        generation: u32
+        place_size: usize
+    } $ {
+        public
+    }
+
+    @function """
+    Fills the words of a head.
+    """
+    write_head(change words: [u32; ..1024], head: Head) = none {
+        size = length(words)
+
+        _ = for index in 0..(size - 1), reduce sum: u32 = Sum::first {
+            value: u32 = when index {
+                0 -> head_mark | (number << 8) | wrap(head.place_size << 16, u32)
+                1 -> head.generation
+                2 -> wrap(Flash::unit, u32) | wrap(first_place << 16, u32)
+                _ -> when index +% 1 < size {
+                    true -> 0
+                    false -> Sum::finish(sum)
+                }
+            }
+
+            words[index] = value
+            Sum::add(sum, value)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the words of a head. Its generation is 0 when they hold none.
+    """
+    read_head(words: [u32; ..1024]) = Head {
+        nothing = Head { generation = 0, place_size = 0 }
+        size = length(words)
+
+        sum = for index in 0..(size - 1), reduce total: u32 = Sum::first {
+            when index +% 1 < size {
+                true -> Sum::add(total, words[index])
+                false -> when Sum::finish(total) == words[index] {
+                    true -> total
+                    false -> ret nothing
+                }
+            }
+        }
+
+        when size >= 4 {
+            true -> none
+            false -> ret nothing
+        }
+
+        first = words[0]
+        third = words[2]
+        geometry = wrap(Flash::unit, u32) | wrap(first_place << 16, u32)
+        is_head = (first & 0xFFFF) == (head_mark | (number << 8))
+
+        when is_head and third == geometry and sum != Sum::first {
+            true -> Head { generation = words[1], place_size = first >> 16 }
+            false -> nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The first word of every record in a sector of this generation. It is the same for all of them,
+    so a write that a power cut left half done can be finished by any later record.
+    """
+    opening(generation: u32) = u32 {
+        record_mark | wrap(generation << 8, u32)
+    } $ {
+        public
+    }
+
+    @function """
+    The generation in the first word of a record, or 0 when the word starts none.
+    """
+    generation_of(word: u32) = u32 {
+        when word & 0xFF {
+            ^record_mark -> word >> 8
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The sum that the check of a record starts from.
+    """
+    place_sum(generation: u32, place: usize) = u32 {
+        Sum::add(Sum::add(Sum::first, generation), wrap(place, u32))
+    } $ {
+        public
+    }
+
+    @function """
+    The first word of a seal over a record with this check.
+    """
+    seal(check_word: u32) = u32 {
+        seal_mark | wrap(check_word << 8, u32)
+    } $ {
+        public
+    }
+
+    @function """
+    The first word of the seal over the head of a sector.
+    """
+    head_seal_word(generation: u32) = u32 {
+        seal_mark | wrap(generation << 8, u32)
+    } $ {
+        public
+    }
+
+    @doc """
+    The first word of the mark that gives a sector up.
+    """
+    retired_word: u32 = 0 $ {
+        public
+    }
+
+    @type """
+    What a record says about itself. The state is one of the numbers below, and is_copy says that
+    the record came over from the sector before.
+    """
+    type Label: record {
+        name: u16
+        version: u16
+        shape: u16
+        state: u8
+        is_copy: bool
+    } $ {
+        public
+    }
+
+    @doc """
+    The shape of a record whose fields were cut off.
+    """
+    no_shape: u16 = 0 $ {
+        public
+    }
+
+    @doc """
+    The program kept this value.
+    """
+    is_kept: u8 = 0 $ {
+        public
+    }
+
+    @doc """
+    This value stands in for a later one that was damaged.
+    """
+    is_older: u8 = 1 $ {
+        public
+    }
+
+    @doc """
+    These defaults stand in for records that were damaged.
+    """
+    is_lost: u8 = 2 $ {
+        public
+    }
+
+    @doc """
+    These defaults stand where no record was ever kept.
+    """
+    is_default: u8 = 3 $ {
+        public
+    }
+
+    @doc """
+    The value this program was given when a record it can't read came later. It stands before a copy
+    of that record, and it never counts as the last one.
+    """
+    is_behind: u8 = 4 $ {
+        public
+    }
+
+    @doc """
+    This record keeps no value. It stands as is_behind does, for a program that was given the
+    defaults.
+    """
+    is_absent: u8 = 5 $ {
+        public
+    }
+
+    @doc """
+    This record keeps no value. It says that all copies stand before it. Its number differs from the
+    others in five bits or more, so that a turned bit can't make one of them.
+    """
+    is_ending: u8 = 0x7C $ {
+        public
+    }
+
+    @doc """
+    The bits of the second word of a label that tell two values apart.
+    """
+    label_bits: u32 = 0x7FFF_FFFF $ {
+        public
+    }
+
+    @function """
+    Puts the label of a record into the words of its place.
+    """
+    write_label(change words: [u32; ..1024], label: Label) = none {
+        when unit_words +% 1 < length(words) {
+            true -> {
+                name: u32 = label.name
+                state: u32 = label.state
+
+                copied: u32 = when label.is_copy {
+                    true -> 0x8000_0000
+                    false -> 0
+                }
+
+                words[unit_words] = label.version | wrap(name << 16, u32)
+                words[unit_words + 1] = label.shape | wrap(state << 16, u32) | copied
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the label out of the words of a place.
+    """
+    read_label(words: [u32; ..1024]) = Label {
+        when unit_words +% 1 < length(words) {
+            true -> {
+                first = words[unit_words]
+                second = words[unit_words + 1]
+
+                Label {
+                    name = wrap(first >> 16, u16),
+                    version = wrap(first, u16),
+                    shape = wrap(second, u16),
+                    state = wrap(second >> 16, u8),
+                    is_copy = (second >> 31) != 0,
+                }
+            }
+            false -> Label { name = 0, version = 0, shape = 0, state = 0, is_copy = false }
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,474 @@
+module Check::States::BufferStates {
+    use Check::Memory::Buffers
+    use Check::Evaluation::Erasing
+    use Check::Memory::Globals
+    use Check::Looping::KeptValues
+    use Check::Calling::LibraryCalls
+    use Check::Naming::Names
+    use Check::Looping::Places
+    use Check::Reactions::Ports
+    use Check::Reactions::Reactors
+    use Check::Naming::ReplacedNames
+    use Check::States::StatePlaces
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    new_place(change work: Work::Tables, node: u32, word: u32, kind: u32) = u32 {
+        number: u32 = length(work.program.statics)
+        entry = work.types.list[kind]
+        var held: Program::Static = Program::empty_static
+        held.word = word
+        held.node = node
+        held.shown_type = kind
+        held.size = entry.size
+        held.align = entry.align
+        held.zeroed = true
+        held.changes = true
+        Bounded::append(work.program.statics, held)
+
+        number
+    }
+
+    keep_address(change work: Work::Tables, number: u32) = none {
+        declaration = work.names.list[number]
+
+        when Buffers::is_buffer(work, declaration.kind_number) {
+            true -> none
+            false -> ret
+        }
+
+        entry = work.types.list[Types::size_type]
+        work.names.list[number].holds_address = true
+        work.program.statics[declaration.number].size = entry.size
+        work.program.statics[declaration.number].align = entry.align
+        work.program.statics[declaration.number].region = 0
+        work.program.statics[declaration.number].shown_type = Types::size_type
+    } $ {
+        public
+    }
+
+    settle_owned(change work: Work::Tables, number: u32, kind: u32) = none {
+        member = work.members[number]
+
+        when member.declaration == 0 and not member.is_settled {
+            true -> none
+            false -> ret
+        }
+
+        work.members[number].is_settled = true
+        item = work.tree.nodes[member.node]
+        owner = work.names.list[member.owner]
+        is_buffer = Buffers::is_buffer(work, kind)
+        is_changed = ReplacedNames::replaces(work, owner, item.word)
+
+        when is_changed and (is_buffer or work.types.list[kind].word == Words::name_region) {
+            true -> {
+                shown = when is_buffer {
+                    true -> Types::size_type
+                    false -> kind
+                }
+
+                work.members[number].place = new_place(work, member.node, item.word, shown)
+                work.members[number].kind = kind
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    place_of(change work: Work::Tables, member: Reactors::Member) = Terms::Term {
+        address = Builder::static_address(work, member.place)
+
+        Terms::place_of(member.kind, address, 0, Globals::static_roots +% member.place, true)
+    } $ {
+        public
+    }
+
+    hold_homes(change work: Work::Tables, owner: u32) = none {
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+
+            when member.owner == owner and member.place != 0 and member.home != 0 {
+                true -> hold_home(work, member)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    hold_home(change work: Work::Tables, member: Reactors::Member) = none {
+        place = place_of(work, member)
+        home = Builder::static_address(work, member.home)
+
+        when Buffers::is_buffer(work, member.kind) {
+            true -> Places::store(work, place, home)
+            false -> {
+                from = Terms::place_of(member.kind, home, member.home_offset, 0, false)
+                Places::copy_into(work, place, from, work.types.list[member.kind].size)
+            }
+        }
+    } $ {
+        public
+    }
+
+    hold_all_homes(change work: Work::Tables) = none {
+        for number in 1..(length(work.names.list) - 1) {
+            when (work.names.list[number].kind == ReactorName and
+                not has_start(work, number as u32)) {
+                true -> hold_homes(work, number as u32)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_start(work: Work::Tables, owner: u32) = bool {
+        any(
+            work.reactions,
+            (reaction) -> reaction.owner == owner and reaction.trigger == Tree::on_start,
+        )
+    }
+
+    carries(work: Work::Tables, kind: u32, with_tokens: bool) = bool {
+        entry = work.types.list[kind]
+        is_apart = entry.is_storage or entry.word == Words::name_pool
+
+        when is_apart {
+            true -> ret false
+            false -> none
+        }
+
+        when entry.form {
+            BufferForm -> true
+            HandleForm -> with_tokens and Buffers::is_token(work, kind)
+            ArrayForm -> carries(work, entry.item, with_tokens)
+            BoundedForm -> carries(work, entry.item, with_tokens)
+            RecordForm -> member_carries(work, kind, with_tokens)
+            TupleForm -> member_carries(work, kind, with_tokens)
+            ChoiceForm -> member_carries(work, kind, with_tokens)
+            _ -> false
+        }
+    } $ {
+        depth 256
+    }
+
+    is_taken_back(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+        is_direct = Buffers::is_buffer(work, kind) or Buffers::is_token(work, kind)
+
+        when is_direct or not entry.linear {
+            true -> ret true
+            false -> none
+        }
+
+        is_maybe = entry.form == ChoiceForm and entry.word == Words::name_maybe
+
+        when entry.form {
+            ArrayForm -> is_taken_back(work, entry.item)
+            BoundedForm -> is_taken_back(work, entry.item)
+            _ -> is_maybe and members_taken_back(work, kind)
+        }
+    } $ {
+        public
+        depth 256
+    }
+
+    members_taken_back(work: Work::Tables, kind: u32) = bool {
+        all(
+            1..work.types.list[kind].member_count,
+            (index) -> is_taken_back(
+                work,
+                Types::member(work.types, kind, (index as u32) -% 1).kind,
+            ),
+        )
+    } $ {
+        depth 256
+    }
+
+    member_carries(work: Work::Tables, kind: u32, with_tokens: bool) = bool {
+        any(
+            1..work.types.list[kind].member_count,
+            (index) -> carries(
+                work,
+                Types::member(work.types, kind, (index as u32) -% 1).kind,
+                with_tokens,
+            ),
+        )
+    } $ {
+        depth 256
+    }
+
+    has_port(change work: Work::Tables, owner: u32) = bool {
+        for index in 0..(length(work.ports) - 1) {
+            port = work.ports[index]
+
+            when port.owner == owner {
+                true -> {
+                    kind = Ports::kind_of(work, index as u32)
+
+                    when carries(work, kind, false) {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    inspect(change work: Work::Tables, owner: u32) = none {
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+
+            kind = when member.declaration {
+                0 -> member.kind
+                number -> work.names.list[number].kind_number
+            }
+
+            is_state = member.declaration != 0 or member.place != 0
+            is_own = member.owner == owner and is_state
+            is_kept = is_own and KeptValues::holds(work, kind)
+            may_stay = member.declaration != 0 and not member.is_unset and stays(work, kind)
+
+            when is_kept and carries(work, kind, true) and not may_stay {
+                true -> {
+                    refuse_kept(work, member)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        when has_port(work, owner) {
+            true -> none
+            false -> ret
+        }
+
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+            is_own = member.owner == owner
+            kind = work.names.list[member.declaration].kind_number
+            in_state = member.declaration != 0 and carries(work, kind, false)
+
+            when is_own and (in_state or member.place != 0) {
+                true -> {
+                    refuse(work, member)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    stays(change work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        when entry.word == Words::name_maybe and KeptValues::holds(work, kind) {
+            true -> none
+            false -> ret false
+        }
+
+        for index in 1..entry.member_count {
+            inner = Types::member(work.types, kind, index -% 1).kind
+
+            when Buffers::is_buffer(work, inner) {
+                true -> ret not Erasing::holds(work, work.types.list[inner].item)
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    refuse_kept(change work: Work::Tables, member: Reactors::Member) = none {
+        work.messages.quiet = false
+        Report::start(work, 1515, member.node)
+        Report::word(work, work.tree.nodes[member.node].word)
+        Report::add(work, " can't keep its buffer over a fault, because its type is kept")
+        Report::end_title(work)
+        Report::add(work, "A restart takes back every buffer but one in a var such as ")
+        Report::add(work, "held: Maybe<Frame> = Nothing.\n")
+        Helps::say(work, "a type without kept, or such a var, gets its buffer back")
+        Helps::prove_checks(work)
+        Report::finish(work)
+    }
+
+    refuse(change work: Work::Tables, member: Reactors::Member) = none {
+        work.messages.quiet = false
+        Report::start(work, 1515, member.node)
+        Report::word(work, work.tree.nodes[member.node].word)
+
+        Report::add(
+            work,
+            " keeps a buffer, and a buffer that left through a port may be the same one",
+        )
+
+        Report::end_title(work)
+
+        Report::add(
+            work,
+            "This reactor may fault, and a restart can't tell which buffers are still away.\n",
+        )
+
+        Helps::say(work, "a Pool gives the reaction that sends a buffer a free one each time")
+        Helps::prove_checks(work)
+        Report::finish(work)
+    }
+
+    restart(change work: Work::Tables, owner: u32) = none {
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+
+            when member.owner == owner and member.declaration != 0 {
+                true -> put_back(work, member)
+                false -> none
+            }
+        }
+
+        when has_start(work, owner) {
+            true -> none
+            false -> hold_homes(work, owner)
+        }
+    } $ {
+        public
+    }
+
+    put_back(change work: Work::Tables, member: Reactors::Member) = none {
+        kind = work.names.list[member.declaration].kind_number
+
+        when member.is_unset or stays(work, kind) or not carries(work, kind, true) {
+            true -> ret
+            false -> none
+        }
+
+        place = Globals::held_place(work, member.declaration)
+        number = work.names.list[member.declaration].number
+        held = work.program.statics[number]
+        Places::forget(work, 0, place.value, 0, held.size)
+        var operation: Program::Operation = Program::empty
+        operation.first = place.value
+        operation.constant = held.size
+        operation.width = Places::align_of(work, kind)
+
+        when held.zeroed {
+            true -> operation.kind = ClearMemory
+            false -> {
+                again: u32 = length(work.program.statics)
+                var first: Program::Static = held
+                first.changes = false
+                Bounded::append(work.program.statics, first)
+                operation.kind = CopyMemory
+                operation.second = Builder::static_address(work, again)
+            }
+        }
+
+        _ = Builder::emit(work, operation)
+        Places::forget_all(work)
+    }
+
+    refill_pools(change work: Work::Tables, owner: u32) = bool {
+        when has_port(work, owner) {
+            true -> ret false
+            false -> none
+        }
+
+        for index in 0..(StatePlaces::count(work) - 1) {
+            when StatePlaces::at(work, owner, index) {
+                Some(place) -> refill(work, owner, place)
+                Nothing -> none
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    buffer_of(work: Work::Tables, pool: u32) = u32 {
+        for index in 1..work.types.list[pool].member_count {
+            entry = work.types.list[Types::member(work.types, pool, index -% 1).kind]
+            item = work.types.list[entry.item]
+
+            when entry.form == ArrayForm and item.is_storage {
+                true -> ret item.unit
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    has_member(work: Work::Tables, kind: u32, wanted: u32) = bool {
+        any(
+            1..work.types.list[kind].member_count,
+            (index) -> Types::member(work.types, kind, (index as u32) -% 1).kind == wanted,
+        )
+    }
+
+    withhold_kept(change work: Work::Tables, owner: u32, pool: Terms::Term) = none {
+        buffer = buffer_of(work, pool.kind)
+
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+            kind = work.names.list[member.declaration].kind_number
+            is_own = member.owner == owner and member.declaration != 0 and buffer != 0
+
+            when is_own and stays(work, kind) and has_member(work, kind, buffer) {
+                true -> {
+                    mark: u32 = length(work.terms)
+                    Bounded::append(work.terms, pool)
+                    held = Globals::held_place(work, member.declaration)
+                    Bounded::append(work.terms, held)
+                    word = Words::add_text(work.words, "withhold")
+                    _ = LibraryCalls::call_library(work, 0, Words::name_pool, word, mark)
+                    Bounded::shorten(work.terms, mark)
+                }
+                false -> none
+            }
+        }
+    }
+
+    refill(change work: Work::Tables, owner: u32, place: Terms::Term) = none {
+        entry = work.types.list[place.kind]
+        is_pool = entry.word == Words::name_pool
+
+        when (entry.form, is_pool) {
+            (_, true) -> {
+                mark: u32 = length(work.terms)
+                var pool: Terms::Term = place
+                pool.changes = true
+                Bounded::append(work.terms, pool)
+                word = Words::add_text(work.words, "refill")
+                _ = LibraryCalls::call_library(work, 0, Words::name_pool, word, mark)
+                Bounded::shorten(work.terms, mark)
+                withhold_kept(work, owner, pool)
+                Places::forget_all(work)
+            }
+            (RecordForm, false) -> for index in 1..entry.member_count {
+                member = Types::member(work.types, place.kind, index -% 1)
+                refill(work, owner, Places::part(place, member.kind, member.offset))
+            }
+            _ -> none
+        }
+    } $ {
+        depth 80
+    }
+}

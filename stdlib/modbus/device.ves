@@ -1,0 +1,306 @@
+@module """
+A device that others read and set, as its answers to their questions.
+"""
+module Modbus::Device {
+    use Modbus::Bytes
+    use Modbus::Job
+
+    @type """
+    Tables with truths places for truths and numbers places for numbers. The program changes inputs
+    and readings, and others change switches and settings.
+    """
+    type Device<truths: Size, numbers: Size>: record {
+        switches: [bool; truths]
+        inputs: [bool; truths]
+        settings: [u16; numbers]
+        readings: [u16; numbers]
+    } $ {
+        public
+    }
+
+    @type """
+    How many switches or registers a table has.
+    """
+    type Size: usize ? 1..65_536 $ {
+        public
+    }
+
+    @type """
+    What a question was. Set names the places that have a new value.
+    """
+    type News: choice -> u8 {
+        Read
+        Set: Job::Range
+        Refused: Job::Refusal
+    } $ {
+        public
+    }
+
+    on_word: u16 = 0xFF00
+
+    @function """
+    Fills answer, which needs room for 253 bytes. may_set says whether a setting takes a number.
+    When it refuses one, no setting changes.
+    """
+    answer(
+        change device: Device<truths, numbers>,
+        question: [u8; ..253],
+        change answer: Bounded<u8, room>,
+        may_set: (u16, u16) -> bool,
+    ) = News ? room >= Bytes::longest {
+        Bounded::clear(answer)
+
+        news = when Bytes::read_byte(question, 0) {
+            1..4 -> read_table(device, question, answer)
+            5 -> set_one_switch(device, question, answer)
+            6 -> set_one_setting(device, question, answer, (place, value) -> may_set(place, value))
+            15 -> set_switches(device, question, answer)
+            16 -> set_settings(device, question, answer, (place, value) -> may_set(place, value))
+            _ -> Refused(UnknownJob)
+        }
+
+        when news {
+            Refused(refusal) -> refuse(question, refusal, answer)
+            _ -> none
+        }
+
+        news
+    } $ {
+        public
+    }
+
+    refuse(question: [u8; ..253], refusal: Job::Refusal, change answer: Bounded<u8, room>) = none {
+        Bytes::put(answer, Bytes::read_byte(question, 0) | Job::refused_bit)
+        Bytes::put(answer, Job::find_code(refusal))
+    }
+
+    @function """
+    Says whether all places of a range are in a table with size places.
+    """
+    lies_in(first: u16, count: u16, size: usize) = bool -> (first as usize) +| count <= size
+
+    read_table(
+        device: Device<truths, numbers>,
+        question: [u8; ..253],
+        change answer: Bounded<u8, room>,
+    ) = News {
+        first = Bytes::read_word(question, 1)
+        count = Bytes::read_word(question, 3)
+
+        table = when Job::find_table(Bytes::read_byte(question, 0)) {
+            Some(table) -> table
+            Nothing -> ret Refused(UnknownJob)
+        }
+
+        when length(question) == 5 and count >= 1 and count <= Job::find_most_read(table) {
+            true -> none
+            false -> ret Refused(WrongValue)
+        }
+
+        size: usize = when Job::holds_truths(table) {
+            true -> truths
+            false -> numbers
+        }
+
+        when lies_in(first, count, size) {
+            true -> none
+            false -> ret Refused(UnknownPlace)
+        }
+
+        Bytes::put(answer, Bytes::read_byte(question, 0))
+
+        when table {
+            Switches -> put_truths(answer, device.switches, first, count)
+            Inputs -> put_truths(answer, device.inputs, first, count)
+            Settings -> put_numbers(answer, device.settings, first, count)
+            Readings -> put_numbers(answer, device.readings, first, count)
+        }
+
+        Read
+    }
+
+    put_truths(
+        change answer: Bounded<u8, room>,
+        table: [bool; ..65_536],
+        first: u16,
+        count: u16,
+    ) = none {
+        var chosen: Bounded<bool, 2000> = Bounded()
+
+        for number in 1..count {
+            place = (first as usize) +| (number - 1)
+
+            when place < length(table) and length(chosen) < 2000 {
+                true -> Bounded::append(chosen, table[place])
+                false -> none
+            }
+        }
+
+        Bytes::put(answer, wrap(Bytes::count_bytes(count), u8))
+        Bytes::put_truths(answer, chosen)
+    }
+
+    put_numbers(
+        change answer: Bounded<u8, room>,
+        table: [u16; ..65_536],
+        first: u16,
+        count: u16,
+    ) = none {
+        Bytes::put(answer, wrap(count *% 2, u8))
+
+        for number in 1..count {
+            place = (first as usize) +| (number - 1)
+
+            when place < length(table) {
+                true -> Bytes::put_word(answer, table[place])
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    The answer to a job that sets something repeats the first five bytes of the question.
+    """
+    repeat_front(question: [u8; ..253], change answer: Bounded<u8, room>) = none {
+        each(0..4, (place) -> Bytes::put(answer, Bytes::read_byte(question, place)))
+    }
+
+    set_one_switch(
+        change device: Device<truths, numbers>,
+        question: [u8; ..253],
+        change answer: Bounded<u8, room>,
+    ) = News {
+        place = Bytes::read_word(question, 1)
+        value = Bytes::read_word(question, 3)
+        is_right = length(question) == 5 and (value == on_word or value == 0)
+
+        when is_right {
+            true -> none
+            false -> ret Refused(WrongValue)
+        }
+
+        when place < truths {
+            true -> device.switches[place] = value == on_word
+            false -> ret Refused(UnknownPlace)
+        }
+
+        repeat_front(question, answer)
+
+        Set(Job::Range { table = Switches, first = place, count = 1 })
+    }
+
+    set_one_setting(
+        change device: Device<truths, numbers>,
+        question: [u8; ..253],
+        change answer: Bounded<u8, room>,
+        may_set: (u16, u16) -> bool,
+    ) = News {
+        place = Bytes::read_word(question, 1)
+        value = Bytes::read_word(question, 3)
+
+        when length(question) {
+            5 -> none
+            _ -> ret Refused(WrongValue)
+        }
+
+        when place < numbers {
+            true -> none
+            false -> ret Refused(UnknownPlace)
+        }
+
+        when may_set(place, value) and place < numbers {
+            true -> device.settings[place] = value
+            false -> ret Refused(WrongValue)
+        }
+
+        repeat_front(question, answer)
+
+        Set(Job::Range { table = Settings, first = place, count = 1 })
+    }
+
+    set_switches(
+        change device: Device<truths, numbers>,
+        question: [u8; ..253],
+        change answer: Bounded<u8, room>,
+    ) = News {
+        first = Bytes::read_word(question, 1)
+        count = Bytes::read_word(question, 3)
+        size: usize = Bytes::count_bytes(count)
+        has_count = count >= 1 and count <= Job::most_switches_set
+        has_size = Bytes::read_byte(question, 5) == size and length(question) == 6 +| size
+
+        when has_count and has_size {
+            true -> none
+            false -> ret Refused(WrongValue)
+        }
+
+        when lies_in(first, count, truths) {
+            true -> none
+            false -> ret Refused(UnknownPlace)
+        }
+
+        for number in 1..count {
+            distance: usize = number -| 1
+            place = (first as usize) +| distance
+
+            when place < truths {
+                true -> device.switches[place] = Bytes::read_truth(question, 6, distance)
+                false -> none
+            }
+        }
+
+        repeat_front(question, answer)
+
+        Set(Job::Range { table = Switches, first = first, count = count })
+    }
+
+    read_value(question: [u8; ..253], distance: u16) = u16 {
+        Bytes::read_word(question, 6 +| (distance as usize) *| 2)
+    }
+
+    set_settings(
+        change device: Device<truths, numbers>,
+        question: [u8; ..253],
+        change answer: Bounded<u8, room>,
+        may_set: (u16, u16) -> bool,
+    ) = News {
+        first = Bytes::read_word(question, 1)
+        count = Bytes::read_word(question, 3)
+        size: usize = (count as usize) *| 2
+        has_count = count >= 1 and count <= Job::most_settings_set
+        has_size = Bytes::read_byte(question, 5) == size and length(question) == 6 +| size
+
+        when has_count and has_size {
+            true -> none
+            false -> ret Refused(WrongValue)
+        }
+
+        when lies_in(first, count, numbers) {
+            true -> none
+            false -> ret Refused(UnknownPlace)
+        }
+
+        for number in 1..count {
+            distance: u16 = number - 1
+
+            when may_set(first +| distance, read_value(question, distance)) {
+                true -> none
+                false -> ret Refused(WrongValue)
+            }
+        }
+
+        for number in 1..count {
+            distance: u16 = number - 1
+            place = (first as usize) +| distance
+
+            when place < numbers {
+                true -> device.settings[place] = read_value(question, distance)
+                false -> none
+            }
+        }
+
+        repeat_front(question, answer)
+
+        Set(Job::Range { table = Settings, first = first, count = count })
+    }
+}

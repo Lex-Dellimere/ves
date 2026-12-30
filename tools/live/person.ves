@@ -1,0 +1,442 @@
+module Live::Person {
+    use Base::Text
+    use Diagnostics::Messages
+    use Linux::Children
+    use Linux::Handles
+    use Live::Hardware::Boards
+    use Live::Builds::Building
+    use Live::Telling::Callers
+    use Live::Telling::CutPipe
+    use Live::Telling::Endings
+    use Live::Telling::Explaining
+    use Live::Telling::Passing
+    use Live::Telling::Signs
+    use Live::Hardware::GivenWords
+    use Live::Builds::Making
+    use Live::Running
+    use Live::Session
+    use Live::StartRefusals
+    use Live::Starting
+    use LSP::Looking::Index
+    use Project::Pipeline
+    use Work
+
+    show(change work: Work::Tables, change errors: Stdout) = none {
+        Linux::write_bytes(errors, work.errors.bytes)
+        Bounded::clear(work.errors.bytes)
+    }
+
+    complain(change work: Work::Tables, change errors: Stdout, sentence: [u8; ..4096]) = u8 {
+        Text::write_line(work.errors, sentence)
+        show(work, errors)
+
+        1
+    } $ {
+        public
+    }
+
+    names_folder(given: Arguments) = bool {
+        var word: Bounded<u8, 4096> = Bounded()
+        is_there = Linux::argument(given, 2, word)
+
+        is_there and not (length(word) > 0 and word[0] == 0x2D)
+    }
+
+    take_folder(change session: Session::Table, given: Arguments) = bool {
+        Bounded::clear(session.path)
+
+        names_folder(given) and Linux::argument(given, 2, session.path)
+    } $ {
+        public
+    }
+
+    find_project(
+        change work: Work::Tables,
+        change session: Session::Table,
+        is_named: bool,
+        change errors: Stdout,
+    ) = bool {
+        when not is_named or Children::is_there(session.path) {
+            true -> none
+            false -> {
+                Text::write(work.errors, "There is no file and no folder at ")
+                Text::write(work.errors, session.path)
+                _ = complain(work, errors, ".")
+
+                ret false
+            }
+        }
+
+        is_found = when is_named {
+            true -> Making::find_root(session)
+            false -> Making::find_above(session)
+        }
+
+        when is_found {
+            true -> none
+            false -> {
+                sentence = "There is no build.ves in this folder or in a folder above it."
+                _ = complain(work, errors, sentence)
+            }
+        }
+
+        is_found
+    }
+
+    make(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change build: Session::Build,
+        change index: Index::Table,
+        disk: Files,
+        is_named: bool,
+        keeps_values: bool,
+        change errors: Stdout,
+    ) = bool {
+        _ = find_project(work, session, is_named, errors) or ret false
+        root = session.path
+        Session::set(session.root, root)
+        Session::set(session.built_root, root)
+        Building::clear(build)
+        Index::clear(index)
+
+        Building::run(
+            work,
+            build,
+            index,
+            session.path,
+            root,
+            session.board,
+            keeps_values,
+            Process::none_running,
+            disk,
+        )
+
+        Messages::write_all(work.errors, work.files, work.tokens, work.messages, 20)
+        show(work, errors)
+        session.is_emulated = build.is_emulated
+
+        build.is_good
+    } $ {
+        public
+    }
+
+    run(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change build: Session::Build,
+        change index: Index::Table,
+        disk: Files,
+        given: Arguments,
+        change errors: Stdout,
+    ) = u8 {
+        Callers::remember_caller(session)
+        is_named = take_folder(session, given)
+        work.origins.keeps_lines = true
+
+        when make(work, session, build, index, disk, is_named, false, errors) {
+            true -> start(work, session, build, index, disk, given, errors)
+            false -> 1
+        }
+    } $ {
+        public
+    }
+
+    refuse_board(
+        change work: Work::Tables,
+        change errors: Stdout,
+        name: Bounded<u8, 64>,
+        board: Boards::Entry,
+    ) = none {
+        Text::write(work.errors, "This program is for ")
+        Text::write(work.errors, name)
+
+        when board.way {
+            NoWay -> Text::write_line(work.errors, ", and no emulator is known for it.")
+            _ -> {
+                Text::write(work.errors, ", and needs ")
+                Text::write(work.errors, board.emulator)
+                Text::write(work.errors, ", which is not installed; ")
+                Text::write(work.errors, Boards::how_to_add)
+                Text::write_line(work.errors, ".")
+            }
+        }
+
+        show(work, errors)
+    }
+
+    launch(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        pipe: Handles::Ends,
+        way: Boards::Way,
+    ) = u8 {
+        when way {
+            OnBoard -> {
+                plan.writes_to = pipe.writing
+                plan.reports_to = 2
+            }
+            _ -> {
+                plan.reports_to = pipe.writing
+
+                when Handles::is_one_place(1, 2) {
+                    true -> plan.writes_to = pipe.writing
+                    false -> none
+                }
+            }
+        }
+
+        session.started = Linux::time_now()
+        reason = Children::start(session.child, session.command, plan)
+        var writing: usize = pipe.writing
+        Handles::close(writing)
+
+        reason
+    }
+
+    cut_output(
+        session: Session::Table,
+        change plan: Children::Plan,
+        change cut: CutPipe::Table,
+    ) = none {
+        is_apart = not Handles::is_one_place(1, 2) and not Handles::is_terminal(1)
+        _ = (session.starts_from_firmware and is_apart) or ret
+        ends = Handles::make_pipe()
+        plan.writes_to = ends.writing
+        cut.reading = ends.reading
+        Handles::never_wait(ends.reading)
+    }
+
+    start(
+        change work: Work::Tables,
+        change session: Session::Table,
+        build: Session::Build,
+        index: Index::Table,
+        disk: Files,
+        given: Arguments,
+        change errors: Stdout,
+    ) = u8 {
+        name = Running::name_of(build)
+        board = Boards::find_for(build)
+        var plan: Children::Plan = Starting::empty_plan
+        plan.is_apart = false
+        plan.reads_from = 0
+        plan.writes_to = 1
+        plan.is_traced = board.way == Here
+        Children::hold_signals(true)
+        var ending: Endings::Table = Endings::begin(plan.is_traced)
+
+        when Starting::prepare_for_person(session, plan, board) {
+            true -> none
+            false -> {
+                refuse_board(work, errors, name, board)
+
+                ret 1
+            }
+        }
+
+        _ = finish_words(work, session, board, disk, given, errors) or ret 1
+        pipe = Handles::make_pipe()
+        var cut: CutPipe::Table = CutPipe::none_cut
+        cut_output(session, plan, cut)
+        reason = launch(session, plan, pipe, board.way)
+
+        when reason {
+            0 -> none
+            _ -> ret complain(work, errors, StartRefusals::describe_for_person("program", reason))
+        }
+
+        var writing: usize = plan.writes_to
+
+        when cut.reading {
+            ^Handles::none_open -> none
+            _ -> Handles::close(writing)
+        }
+
+        follow(work, session, ending, build, index, pipe.reading, cut, errors)
+        CutPipe::finish(cut, 1)
+        Endings::take_news(work, session, ending, true)
+
+        finish(work, session, ending, index, errors)
+    }
+
+    finish_words(
+        change work: Work::Tables,
+        change session: Session::Table,
+        board: Boards::Entry,
+        disk: Files,
+        given: Arguments,
+        change errors: Stdout,
+    ) = bool {
+        add_words(session, board, given)
+        is_ready = Starting::finish(session, board, disk)
+
+        when is_ready {
+            true -> none
+            false -> {
+                Text::write(work.errors, "ves: ")
+                _ = complain(work, errors, session.problem)
+            }
+        }
+
+        is_ready
+    } $ {
+        public
+    }
+
+    add_words(change session: Session::Table, board: Boards::Entry, given: Arguments) = none {
+        first: usize = when names_folder(given) {
+            true -> 3
+            false -> 2
+        }
+
+        for number in first..500 {
+            Bounded::clear(session.path)
+
+            when Linux::argument(given, number, session.path) {
+                true -> {
+                    word = session.path
+                    GivenWords::add(session, board, word)
+                }
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    follow(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change ending: Endings::Table,
+        build: Session::Build,
+        index: Index::Table,
+        handle: usize,
+        change cut: CutPipe::Table,
+        change errors: Stdout,
+    ) = none {
+        is_for_board = Boards::find_for(build).way == OnBoard
+        place = bits(errors, usize)
+        var passing: Passing::Table = Passing::none_held
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            when is_for_board {
+                true -> Callers::end_without_caller(session)
+                false -> none
+            }
+
+            var watched: Bounded<Handles::Watched, 32> = Bounded()
+            Handles::watch(watched, handle, Handles::can_read)
+            Handles::watch(watched, session.child.watch, Handles::can_read)
+            Handles::watch(watched, ending.news, Handles::can_read)
+
+            when cut.reading {
+                ^Handles::none_open -> none
+                reading -> Handles::watch(watched, reading, Handles::can_read)
+            }
+
+            Handles::wait_for_any(watched, find_patience(is_for_board, passing))
+            pass_cut(cut, watched)
+            Endings::take_news(work, session, ending, false)
+            has_letters = Handles::state_of(watched, handle) != 0
+            has_ended = Handles::state_of(watched, session.child.watch) != 0
+
+            is_over = when has_letters {
+                true -> not read_more(session, handle, passing)
+                false -> has_ended
+            }
+
+            when has_letters and not is_over {
+                true -> Passing::pass_on(work, session, passing, build, index)
+                false -> none
+            }
+
+            is_full = length(passing.letters) >= Passing::most_held
+            is_late = not has_letters and not is_for_board and not Passing::has_fault(passing)
+
+            when is_over or is_full or is_late {
+                true -> Passing::show_rest(work, passing)
+                false -> none
+            }
+
+            when Passing::write(work, place) and not is_over {
+                true -> none
+                false -> {
+                    var reading: usize = handle
+                    Handles::close(reading)
+
+                    ret
+                }
+            }
+        }
+    }
+
+    pass_cut(change cut: CutPipe::Table, watched: Bounded<Handles::Watched, 32>) = none {
+        _ = cut.reading != Handles::none_open or ret
+        _ = Handles::state_of(watched, cut.reading) != 0 or ret
+
+        when CutPipe::pass_on(cut, 1) {
+            true -> none
+            false -> Handles::close(cut.reading)
+        }
+    }
+
+    read_more(session: Session::Table, handle: usize, change passing: Passing::Table) = bool {
+        before = length(passing.letters)
+
+        when Handles::read(handle, passing.letters, Passing::most_held) {
+            Ended -> ret false
+            _ -> none
+        }
+
+        when session.starts_from_firmware and not Handles::is_terminal(2) {
+            true -> Signs::cut(passing.letters, before, passing.signs)
+            false -> none
+        }
+
+        true
+    }
+
+    find_patience(is_for_board: bool, passing: Passing::Table) = u32 {
+        when (is_for_board, length(passing.letters)) {
+            (true, _) -> 1000
+            (false, 0) -> 60_000
+            _ -> 100
+        }
+    }
+
+    finish(
+        change work: Work::Tables,
+        change session: Session::Table,
+        ending: Endings::Table,
+        index: Index::Table,
+        change errors: Stdout,
+    ) = u8 {
+        found = Children::finish(session.child)
+        end = Session::end_of_program(session, found)
+
+        when end {
+            Exited(code) -> code
+            Stopped(signal) -> {
+                is_memory = signal == 11
+                is_explained = is_memory and Endings::explain_memory(work, session, ending, index)
+                show(work, errors)
+
+                when signal == 2 or is_explained {
+                    true -> none
+                    false -> {
+                        var words: Bounded<u8, 1024> = Bounded()
+                        Explaining::explain_signal(signal, words)
+                        Text::write(work.errors, "The program stopped: ")
+                        Text::write(work.errors, words)
+                        Text::write_line(work.errors, ".")
+                        show(work, errors)
+                    }
+                }
+
+                clamp(128 + signal, u8)
+            }
+            Unknown -> 1
+        }
+    }
+}

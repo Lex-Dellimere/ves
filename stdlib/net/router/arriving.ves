@@ -1,0 +1,153 @@
+@module """
+Which packets may come in, and what becomes of those for an address of the router.
+"""
+module Net::Router::Arriving {
+    use Net::IP
+    use Net::IP::Header
+    use Net::IP::Report
+    use Net::Router
+    use Net::Router::Flows
+    use Net::Router::Onward
+    use Net::Router::Outcome
+    use Net::Router::PassingReport
+    use Net::Router::Reading
+    use Net::Router::Rewriting
+    use Net::Router::Routes
+    use Time
+
+    @type """
+    Decided: nothing is left to do. Open: the packet is for another computer, and may belong to a
+    conversation.
+    """
+    type Entry: choice -> u8 {
+        Decided: Router::Decision
+        Open: Reading::Arrival
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the bytes behind the end of the packet away.
+    """
+    admit(
+        change router: Router::Router<sides, flows>,
+        routes: [Routes::Route; ..256],
+        side: u8,
+        change packet: Bounded<u8, room>,
+        change answer: Bounded<u8, space>,
+        now: Time::Moment,
+    ) = Entry {
+        part = when Reading::read(packet) {
+            Some(part) -> part
+            Nothing -> ret Decided(Outcome::leave_damaged(router))
+        }
+
+        Bounded::shorten(packet, min([part.first +| part.count, length(packet)]))
+
+        when (part.to == IP::everybody, may_travel(router, routes, part, side)) {
+            (true, _) -> ret Decided(Here)
+            (false, false) -> ret Decided(Outcome::leave_refused(router))
+            (false, true) -> none
+        }
+
+        when Reading::read_quoted(packet, part) {
+            Some(quoted) -> ret Decided(pass_report(
+                router,
+                routes,
+                packet,
+                part,
+                quoted,
+                side,
+                now,
+            ))
+            Nothing -> none
+        }
+
+        ends = Reading::read_ends(packet, part)
+        arrival = Reading::Arrival { side = side, part = part, ends = ends, now = now }
+
+        when (Router::is_own(router, part.to), Reading::is_notice(packet, part)) {
+            (true, true) -> Decided(Here)
+            (true, false) -> Decided(bring_in(router, routes, packet, answer, arrival))
+            (false, true) -> Decided(Outcome::leave_refused(router))
+            (false, false) -> Open(arrival)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Both ends have to be single computers, and the sender has to live where the packet comes from.
+    RFC 2827 asks for that, and RFC 2644 stops messages to a whole network.
+    """
+    may_travel(
+        router: Router::Router<sides, flows>,
+        routes: [Routes::Route; ..256],
+        part: Header::Part,
+        side: u8,
+    ) = bool {
+        is_single = Reading::is_one_computer(part.from) and Reading::is_one_computer(part.to)
+        is_true_sender = Routes::lies_behind(routes, part.from, side)
+        is_to_many = Routes::is_whole_network(routes, part.to)
+
+        is_single and is_true_sender and not is_to_many and not Router::is_own(router, part.from)
+    }
+
+    pass_report(
+        change router: Router::Router<sides, flows>,
+        routes: [Routes::Route; ..256],
+        change packet: Bounded<u8, room>,
+        part: Header::Part,
+        quoted: Reading::Quoted,
+        side: u8,
+        now: Time::Moment,
+    ) = Router::Decision {
+        when PassingReport::turn(router, routes, packet, part, quoted, side, now) {
+            Damaged -> Outcome::leave_damaged(router)
+            Refused -> Outcome::leave_refused(router)
+            Unknown -> when Router::is_own(router, part.to) {
+                true -> Here
+                false -> Outcome::leave_refused(router)
+            }
+            Goes(way) -> Outcome::carry(router, packet, way)
+        }
+    }
+
+    @function """
+    An answer to a hidden network goes to its inner end. Any other packet is for the router itself.
+    """
+    bring_in(
+        change router: Router::Router<sides, flows>,
+        routes: [Routes::Route; ..256],
+        change packet: Bounded<u8, room>,
+        change answer: Bounded<u8, space>,
+        arrival: Reading::Arrival,
+    ) = Router::Decision {
+        when Router::is_hiding(router, arrival.side) {
+            true -> none
+            false -> ret Here
+        }
+
+        place = when Flows::find_coming_in(router.table, arrival.ends, true, arrival.now) {
+            Some(place) -> place
+            Nothing -> ret Here
+        }
+
+        flow = router.table.flows[place]
+
+        way = when Routes::find(routes, flow.inner) {
+            Some(way) -> way
+            Nothing -> ret Outcome::leave_refused(router)
+        }
+
+        when Report::find_trouble(packet, Router::find_longest_packet(router, way.side)) {
+            Some(trouble) -> ret Outcome::reply(router, packet, answer, arrival, trouble)
+            Nothing -> none
+        }
+
+        Onward::note_packet(router, packet, arrival, place, true)
+        Rewriting::set_receiver(packet, 0, arrival.part, flow.inner, flow.inner_port)
+
+        Outcome::carry(router, packet, way)
+    }
+}

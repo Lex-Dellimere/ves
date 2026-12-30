@@ -1,0 +1,230 @@
+module Translate::Firmware::RegisterBlocks {
+    use Source::Words
+    use Translate::Reading::BlockNames
+    use Translate::Reading::CTypes
+    use Translate::Reading::DeclarationReader
+    use Translate::Firmware::Devices
+    use Translate::Writing::ModuleNames
+    use Translate::Store
+
+    block_size(address: u64) = u64 {
+        when address {
+            0x6000_0000..0x600F_FFFF -> 0x1000
+            _ -> 0x400
+        }
+    }
+
+    type Register: record {
+        address: u64
+        c_type: u32
+        word: u32
+        token: u32
+        module_number: u32
+        is_fixed: bool
+    } $ {
+        public
+    }
+
+    type Found: record {
+        symbol: u32
+        field: u32
+    } $ {
+        public
+    }
+
+    no_place: Found = Found { symbol = 0, field = 0 }
+
+    holds(store: Store::Table, held: Store::Field, c_type: u32) = bool {
+        one = store.types[held.c_type]
+        two = store.types[c_type]
+        is_row = one.kind == ListType and two.kind == ListType and one.item == two.item
+
+        held.c_type == c_type or (is_row and one.count >= two.count)
+    }
+
+    find_field(store: Store::Table, device: Store::Device, register: Register) = u32 {
+        offset = register.address -% device.address
+        first = store.records[device.record_number].first_field
+
+        _ = for _ in 1..131_072, reduce field: u32 = first {
+            when field {
+                0 -> ret 0
+                _ -> none
+            }
+
+            held = store.fields[field]
+            is_whole = held.width == 0 and not held.is_bits
+
+            when held.offset == offset and is_whole and holds(store, held, register.c_type) {
+                true -> ret field
+                false -> held.next
+            }
+        }
+
+        0
+    }
+
+    is_inside(store: Store::Table, number: u32, address: u64) = bool {
+        device = store.devices[number]
+
+        (device.address != 0 and address >= device.address and
+            address < device.address +| Devices::size_of(store, number))
+    }
+
+    find_holder(store: Store::Table, register: Register) = u32 {
+        for number in 1..(length(store.devices) - 1) {
+            device = store.devices[number]
+            size = block_size(register.address)
+            is_same_block = device.address / size == register.address / size
+
+            is_holder = when device.is_block {
+                true -> is_same_block
+                false -> is_inside(store, number as u32, register.address)
+            }
+
+            when is_holder {
+                true -> ret number as u32
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    add_block(change store: Store::Table, register: Register) = u32 {
+        size = block_size(register.address)
+        base: u64 = register.address / size *| size
+        record_number = DeclarationReader::add_record(store, 0, false, false)
+        store.records[record_number].token = register.token
+        store.records[record_number].module_number = register.module_number
+        store.records[record_number].is_whole = true
+        store.records[record_number].is_device = true
+        var device: Store::Device = Devices::none_yet
+        device.address = base
+        device.record_number = record_number
+        device.is_block = true
+
+        Devices::add(store, device, 0, register.module_number)
+    }
+
+    add_field(
+        change store: Store::Table,
+        record_number: u32,
+        register: Register,
+        offset: u32,
+    ) = u32 {
+        number: u32 = length(store.fields)
+
+        when number < 131_072 {
+            true -> none
+            false -> {
+                store.is_full = true
+
+                ret 0
+            }
+        }
+
+        _ = for _ in 1..131_072, reduce last: u32 = 0 {
+            next = when last {
+                0 -> store.records[record_number].first_field
+                _ -> store.fields[last].next
+            }
+
+            when next != 0 and store.fields[next].offset < offset {
+                true -> next
+                false -> ret put_field(store, record_number, last, next, register, offset)
+            }
+        }
+
+        0
+    }
+
+    put_field(
+        change store: Store::Table,
+        record_number: u32,
+        before: u32,
+        next: u32,
+        register: Register,
+        offset: u32,
+    ) = u32 {
+        number: u32 = length(store.fields)
+
+        word = when register.word {
+            0 -> Devices::word_for_address(store, "register_", register.address)
+            known -> BlockNames::drop_ending(store, known)
+        }
+
+        Bounded::append(
+            store.fields,
+            Store::Field {
+                word = word,
+                name = 0,
+                c_type = register.c_type,
+                token = register.token,
+                next = next,
+                offset = offset,
+                front = offset *| 8,
+                width = 0,
+                is_fixed = register.is_fixed,
+                is_met = true,
+                is_bits = false,
+                has_gap = false,
+            },
+        )
+
+        when before {
+            0 -> store.records[record_number].first_field = number
+            _ -> store.fields[before].next = number
+        }
+
+        number
+    }
+
+    overlaps(store: Store::Table, record_number: u32, offset: u32, size: u32) = bool {
+        first = store.records[record_number].first_field
+
+        _ = for _ in 1..131_072, reduce field: u32 = first {
+            when field {
+                0 -> ret false
+                _ -> none
+            }
+
+            held = store.fields[field]
+            end = held.offset +| CTypes::size_of(store, held.c_type)
+
+            when offset < end and held.offset < offset +| size {
+                true -> ret true
+                false -> held.next
+            }
+        }
+
+        false
+    }
+
+    lend(change store: Store::Table, register: Register) = Found {
+        holder = when find_holder(store, register) {
+            0 -> add_block(store, register)
+            found -> found
+        }
+
+        device = store.devices[holder]
+
+        when find_field(store, device, register) {
+            0 -> none
+            field -> ret Found { symbol = device.symbol, field = field }
+        }
+
+        offset: u32 = clamp(register.address -% device.address, u32)
+        size = CTypes::size_of(store, register.c_type)
+
+        when device.is_block and not overlaps(store, device.record_number, offset, size) {
+            true -> Found {
+                symbol = device.symbol,
+                field = add_field(store, device.record_number, register, offset),
+            }
+            false -> no_place
+        }
+    } $ {
+        public
+    }
+}

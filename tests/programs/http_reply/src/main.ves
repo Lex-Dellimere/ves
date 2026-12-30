@@ -1,0 +1,152 @@
+use HTTP
+use HTTP::Client
+
+var reply_memory: Client::Reply<16> $ {
+    zeroed
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+@function """
+Reads a reply: 0 when it is not whole, 1 when it is, and 2 when it is broken. The place in left
+counts the bytes behind the end.
+"""
+read(change reply: Client::Reply<16>, words: [u8; ..512]) = u8 {
+    Client::clear(reply, false)
+
+    read_on(reply, words)
+}
+
+read_on(change reply: Client::Reply<16>, words: [u8; ..512]) = u8 {
+    for letter in words {
+        when Client::receive(reply, letter) {
+            NoNews -> none
+            Whole -> ret 1
+            Broken -> ret 2
+        }
+    }
+
+    0
+}
+
+try_questions(change out: Stdout) = none {
+    var line: Bounded<u8, 200> = Bounded()
+    is_asked = Client::ask(line, "ves.test:8080", "/a?b=1")
+    get = "GET /a?b=1 HTTP/1.1\r\nHost: ves.test:8080\r\nConnection: close\r\n\r\n"
+    say(out, "a question has all its lines ", is_asked and line == get)
+    is_sent = Client::send(line, "a", "/", "text/plain", "hello")
+
+    var post: Bounded<u8, 200> = Bounded()
+    Bounded::append_all(post, "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n")
+    Bounded::append_all(post, "Content-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
+    say(out, "a body goes with its size ", is_sent and line == post)
+    is_split = Client::ask(line, "a\r\nX: y", "/") or Client::ask(line, "a", "/ HTTP/1.0\r\n")
+    is_empty = Client::ask(line, "", "/") or Client::ask(line, "a", "a")
+    is_long = Client::send(line, "a", "/", "text/plain", map(0..199, (_) -> 0x61 as u8))
+    is_bare = length(line) == 0
+
+    say(out, "no text begins a line of its own ", not is_split and not is_empty)
+    say(out, "a question without room is none ", not is_long and is_bare)
+}
+
+try_sizes(change out: Stdout, change reply: Client::Reply<16>) = none {
+    is_whole = read(reply, "HTTP/1.1 200 OK\r\nContent-Length: 5 \r\n\r\nhello") == 1
+    is_right = reply.status == 200 and reply.body == "hello" and reply.count == 5
+    say(out, "a body with a size ends with it ", is_whole and is_right)
+    is_none = read(reply, "HTTP/1.1 204\r\nContent-Length: 5\r\n\r\n") == 1
+    is_zero = read(reply, "HTTP/1.1 404 Not Found\ncontent-length:0\n\n") == 1
+    Client::clear(reply, true)
+    is_head = read_on(reply, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n") == 1
+    say(out, "some replies have no body ", is_none and is_zero and is_head)
+    is_open = read(reply, "HTTP/1.0 200 OK\r\n\r\nall of it") == 0
+    is_ended = Client::end(reply) == Whole and reply.body == "all of it"
+    say(out, "one without a size ends with the stream ", is_open and is_ended)
+    _ = read(reply, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel")
+    is_short = Client::end(reply) == Broken
+    say(out, "and one with a size does not ", is_short)
+    is_long = read(reply, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n01234567890123456789") == 1
+
+    say(out, "a long body is cut and counted ", is_long and reply.is_cut and reply.count == 20)
+}
+
+try_pieces(change out: Stdout, change reply: Client::Reply<16>) = none {
+    front = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n"
+    Client::clear(reply, false)
+    _ = read_on(reply, front)
+    is_going_on = read_on(reply, "5;note=1\r\nhello\r\n") == 0
+    is_second = read_on(reply, "00a\r\n, world\r\n!\r\n") == 0
+    is_last = read_on(reply, "0\r\nMark: x\r\n\r\n") == 1
+    is_body = reply.body == "hello, world\r\n!" and reply.count == 15
+    say(out, "pieces become one body ", is_going_on and is_second and is_last and is_body)
+    Client::clear(reply, false)
+    _ = read_on(reply, front)
+    is_bare = read_on(reply, "\r\n") == 2
+    Client::clear(reply, false)
+    _ = read_on(reply, front)
+    is_huge = read_on(reply, "123456789\r\n") == 2
+    Client::clear(reply, false)
+    _ = read_on(reply, front)
+    is_loose = read_on(reply, "1\r\nax0\r\n\r\n") == 2
+    Client::clear(reply, false)
+    _ = read_on(reply, front)
+    is_cut = read_on(reply, "5\r\nhel") == 0 and Client::end(reply) == Broken
+
+    say(out, "a wrong piece breaks it ", is_bare and is_huge and is_loose and is_cut)
+}
+
+@function """
+A line that begins with a space goes on with the one before it, but no size may go on.
+"""
+try_folded(change out: Stdout, change reply: Client::Reply<16>) = none {
+    front = "HTTP/1.1 200 OK\r\nServer: a\r\n b: c\r\n\td\r\nContent-Length: 2\r\n\r\nhi"
+    is_whole = read(reply, front) == 1 and reply.body == "hi"
+    is_long_size = read(reply, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n 2\r\n\r\nhi") == 2
+    is_other = read(reply, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\tx\r\n") == 2
+
+    say(out, "a line may go on in the next one ", is_whole)
+    say(out, "but a size and an encoding may not ", is_long_size and is_other)
+}
+
+try_strange(change out: Stdout, change reply: Client::Reply<16>) = none {
+    early = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"
+    is_later = read(reply, early) == 1 and reply.status == 201 and reply.body == "ok"
+    say(out, "a word that more follows is passed over ", is_later)
+    is_other = read(reply, "SSH-2.0-OpenSSH_9\r\n") == 2 and read(reply, "HTTP/2 200\r\n") == 2
+    is_status = read(reply, "HTTP/1.1 20 OK\r\n") == 2 and read(reply, "HTTP/1.1 999 \r\n") == 2
+    say(out, "another protocol is broken ", is_other and is_status)
+    twice = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n"
+    is_twice = read(reply, twice) == 2
+
+    is_same = (read(reply, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok") ==
+        1)
+
+    is_space = read(reply, "HTTP/1.1 200 OK\r\nContent-Length: 1 2\r\n\r\n") == 2
+    is_sign = read(reply, "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n") == 2
+    is_packed = read(reply, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") == 2
+    say(out, "two sizes have to be the same ", is_twice and is_same)
+    say(out, "a size that is none breaks it ", is_space and is_sign and is_packed)
+    is_loose = read(reply, "HTTP/1.1 200 OK\rX") == 2
+    is_quiet = read_on(reply, "HTTP/1.1 200 OK") == 0 and Client::end(reply) == NoNews
+
+    say(out, "after the end nothing more comes ", is_loose and is_quiet)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns reply: Client::Reply<16> = reply_memory
+
+    on start {
+        try_questions(out)
+        try_sizes(out, reply)
+        try_pieces(out, reply)
+        try_folded(out, reply)
+        try_strange(out, reply)
+
+        Linux::exit(0)
+    }
+}

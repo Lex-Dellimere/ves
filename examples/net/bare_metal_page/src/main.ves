@@ -1,0 +1,272 @@
+use HTTP
+use HTTP::WebServer
+use Net::Card::VirtIO
+use Net::Ethernet
+use Net::IP
+use Net::TCP
+use Net::UDP
+use Text::NumberText
+
+network_card: VirtIO::Registers at 0x1000_1000
+
+@type """
+All that the machine knows of its network.
+"""
+type Network: record {
+    driver: VirtIO::Driver
+    port: Ethernet::Port<8>
+    host: IP::Host
+    web: WebServer::WebServer<4, 4096, 64>
+    question: HTTP::Question<64>
+    frames: u32
+    pages: u32
+    mark: u32
+}
+
+var network_memory: Network $ {
+    zeroed
+}
+
+@doc """
+The address that QEMU expects a machine at, and the one behind which all others are.
+"""
+own_address: IP::Address = [10, 0, 2, 15]
+
+way_out: IP::Address = [10, 0, 2, 2]
+
+@doc """
+A web page from a machine without an operating system. The program drives the network card itself,
+and answers pings, UDP messages to port 7, and browsers at port 80.
+"""
+reactor Main {
+    owns card: VirtIO::Registers = network_card
+    owns memory: Region = packets
+    owns network: Network = network_memory
+    var ready: Maybe<VirtIO::Ready> = Nothing
+
+    on start {
+        ready = VirtIO::start(network.driver, card, memory)
+        Ethernet::open(network.port, VirtIO::read_name(card), own_address)
+        IP::open(network.host, own_address)
+        WebServer::open(network.web, 80)
+
+        when ready {
+            Some(_) -> Log::info("the network card runs")
+            Nothing -> Log::info("there is no network card")
+        }
+    }
+
+    on interrupt virtio_0 {
+        VirtIO::answer_interrupt(card)
+
+        when ready {
+            Some(running) -> take_frames(running, network, card, memory)
+            Nothing -> none
+        }
+    } $ {
+        priority 2
+    }
+
+    on every 1ms {
+        when ready {
+            Some(running) -> {
+                take_frames(running, network, card, memory)
+                send_all(running, network, card, memory)
+            }
+            Nothing -> none
+        }
+    }
+}
+
+take_frames(
+    running: VirtIO::Ready,
+    change network: Network,
+    change card: VirtIO::Registers,
+    change memory: Region,
+) = none {
+    for _ in 1..32 {
+        var front: Ethernet::Front = map(0..13, (_) -> 0)
+        var packet: Bounded<u8, 1500> = Bounded()
+
+        when VirtIO::receive(running, network.driver, card, memory, front, packet) {
+            true -> none
+            false -> ret
+        }
+
+        network.frames = network.frames +% 1
+        now = wrap(Bare::time_now() / 1_000_000, u32)
+        var back: Ethernet::Front = front
+        var answer: Bounded<u8, 28> = Bounded()
+
+        when Ethernet::receive(network.port, front, packet, now, back, answer) {
+            NoNews -> none
+            Answer -> {
+                _ = VirtIO::send(running, network.driver, card, memory, back, answer)
+            }
+            Packet -> {
+                Ethernet::learn(network.port, way_out, Ethernet::read_sender(front), now)
+                hear(running, network, card, memory, packet, now)
+            }
+        }
+    }
+}
+
+hear(
+    running: VirtIO::Ready,
+    change network: Network,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    packet: Bounded<u8, 1500>,
+    now: u32,
+) = none {
+    var answer: Bounded<u8, 1500> = Bounded()
+
+    part = when IP::receive(network.host, packet, answer) {
+        NoNews -> ret
+        Answer -> {
+            send(running, network, card, memory, answer, now)
+
+            ret
+        }
+        Came(part) -> part
+    }
+
+    when UDP::read(packet, part) {
+        Some(message) -> {
+            echo(running, network, card, memory, packet, message, now)
+
+            ret
+        }
+        Nothing -> none
+    }
+
+    is_taken = WebServer::receive(network.web, packet, part, now)
+
+    when not is_taken and TCP::refuse(network.host, packet, part, answer) {
+        true -> send(running, network, card, memory, answer, now)
+        false -> none
+    }
+}
+
+echo(
+    running: VirtIO::Ready,
+    change network: Network,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    packet: Bounded<u8, 1500>,
+    message: UDP::Message,
+    now: u32,
+) = none {
+    when message.to_port {
+        7 -> none
+        _ -> ret
+    }
+
+    var words: Bounded<u8, 1472> = Bounded()
+
+    for (index, byte) in enumerate(packet) {
+        is_inside = index -% message.first < message.count
+
+        when is_inside and length(words) < 1472 {
+            true -> Bounded::append(words, byte)
+            false -> none
+        }
+    }
+
+    var answer: Bounded<u8, 1500> = Bounded()
+    to = message.from_port
+
+    when UDP::write(network.host, answer, message.from, to, 7, words) {
+        true -> send(running, network, card, memory, answer, now)
+        false -> none
+    }
+}
+
+send(
+    running: VirtIO::Ready,
+    change network: Network,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    packet: Bounded<u8, 1500>,
+    now: u32,
+) = none {
+    when Ethernet::find_front(network.port, way_out, now) {
+        Some(front) -> {
+            _ = VirtIO::send(running, network.driver, card, memory, front, packet)
+        }
+        Nothing -> {
+            var question: Bounded<u8, 28> = Bounded()
+            front = Ethernet::ask(network.port, question, way_out)
+            _ = VirtIO::send(running, network.driver, card, memory, front, question)
+        }
+    }
+}
+
+@function """
+Lets every visitor go on, and sends what is due.
+"""
+send_all(
+    running: VirtIO::Ready,
+    change network: Network,
+    change card: VirtIO::Registers,
+    change memory: Region,
+) = none {
+    now = wrap(Bare::time_now() / 1_000_000, u32)
+    network.mark = network.mark *% 1_664_525 +% now +% 1_013_904_223
+    WebServer::update(network.web, network.mark, now)
+
+    when WebServer::take_question(network.web, network.question) {
+        Some(ticket) -> answer(network, ticket)
+        Nothing -> none
+    }
+
+    for _ in 1..16 {
+        var packet: Bounded<u8, 1500> = Bounded()
+
+        when WebServer::transmit(network.web, network.host, now, packet) {
+            true -> send(running, network, card, memory, packet, now)
+            false -> ret
+        }
+    }
+}
+
+answer(change network: Network, ticket: WebServer::Ticket) = none {
+    network.pages = network.pages +% 1
+    var page: Bounded<u8, 1024> = Bounded()
+
+    method = network.question.method
+
+    status: HTTP::Status = when (network.question.path == "/", method == Get or method == Head) {
+        (true, true) -> Fine
+        (true, false) -> OnlyGet
+        (false, _) -> NotFound
+    }
+
+    when status {
+        Fine -> write_page(page, network.frames, network.pages)
+        _ -> add(page, "<!doctype html><title>Ves</title><p>There is no such page.")
+    }
+
+    _ = WebServer::answer(network.web, ticket, status, "text/html", page)
+}
+
+write_page(change page: Bounded<u8, 1024>, frames: u32, pages: u32) = none {
+    add(page, "<!doctype html><html lang=en><meta charset=utf-8><title>Ves</title>")
+    add(page, "<style>body\{font:20px/1.5 Georgia,serif;max-width:30em;margin:12vh auto;")
+    add(page, "padding:0 1em;color:#222;background:#f4f1ea\}</style>")
+    add(page, "<p>This page comes from a RISC-V machine without an operating system. One ")
+    add(page, "program in Ves drives its network card, and has read ")
+    add(page, NumberText::from_u64(frames))
+    add(page, " frames and written ")
+    add(page, NumberText::from_u64(pages))
+    add(page, " pages.")
+}
+
+add(change page: Bounded<u8, 1024>, words: [u8; ..256]) = none {
+    for letter in words {
+        when length(page) < 1024 {
+            true -> Bounded::append(page, letter)
+            false -> none
+        }
+    }
+}

@@ -1,0 +1,469 @@
+@module """
+Lines of text: a line with numbers in it for a serial port or a display, and the words and numbers
+of a line that came in. A line is a list with a count, such as Bounded<u8, 64>, and Bounded() is an
+empty one.
+
+What does not fit into a line is cut, so a line with room left holds all that went into it. Words
+stand between blanks, which are spaces, tabs and the ends of lines, and the first word has the place
+0.
+
+    var line: Bounded<u8, 32> = Bounded()
+    Text::add(line, "speed ")
+    Text::add_number(line, 400)
+
+    when Text::read_number(line, 1) {
+        Some(speed) -> Log::info("{speed}")
+        Nothing -> none
+    }
+"""
+module Text {
+    use Text::Digits
+    use Text::NumberText
+
+    @type """
+    A count of digits behind the point.
+    """
+    type Places: u32 ? 0..9 $ {
+        public
+    }
+
+    put(change line: Bounded<u8, size>, letter: u8) = none {
+        when length(line) < size {
+            true -> Bounded::append(line, letter)
+            false -> none
+        }
+    }
+
+    @function """
+    Puts a text behind a line, as many of its letters as fit.
+    """
+    add(change line: Bounded<u8, size>, text: [u8; ..268_435_455]) = none {
+        fitting = min([length(text), size -| length(line)])
+
+        for place in 0..(fitting - 1) {
+            when place < length(text) {
+                true -> put(line, text[place])
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_whole(change line: Bounded<u8, size>, number: [u8; ..32]) = none {
+        room = size -| length(line)
+
+        when length(number) <= room {
+            true -> add(line, number)
+            false -> each(1..room, (_) -> put(line, 0x23))
+        }
+    }
+
+    @function """
+    Puts a whole number behind a line, with a sign when it lies below 0. Any number that does not
+    fit fills the line with #, so no part of it passes for another number.
+    """
+    add_number(change line: Bounded<u8, size>, value: i64) = none {
+        add_whole(line, NumberText::from_i64(value))
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a u64 behind a line. add_number takes every number up to the largest i64.
+    """
+    add_u64(change line: Bounded<u8, size>, value: u64) = none {
+        add_whole(line, NumberText::from_u64(value))
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a number in base 16 behind a line, with the letters A to F and with zeros in front up to
+    least digits.
+    """
+    add_hexadecimal(
+        change line: Bounded<u8, size>,
+        value: u64,
+        least: NumberText::HexadecimalDigits,
+    ) = none {
+        add_whole(line, NumberText::hexadecimal(value, least))
+    } $ {
+        public
+    }
+
+    @function """
+    Puts digits behind a line with a point in front of the last ones, as many as places says.
+    """
+    add_digits(
+        change line: Bounded<u8, size>,
+        is_negative: bool,
+        digits: [u8; ..32],
+        places: Places,
+    ) = none {
+        var whole: Bounded<u8, 32> = Bounded()
+        each(1..((places + 1) -| length(digits)), (_) -> put(whole, 0x30))
+        add(whole, digits)
+        var number: Bounded<u8, 32> = Bounded()
+
+        when is_negative {
+            true -> put(number, 0x2D)
+            false -> none
+        }
+
+        point = length(whole) -| places
+
+        for (place, digit) in enumerate(whole) {
+            when place == point {
+                true -> put(number, 0x2E)
+                false -> none
+            }
+
+            put(number, digit)
+        }
+
+        add_whole(line, number)
+    }
+
+    @function """
+    Puts a whole number behind a line with a point in front of its last digits, as many as places
+    says, so 2315 with 2 places gives 23.15.
+    """
+    add_decimal(change line: Bounded<u8, size>, value: i64, places: Places) = none {
+        whole = when value < 0 {
+            true -> 0 -% wrap(value, u64)
+            false -> wrap(value, u64)
+        }
+
+        add_digits(line, value < 0, NumberText::from_u64(whole), places)
+    } $ {
+        public
+    }
+
+    type Shift: u32 ? 1..63
+
+    @function """
+    Puts part / 2^shift behind a line, rounded to places digits behind the point, the even one at a
+    tie. A value that rounds to 0 has no sign.
+    """
+    add_rounded(
+        change line: Bounded<u8, size>,
+        is_negative: bool,
+        part: u32,
+        shift: Shift,
+        places: Places,
+    ) = none {
+        one: u64 = 1
+        product: u64 = part * Digits::powers[places]
+        half = one << (shift - 1)
+        rest = product & ((one << shift) -% 1)
+        below = product >> shift
+
+        whole = when rest > half or (rest == half and (below & 1) == 1) {
+            true -> below +% 1
+            false -> below
+        }
+
+        add_digits(line, is_negative and whole > 0, NumberText::from_u64(whole), places)
+    }
+
+    @function """
+    Puts a fixed32 behind a line, rounded to places digits behind the point, the even one at a tie.
+    A value that rounds to 0 has no sign.
+    """
+    add_fixed32(change line: Bounded<u8, size>, value: fixed32, places: Places) = none {
+        steps = bits(value, i32)
+
+        part = when steps < 0 {
+            true -> 0 -% wrap(steps, u32)
+            false -> wrap(steps, u32)
+        }
+
+        add_rounded(line, steps < 0, part, 16, places)
+    } $ {
+        public
+    }
+
+    @function """
+    Puts an f32 behind a line, rounded to places digits behind the point, the even one at a tie. A
+    value that rounds to 0 has no sign, and one past the range of a u64 comes with a power of ten,
+    as 1e30.
+    """
+    add_f32(change line: Bounded<u8, size>, value: f32, places: Places) = none {
+        raw = bits(value, u32)
+        is_negative = (raw >> 31) == 1
+        part = (raw & 0x7F_FFFF) | 0x80_0000
+
+        when (raw >> 23) & 0xFF {
+            0..86 -> add_digits(line, false, "0", places)
+            87..149 -> {
+                power = (raw >> 23) & 0xFF
+                add_rounded(line, is_negative, part, 150 - power, places)
+            }
+            150..190 -> {
+                whole: u64 = part
+                power = (raw >> 23) & 0xFF
+                var digits: Bounded<u8, 32> = Bounded()
+                add(digits, NumberText::from_u64(whole << (power - 150)))
+                each(1..places, (_) -> put(digits, 0x30))
+                add_digits(line, is_negative, digits, places)
+            }
+            _ -> add_whole(line, NumberText::from_f32(value))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a line has no room left, since what comes after that is cut.
+    """
+    is_full(line: Bounded<u8, size>) = bool {
+        length(line) == size
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a byte from a wire into a line, and gives true when it ends the line. A line feed or a
+    carriage return ends one that is not empty. The program then reads the line and empties it with
+    Bounded::clear. A line that fills all of its room is dropped, so the program never reads a part
+    of a longer one.
+    """
+    receive(change line: Bounded<u8, size>, byte: untrusted u8) = bool {
+        letter = validate(byte)
+
+        when letter == 0x0A or letter == 0x0D {
+            true -> none
+            false -> {
+                put(line, letter)
+
+                ret false
+            }
+        }
+
+        when is_full(line) {
+            true -> Bounded::clear(line)
+            false -> none
+        }
+
+        length(line) > 0
+    } $ {
+        public
+    }
+
+    is_blank(letter: u8) = bool -> letter == 0x20 or (letter >= 0x09 and letter <= 0x0D)
+
+    @function """
+    Counts the words of a line.
+    """
+    count_words(line: [u8; ..count]) = u32 {
+        var before: u8 = 0x20
+
+        for letter in line, reduce words: u32 = 0 {
+            begins = is_blank(before) and not is_blank(letter)
+            before = letter
+
+            when begins {
+                true -> words +% 1
+                false -> words
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the word at a place of a line. It is empty when the line has fewer words.
+    """
+    word(line: [u8; ..count], place: usize) = Bounded<u8, count> {
+        var found: Bounded<u8, count> = Bounded()
+        var before: u8 = 0x20
+        var next: usize = 0
+
+        for letter in line {
+            when (is_blank(before), is_blank(letter)) {
+                (true, false) -> next = next +% 1
+                _ -> none
+            }
+
+            before = letter
+
+            when next -% 1 == place and not is_blank(letter) {
+                true -> put(found, letter)
+                false -> none
+            }
+        }
+
+        found
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the words of a line with one space between them.
+    """
+    squeezed(line: [u8; ..count]) = Bounded<u8, count> {
+        var words: Bounded<u8, count> = Bounded()
+        var before: u8 = 0x20
+
+        for letter in line {
+            when is_blank(before) and not is_blank(letter) and length(words) > 0 {
+                true -> put(words, 0x20)
+                false -> none
+            }
+
+            before = letter
+
+            when is_blank(letter) {
+                true -> none
+                false -> put(words, letter)
+            }
+        }
+
+        words
+    }
+
+    @function """
+    Gives the letter at a place of a line, and a space behind its end.
+    """
+    letter_at(line: [u8; ..count], place: usize) = u8 {
+        when place < length(line) {
+            true -> line[place]
+            false -> 0x20
+        }
+    }
+
+    @function """
+    Tells whether a line begins with these words, each of them whole, so set speedy 40 does not
+    begin with set speed. The blanks between the words may differ.
+    """
+    starts_with(line: [u8; ..count], words: [u8; ..64]) = bool {
+        given = squeezed(line)
+        head = squeezed(words)
+        ends = length(head) == 0 or letter_at(given, length(head)) == 0x20
+
+        ends and all(enumerate(head), ((place, letter)) -> letter_at(given, place) == letter)
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the word at a place as a whole number in base 10, with a sign or none. It gives Nothing
+    when there is no such word, when anything but digits follows the sign, and when the number is
+    too large for an i64.
+    """
+    read_number(line: [u8; ..count], place: usize) = Maybe<i64> {
+        NumberText::to_i64(word(line, place))
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the word at a place as a decimal, such as -0.5, and gives the nearest fixed32. It gives
+    Nothing when there is no such word, when it is no number and when it is too large.
+    """
+    read_fixed32(line: [u8; ..count], place: usize) = Maybe<fixed32> {
+        NumberText::to_fixed32(word(line, place))
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the word at a place as a decimal, such as 2.5e-7, and gives the nearest f32. It gives
+    Nothing when there is no such word, when it is no number and when it is too large.
+    """
+    read_f32(line: [u8; ..count], place: usize) = Maybe<f32> {
+        NumberText::to_f32(word(line, place))
+    } $ {
+        public
+    }
+
+    decimal(value: i64, places: Places) = Bounded<u8, 24> {
+        var line: Bounded<u8, 24> = Bounded()
+        add_decimal(line, value, places)
+
+        line
+    }
+
+    float(value: f32, places: Places) = Bounded<u8, 24> {
+        var line: Bounded<u8, 24> = Bounded()
+        add_f32(line, value, places)
+
+        line
+    }
+
+    fixed(value: fixed32, places: Places) = Bounded<u8, 24> {
+        var line: Bounded<u8, 24> = Bounded()
+        add_fixed32(line, value, places)
+
+        line
+    }
+
+    speed_line(speed: i64) = Bounded<u8, 9> {
+        var line: Bounded<u8, 9> = Bounded()
+        add(line, "speed ")
+        add_number(line, speed)
+        add(line, " rpm")
+
+        line
+    }
+
+    type Few: i16 ? -1100..1100
+
+    reads_back(value: i64) = bool {
+        var line: Bounded<u8, 40> = Bounded()
+        add(line, "set speed ")
+        add_number(line, value)
+
+        when read_number(line, 2) {
+            Some(^value) -> count_words(line) == 3
+            _ -> false
+        }
+    }
+
+    received(wire: [u8; ..32]) = Bounded<u8, 12> {
+        var line: Bounded<u8, 6> = Bounded()
+        var whole: Bounded<u8, 12> = Bounded()
+
+        for byte in wire {
+            when receive(line, byte) {
+                true -> {
+                    add(whole, line)
+                    add(whole, ";")
+                    Bounded::clear(line)
+                }
+                false -> none
+            }
+        }
+
+        whole
+    }
+
+    check speed_line(120) == "speed 120"
+    check speed_line(-5) == "speed -5 "
+    check speed_line(1200) == "speed ###"
+    check decimal(2315, 2) == "23.15"
+    check decimal(-5, 2) == "-0.05"
+    check decimal(0, 0) == "0"
+    check decimal(-9_223_372_036_854_775_808, 9) == "-9223372036.854775808"
+    check float(0.125, 2) == "0.12"
+    check float(0.375, 2) == "0.38"
+    check float(-0.004, 2) == "0.00"
+    check float(16_777_216.0, 1) == "16777216.0"
+    check float(1e30, 2) == "1e30"
+    check fixed(-32768.0, 1) == "-32768.0"
+    check fixed(21.25, 1) == "21.2"
+    check fixed(21.75, 1) == "21.8"
+    check word("  set speed\t40\r\n", 0) == "set"
+    check word("  set speed\t40\r\n", 2) == "40"
+    check word("  set speed\t40\r\n", 3) == ""
+    check count_words("") == 0
+    check starts_with("set  speed 40", "set speed")
+    check starts_with("set speed", " set speed ")
+    check not starts_with("set speedy 40", "set speed")
+    check not starts_with("set", "set speed")
+    check received("on\r\n\noff\nmuch too long\nstop\n") == "on;off;stop;"
+    check reads_back(-9_223_372_036_854_775_808)
+    check reads_back(9_223_372_036_854_775_807)
+    check for every value: Few { reads_back(value) }
+}

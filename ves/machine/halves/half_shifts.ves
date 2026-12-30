@@ -1,0 +1,250 @@
+module Machine::Halves::HalfShifts {
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::HalfNumbers
+    use Machine::Halves::HalfValues
+    use Machine::Halves::WordCalls
+    use Machine::Halves::WordShifts
+    use Work
+
+    shifted(change work: Work::Tables, kind: Program::OperationKind, value: u32, by: u32) = u32 {
+        is_nothing = HalfValues::is_word(work, value, 0)
+
+        when is_nothing or by == 0 {
+            true -> ret value
+            false -> none
+        }
+
+        count = Builder::number(work, by)
+
+        HalfValues::emit(work, kind, value, count)
+    }
+
+    joined(change work: Work::Tables, one: u32, two: u32) = u32 {
+        HalfNumbers::combine_words(work, OrBits, one, two)
+    }
+
+    stays_in_word(work: Work::Tables, operand: u32) = bool {
+        by = work.program.operations[operand]
+
+        not by.negative and by.high <= 31
+    } $ {
+        public
+    }
+
+    count_of(work: Work::Tables, held: Program::Operation) = Maybe<u32> {
+        by = work.program.operations[held.second]
+
+        when by.kind == Constant {
+            true -> Some(wrap(by.constant & 63, u32))
+            false -> Nothing
+        }
+    }
+
+    crosses(work: Work::Tables, low_word: u32, by: u32) = bool {
+        held = work.program.operations[low_word]
+        room: u64 = 0x1_0000_0000 >> min([by, 32])
+
+        held.negative or held.high >= room
+    }
+
+    crossing_bits(change work: Work::Tables, low_word: u32, by: u32) = u32 {
+        when crosses(work, low_word, by) {
+            true -> shifted(work, ShiftRight, low_word, 32 -% by)
+            false -> Builder::number(work, 0)
+        }
+    }
+
+    left(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when HalfValues::is_wide(held) {
+            true -> none
+            false -> {
+                HalfNumbers::plain(work, number, held)
+
+                ret
+            }
+        }
+
+        low_word = HalfValues::low(work, held.first)
+        high_word = HalfValues::high(work, held.first)
+
+        by = when count_of(work, held) {
+            Some(count) -> count
+            Nothing -> {
+                left_unknown(work, number, held, low_word, high_word)
+
+                ret
+            }
+        }
+
+        when by >= 32 {
+            true -> {
+                nothing = Builder::number(work, 0)
+                high_half = shifted(work, ShiftLeft, low_word, by -% 32)
+                HalfValues::keep(work, number, nothing, high_half)
+            }
+            false -> {
+                low_half = shifted(work, ShiftLeft, low_word, by)
+                upper = shifted(work, ShiftLeft, high_word, by)
+                high_half = joined(work, upper, crossing_bits(work, low_word, by))
+                HalfValues::keep(work, number, low_half, high_half)
+            }
+        }
+    } $ {
+        public
+    }
+
+    left_unknown(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        low_word: u32,
+        high_word: u32,
+    ) = none {
+        by = HalfValues::low(work, held.second)
+        low_half = HalfValues::emit(work, ShiftLeft, low_word, by)
+
+        when work.settings.is_small {
+            true -> {
+                stays = stays_in_word(work, by)
+                high_half = WordShifts::left(work, (low_word, high_word), by, stays)
+                WordCalls::read_high(work, high_half, held)
+                HalfValues::keep(work, number, low_half, high_half)
+
+                ret
+            }
+            false -> none
+        }
+
+        var made: Program::Operation = HalfValues::word(ShiftLeftHigh, high_word, by)
+        made.third = low_word
+        HalfValues::read_as_high(made, held)
+        high_half = Builder::emit(work, made)
+        HalfValues::keep(work, number, low_half, high_half)
+    }
+
+    right(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        value = work.program.operations[held.first]
+        is_signed = held.kind == ShiftRightSigned and value.negative
+
+        when HalfValues::is_wide(value) {
+            true -> none
+            false -> {
+                var made: Program::Operation = held
+                made.kind = right_kind(is_signed)
+                HalfNumbers::plain(work, number, made)
+
+                ret
+            }
+        }
+
+        when count_of(work, held) {
+            Some(count) -> right_by(work, number, held, count, is_signed)
+            Nothing -> right_unknown(work, number, held, is_signed)
+        }
+    } $ {
+        public
+    }
+
+    right_kind(is_signed: bool) = Program::OperationKind {
+        when is_signed {
+            true -> ShiftRightSigned
+            false -> ShiftRight
+        }
+    }
+
+    right_by(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        by: u32,
+        is_signed: bool,
+    ) = none {
+        low_word = HalfValues::low(work, held.first)
+        high_word = HalfValues::high(work, held.first)
+        kind = right_kind(is_signed)
+
+        when by >= 32 {
+            true -> {
+                low_half = shifted(work, kind, high_word, by -% 32)
+
+                high_half = when is_signed {
+                    true -> shifted(work, kind, high_word, 31)
+                    false -> Builder::number(work, 0)
+                }
+
+                keep_low(work, number, held, low_half, high_half)
+            }
+            false -> {
+                lower = shifted(work, ShiftRight, low_word, by)
+                crossing = shifted(work, ShiftLeft, high_word, 32 -% by)
+                low_half = joined(work, lower, crossing)
+                high_half = shifted(work, kind, high_word, by)
+                keep_low(work, number, held, low_half, high_half)
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep_low(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        low_half: u32,
+        high_half: u32,
+    ) = none {
+        when HalfValues::is_wide(held) {
+            true -> HalfValues::keep(work, number, low_half, high_half)
+            false -> {
+                var made: Program::Operation = HalfValues::word(Known, low_half, 0)
+                HalfValues::read_as(made, held)
+                read = Builder::emit(work, made)
+
+                HalfValues::keep(
+                    work,
+                    number,
+                    read,
+                    when held.negative {
+                        true -> high_half
+                        false -> 0
+                    },
+                )
+            }
+        }
+    }
+
+    right_unknown(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        is_signed: bool,
+    ) = none {
+        low_word = HalfValues::low(work, held.first)
+        high_word = HalfValues::high(work, held.first)
+        by = HalfValues::low(work, held.second)
+
+        when work.settings.is_small {
+            true -> {
+                forms = (stays_in_word(work, by), is_signed)
+                low_half = WordShifts::right(work, (low_word, high_word), by, forms)
+                high_half = HalfValues::emit(work, right_kind(is_signed), high_word, by)
+                keep_low(work, number, held, low_half, high_half)
+
+                ret
+            }
+            false -> none
+        }
+
+        kind: Program::OperationKind = when is_signed {
+            true -> ShiftRightLowSigned
+            false -> ShiftRightLow
+        }
+
+        var made: Program::Operation = HalfValues::word(kind, low_word, by)
+        made.third = high_word
+        low_half = Builder::emit(work, made)
+        high_half = HalfValues::emit(work, right_kind(is_signed), high_word, by)
+        keep_low(work, number, held, low_half, high_half)
+    }
+}

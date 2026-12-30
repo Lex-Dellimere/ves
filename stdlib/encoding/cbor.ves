@@ -1,0 +1,340 @@
+@module """
+Writes and reads values in a short form that names their kinds (CBOR, RFC 8949).
+"""
+module Encoding::CBOR {
+    use Encoding::CBOR::Head
+    use Encoding::CBOR::Nesting
+
+    @type """
+    is_full says that an item had no room, and then nothing is written any more.
+    """
+    type Writer<room: usize>: record {
+        bytes: Bounded<u8, room>
+        is_full: bool
+    } $ {
+        public
+    }
+
+    @type """
+    Where the bytes of a text or of a run of bytes stand.
+    """
+    type Span: record {
+        first: usize
+        count: usize
+    } $ {
+        public
+    }
+
+    @type """
+    Items follow a List, a Map with twice its count, and a Tag. The open ones have no count and end
+    with Close, and pieces follow OpenBytes and OpenText. Other has no form here.
+    """
+    type Item: choice -> u8 {
+        Number: i64
+        Bytes: Span
+        Text: Span
+        List: u32
+        Map: u32
+        Tag: u64
+        Truth: bool
+        Null
+        Float: f64
+        Other
+        OpenList
+        OpenMap
+        OpenBytes
+        OpenText
+        Close
+        End
+        Damaged
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a writer that holds nothing. Its type says the room in bytes, as in writer:
+    CBOR::Writer<64> = CBOR::make_empty().
+    """
+    make_empty() = Writer<room> {
+        Writer { bytes = Bounded(), is_full = false }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a whole number, which takes 1 to 9 bytes. When they do not fit, the writer notes that it
+    is full.
+    """
+    write_number(change writer: Writer<room>, value: i64) = none {
+        when value < 0 {
+            true -> put_head(writer, Head::below_zero_kind, wrap(-1 -% value, u64))
+            false -> put_head(writer, Head::number_kind, wrap(value, u64))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a run of up to 65,535 bytes. When it does not fit, the writer notes that it is full.
+    """
+    write_bytes(change writer: Writer<room>, bytes: [u8; ..65_535]) = none {
+        put_run(writer, Head::bytes_kind, bytes)
+    } $ {
+        public
+    }
+
+    @function """
+    The text has to be UTF-8.
+    """
+    write_text(change writer: Writer<room>, text: [u8; ..65_535]) = none {
+        put_run(writer, Head::text_kind, text)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins a list. Its items follow, as many as count says.
+    """
+    begin_list(change writer: Writer<room>, count: u32) = none {
+        put_head(writer, Head::list_kind, count)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins a map. A key and its value follow, as often as count says.
+    """
+    begin_map(change writer: Writer<room>, count: u32) = none {
+        put_head(writer, Head::map_kind, count)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins a list whose items are not counted yet. close_open ends it.
+    """
+    open_list(change writer: Writer<room>) = none {
+        put_all(writer, Head::write_open(Head::list_kind))
+    } $ {
+        public
+    }
+
+    @function """
+    Begins a map whose pairs are not counted yet. close_open ends it.
+    """
+    open_map(change writer: Writer<room>) = none {
+        put_all(writer, Head::write_open(Head::map_kind))
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a list or a map that was begun without its size.
+    """
+    close_open(change writer: Writer<room>) = none {
+        put_all(writer, Head::write_open(Head::simple_kind))
+    } $ {
+        public
+    }
+
+    @function """
+    Says what the next item means, such as 1 for a time in seconds since 1970.
+    """
+    write_tag(change writer: Writer<room>, tag: u64) = none {
+        put_head(writer, Head::tag_kind, tag)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes true or false, which takes one byte.
+    """
+    write_truth(change writer: Writer<room>, value: bool) = none {
+        when value {
+            true -> put_head(writer, Head::simple_kind, Head::is_true)
+            false -> put_head(writer, Head::simple_kind, Head::is_false)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes that there is no value, which takes one byte.
+    """
+    write_null(change writer: Writer<room>) = none {
+        put_head(writer, Head::simple_kind, Head::is_null)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes an f32, which takes 5 bytes.
+    """
+    write_float(change writer: Writer<room>, value: f32) = none {
+        put_all(writer, Head::write_fixed(Head::simple_kind, 26, bits(value, u32)))
+    } $ {
+        public
+    }
+
+    put_head(change writer: Writer<room>, kind: Head::Kind, value: u64) = none {
+        put_all(writer, Head::write(kind, value))
+    }
+
+    put_run(change writer: Writer<room>, kind: Head::Kind, bytes: [u8; ..65_535]) = none {
+        front = Head::write(kind, length(bytes))
+        is_whole = length(writer.bytes) +| length(front) +| length(bytes) <= room
+
+        when is_whole {
+            true -> {
+                put_all(writer, front)
+                put_all(writer, bytes)
+            }
+            false -> writer.is_full = true
+        }
+    }
+
+    put_all(change writer: Writer<room>, bytes: [u8; ..65_535]) = none {
+        when writer.is_full or length(writer.bytes) +| length(bytes) > room {
+            true -> {
+                writer.is_full = true
+
+                ret
+            }
+            false -> none
+        }
+
+        for byte in bytes {
+            when length(writer.bytes) < room {
+                true -> Bounded::append(writer.bytes, byte)
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Reads the item at place and moves place behind it, or into it for a list, a map and a tag.
+    """
+    read(bytes: [u8; ..65_535], change place: usize) = Item {
+        when place == length(bytes) {
+            true -> ret End
+            false -> none
+        }
+
+        head = when Head::read(bytes, place) {
+            Some(head) -> head
+            Nothing -> ret Damaged
+        }
+
+        is_run = has_run(head.kind) and not head.is_open
+
+        when is_run and head.value > (length(bytes) -| head.behind) as u64 {
+            true -> ret Damaged
+            false -> place = head.behind
+        }
+
+        when head.is_open {
+            true -> ret read_open(head.kind)
+            false -> none
+        }
+
+        when head.kind {
+            0 -> when head.value <= Head::most_number {
+                true -> Number(wrap(head.value, i64))
+                false -> Other
+            }
+            1 -> when head.value <= Head::most_number {
+                true -> Number(-1 -% wrap(head.value, i64))
+                false -> Other
+            }
+            2 -> Bytes(pass_run(head, place))
+            3 -> Text(pass_run(head, place))
+            4 -> make_list(head.value, false)
+            5 -> make_list(head.value, true)
+            6 -> Tag(head.value)
+            7 -> read_simple(head)
+        }
+    } $ {
+        public
+    }
+
+    has_run(kind: Head::Kind) = bool -> kind == Head::bytes_kind or kind == Head::text_kind
+
+    pass_run(head: Head::Head, change place: usize) = Span {
+        count: usize = clamp(head.value, usize)
+        place = head.behind +| count
+
+        Span { first = head.behind, count = count }
+    }
+
+    make_list(value: u64, is_map: bool) = Item {
+        count = clamp(value, u32)
+
+        when (value > u32::high, is_map) {
+            (true, _) -> Damaged
+            (false, true) -> Map(count)
+            (false, false) -> List(count)
+        }
+    }
+
+    read_simple(head: Head::Head) = Item {
+        when head.size {
+            0 -> when head.value {
+                ^Head::is_false -> Truth(false)
+                ^Head::is_true -> Truth(true)
+                ^Head::is_null -> Null
+                _ -> Other
+            }
+            1 -> when head.value {
+                0..31 -> Damaged
+                _ -> Other
+            }
+            2 -> make_float(Head::read_half(wrap(head.value, u16)))
+            4 -> make_float(Head::read_single(wrap(head.value, u32)))
+            _ -> when Head::read_double(head.value) {
+                Some(value) -> Float(value)
+                Nothing -> Other
+            }
+        }
+    }
+
+    make_float(value: Maybe<f32>) = Item {
+        when value {
+            Some(single) -> Float(single as f64)
+            Nothing -> Other
+        }
+    }
+
+    read_open(kind: Head::Kind) = Item {
+        when kind {
+            ^Head::bytes_kind -> OpenBytes
+            ^Head::text_kind -> OpenText
+            ^Head::list_kind -> OpenList
+            ^Head::map_kind -> OpenMap
+            _ -> Close
+        }
+    }
+
+    @function """
+    Moves place behind the item there, with all that is inside of it. Gives false when it is
+    damaged or cut, or nested more than 15 deep.
+    """
+    skip(bytes: [u8; ..65_535], change place: usize) = bool {
+        var nesting: Nesting::Nesting = Nesting::begin()
+
+        for _ in 0..length(bytes) {
+            when Nesting::is_over(nesting) {
+                true -> ret true
+                false -> Nesting::take_item(nesting, read(bytes, place))
+            }
+
+            when nesting.is_wrong {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        Nesting::is_over(nesting)
+    } $ {
+        public
+    }
+}

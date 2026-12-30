@@ -1,0 +1,253 @@
+@module """
+The front of an IPv4 packet (RFC 791), and the sums that IP, UDP and TCP share (RFC 1071).
+"""
+module Net::IP::Header {
+    use Net::IP
+
+    @type """
+    What a packet carries, and where it stands in the packet: count bytes from the place first on.
+    """
+    type Part: record {
+        protocol: u8
+        from: IP::Address
+        to: IP::Address
+        first: usize
+        count: usize
+    } $ {
+        public
+    }
+
+    type Front: layout {
+        kind: u8
+        service: u8
+        total: u16 big
+        number: u16 big
+        fragment: u16 big
+        life: u8
+        protocol: u8
+        sum: u16 big
+        from: IP::Address
+        to: IP::Address
+    }
+
+    @doc """
+    The bytes of a front without options.
+    """
+    size: usize = 20 $ {
+        public
+    }
+
+    @doc """
+    How many networks a packet may cross before it is dropped.
+    """
+    life: u8 = 64
+
+    @doc """
+    The flag that forbids to cut the packet into pieces.
+    """
+    whole: u16 = 0x4000
+
+    @doc """
+    The bits that are set in a piece of a larger packet: its place, and whether more pieces follow.
+    """
+    piece_bits: u16 = 0x3FFF
+
+    @function """
+    Reads the front of a packet. Gives Nothing when the sum or a length is wrong, and for a piece of
+    a larger packet, which this library doesn't join.
+    """
+    read(packet: [u8; ..1500]) = Maybe<Part> {
+        when Front::view(packet) {
+            Ok(front) if is_right(front, packet) -> Some(Part {
+                protocol = front.protocol,
+                from = front.from,
+                to = front.to,
+                first = count_front(front),
+                count = (front.total as usize) -| count_front(front),
+            })
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    count_front(front: Front) = usize -> ((front.kind & 0x0F) as usize) * 4
+
+    is_right(front: Front, packet: [u8; ..1500]) = bool {
+        first = count_front(front)
+        total: usize = front.total
+        is_version_4 = (front.kind >> 4) == 4
+        is_inside = first >= size and total >= first and total <= length(packet)
+        is_piece = (front.fragment & piece_bits) != 0
+
+        is_version_4 and is_inside and not is_piece and finish(add_up(packet, 0, first, 0)) == 0
+    }
+
+    @function """
+    Begins a packet with a front for count bytes that follow. number is another one for each packet.
+    """
+    begin(
+        change packet: Bounded<u8, room>,
+        protocol: u8,
+        from: IP::Address,
+        to: IP::Address,
+        count: usize,
+        number: u16,
+    ) = none {
+        Bounded::clear(packet)
+        put(packet, 0x45)
+        put(packet, 0)
+        put_number(packet, wrap(size +% count, u16))
+        put_number(packet, number)
+        put_number(packet, whole)
+        put(packet, life)
+        put(packet, protocol)
+        put_number(packet, 0)
+        each(from, (byte) -> put(packet, byte))
+        each(to, (byte) -> put(packet, byte))
+
+        set_sum(packet, 10, finish(add_up(packet, 0, size, 0)))
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a byte behind a packet, or drops it when the packet is full.
+    """
+    put(change packet: Bounded<u8, room>, byte: u8) = none {
+        when length(packet) < room {
+            true -> Bounded::append(packet, byte)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a number of 16 bits behind a packet, its high byte first.
+    """
+    put_number(change packet: Bounded<u8, room>, number: u16) = none {
+        put(packet, wrap(number >> 8, u8))
+
+        put(packet, wrap(number, u8))
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a sum into its two bytes, which held zeros while it was worked out.
+    """
+    set_sum(change packet: Bounded<u8, room>, place: usize, value: u16) = none {
+        when place < 0xFFFF and place + 1 < length(packet) {
+            true -> {
+                packet[place] = wrap(value >> 8, u8)
+                packet[place + 1] = wrap(value, u8)
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a sum right after two bytes under it went from old to value (RFC 1624).
+    """
+    adjust_sum(change packet: Bounded<u8, room>, place: usize, old: u16, value: u16) = none {
+        sum = read_pair(packet, place)
+        total: u32 = (sum ^ 0xFFFF) + (old ^ 0xFFFF) + value
+
+        set_sum(packet, place, finish(total))
+    } $ {
+        public
+    }
+
+    @function """
+    Two bytes of a packet as a number, or zeros behind its end.
+    """
+    read_pair(packet: [u8; ..1500], place: usize) = u16 {
+        ((read_byte(packet, place) as u16) << 8) | read_byte(packet, place +% 1)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds count bytes from a place on to a sum, two at a time.
+    """
+    add_up(packet: [u8; ..1500], first: usize, count: usize, start: u32) = u32 {
+        when first < length(packet) and count > 0 {
+            true -> {
+                held: usize = min([count, length(packet) - first])
+
+                add_bytes(packet[first..(first + held - 1)], start)
+            }
+            false -> start
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Adds eight bytes in each round, and then those that are left. A last single byte counts as the
+    high one of a pair.
+    """
+    add_bytes(bytes: [u8; ..1500], start: u32) = u32 {
+        rounds: usize = length(bytes) / 8
+
+        rows = for round in 1..rounds, reduce total: u32 = start {
+            at: usize = round * 8 - 8
+            high: u32 = bytes[at] as u32 + bytes[at + 2] + bytes[at + 4] + bytes[at + 6]
+            low: u32 = bytes[at + 1] as u32 + bytes[at + 3] + bytes[at + 5] + bytes[at + 7]
+
+            total +% (high << 8) +% low
+        }
+
+        reduce(0..3, rows, (total, pair) -> total +% read_pair(bytes, rounds * 8 + pair * 2))
+    }
+
+    @function """
+    The sum that UDP and TCP begin with: both addresses, the protocol and the count of bytes.
+    """
+    add_up_ends(from: IP::Address, to: IP::Address, protocol: u8, count: usize) = u32 {
+        ends: u32 = (split_address(from, 0) + split_address(from, 2) + split_address(to, 0) +
+            split_address(to, 2))
+
+        wrap(ends + protocol, u32) +% wrap(count, u16)
+    } $ {
+        public
+    }
+
+    type Half: usize ? 0..2
+
+    split_address(address: IP::Address, place: Half) = u16 {
+        ((address[place] as u16) << 8) | address[place + 1]
+    }
+
+    @function """
+    A byte of a packet, or 0 behind its end.
+    """
+    read_byte(packet: [u8; ..1500], place: usize) = u8 {
+        when place < length(packet) {
+            true -> packet[place]
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Folds a sum into 16 bits and turns it over. A packet with its right sum in it gives 0.
+    """
+    finish(total: u32) = u16 {
+        once: u32 = (total >> 16) + (total & 0xFFFF)
+        twice: u32 = (once >> 16) + (once & 0xFFFF)
+
+        wrap(twice, u16) ^ 0xFFFF
+    } $ {
+        public
+    }
+
+    check finish(0) == 0xFFFF
+    check finish(0x2_FFFD) == 0
+
+    check finish(add_up([0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7], 0, 8, 0)) == 0x220D
+}

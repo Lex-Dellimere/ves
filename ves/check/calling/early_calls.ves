@@ -1,0 +1,290 @@
+module Check::Calling::EarlyCalls {
+    use Check::Looping::EarlyPlaces
+    use Check::Evaluation::Evaluator
+    use Check::Memory::Globals
+    use Check::Looping::Places
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Evaluation::Values
+    use Diagnostics::Report
+    use IR::Program
+    use Source::ItemParser
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Early: record {
+        node: u32
+        function: u32
+        kind: u32
+        static_number: u32
+        first: u32
+        count: u32
+        is_done: bool
+    } $ {
+        public
+    }
+
+    type Table: record {
+        calls: Bounded<Early, 65_536>
+        numbers: Bounded<u64, 262_144>
+        waiting: u32
+    } $ {
+        public
+    }
+
+    is_early(work: Work::Tables, declaration: u32) = bool {
+        node = work.names.list[declaration].node
+
+        when declaration != 0 and work.tree.nodes[node].kind == FunctionItem {
+            true -> {
+                claims = Tree::child(work.tree, work.tree.nodes[node], Tree::function_claims)
+                ItemParser::has_claim(work, claims, Words::word_consteval, 0)
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    takes(work: Work::Tables, declaration: u32) = bool {
+        making = work.making
+
+        (is_early(work, declaration) and not making.is_value and
+            not is_early(work, making.declaration))
+    } $ {
+        public
+    }
+
+    call(
+        change work: Work::Tables,
+        node: u32,
+        function: u32,
+        kind: u32,
+        arguments: u32,
+    ) = Terms::Term {
+        first: u32 = length(work.early.numbers)
+
+        for index in arguments..(length(work.arguments) - 1) {
+            when EarlyPlaces::number_of(work, work.arguments[index]) {
+                Some(number) -> Bounded::append(work.early.numbers, number)
+                Nothing -> {
+                    Bounded::shorten(work.early.numbers, first)
+                    word = work.program.functions[function].word
+
+                    Report::named(
+                        work,
+                        1704,
+                        node,
+                        word,
+                        " runs only at build time, and here it is given a value known only at run time",
+                    )
+
+                    ret Terms::broken
+                }
+            }
+        }
+
+        count: u32 = clamp(length(work.early.numbers) - first, u32)
+
+        static_number = when find_equal(work, function, first, count) {
+            0 -> keep_call(work, node, function, kind, (first, count))
+            number -> {
+                Bounded::shorten(work.early.numbers, first)
+                number
+            }
+        }
+
+        place = Globals::fixed_place(work, static_number)
+
+        when work.types.list[kind].scalar {
+            true -> {
+                var term: Terms::Term = Terms::value_of(kind, Places::load(work, place))
+                term.scale = work.types.list[kind].scale
+                term
+            }
+            false -> place
+        }
+    } $ {
+        public
+    }
+
+    find_equal(work: Work::Tables, function: u32, first: u32, count: u32) = u32 {
+        for call in work.early.calls {
+            is_same = (call.function == function and call.count == count and
+                all(
+                    1..count,
+                    (next) -> (work.early.numbers[(call.first +% next) -% 1] ==
+                        work.early.numbers[(first +% next) -% 1]),
+                ))
+
+            when is_same {
+                true -> ret call.static_number
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    keep_room(change work: Work::Tables, word: u32, kind: u32, size: u64, align: u64) = u32 {
+        static_number: u32 = length(work.program.statics)
+        var held: Program::Static = Program::empty_static
+        held.word = word
+        held.shown_type = kind
+        held.size = size
+        held.align = align
+        held.is_waiting = true
+        Values::align_data(work, align)
+        held.data = length(work.program.data)
+        each(1..size, (_) -> Bounded::append(work.program.data, 0))
+        Bounded::append(work.program.statics, held)
+
+        static_number
+    } $ {
+        public
+    }
+
+    keep_call(
+        change work: Work::Tables,
+        node: u32,
+        function: u32,
+        kind: u32,
+        numbers: (u32, u32),
+    ) = u32 {
+        (first, count) = numbers
+        entry = work.types.list[kind]
+        word = work.program.functions[function].word
+        static_number = keep_room(work, word, kind, entry.size, entry.align)
+        work.program.statics[static_number].node = node
+
+        Bounded::append(
+            work.early.calls,
+            Early {
+                node = node,
+                function = function,
+                kind = kind,
+                static_number = static_number,
+                first = first,
+                count = count,
+                is_done = false,
+            },
+        )
+
+        work.early.waiting = work.early.waiting +% 1
+
+        static_number
+    }
+
+    settle(change work: Work::Tables) = none {
+        for _ in 1..1000 {
+            before = work.early.waiting
+
+            when before == 0 or work.messages.errors != 0 {
+                true -> ret
+                false -> none
+            }
+
+            for index in 1..length(work.early.calls) {
+                when work.early.calls[index -% 1].is_done {
+                    true -> none
+                    false -> run(work, index -% 1)
+                }
+            }
+
+            when work.early.waiting == before {
+                true -> ret
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables, index: usize) = none {
+        call = work.early.calls[index]
+        entry = work.types.list[call.kind]
+        Values::clear_machine(work)
+        in_memory = not entry.scalar and entry.size > 0
+        address = Evaluator::take_room(work, entry.size)
+        var top: u32 = 0
+
+        when in_memory {
+            true -> {
+                work.machine.values[0] = address
+                top = 1
+            }
+            false -> none
+        }
+
+        for next in 1..call.count {
+            work.machine.values[top] = work.early.numbers[(call.first +% next) -% 1]
+            top = top +% 1
+        }
+
+        work.machine.value_top = top
+        result = Evaluator::run(work, call.function, 0)
+
+        when work.machine.reason {
+            0 -> none
+            ^Evaluator::unfinished -> ret
+            _ -> {
+                refuse(work, call)
+
+                ret
+            }
+        }
+
+        start = work.program.statics[call.static_number].data
+        is_address = entry.form == AddressForm and Evaluator::space_of(result) != 0
+
+        when (in_memory, is_address) {
+            (true, _) -> Values::keep_bytes(work, start, address, entry.size)
+            (false, true) -> Values::keep_address(work, start, result)
+            (false, false) -> Values::keep_number(work, start, result, entry.size)
+        }
+
+        work.program.statics[call.static_number].is_waiting = false
+        work.early.calls[index].is_done = true
+        work.early.waiting = work.early.waiting -| 1
+    }
+
+    refuse(change work: Work::Tables, call: Early) = none {
+        when work.machine.reason {
+            211 -> none
+            _ -> {
+                Values::report_stop(work, call.node)
+
+                ret
+            }
+        }
+
+        held = work.program.functions[call.function]
+        Report::start(work, 1705, held.node)
+        Report::word(work, held.word)
+
+        Report::add(
+            work,
+            " reads or changes something outside itself, so it can't run at build time",
+        )
+
+        Report::end_title(work)
+        Report::add(work, "The build runs it for line ")
+        Report::line_of(work, call.node)
+        Report::add(work, ": ")
+        Report::source(work, call.node)
+        Report::add(work, "\n")
+
+        when work.machine.own_node {
+            0 -> none
+            inside -> {
+                Report::source(work, inside)
+                Report::add(work, " on line ")
+                Report::line_of(work, inside)
+                Report::add(work, " works only while the program runs.\n")
+            }
+        }
+
+        Report::finish(work)
+    }
+}

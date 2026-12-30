@@ -1,0 +1,487 @@
+module Check::Sharing::ReadsApart {
+    use Check::Reactions::HeldBack
+    use Check::Sharing::InnerJoins
+    use Check::Sharing::KeptPlaces
+    use Check::Sharing::KeptReads
+    use Check::Sharing::LostUpdates
+    use Check::Sharing::MetValues
+    use Check::Looping::ReadPlaces
+    use Check::Reactions::Urgency
+    use Check::Sharing::Ways
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    type Table: record {
+        seen: Bounded<bool, 2_000_000>
+        ways_in: Bounded<u8, 2_000_000>
+        ways_out: Bounded<u8, 65_536>
+        meetings: Bounded<Meeting, 4096>
+        origins: Bounded<Origin, 65_536>
+        changers: Bounded<Urgency::Changer, 65_536>
+        told: Bounded<Told, 1024>
+    } $ {
+        public
+    }
+
+    type Meeting: record {
+        function: u32
+        at: u32
+        first: u32
+        second: u32
+    }
+
+    type Origin: record {
+        meeting: u32
+        number: u32
+        read: u32
+        place: u32
+        is_first: bool
+    }
+
+    type Told: record {
+        function: u32
+        pair: Pair
+    }
+
+    type Pair: record {
+        first: u32
+        second: u32
+    }
+
+    type Reads: record {
+        function: u32
+        first: u32
+        second: u32
+        first_node: u32
+        second_node: u32
+        user: u32
+        meeting: u32
+    }
+
+    warn_all(change work: Work::Tables) = none {
+        Bounded::clear(work.apart.meetings)
+        Bounded::clear(work.apart.origins)
+        Bounded::clear(work.apart.told)
+        _ = has_two_shared(work) or ret
+        find_meetings(work)
+        _ = length(work.apart.meetings) > 0 or ret
+
+        for number in 1..(length(work.program.statics) - 1) {
+            when KeptPlaces::is_shared(work, wrap(number, u32)) {
+                true -> note_origins(work, wrap(number, u32))
+                false -> none
+            }
+        }
+
+        each(0..(length(work.apart.meetings) - 1), (index) -> judge(work, wrap(index, u32)))
+    } $ {
+        public
+    }
+
+    has_two_shared(work: Work::Tables) = bool {
+        (count(
+                1..(length(work.program.statics) - 1),
+                (number) -> KeptPlaces::is_shared(work, wrap(number, u32)),
+            ) > 1)
+    }
+
+    find_meetings(change work: Work::Tables) = none {
+        KeptReads::spread(work, KeptPlaces::every_shared)
+        InnerJoins::open(work)
+
+        for function in 1..(length(work.program.functions) - 1) {
+            held = work.program.functions[function]
+
+            for index in 1..held.operation_count {
+                at: u32 = held.first_operation +% index -% 1
+
+                when held.is_done {
+                    true -> note_meeting(work, wrap(function, u32), at)
+                    false -> none
+                }
+            }
+        }
+    }
+
+    note_meeting(change work: Work::Tables, function: u32, at: u32) = none {
+        when MetValues::find(work, at) {
+            Some(met) -> when length(work.apart.meetings) < 4096 {
+                true -> Bounded::append(
+                    work.apart.meetings,
+                    Meeting {
+                        function = function,
+                        at = at,
+                        first = met.first,
+                        second = met.second,
+                    },
+                )
+                false -> none
+            }
+            Nothing -> none
+        }
+    }
+
+    note_origins(change work: Work::Tables, number: u32) = none {
+        KeptReads::spread(work, number)
+
+        for index in 0..(length(work.apart.meetings) - 1) {
+            meeting = work.apart.meetings[index]
+            in_first = MetValues::rests(work, meeting.first)
+            has_one = in_first != MetValues::rests(work, meeting.second)
+
+            value = when in_first {
+                true -> meeting.first
+                false -> meeting.second
+            }
+
+            origin = Origin {
+                meeting = wrap(index, u32),
+                number = number,
+                read = KeptPlaces::of_value(work, value).read,
+                place = ReadPlaces::find(work, meeting.function, value),
+                is_first = in_first,
+            }
+
+            when has_one and length(work.apart.origins) < 65_536 {
+                true -> Bounded::append(work.apart.origins, origin)
+                false -> none
+            }
+        }
+    }
+
+    judge(change work: Work::Tables, meeting: u32) = none {
+        for index in 0..(length(work.apart.origins) - 1) {
+            one = work.apart.origins[index]
+
+            for later in (index + 1)..(length(work.apart.origins) - 1) {
+                two = work.apart.origins[later]
+                is_here = one.meeting == meeting and two.meeting == meeting
+
+                when is_here and one.is_first != two.is_first {
+                    true -> {
+                        _ = not judge_pair(work, one, two) or ret
+                    }
+                    false -> none
+                }
+            }
+        }
+    }
+
+    judge_pair(change work: Work::Tables, one: Origin, two: Origin) = bool {
+        meeting = work.apart.meetings[one.meeting]
+        pair = Pair { first = one.number, second = two.number }
+        told = Told { function = meeting.function, pair = pair }
+        _ = not any(work.apart.told, (earlier) -> earlier == told) or ret false
+        LostUpdates::note_changers(work, pair.first)
+        _ = find_changers(work, pair) or ret false
+        reads = reads_of(work, meeting, one, two)
+
+        is_new = is_torn(work, reads) and length(work.apart.told) < 1024
+
+        when is_new {
+            true -> {
+                Bounded::append(work.apart.told, told)
+                warn(work, meeting.at, pair, reads)
+            }
+            false -> none
+        }
+
+        is_new
+    }
+
+    reads_of(work: Work::Tables, meeting: Meeting, one: Origin, two: Origin) = Reads {
+        home = KeptPlaces::function_of(work, one.read)
+
+        (function, first, second) = when home == KeptPlaces::function_of(work, two.read) {
+            true -> (home, one.read, two.read)
+            false -> (meeting.function, one.place, two.place)
+        }
+
+        Reads {
+            function = function,
+            first = first,
+            second = second,
+            first_node = work.program.operations[one.read].node,
+            second_node = work.program.operations[two.read].node,
+            user = meeting.function,
+            meeting = meeting.at,
+        }
+    }
+
+    find_changers(change work: Work::Tables, pair: Pair) = bool {
+        Bounded::clear(work.apart.changers)
+
+        for index in 0..(length(work.kept_reads.changers) - 1) {
+            changer = work.kept_reads.changers[index]
+
+            when changes_both(work, changer.function, pair, 0) {
+                true -> Bounded::append(work.apart.changers, changer)
+                false -> none
+            }
+        }
+
+        length(work.apart.changers) > 0
+    }
+
+    most_nested: u32 = 36
+
+    changes_both(change work: Work::Tables, function: u32, pair: Pair, level: u32) = bool {
+        held = work.program.functions[function]
+        _ = level < most_nested or ret false
+
+        for index in 1..held.operation_count {
+            at: u32 = held.first_operation +% index -% 1
+
+            when changes_at(work, at, pair.first) {
+                true -> {
+                    _ = not meets_change(work, function, at, pair, level) or ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 40
+    }
+
+    meets_change(change work: Work::Tables, function: u32, at: u32, pair: Pair, level: u32) = bool {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            other: u32 = held.first_operation +% index -% 1
+
+            when changes_at(work, other, pair.second) {
+                true -> {
+                    is_together = when other {
+                        ^at -> {
+                            called = Program::called_by(work.program.operations[at])
+                            changes_both(work, called, pair, level +% 1)
+                        }
+                        _ -> (Ways::leads_to(work, function, at, other) or
+                            Ways::leads_to(work, function, other, at))
+                    }
+
+                    _ = not is_together or ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 40
+    }
+
+    changes_at(change work: Work::Tables, at: u32, number: u32) = bool {
+        access = LostUpdates::access_of(work, at, (number, 0), 0)
+        _ = not (access.writes or access.changes) or ret true
+
+        when Program::called_by(work.program.operations[at]) {
+            0 -> false
+            called -> LostUpdates::changes_value(work, called, number)
+        }
+    }
+
+    is_torn(change work: Work::Tables, reads: Reads) = bool {
+        (finds_changer(work, reads.function) and not is_one_stretch(work, reads) and
+            not is_read_again(work, reads))
+    }
+
+    finds_changer(change work: Work::Tables, function: u32) = bool {
+        for index in 0..(length(work.apart.changers) - 1) {
+            changer = work.apart.changers[index]
+            _ = not Urgency::interrupts(work, changer, function) or ret true
+        }
+
+        false
+    }
+
+    is_one_stretch(change work: Work::Tables, reads: Reads) = bool {
+        (first, second) = (reads.first, reads.second)
+
+        are_held = (HeldBack::is_held(work, reads.function, first) and
+            HeldBack::is_held(work, reads.function, second))
+
+        (are_held and
+            (HeldBack::stays_held(work, reads.function, first, second) or
+                HeldBack::stays_held(work, reads.function, second, first)))
+    }
+
+    is_read_again(change work: Work::Tables, reads: Reads) = bool {
+        KeptReads::spread(work, KeptPlaces::every_shared)
+        _ = compares_reads(work, reads.function) or ret false
+
+        for number in 1..(length(work.program.statics) - 1) {
+            when KeptPlaces::is_shared(work, wrap(number, u32)) {
+                true -> {
+                    KeptReads::spread(work, wrap(number, u32))
+                    _ = not compares_two_reads(work, reads) or ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    compares_reads(work: Work::Tables, function: u32) = bool {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            operation = work.program.operations[held.first_operation +% index -% 1]
+
+            reads_both = (is_equality(operation) and
+                KeptPlaces::of_value(work, operation.first).read != 0 and
+                KeptPlaces::of_value(work, operation.second).read != 0)
+
+            _ = not reads_both or ret true
+        }
+
+        false
+    }
+
+    is_equality(operation: Program::Operation) = bool {
+        is_one = operation.condition == Equal or operation.condition == NotEqual
+
+        operation.kind == Compare and is_one
+    }
+
+    compares_two_reads(change work: Work::Tables, reads: Reads) = bool {
+        held = work.program.functions[reads.function]
+
+        for index in 1..held.operation_count {
+            at: u32 = held.first_operation +% index -% 1
+            operation = work.program.operations[at]
+
+            when is_equality(operation) {
+                true -> {
+                    one = ReadPlaces::find(work, reads.function, operation.first)
+                    two = ReadPlaces::find(work, reads.function, operation.second)
+                    are_two = one != 0 and two != 0 and one != two
+
+                    is_cure = (are_two and stand_around(work, reads, one, two) and
+                        guards(work, reads, at))
+
+                    _ = not is_cure or ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    guards(change work: Work::Tables, reads: Reads, at: u32) = bool {
+        _ = reads.user == reads.function or ret true
+        comes_behind = Ways::leads_to(work, reads.function, at, reads.meeting)
+        _ = comes_behind or ret is_looked_at_later(work, reads, at)
+
+        when other_way(work, reads.function, at) {
+            0 -> true
+            block -> not Ways::leads_past(work, reads.function, block, reads.meeting, at)
+        }
+    }
+
+    is_looked_at_later(change work: Work::Tables, reads: Reads, at: u32) = bool {
+        held = work.program.functions[reads.function]
+        _ = Ways::leads_to(work, reads.function, reads.meeting, at) or ret false
+
+        for index in 1..held.operation_count {
+            user: u32 = held.first_operation +% index -% 1
+            is_used = ReadPlaces::is_given(work, work.program.operations[user], reads.meeting)
+            _ = not (is_used and Ways::leads_to(work, reads.function, user, at)) or ret false
+        }
+
+        true
+    }
+
+    other_way(work: Work::Tables, function: u32, at: u32) = u32 {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            operation = work.program.operations[held.first_operation +% index -% 1]
+            tests_it = operation.kind == Branch and Builder::source_of(work, operation.first) == at
+
+            when (tests_it, work.program.operations[at].condition == Equal) {
+                (true, true) -> ret operation.third
+                (true, false) -> ret operation.second
+                (false, _) -> none
+            }
+        }
+
+        0
+    }
+
+    stand_around(change work: Work::Tables, reads: Reads, one: u32, two: u32) = bool {
+        is_around(work, reads, one, two) or is_around(work, reads, two, one)
+    }
+
+    is_around(change work: Work::Tables, reads: Reads, one: u32, two: u32) = bool {
+        (is_between(work, reads.function, one, reads.first, two) and
+            is_between(work, reads.function, one, reads.second, two))
+    }
+
+    is_between(change work: Work::Tables, function: u32, one: u32, inner: u32, two: u32) = bool {
+        comes_later = inner == one or Ways::leads_to(work, function, one, inner)
+
+        comes_later and (inner == two or Ways::leads_to(work, function, inner, two))
+    }
+
+    warn(change work: Work::Tables, at: u32, pair: Pair, reads: Reads) = none {
+        is_turned = not Ways::leads_to(work, reads.function, reads.first, reads.second)
+
+        (first, second, one_node, two_node) = when is_turned {
+            true -> (pair.second, pair.first, reads.second_node, reads.first_node)
+            false -> (pair.first, pair.second, reads.first_node, reads.second_node)
+        }
+
+        one = work.program.statics[first].word
+        two = work.program.statics[second].word
+        work.messages.quiet = false
+        Report::start(work, 1516, work.program.operations[at].node)
+        Report::add(work, "this rests on ")
+        Report::word(work, one)
+        Report::add(work, " and ")
+        Report::word(work, two)
+        Report::add(work, ", and both may change between the two reads")
+        Report::end_title(work)
+        tell_lines(work, (one, two), (one_node, two_node))
+        Report::add(work, "help: a second read of ")
+        Report::word(work, one)
+        Report::add(work, " behind ")
+        Report::word(work, two)
+        Report::add(work, " tells whether it changed in between\n")
+        Helps::say(work, "a port that takes a record brings both values from one moment")
+        Report::finish_warning(work)
+    }
+
+    tell_lines(change work: Work::Tables, words: (u32, u32), nodes: (u32, u32)) = none {
+        (one, two) = words
+        (one_node, two_node) = nodes
+        is_one_line = Report::shares_line(work, one_node, two_node)
+        Report::word(work, one)
+
+        when is_one_line {
+            true -> none
+            false -> {
+                Report::add(work, " is read on line ")
+                Report::line_of(work, one_node)
+            }
+        }
+
+        Report::add(work, " and ")
+        Report::word(work, two)
+
+        when is_one_line {
+            true -> Report::add(work, " are both read on line ")
+            false -> Report::add(work, " on line ")
+        }
+
+        Report::line_of(work, two_node)
+        Report::add(work, ".\n")
+    }
+}

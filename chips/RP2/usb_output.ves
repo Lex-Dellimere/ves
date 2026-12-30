@@ -1,0 +1,598 @@
+@module """
+What waits to leave over the USB cable, in a ring of 4096 bytes. It holds records: a line of the
+log, or up to 240 loose bytes that a program wrote one by one. When the ring is full, the oldest
+records give way as a whole, and the host reads how many lines are lost.
+
+Any reaction may write into the ring, and the interrupt of the port alone reads it. Interrupts are
+held for one step at a time: to take a place, to drop a record, or to take bytes that were copied.
+The bytes themselves are copied while interrupts may come. After each step the ring and the packet
+are in order, so a fault that ends the program in the middle of the port's work loses no line.
+"""
+module USBOutput {
+    size: usize = 4096
+
+    packet_size: usize = 64
+
+    ring: [u8; 4096] $ {
+        zeroed
+    }
+
+    state: [u32; 17] $ {
+        zeroed
+    }
+
+    @doc """
+    The numbers of the words in state. The bytes from first on are ready to leave, and behind them
+    lie those of lines that are still being copied by so many writers. left counts what is still to
+    leave of the oldest record once it is open, is_begun whether the host has a part of it, and
+    dropped the records that gave way.
+    """
+    first: usize = 0
+
+    ready: usize = 1
+    reserved: usize = 2
+    writers: usize = 3
+    left: usize = 4
+    is_line: usize = 5
+    lost: usize = 6
+    loose_size: usize = 7
+    is_cut: usize = 8
+    dropped: usize = 9
+    is_begun: usize = 10
+
+    @doc """
+    These belong to the interrupt of the port: what is still to leave of the notice about lost
+    lines, the number in it, where the bytes lie that it copies, how many records had given way when
+    it found them, how many bytes the packet has, and how many the notice that it writes.
+    """
+    notice_left: usize = 11
+
+    told: usize = 12
+    run_first: usize = 13
+    stamp: usize = 14
+    filled: usize = 15
+    drafted: usize = 16
+
+    @doc """
+    A record begins with its size in 2 bytes. This bit of the upper one says that it holds loose
+    bytes with no line feed at their end.
+    """
+    loose_mark: usize = 0x80
+
+    @doc """
+    This bit of the upper byte of the size says that a line is still being copied.
+    """
+    torn_mark: usize = 0x40
+
+    most_loose: usize = 240
+
+    notice_size: usize = 24
+
+    lost_words: [u8; 12] = "lines lost: "
+
+    notice: [u8; 24] $ {
+        zeroed
+    }
+
+    get(slot: usize) = usize -> Native::load_word(bits(ref state, usize) +% (slot *% 4))
+
+    put(slot: usize, value: usize) = none {
+        Native::store_word(bits(ref state, usize) +% (slot *% 4), value)
+    }
+
+    byte_at(place: usize) = usize -> Native::load_byte(bits(ref ring, usize) +% (place % size))
+
+    set_byte(place: usize, byte: usize) = none {
+        Native::store_byte(bits(ref ring, usize) +% (place % size), wrap(byte, u8))
+    }
+
+    move_on(count: usize) = none {
+        put(first, (get(first) +% count) % size)
+        put(ready, get(ready) -% count)
+    }
+
+    end_of_all() = usize -> get(first) +% get(ready) +% get(reserved)
+
+    room() = usize -> size -% get(ready) -% get(reserved)
+
+    @function """
+    Opens the oldest record. Loose bytes that come later get a record of their own. Interrupts are
+    held.
+    """
+    open_record() = none {
+        start = get(first)
+        low = byte_at(start)
+        high = byte_at(start +% 1)
+        put(first, (start +% 2) % size)
+        put(ready, get(ready) -% 2)
+        put(left, ((high & 0x7F) << 8) | low)
+        put(is_line, (high >> 7) ^ 1)
+        put(loose_size, 0)
+        put(is_begun, 0)
+    }
+
+    @function """
+    Drops what is left of the open record. A line counts as lost, and as cut when the host has a
+    part of it. Interrupts are held.
+    """
+    drop_record() = none {
+        move_on(get(left))
+        put(left, 0)
+        put(is_cut, get(is_cut) | (get(is_line) & get(is_begun)))
+        put(lost, get(lost) +% get(is_line))
+        put(dropped, get(dropped) +% 1)
+    }
+
+    @function """
+    Goes one step toward more free bytes: it opens the oldest record, or drops the open one. When
+    none is left, the record that wants the place counts as lost, and the result is false.
+    """
+    make_room() = bool {
+        held = Native::hold_interrupts()
+
+        found = when (get(left), get(ready)) {
+            (0, 0) -> {
+                put(lost, get(lost) +% 1)
+                false
+            }
+            (0, 1..0xFFFF_FFFF) -> {
+                open_record()
+                true
+            }
+            _ -> {
+                drop_record()
+                true
+            }
+        }
+
+        _ = Native::let_interrupts(held)
+
+        found
+    }
+
+    @function """
+    Takes the place of a line behind all others when it is free, and gives that of its first byte,
+    or 0. No line begins at 0, since its size stands in front of it.
+    """
+    take_place(count: usize) = usize {
+        held = Native::hold_interrupts()
+
+        found = when room() >= count +% 2 {
+            true -> {
+                place = end_of_all()
+                set_byte(place, count & 0xFF)
+                set_byte(place +% 1, (count >> 8) | torn_mark)
+                put(reserved, get(reserved) +% count +% 2)
+                put(writers, get(writers) +% 1)
+                put(loose_size, 0)
+                place +% 2
+            }
+            false -> 0
+        }
+
+        _ = Native::let_interrupts(held)
+
+        found
+    }
+
+    @doc """
+    More steps than it takes to drop every record of a full ring.
+    """
+    most_steps: usize = 4096
+
+    @function """
+    Takes a place for a line that its writer then copies. A line that is larger than the ring finds
+    none.
+    """
+    begin_line(count: usize) = Maybe<usize> {
+        for _ in 1..most_steps {
+            place = take_place(count)
+
+            when place {
+                0 -> none
+                _ -> ret Some(place)
+            }
+
+            _ = make_room() or ret Nothing
+        }
+
+        Nothing
+    }
+
+    copy_line(from: usize, place: usize, count: usize) = none {
+        for index in 1..count {
+            set_byte(place +% index -% 1, Native::load_byte(from +% index -% 1))
+        }
+    }
+
+    @function """
+    Lets the reserved bytes leave once nobody copies into them. Interrupts are held.
+    """
+    settle() = none {
+        when get(writers) {
+            0 -> {
+                put(ready, get(ready) +% get(reserved))
+                put(reserved, 0)
+            }
+            _ -> none
+        }
+    }
+
+    @function """
+    Ends the copy of a line that begins at a place.
+    """
+    end_line(place: usize, count: usize) = none {
+        set_byte(place -% 1, count >> 8)
+        held = Native::hold_interrupts()
+        put(writers, get(writers) -| 1)
+        settle()
+        _ = Native::let_interrupts(held)
+    }
+
+    @function """
+    Moves all that lies behind a line to its place. The line counts as lost.
+    """
+    close_gap(place: usize, count: usize) = none {
+        rest = end_of_all() -% place -% count
+
+        for index in 1..rest {
+            set_byte(place +% index -% 1, byte_at(place +% count +% index -% 1))
+        }
+
+        put(reserved, get(reserved) -% count)
+        put(lost, get(lost) +% 1)
+    }
+
+    @function """
+    Drops the lines whose writers never go on, since the program has ended, so that the lines behind
+    them can leave. Interrupts are held.
+    """
+    drop_torn_lines() = none {
+        _ = get(writers) != 0 or ret
+
+        _ = for _ in 1..most_steps, reduce place: usize = get(first) +% get(ready) {
+            when place == end_of_all() {
+                true -> place
+                false -> {
+                    high = byte_at(place +% 1)
+                    count = (((high & 0x0F) << 8) | byte_at(place)) +% 2
+
+                    when high & torn_mark {
+                        0 -> place +% count
+                        _ -> {
+                            close_gap(place, count)
+                            place
+                        }
+                    }
+                }
+            }
+        }
+
+        put(writers, 0)
+        settle()
+    }
+
+    @function """
+    Gives the mark in the size of a record that ends with this loose byte. A line feed makes the
+    record a line.
+    """
+    mark_behind(byte: u8) = usize {
+        when byte {
+            0x0A -> 0
+            _ -> loose_mark
+        }
+    }
+
+    @function """
+    Adds a byte to the record of loose bytes that lies behind all others, and says whether there is
+    one with room.
+    """
+    go_on_loose(byte: u8, mark: usize) = bool {
+        held = Native::hold_interrupts()
+        count = get(loose_size)
+        used = get(ready) +% get(reserved)
+        has_room = count -% 1 < most_loose - 1 and used < size
+
+        when has_room {
+            true -> {
+                place = get(first) +% used
+                head = place -% count -% 2
+                set_byte(place, byte)
+                set_byte(head, count +% 1)
+                set_byte(head +% 1, mark)
+
+                put(
+                    loose_size,
+                    when mark {
+                        0 -> 0
+                        _ -> count +% 1
+                    },
+                )
+
+                put(reserved, get(reserved) +% 1)
+                settle()
+            }
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+
+        has_room
+    }
+
+    @function """
+    Begins a record of loose bytes with its first one, and says whether there is room for it.
+    """
+    begin_loose(byte: u8, mark: usize) = bool {
+        held = Native::hold_interrupts()
+        has_room = room() >= 3
+
+        when has_room {
+            true -> {
+                place = end_of_all()
+                set_byte(place, 1)
+                set_byte(place +% 1, mark)
+                set_byte(place +% 2, byte)
+
+                put(
+                    loose_size,
+                    when mark {
+                        0 -> 0
+                        _ -> 1
+                    },
+                )
+
+                put(reserved, get(reserved) +% 3)
+                settle()
+            }
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+
+        has_room
+    }
+
+    @function """
+    Adds a loose byte.
+    """
+    add_loose(byte: u8) = none {
+        mark = mark_behind(byte)
+
+        for _ in 1..most_steps {
+            when go_on_loose(byte, mark) or begin_loose(byte, mark) or not make_room() {
+                true -> ret
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Says whether a line is still being copied. Nothing that comes behind it can leave until then.
+    """
+    is_copying() = bool -> get(writers) != 0
+
+    put_in_front(letter: u8) = none {
+        count = get(drafted) +% 1
+        Native::store_byte(bits(ref notice, usize) +% notice_size -% count, letter)
+        put(drafted, count)
+    }
+
+    @function """
+    Writes what the host reads in the place of lost lines, from its end to its start. A line that
+    was cut in the middle ends first.
+    """
+    write_notice(count: usize) = none {
+        put(drafted, 0)
+        put_in_front(0x0A)
+
+        _ = for index in 1..22, reduce rest: usize = count {
+            when (index, rest) {
+                (1, _) -> put_digit(rest)
+                (2..10, 0) -> 0
+                (2..10, 1..0xFFFF_FFFF) -> put_digit(rest)
+                (11..22, _) -> {
+                    put_in_front(lost_words[22 - index])
+                    rest
+                }
+            }
+        }
+
+        when get(is_cut) {
+            0 -> none
+            _ -> put_in_front(0x0A)
+        }
+    }
+
+    put_digit(rest: usize) = usize {
+        put_in_front((0x30 + rest % 10) as u8)
+
+        rest / 10
+    }
+
+    @function """
+    Says how many lines a notice has to tell of before the next record begins, or 0.
+    """
+    count_untold() = usize {
+        held = Native::hold_interrupts()
+        is_between = get(left) == 0 or get(is_begun) == 0
+
+        count = when is_between and get(ready) != 0 {
+            true -> get(lost)
+            false -> 0
+        }
+
+        _ = Native::let_interrupts(held)
+
+        count
+    }
+
+    @function """
+    Lets the notice leave that was written. More lines may have been lost meanwhile, and the next
+    notice tells of them.
+    """
+    begin_notice(count: usize) = none {
+        held = Native::hold_interrupts()
+        put(lost, get(lost) -% count)
+        put(is_cut, 0)
+        put(told, count)
+        put(notice_left, get(drafted))
+        _ = Native::let_interrupts(held)
+    }
+
+    prepare_notice() = none {
+        count = count_untold()
+        _ = count != 0 or ret
+        write_notice(count)
+        begin_notice(count)
+    }
+
+    @function """
+    Begins the next record where one has ended, but not where lines are lost, since the notice about
+    them goes there first.
+    """
+    go_to_record() = none {
+        held = Native::hold_interrupts()
+
+        when get(left) == 0 and get(lost) == 0 and get(ready) != 0 {
+            true -> open_record()
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+    }
+
+    @function """
+    Says how many bytes can leave from first on. It is none at the start of a record while lines are
+    lost, for the same reason.
+    """
+    find_run(most: usize) = usize {
+        held = Native::hold_interrupts()
+
+        count = when get(is_begun) == 0 and get(lost) != 0 {
+            true -> 0
+            false -> min([most, get(left), size -% get(first)])
+        }
+
+        put(run_first, get(first))
+        put(stamp, get(dropped))
+        _ = Native::let_interrupts(held)
+
+        count
+    }
+
+    @function """
+    Takes bytes off the ring that have been copied. When a record gave way meanwhile, they may have
+    been written over, so they count for nothing.
+    """
+    take_run(count: usize) = none {
+        held = Native::hold_interrupts()
+
+        taken = when get(dropped) == get(stamp) {
+            true -> count
+            false -> 0
+        }
+
+        move_on(taken)
+        put(left, get(left) -% taken)
+        put(is_begun, get(is_begun) | min([taken, 1]))
+        put(filled, get(filled) +% taken)
+        _ = Native::let_interrupts(held)
+    }
+
+    take_notice(count: usize) = none {
+        held = Native::hold_interrupts()
+        put(notice_left, get(notice_left) -% count)
+        put(filled, get(filled) +% count)
+        _ = Native::let_interrupts(held)
+    }
+
+    copy_bytes(from: usize, to: usize, count: usize) = none {
+        for index in 1..count {
+            Native::store_byte(to +% index -% 1, Native::load_byte(from +% index -% 1))
+        }
+    }
+
+    end_of_packet() = usize -> USBBus::sending_buffer +% get(filled)
+
+    @function """
+    Moves bytes of the notice to the packet.
+    """
+    add_notice() = none {
+        waiting = get(notice_left)
+        count = min([packet_size -% get(filled), waiting])
+        copy_bytes(bits(ref notice, usize) +% notice_size -% waiting, end_of_packet(), count)
+        take_notice(count)
+    }
+
+    @function """
+    Moves bytes of the record that leaves to the packet, and says whether there were any.
+    """
+    add_run() = bool {
+        go_to_record()
+        count = find_run(packet_size -% get(filled))
+        _ = count != 0 or ret false
+        copy_bytes(bits(ref ring, usize) +% get(run_first), end_of_packet(), count)
+        take_run(count)
+
+        true
+    }
+
+    @function """
+    Moves up to 64 bytes to the packet that leaves next, and says how many it has. The interrupt of
+    the port alone calls this.
+    """
+    fill_packet() = usize {
+        when get(notice_left) {
+            0 -> prepare_notice()
+            _ -> none
+        }
+
+        for _ in 1..packet_size {
+            _ = get(filled) != packet_size or ret packet_size
+
+            when get(notice_left) {
+                0 -> {
+                    _ = add_run() or ret get(filled)
+                }
+                _ -> add_notice()
+            }
+        }
+
+        get(filled)
+    }
+
+    @function """
+    Begins the next packet, since the controller has this one.
+    """
+    end_packet() = none -> put(filled, 0)
+
+    @function """
+    Goes back to the packet that the controller had, whose bytes still stand in the buffer.
+    """
+    refill_packet(count: usize) = none -> put(filled, count)
+
+    @function """
+    Lets a new reader begin with a whole line, when the last one left in the middle of one.
+    """
+    begin_anew() = none {
+        held = Native::hold_interrupts()
+
+        when get(notice_left) {
+            0 -> when get(left) != 0 and (get(is_line) & get(is_begun)) != 0 {
+                true -> drop_record()
+                false -> none
+            }
+            _ -> {
+                put(notice_left, 0)
+                put(lost, get(lost) +% get(told))
+            }
+        }
+
+        put(is_cut, 0)
+        put(filled, 0)
+        _ = Native::let_interrupts(held)
+    }
+
+    has_any() = bool -> (get(ready) | get(reserved) | get(notice_left) | get(filled)) != 0
+}

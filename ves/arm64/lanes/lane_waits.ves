@@ -1,0 +1,131 @@
+module Arm64::Lanes::LaneWaits {
+    use Arm64::Lanes::LaneJoins
+    use Arm64::Lanes::LaneOperations
+    use Arm64::Lanes::VectorNumbers
+    use Arm64::Lanes::VectorState
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    find_all(change work: Work::Tables) = none {
+        for number in 1..work.arm64_vectors.step_count {
+            step = VectorState::step_of(work, number)
+
+            when step.use_count == 1 {
+                true -> find(work, number, step)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    joins_sum(step: VectorSteps::Step) = bool {
+        when step.kind {
+            MultiplyLanes -> step.width < 8
+            MultiplyWideLanes -> true
+            TruthLanes -> not step.is_signed
+            WidenLanes -> step.width == step.from *| 2
+            _ -> shifts_right(step, step.width *| 8)
+        }
+    }
+
+    shifts_right(step: VectorSteps::Step, most: u32) = bool {
+        is_right = step.kind == ShiftRightLanes or step.kind == ShiftRightSignedLanes
+
+        is_right and step.is_constant and step.constant >= 1 and step.constant < most
+    }
+
+    joins_cut(step: VectorSteps::Step, user: VectorSteps::Step) = bool {
+        half: u32 = step.width *| 4
+
+        when user.kind {
+            NarrowLanes -> shifts_right(step, half + 1)
+            _ -> step.kind == ShiftRightSignedLanes and shifts_right(step, half + 1)
+        }
+    }
+
+    find(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        user = VectorState::step_of(work, step.last_use)
+        is_shift = shifts_right(step, 64)
+
+        joins = when user.kind {
+            TotalAdd -> user.from == user.width and joins_sum(step)
+            TotalSubtract -> user.from == user.width and joins_sum(step) and not is_shift
+            AddLanes -> not has_waiting(work, user) and joins_sum(step)
+            SubtractLanes -> (user.second == number and not has_waiting(work, user) and
+                joins_sum(step) and not is_shift)
+            NarrowLanes -> joins_cut(step, user)
+            HoldLanes -> joins_cut(step, user)
+            _ -> false
+        }
+
+        when joins {
+            true -> none
+            false -> ret
+        }
+
+        work.arm64_vectors.homes[number].waits_for = step.last_use
+        lengthen(work, step.first, step.last_use)
+        lengthen(work, step.second, step.last_use)
+    }
+
+    has_waiting(work: Work::Tables, user: VectorSteps::Step) = bool {
+        waits(work, user.first) or waits(work, user.second)
+    } $ {
+        public
+    }
+
+    waits(work: Work::Tables, number: u32) = bool {
+        work.arm64_vectors.homes[number].waits_for != 0
+    } $ {
+        public
+    }
+
+    lengthen(change work: Work::Tables, number: u32, end: u32) = none {
+        last_use = work.arm64_vectors.homes[number].last_use
+        work.arm64_vectors.homes[number].last_use = max([last_use, end])
+    }
+
+    write(change work: Work::Tables, step: VectorSteps::Step, part: u32) = u8 {
+        (held, other) = when waits(work, step.second) {
+            true -> (step.second, step.first)
+            false -> (step.first, step.second)
+        }
+
+        product = VectorState::step_of(work, held)
+        is_factor = other == product.first or other == product.second
+
+        taken = when is_factor {
+            true -> VectorState::gone
+            false -> VectorState::take_over(work, other, part)
+        }
+
+        to = when taken {
+            ^VectorState::gone -> {
+                register = VectorState::new_register(work)
+                LaneOperations::move(work, register, VectorNumbers::part(work, other, part))
+                register
+            }
+            _ -> taken
+        }
+
+        LaneJoins::accumulate(work, product, step.kind == AddLanes, part, to)
+
+        to
+    } $ {
+        public
+    }
+
+    release(change work: Work::Tables, number: u32) = none {
+        when waits(work, number) {
+            true -> {
+                step = VectorState::step_of(work, number)
+                VectorState::release(work, step.first)
+                VectorState::release(work, step.second)
+            }
+            false -> VectorState::release(work, number)
+        }
+    } $ {
+        public
+    }
+}

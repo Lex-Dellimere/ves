@@ -1,0 +1,245 @@
+@module """
+Holds the speed of a motor with brushes and an encoder, such as a geared one at a wheel, and notices
+when it is held or joined the wrong way round.
+"""
+module Motor::Geared {
+    use Motor::Geared::History
+    use PID
+
+    @type """
+    In thousandths of what the motor has. Below zero it turns backward.
+    """
+    type Power: i16 ? -1000..1000 $ {
+        public
+    }
+
+    @type """
+    In steps of the encoder a second. Below zero it turns backward.
+    """
+    type Speed: f32 ? -1.0e7..1.0e7 $ {
+        public
+    }
+
+    @type """
+    The fastest speed asked of a motor, in steps of the encoder a second.
+    """
+    type TopSpeed: f32 ? 1.0..1.0e7 $ {
+        public
+    }
+
+    @type """
+    In seconds: 0.1 for a motor with a light load, and 0.6 for one that moves as much as it can
+    bear.
+    """
+    type Lag: f32 ? 0.02..2.0 $ {
+        public
+    }
+
+    @type """
+    top_speed is that at full power, and lag the time until the motor comes close to its speed. play
+    is how many steps it can tremble within 300 milliseconds while something holds it. Rough numbers
+    are enough.
+    """
+    type Kind: record {
+        top_speed: TopSpeed
+        lag: Lag
+        play: History::Path
+    } $ {
+        public
+    }
+
+    @type """
+    Held means that the motor stands with much power on it. Backward means that the encoder counts
+    against the power, so the motor or the encoder has two wires crossed.
+    """
+    type Fault: choice -> u8 {
+        Held
+        Backward
+    } $ {
+        public
+    }
+
+    type Ticks: u8 ? 0..200
+
+    @type """
+    count is what the encoder said last. pushed and opposed count the looks in a row with much
+    power, and with steps against it. before is what the last ten looks gave together one look ago.
+    due is the speed that a motor of its kind has reached by then.
+    """
+    type Motor: record {
+        kind: Kind
+        loop: PID::Loop<Correction>
+        history: History::History
+        count: Maybe<i32>
+        power: Power
+        due: Speed
+        before: History::Steps
+        pushed: Ticks
+        opposed: Ticks
+    } $ {
+        public
+    }
+
+    @type """
+    What the loop adds to the power that the top speed asks for.
+    """
+    type Correction: i16 ? -800..800
+
+    period: PID::Period = 10ms
+
+    @doc """
+    With this power every motor turns that nobody holds.
+    """
+    strong: Power = 600
+
+    @doc """
+    300 milliseconds.
+    """
+    longest_push: Ticks = 30
+
+    longest_opposition: Ticks = 10
+
+    @doc """
+    The loop counts the speed in so many parts of the top speed.
+    """
+    whole: f32 = 10_000.0
+
+    @function """
+    A heavy load follows the power late, and with a coarse encoder the speed comes late. Both need a
+    softer loop.
+    """
+    make_motor(kind: Kind) = Motor {
+        pull: f32 = 600.0 / whole / (kind.lag * 0.375 + find_span(kind) / 2.0)
+
+        gains = PID::Gains {
+            proportional = clamp(pull * kind.lag * 0.8, PID::Gain),
+            integral = clamp(pull, PID::Gain),
+            derivative = 0.0,
+        }
+
+        Motor {
+            kind = kind,
+            loop = PID::start(gains, period, Correction::low, Correction::high),
+            history = History::empty,
+            count = Nothing,
+            power = 0,
+            due = 0.0,
+            before = 0,
+            pushed = 0,
+            opposed = 0,
+        }
+    } $ {
+        public
+    }
+
+    type Span: f32 ? 0.01..0.2
+
+    @function """
+    The seconds that ten steps take at half of the top speed.
+    """
+    find_span(kind: Kind) = Span -> clamp(20.0 / kind.top_speed, Span)
+
+    @function """
+    Gives how many steps the motor has turned since the last look. The count may run over its end.
+    Call it every 10 milliseconds, also while the motor has no power.
+    """
+    look(change motor: Motor, count: i32) = History::Turned {
+        turned = when motor.count {
+            Some(last) -> clamp(count -% last, History::Turned)
+            Nothing -> 0
+        }
+
+        motor.count = Some(count)
+        motor.before = History::find_steps(motor.history, 10)
+        History::add(motor.history, turned)
+
+        turned
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the power that brings the motor to a speed. Call it right after look.
+    """
+    hold(change motor: Motor, speed: Speed) = Power {
+        note_signs(motor)
+        motor.due = clamp(motor.due + (speed - motor.due) * find_share(motor.kind), Speed)
+        wanted = find_parts(motor.kind, motor.due)
+        measured = find_parts(motor.kind, History::find_speed(motor.history))
+        correction = PID::step(motor.loop, wanted, measured)
+        expected: i32 = clamp(speed / motor.kind.top_speed * 1000.0, i32)
+        motor.power = clamp(expected +| correction, Power)
+
+        motor.power
+    } $ {
+        public
+    }
+
+    @function """
+    How much of the way to a new speed the motor and its encoder make in one look. The loop corrects
+    only what is left beside that, so a sudden speed goes over its goal by little.
+    """
+    find_share(kind: Kind) = f32 -> 0.01 / (kind.lag + find_span(kind) / 2.0 + 0.01)
+
+    find_parts(kind: Kind, speed: f32) = i32 -> clamp(speed / kind.top_speed * whole, i32)
+
+    @function """
+    Takes the power away and forgets how hard the motor was pushed. A motor that still rolls is
+    held again from the speed that it has.
+    """
+    release(change motor: Motor) = none {
+        PID::restart(motor.loop)
+        motor.power = 0
+        motor.due = clamp(History::find_speed(motor.history), Speed)
+        motor.pushed = 0
+        motor.opposed = 0
+    } $ {
+        public
+    }
+
+    find_size(value: i32) = u32 -> clamp(max([value, 0 -| value]), u32)
+
+    @function """
+    A motor that is braked turns against its power as well, though slower with each look.
+    """
+    note_signs(change motor: Motor) = none {
+        power: i32 = motor.power
+        steps = History::find_steps(motor.history, 10)
+        is_against = (power > 0 and steps < -2) or (power < 0 and steps > 2)
+        is_slowing = find_size(steps) < find_size(motor.before)
+        motor.pushed = count_on(motor.pushed, find_size(power) >= find_size(strong))
+        motor.opposed = count_on(motor.opposed, is_against and not is_slowing)
+    }
+
+    count_on(ticks: Ticks, has_sign: bool) = Ticks {
+        when has_sign {
+            true -> min([ticks, Ticks::high - 1]) + 1
+            false -> 0
+        }
+    }
+
+    @function """
+    Call it after hold, and take the power away when it names a fault.
+    """
+    find_fault(motor: Motor) = Maybe<Fault> {
+        stands = History::find_path(motor.history) <= motor.kind.play
+
+        when (motor.opposed >= longest_opposition, motor.pushed >= longest_push and stands) {
+            (true, _) -> Some(Backward)
+            (false, true) -> Some(Held)
+            (false, false) -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Whether the motor has stood for the last 100 milliseconds. A single step can come from one that
+    trembles.
+    """
+    is_standing(motor: Motor) = bool {
+        find_size(History::find_steps(motor.history, 10)) <= 1
+    } $ {
+        public
+    }
+}

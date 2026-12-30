@@ -1,0 +1,462 @@
+module RISCV::Selection::Operands {
+    use IR::Program
+    use Machine::Registers::Shape
+    use RISCV::Selection::Encoder
+    use RISCV::Calls::Frame
+    use RISCV::Selection::Numbers
+    use RISCV::Selection::Spares
+    use Work
+
+    type Address: record {
+        base: u8
+        distance: u32
+        static_number: u32
+    } $ {
+        public
+    }
+
+    load_word: u32 = 0x2003
+    load_long: u32 = 0x3003
+    store_word: u32 = 0x2023
+    store_long: u32 = 0x3023
+
+    load_place(change work: Work::Tables, to: u8, place: Frame::Place) = none {
+        code = when Encoder::is_wide(work) {
+            true -> load_long
+            false -> load_word
+        }
+
+        when place.is_memory {
+            true -> {
+                near = near_place(work, to, place)
+                Encoder::with_number(work, code, to, near.base, near.distance)
+            }
+            false -> Encoder::move(work, to, place.register)
+        }
+    } $ {
+        public
+    }
+
+    store_place(change work: Work::Tables, from: u8, place: Frame::Place) = none {
+        code = when Encoder::is_wide(work) {
+            true -> store_long
+            false -> store_word
+        }
+
+        when place.is_memory {
+            true -> {
+                spare = when from {
+                    ^Encoder::far_spare -> Encoder::first_spare
+                    _ -> Encoder::far_spare
+                }
+
+                near = near_place(work, spare, place)
+                Encoder::store_at(work, code, from, near.base, near.distance)
+            }
+            false -> Encoder::move(work, place.register, from)
+        }
+    } $ {
+        public
+    }
+
+    near_place(change work: Work::Tables, spare: u8, place: Frame::Place) = Address {
+        when Encoder::fits_twelve(place.distance) {
+            true -> ret Address {
+                base = place.register,
+                distance = place.distance,
+                static_number = 0,
+            }
+            false -> none
+        }
+
+        high = Encoder::high_part(place.distance)
+        Encoder::upper(work, Encoder::load_upper, spare, high)
+        Encoder::between(work, Encoder::add, spare, spare, place.register)
+
+        Address { base = spare, distance = place.distance -% high, static_number = 0 }
+    }
+
+    frame_address(change work: Work::Tables, to: u8, distance: u32) = none {
+        when Encoder::fits_twelve(distance) {
+            true -> {
+                pointer = Encoder::stack_pointer
+                Encoder::with_number(work, Encoder::add_number, to, pointer, distance)
+            }
+            false -> {
+                Numbers::load(work, to, distance)
+                Encoder::between(work, Encoder::add, to, to, Encoder::stack_pointer)
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_far(work: Work::Tables) = bool {
+        Encoder::is_wide(work) and work.settings.ground == BareGround
+    }
+
+    static_address(change work: Work::Tables, to: u8, static_number: u32, distance: u32) = none {
+        when is_far(work) {
+            true -> {
+                form = Encoder::far_jump_form
+                Encoder::fixup(work, StaticFixup, form, static_number, distance)
+                Encoder::whole(work, Encoder::join(Encoder::add_upper_to_place, to, 0, 0))
+                Encoder::whole(work, Encoder::join(Encoder::add_number, to, to, 0))
+
+                ret
+            }
+            false -> none
+        }
+
+        static_upper(work, to, static_number, distance)
+        Encoder::fixup(work, StaticFixup, Encoder::number_form, static_number, distance)
+        code: u32 = Encoder::join(Encoder::add_number, to, to, 0)
+        Encoder::whole(work, code)
+    } $ {
+        public
+    }
+
+    static_upper(change work: Work::Tables, to: u8, static_number: u32, distance: u32) = none {
+        Encoder::fixup(work, StaticFixup, Encoder::upper_form, static_number, distance)
+        Encoder::whole(work, Encoder::join(Encoder::load_upper, to, 0, 0))
+    }
+
+    static_place(
+        change work: Work::Tables,
+        spare: u8,
+        static_number: u32,
+        distance: u32,
+    ) = Address {
+        when is_far(work) {
+            true -> {
+                static_address(work, spare, static_number, distance)
+
+                ret Address { base = spare, distance = 0, static_number = 0 }
+            }
+            false -> none
+        }
+
+        static_upper(work, spare, static_number, distance)
+
+        Address { base = spare, distance = distance, static_number = static_number }
+    }
+
+    make(change work: Work::Tables, value: u32, register: u8) = none {
+        held = work.program.operations[value]
+
+        when held.kind {
+            StaticAddress -> static_address(work, register, wrap(held.constant, u32), 0)
+            FrameAddress -> {
+                frame_address(work, register, Frame::slot_distance(work, held.constant))
+            }
+            Add -> {
+                base = work.program.operations[Shape::source(work, held.first)]
+                more = work.program.operations[Shape::source(work, held.second)]
+                distance = wrap(more.constant, u32)
+
+                when base.kind {
+                    StaticAddress -> {
+                        static_number = wrap(base.constant, u32)
+                        static_address(work, register, static_number, distance)
+                    }
+                    _ -> {
+                        slot = Frame::slot_distance(work, base.constant)
+                        frame_address(work, register, slot +% distance)
+                    }
+                }
+            }
+            _ -> Numbers::load(work, register, held.constant)
+        }
+    } $ {
+        public
+    }
+
+    number_of(work: Work::Tables, operand: u32) = Maybe<u64> {
+        held = work.program.operations[Shape::source(work, operand)]
+
+        when held.kind {
+            Constant -> Some(Numbers::canonical(work, held.constant))
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    is_number(work: Work::Tables, operand: u32) = bool {
+        work.program.operations[Shape::source(work, operand)].kind == Constant
+    } $ {
+        public
+    }
+
+    is_zero(work: Work::Tables, operand: u32) = bool {
+        held = work.program.operations[Shape::source(work, operand)]
+
+        held.kind == Constant and held.constant == 0
+    } $ {
+        public
+    }
+
+    load(change work: Work::Tables, operand: u32, register: u8) = none {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> load_place(work, register, Frame::location(work, value))
+            _ -> make(work, value, register)
+        }
+    } $ {
+        public
+    }
+
+    home_register(work: Work::Tables, operand: u32) = Maybe<u8> {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> {
+                place = Frame::location(work, value)
+
+                when place.is_memory {
+                    true -> Nothing
+                    false -> Some(place.register)
+                }
+            }
+            _ -> when is_zero(work, operand) {
+                true -> Some(Encoder::zero)
+                false -> Nothing
+            }
+        }
+    }
+
+    stands_in_register(work: Work::Tables, operand: u32) = bool {
+        when home_register(work, operand) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    in_register(change work: Work::Tables, operand: u32) = u8 {
+        when home_register(work, operand) {
+            Some(register) -> register
+            Nothing -> {
+                spare = Spares::next(work)
+                load(work, operand, spare)
+                spare
+            }
+        }
+    } $ {
+        public
+    }
+
+    in_register_or(change work: Work::Tables, operand: u32, spare: u8) = u8 {
+        when home_register(work, operand) {
+            Some(register) -> register
+            Nothing -> {
+                load(work, operand, spare)
+                spare
+            }
+        }
+    } $ {
+        public
+    }
+
+    with_value(change work: Work::Tables, operand: u32, given: u64) = u8 {
+        value = Numbers::canonical(work, given)
+        source = Shape::source(work, operand)
+        held = work.program.operations[source]
+        is_kept = held.kind == Constant and Shape::role_of(work, source) == Plain
+
+        when is_kept and Numbers::canonical(work, held.constant) == value {
+            true -> ret in_register(work, operand)
+            false -> none
+        }
+
+        spare = Spares::next(work)
+        Numbers::load(work, spare, value)
+
+        spare
+    } $ {
+        public
+    }
+
+    is_held(work: Work::Tables, operand: u32, register: u8) = bool {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> {
+                place = Frame::location(work, value)
+                not place.is_memory and place.register == register
+            }
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    address(change work: Work::Tables, operand: u32, distance: u64) = Address {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when Shape::role_of(work, value) {
+            Fixed -> when held.kind {
+                Add -> summed(work, held, distance)
+                _ -> based(work, value, distance)
+            }
+            Joined -> summed(work, held, distance)
+            _ -> based(work, value, distance)
+        }
+    } $ {
+        public
+    }
+
+    summed(change work: Work::Tables, held: Program::Operation, distance: u64) = Address {
+        base = Shape::source(work, held.first)
+        more = work.program.operations[Shape::source(work, held.second)]
+
+        when more.kind {
+            Constant -> based(work, base, distance +% more.constant)
+            _ -> {
+                address = work.program.operations[base]
+                indexed(work, address, held.second, distance)
+            }
+        }
+    }
+
+    indexed(
+        change work: Work::Tables,
+        base: Program::Operation,
+        index: u32,
+        distance: u64,
+    ) = Address {
+        step = in_register(work, index)
+        spare = Spares::next(work)
+
+        when base.kind {
+            FrameAddress -> {
+                slot: u64 = Frame::slot_distance(work, base.constant)
+                Encoder::between(work, Encoder::add, spare, step, Encoder::stack_pointer)
+                Spares::release(work, step)
+                from_register(work, spare, slot +% distance)
+            }
+            _ -> {
+                static_number = wrap(base.constant, u32)
+                near = static_place(work, spare, static_number, wrap(distance, u32))
+                Encoder::between(work, Encoder::add, spare, spare, step)
+                Spares::release(work, step)
+                near
+            }
+        }
+    }
+
+    based(change work: Work::Tables, value: u32, distance: u64) = Address {
+        held = work.program.operations[value]
+        is_fixed = Shape::role_of(work, value) != Plain
+        is_near = distance < 0x4000_0000 and is_fixed
+
+        when (held.kind, is_near) {
+            (FrameAddress, true) -> {
+                slot = Frame::slot_distance(work, held.constant)
+                place = Frame::in_memory(slot +% wrap(distance, u32))
+
+                when Encoder::fits_twelve(place.distance) {
+                    true -> near_place(work, Encoder::far_spare, place)
+                    false -> near_place(work, Spares::next(work), place)
+                }
+            }
+            (StaticAddress, true) -> {
+                spare = Spares::next(work)
+                static_place(work, spare, wrap(held.constant, u32), wrap(distance, u32))
+            }
+            _ -> {
+                base = in_register(work, value)
+                from_register(work, base, distance)
+            }
+        }
+    }
+
+    from_register(change work: Work::Tables, base: u8, distance: u64) = Address {
+        near = Numbers::canonical(work, distance)
+
+        when Numbers::fits_twelve(near) {
+            true -> ret Address { base = base, distance = wrap(near, u32), static_number = 0 }
+            false -> none
+        }
+
+        spare = Spares::next(work)
+        low: u64 = ((near & 0xFFF) ^ 0x800) -% 0x800
+        Numbers::load(work, spare, near -% low)
+        Encoder::between(work, Encoder::add, spare, spare, base)
+        Spares::release(work, base)
+
+        Address { base = spare, distance = wrap(low, u32), static_number = 0 }
+    }
+
+    frame_place(work: Work::Tables, value: u32) = Maybe<u32> {
+        held = work.program.operations[value]
+
+        when (held.kind, Shape::role_of(work, value)) {
+            (FrameAddress, _) -> Some(Frame::slot_distance(work, held.constant))
+            (Add, Fixed) -> {
+                base = work.program.operations[Shape::source(work, held.first)]
+                more = work.program.operations[Shape::source(work, held.second)]
+
+                when base.kind {
+                    FrameAddress -> {
+                        slot = Frame::slot_distance(work, base.constant)
+                        Some(slot +% wrap(more.constant, u32))
+                    }
+                    _ -> Nothing
+                }
+            }
+            _ -> Nothing
+        }
+    }
+
+    whole_address(change work: Work::Tables, operand: u32, size: u32) = Address {
+        value = Shape::source(work, operand)
+
+        when frame_place(work, value) {
+            Some(distance) -> {
+                when Encoder::fits_twelve(distance) and Encoder::fits_twelve(distance +% size) {
+                    true -> ret Address {
+                        base = Encoder::stack_pointer,
+                        distance = distance,
+                        static_number = 0,
+                    }
+                    false -> none
+                }
+            }
+            Nothing -> none
+        }
+
+        Address { base = in_register(work, value), distance = 0, static_number = 0 }
+    } $ {
+        public
+    }
+
+    load_at(change work: Work::Tables, code: u32, to: u8, address: Address) = none {
+        when address.static_number {
+            0 -> Encoder::with_number(work, code, to, address.base, address.distance)
+            _ -> {
+                form = Encoder::number_form
+                Encoder::fixup(work, StaticFixup, form, address.static_number, address.distance)
+                Encoder::whole(work, Encoder::join(code, to, address.base, 0))
+            }
+        }
+    } $ {
+        public
+    }
+
+    store_at(change work: Work::Tables, code: u32, from: u8, address: Address) = none {
+        when address.static_number {
+            0 -> Encoder::store_at(work, code, from, address.base, address.distance)
+            _ -> {
+                form = Encoder::store_form
+                Encoder::fixup(work, StaticFixup, form, address.static_number, address.distance)
+                Encoder::whole(work, Encoder::join(code, 0, address.base, from))
+            }
+        }
+    } $ {
+        public
+    }
+}

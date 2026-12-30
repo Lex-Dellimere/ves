@@ -1,0 +1,527 @@
+use Net::Card::VirtIO
+use Net::DHCP
+use Net::DHCP::Client
+use Net::DHCP::Server
+use Net::Ethernet
+use Net::IP
+use Net::IP::Header
+use Net::Router
+use Net::Router::Routes
+use Net::UDP
+
+home_card: VirtIO::Registers at 0x1000_1000
+
+world_card: VirtIO::Registers at 0x1000_2000
+
+@type """
+One cable of the router. held is a packet that waits until the card of next has answered.
+"""
+type Cable: record {
+    driver: VirtIO::Driver
+    port: Ethernet::Port<16>
+    host: IP::Host
+    held: Bounded<u8, 1500>
+    next: IP::Address
+    held_at: u32
+}
+
+@type """
+Both cards run. Without one of them the router carries nothing.
+"""
+type Cards: record {
+    home: VirtIO::Ready
+    world: VirtIO::Ready
+}
+
+@type """
+The router with its two cables. server gives addresses to the home, and client gets one from the
+network outside.
+"""
+type Box: record {
+    router: Router::Router<2, 512>
+    cables: [Cable; 2]
+    server: Server::Server<100>
+    client: Client::Client
+    routes: [Routes::Route; 3]
+}
+
+var box_memory: Box $ {
+    zeroed
+}
+
+@doc """
+The packet in work. It stays in this one place from card to card, and only its front changes.
+"""
+var packet_memory: Bounded<u8, 1500> $ {
+    zeroed
+}
+
+var answer_memory: Bounded<u8, 1500> $ {
+    zeroed
+}
+
+inside: u8 = 0
+
+outside: u8 = 1
+
+own: IP::Address = [10, 1, 0, 1]
+
+@function """
+The home may begin a conversation with everybody, and nobody outside may begin one with the home.
+"""
+judge(wish: Router::Wish) = Router::Verdict {
+    when wish.from_side {
+        ^inside -> Pass
+        _ -> Ignore
+    }
+}
+
+check for every to_side: u8, port: u16 { judge(make_wish_from_outside(to_side, port)) != Pass }
+
+make_wish_from_outside(to_side: u8, port: u16) = Router::Wish {
+    Router::Wish {
+        from_side = outside,
+        to_side = to_side,
+        protocol = 6,
+        from = [0, 0, 0, 0],
+        to = [0, 0, 0, 0],
+        to_port = port,
+    }
+}
+
+@doc """
+A home router without an operating system. It drives two network cards, hides the home behind one
+address, and lets nobody in who was not asked.
+"""
+reactor Main {
+    owns home: VirtIO::Registers = home_card
+    owns world: VirtIO::Registers = world_card
+    owns home_memory: Region = home_packets
+    owns world_memory: Region = world_packets
+    owns box: Box = box_memory
+    owns packet: Bounded<u8, 1500> = packet_memory
+    owns answer: Bounded<u8, 1500> = answer_memory
+    var cards: Maybe<Cards> = Nothing
+
+    on start {
+        Router::open(box.router)
+        box.router.sides[inside] = Router::Side { address = own, most = 1500, hides = false }
+        is_home = VirtIO::start(box.cables[inside].driver, home, home_memory)
+        is_world = VirtIO::start(box.cables[outside].driver, world, world_memory)
+
+        when (is_home, is_world) {
+            (Some(one), Some(other)) -> {
+                cards = Some(Cards { home = one, world = other })
+                Log::info("both network cards run")
+            }
+            _ -> Log::info("a network card is missing")
+        }
+
+        card = VirtIO::read_name(world)
+        Ethernet::open(box.cables[inside].port, VirtIO::read_name(home), own)
+        Ethernet::open(box.cables[outside].port, card, DHCP::nobody)
+        IP::open(box.cables[inside].host, own)
+        Server::clear(box.server)
+        box.server.first = [10, 1, 0, 100]
+        box.server.bits = 24
+        box.server.way_out = own
+        box.server.span = 3_600_000
+        seed = wrap(Bare::time_now(), u32)
+        Client::clear(box.client, box.cables[outside].host, card, seed)
+        move_outside(box)
+    }
+
+    on interrupt virtio_0 {
+        VirtIO::answer_interrupt(home)
+
+        when cards {
+            Some(running) -> pass_frames(
+                running,
+                box,
+                home,
+                home_memory,
+                world,
+                world_memory,
+                packet,
+                answer,
+            )
+            Nothing -> none
+        }
+    } $ {
+        priority 2
+    }
+
+    on interrupt virtio_1 {
+        VirtIO::answer_interrupt(world)
+
+        when cards {
+            Some(running) -> pass_frames(
+                running,
+                box,
+                home,
+                home_memory,
+                world,
+                world_memory,
+                packet,
+                answer,
+            )
+            Nothing -> none
+        }
+    } $ {
+        priority 2
+    }
+
+    on every 10ms {
+        when cards {
+            Some(running) -> pass_frames(
+                running,
+                box,
+                home,
+                home_memory,
+                world,
+                world_memory,
+                packet,
+                answer,
+            )
+            Nothing -> none
+        }
+    }
+
+    on every 10s {
+        counts = box.router.counts
+        Log::info("carried {counts.carried} refused {counts.refused} full {counts.full}")
+    }
+}
+
+@function """
+Takes the address and the way out that the network outside has given, or has taken back.
+"""
+move_outside(change box: Box) = none {
+    address = box.cables[outside].host.address
+    network = box.client.network
+    box.cables[outside].port.address = address
+    box.router.sides[outside] = Router::Side { address = address, most = 1500, hides = true }
+    box.server.names = network.names
+
+    home: Routes::Route = Routes::Route {
+        network = own,
+        bits = 24,
+        side = inside,
+        next = Routes::direct,
+    }
+
+    near: Routes::Route = Routes::Route {
+        network = address,
+        bits = IP::count_bits(network.mask),
+        side = outside,
+        next = Routes::direct,
+    }
+
+    far: Routes::Route = Routes::Route {
+        network = DHCP::nobody,
+        bits = 0,
+        side = outside,
+        next = network.way_out,
+    }
+
+    box.routes = when address == DHCP::nobody {
+        true -> [home, home, home]
+        false -> [home, near, far]
+    }
+
+    (a, b, c, d) = (address[0], address[1], address[2], address[3])
+    Log::info("the address outside is {a}.{b}.{c}.{d}")
+}
+
+@function """
+Takes the frames that have come on both cables, and sends each packet on its way.
+"""
+pass_frames(
+    running: Cards,
+    change box: Box,
+    change home: VirtIO::Registers,
+    change home_memory: Region,
+    change world: VirtIO::Registers,
+    change world_memory: Region,
+    change packet: Bounded<u8, 1500>,
+    change answer: Bounded<u8, 1500>,
+) = none {
+    now = wrap(Bare::time_now() / 1_000_000, u32)
+
+    when ask_outside(box, packet, answer, now) {
+        Some(leaving) -> when leaving.is_answer {
+            true -> send(running, box, home, home_memory, world, world_memory, leaving, answer)
+            false -> send(running, box, home, home_memory, world, world_memory, leaving, packet)
+        }
+        Nothing -> none
+    }
+
+    for _ in 1..64 {
+        var front: Ethernet::Front = map(0..13, (_) -> 0)
+
+        is_home = VirtIO::receive(
+            running.home,
+            box.cables[inside].driver,
+            home,
+            home_memory,
+            front,
+            packet,
+        )
+
+        when is_home {
+            true -> none
+            false -> when VirtIO::receive(
+                running.world,
+                box.cables[outside].driver,
+                world,
+                world_memory,
+                front,
+                packet,
+            ) {
+                true -> none
+                false -> ret
+            }
+        }
+
+        side: Place = when is_home {
+            true -> inside
+            false -> outside
+        }
+
+        when decide(box, side, front, packet, answer, now) {
+            Nothing -> none
+            Some(leaving) -> when leaving.is_answer {
+                true -> send(running, box, home, home_memory, world, world_memory, leaving, answer)
+                false -> send(running, box, home, home_memory, world, world_memory, leaving, packet)
+            }
+        }
+
+        for index in 0..1 {
+            when take_next_held(box, index, packet, now) {
+                Some(leaving) -> {
+                    send(running, box, home, home_memory, world, world_memory, leaving, packet)
+                }
+                Nothing -> none
+            }
+        }
+    }
+}
+
+type Place: usize ? 0..1
+
+@type """
+A frame that is ready: the side by which it leaves, its front, and whether it carries the answer of
+the router itself or the packet in work.
+"""
+type Leaving: record {
+    side: Place
+    front: Ethernet::Front
+    is_answer: bool
+}
+
+send(
+    running: Cards,
+    change box: Box,
+    change home: VirtIO::Registers,
+    change home_memory: Region,
+    change world: VirtIO::Registers,
+    change world_memory: Region,
+    leaving: Leaving,
+    packet: Bounded<u8, 1500>,
+) = none {
+    front = leaving.front
+
+    _ = when leaving.side {
+        0 -> VirtIO::send(running.home, box.cables[inside].driver, home, home_memory, front, packet)
+        1 -> VirtIO::send(
+            running.world,
+            box.cables[outside].driver,
+            world,
+            world_memory,
+            front,
+            packet,
+        )
+    }
+}
+
+@function """
+What becomes of a packet: it leaves by a side, an answer to it does, or nothing.
+"""
+decide(
+    change box: Box,
+    side: Place,
+    front: Ethernet::Front,
+    change packet: Bounded<u8, 1500>,
+    change answer: Bounded<u8, 1500>,
+    now: u32,
+) = Maybe<Leaving> {
+    var back: Ethernet::Front = front
+
+    when Ethernet::receive(box.cables[side].port, front, packet, now, back, answer) {
+        NoNews -> ret Nothing
+        Answer -> ret Some(Leaving { side = side, front = back, is_answer = true })
+        Packet -> none
+    }
+
+    from: u8 = side
+    routes = box.routes
+
+    when Router::forward(box.router, routes, from, packet, answer, now, (wish) -> judge(wish)) {
+        Leave -> Nothing
+        Here -> hear(box, side, packet, answer, now)
+        Reply -> send_back(box, side, answer, packet, now)
+        Carry(way) -> leave_by(box, way, packet, answer, false, now)
+    }
+}
+
+@function """
+Reads a packet for the router itself: a ping, a question of the home for an address, or an answer
+about the address outside.
+"""
+hear(
+    change box: Box,
+    side: Place,
+    change packet: Bounded<u8, 1500>,
+    change answer: Bounded<u8, 1500>,
+    now: u32,
+) = Maybe<Leaving> {
+    part = when IP::receive(box.cables[side].host, packet, answer) {
+        NoNews -> ret Nothing
+        Answer -> ret send_back(box, side, answer, packet, now)
+        Came(part) -> part
+    }
+
+    message = when UDP::read(packet, part) {
+        Some(message) -> message
+        Nothing -> ret Nothing
+    }
+
+    when side {
+        0 -> {
+            when Server::receive(
+                box.server,
+                box.cables[inside].host,
+                packet,
+                message,
+                now,
+                answer,
+            ) {
+                true -> send_back(box, side, answer, packet, now)
+                false -> Nothing
+            }
+        }
+        1 -> {
+            when Client::receive(box.client, box.cables[outside].host, packet, message, now) {
+                true -> move_outside(box)
+                false -> none
+            }
+
+            Nothing
+        }
+    }
+}
+
+@function """
+Sends what the client asks the network outside, when it has a question. An address whose time is
+over is gone.
+"""
+ask_outside(
+    change box: Box,
+    change packet: Bounded<u8, 1500>,
+    change answer: Bounded<u8, 1500>,
+    now: u32,
+) = Maybe<Leaving> {
+    had = box.cables[outside].host.address
+    is_question = Client::transmit(box.client, box.cables[outside].host, now, answer)
+
+    when had == box.cables[outside].host.address {
+        true -> none
+        false -> move_outside(box)
+    }
+
+    when is_question {
+        true -> send_back(box, outside, answer, packet, now)
+        false -> Nothing
+    }
+}
+
+@function """
+Sends an answer of the router itself to where it belongs. One to everybody leaves by side.
+"""
+send_back(
+    change box: Box,
+    side: Place,
+    answer: Bounded<u8, 1500>,
+    change spare: Bounded<u8, 1500>,
+    now: u32,
+) = Maybe<Leaving> {
+    to: IP::Address = map(0..3, (index) -> Header::read_byte(answer, index +% 16))
+
+    when to == IP::everybody {
+        true -> ret leave_by(box, Routes::Way { side = side, next = to }, answer, spare, true, now)
+        false -> none
+    }
+
+    when Routes::find(box.routes, to) {
+        Some(way) -> leave_by(box, way, answer, spare, true, now)
+        Nothing -> Nothing
+    }
+}
+
+@function """
+Lets a packet go to the next computer. When its card is not known, a question for it goes first in
+spare, and the packet waits for the answer.
+"""
+leave_by(
+    change box: Box,
+    way: Routes::Way,
+    packet: Bounded<u8, 1500>,
+    change spare: Bounded<u8, 1500>,
+    is_answer: bool,
+    now: u32,
+) = Maybe<Leaving> {
+    side: Place = way.side & 1
+
+    when Ethernet::find_front(box.cables[side].port, way.next, now) {
+        Some(front) -> Some(Leaving { side = side, front = front, is_answer = is_answer })
+        Nothing -> {
+            box.cables[side].held = packet
+            box.cables[side].next = way.next
+            box.cables[side].held_at = now
+            front = Ethernet::ask(box.cables[side].port, spare, way.next)
+            Some(Leaving { side = side, front = front, is_answer = not is_answer })
+        }
+    }
+}
+
+@function """
+Brings back the packet that waits at a side, once its card has answered. It waits for a second at
+most.
+"""
+take_next_held(
+    change box: Box,
+    side: Place,
+    change packet: Bounded<u8, 1500>,
+    now: u32,
+) = Maybe<Leaving> {
+    when length(box.cables[side].held) {
+        0 -> ret Nothing
+        _ -> none
+    }
+
+    when Ethernet::find_front(box.cables[side].port, box.cables[side].next, now) {
+        Some(front) -> {
+            packet = box.cables[side].held
+            Bounded::clear(box.cables[side].held)
+            Some(Leaving { side = side, front = front, is_answer = false })
+        }
+        Nothing -> {
+            when now -% box.cables[side].held_at > 1000 {
+                true -> Bounded::clear(box.cables[side].held)
+                false -> none
+            }
+
+            Nothing
+        }
+    }
+}

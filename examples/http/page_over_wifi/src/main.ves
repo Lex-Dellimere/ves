@@ -1,0 +1,202 @@
+use HTTP
+use HTTP::WebServer
+use Home
+use Net::Card::ESPHosted
+use Net::Ethernet
+use Page
+use Station
+
+@type """
+At 921,600 baud 92 bytes come in a millisecond, so this holds what comes in 22 of them.
+"""
+type Arrived: dma [u8; 2048] $ {
+    region sram
+}
+
+type Leaving: dma [u8; 256] $ {
+    region sram
+}
+
+first_memory: Arrived $ {
+    zeroed
+}
+
+second_memory: Arrived $ {
+    zeroed
+}
+
+leaving_memory: Leaving $ {
+    zeroed
+}
+
+var card_memory: ESPHosted::Card $ {
+    zeroed
+}
+
+var station_memory: Station::Station $ {
+    zeroed
+}
+
+@doc """
+Goes to the pin EN of the ESP32, which starts when the pin rises.
+"""
+radio_pin: Pin = gp2 $ {
+    output low
+}
+
+@function """
+The temperature of the chip in hundredths of a degree Celsius, from 64 samples. The sensor gives
+706,000 microvolts at 27 degrees and 1,721 fewer for each degree more.
+"""
+measure(change converter: ADC in On) = i16 {
+    total = for _ in 1..64, reduce total: u32 = 0 {
+        when ADC::read(converter, 4) {
+            Done(steps) -> total +| (validate(steps) & 0xFFF)
+            Late -> total
+        }
+    }
+
+    microvolts: u32 = clamp((total as u64) *| 3_300_000 / (64 * 4096), u32)
+    above = clamp(microvolts, i32) -| 706_000
+
+    clamp(2700 - (above as i64) * 100 / 1721, i16)
+}
+
+answer(change station: Station::Station, ticket: WebServer::Ticket, hundredths: i16) = none {
+    seconds = wrap(Bare::time_now() / 1_000_000_000, u32)
+    var page: Bounded<u8, 1024> = Bounded()
+    is_reading = station.question.method == Get or station.question.method == Head
+
+    status: HTTP::Status = when (station.question.path == "/", is_reading) {
+        (true, true) -> Fine
+        (true, false) -> OnlyGet
+        (false, _) -> NotFound
+    }
+
+    when status {
+        Fine -> Page::write(page, hundredths, seconds)
+        _ -> Page::write_nothing(page)
+    }
+
+    _ = WebServer::answer(station.web, ticket, status, "text/html", page)
+}
+
+@function """
+Gives the bytes that have come to the card, and its packets to the station.
+"""
+hear(
+    bytes: Arrived,
+    count: usize,
+    change card: ESPHosted::Card,
+    change station: Station::Station,
+    now: u32,
+) = none {
+    var front: Ethernet::Front = map(0..13, (_) -> 0)
+    var packet: Bounded<u8, 1500> = Bounded()
+
+    for (index, byte) in enumerate(bytes) {
+        when index < count {
+            true -> none
+            false -> ret
+        }
+
+        when ESPHosted::receive(card, validate(byte), now, front, packet) {
+            NoNews -> none
+            Packet -> Station::hear(station, card, front, packet, now)
+            Joined -> {
+                Log::info("the board is in the network")
+                Station::begin(station, card.address)
+            }
+            Left(reason) -> Log::info("the network is gone, reason {reason}")
+            Refused(code) -> Log::info("the ESP32 refuses with the code {code}")
+            WrongVersion -> Log::info("the ESP32 needs ESP-Hosted 3")
+        }
+    }
+}
+
+@doc """
+A web page over Wi-Fi. The radio is an ESP32 with ESP-Hosted at the serial port on pins 1 and 2 of
+the Pico 2, and pin 4 starts it.
+"""
+reactor Main {
+    owns port: UART = Board::console
+    owns clock: Clock = serial_clock
+    owns radio: Pin = radio_pin
+    owns converter: ADC = adc
+    owns listener: DMAChannel = dma0
+    owns speaker: DMAChannel = dma1
+    owns first: Arrived = first_memory
+    owns second: Arrived = second_memory
+    owns leaving: Leaving = leaving_memory
+    owns card: ESPHosted::Card = card_memory
+    owns station: Station::Station = station_memory
+    var receiving: DMAToken<Arrived>
+    var sending: DMAToken<Leaving>
+    var hundredths: i16 = 0
+    var stopped_at: u32 = 0
+
+    on start {
+        port = UART::start(port, clock, 921_600)
+        converter = ADC::start(converter)
+        hundredths = measure(converter)
+        Station::open(station, bits(hundredths as i32, u32))
+        receiving = DMA::start(listener, first, ref port.data, 2048)
+        sending = DMA::send(speaker, leaving, ref port.data, 1)
+        ESPHosted::open(card, Home::name, Home::password, 0)
+    }
+
+    on every 1ms {
+        now = wrap(Bare::time_now() / 1_000_000, u32)
+
+        when now -% stopped_at > 1 {
+            true -> GPIO::high(radio)
+            false -> none
+        }
+
+        (bytes, count) = DMA::halt(receiving)
+        receiving = DMA::start(listener, second, ref port.data, 2048)
+        hear(bytes, count, card, station, now)
+        second = bytes
+        Station::update(station, card, now)
+
+        when WebServer::take_question(station.web, station.question) {
+            Some(ticket) -> answer(station, ticket, hundredths)
+            Nothing -> none
+        }
+
+        when DMA::is_done(sending) {
+            true -> none
+            false -> ret
+        }
+
+        var line: Bounded<u8, 256> = Bounded()
+
+        when ESPHosted::transmit(card, now, line) {
+            true -> {
+                var buffer: Leaving = DMA::abort(sending)
+
+                for (index, byte) in enumerate(line) {
+                    buffer[index] = byte
+                }
+
+                sending = DMA::send(speaker, buffer, ref port.data, max([length(line), 1]))
+            }
+            false -> none
+        }
+    }
+
+    on every 1s {
+        hundredths = measure(converter)
+        now = wrap(Bare::time_now() / 1_000_000, u32)
+
+        when ESPHosted::needs_reset(card, now) {
+            true -> {
+                Log::info("the ESP32 is silent, so it starts again")
+                GPIO::low(radio)
+                stopped_at = now
+                ESPHosted::open(card, Home::name, Home::password, now)
+            }
+            false -> none
+        }
+    }
+}

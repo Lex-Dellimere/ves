@@ -1,0 +1,350 @@
+@module """
+A driver for the network cards of virtual machines (Virtio 1.2, with registers in memory).
+"""
+module Net::Card::VirtIO {
+    use Net::Card::VirtIO::Rings
+    use Net::Ethernet
+
+    @type """
+    The registers of a card that an emulator gives, as its standard names them.
+    """
+    type Registers: layout {
+        magic: u32 at byte 0 read
+        version: u32 at byte 4 read
+        kind: u32 at byte 8 read
+        offers: u32 at byte 16 read
+        offers_part: u32 at byte 20 write
+        wants: u32 at byte 32 write
+        wants_part: u32 at byte 36 write
+        ring: u32 at byte 48 write
+        most_places: u32 at byte 52 read
+        places: u32 at byte 56 write
+        is_ready: u32 at byte 68
+        look: u32 at byte 80 write
+        events: u32 at byte 96 read
+        seen: u32 at byte 100 write
+        status: u32 at byte 112
+        table_low: u32 at byte 128 write
+        table_high: u32 at byte 132 write
+        given_low: u32 at byte 144 write
+        given_high: u32 at byte 148 write
+        back_low: u32 at byte 160 write
+        back_high: u32 at byte 164 write
+        card_low: u32 at byte 256 read
+        card_high: u32 at byte 260 read
+    } $ {
+        public
+    }
+
+    @type """
+    given counts the places that the card got, for incoming and outgoing frames, and back those
+    that it has returned and the program has seen.
+    """
+    type Driver: record {
+        given: [u16; 2]
+        back: [u16; 2]
+    } $ {
+        public
+    }
+
+    @type """
+    Says that a card runs, and where its memory begins. Only start gives one, so the build refuses a
+    program that uses a card which may not be there.
+    """
+    type Ready: record {
+        start: usize
+    } $ {
+        public
+        sealed
+    }
+
+    @doc """
+    What the driver takes of the region that it shares with the card, which begins at a multiple of
+    16.
+    """
+    memory_size: usize = 0x1_1000 $ {
+        public
+    }
+
+    @doc """
+    The bytes that the card puts before each frame. The program needs none of them.
+    """
+    card_front: usize = 12
+
+    @doc """
+    The word that a card has in its first register, and the kind of one for a network.
+    """
+    magic_word: u32 = 0x7472_6976
+
+    network_kind: u32 = 1
+
+    @doc """
+    The steps of the start that the program tells the card, each with the ones before it: it has
+    seen the card, has a driver for it, agrees on what the card can do, and is done (Virtio, 2.1).
+    """
+    is_seen: u32 = 1
+
+    has_driver: u32 = 3
+
+    is_agreed: u32 = 11
+
+    is_done: u32 = 15
+
+    @doc """
+    What the driver asks of a card: a name, and the rules of version 1 in the second part.
+    """
+    wants_name: u32 = 0x20
+
+    wants_version_1: u32 = 1
+
+    @function """
+    Starts the card, and gives it all places for incoming frames. Gives Nothing when there is no
+    card or it refuses. The region needs memory_size bytes that nothing else uses.
+    """
+    start(change driver: Driver, change card: Registers, change memory: Region) = Maybe<Ready> {
+        is_card = card.magic == magic_word and card.version == 2 and card.kind == network_kind
+
+        when is_card and memory.size >= memory_size and reset_card(card) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        ready = Ready { start = memory.start }
+        driver.given = [0, 0]
+        driver.back = [0, 0]
+        clear_memory(memory)
+
+        when agree_on_parts(card) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when prepare(ready, card, Rings::incoming) and prepare(ready, card, Rings::outgoing) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        for place in 0..(Rings::places - 1) {
+            Rings::describe_incoming(ready, memory, place)
+            Rings::give(ready, driver, memory, Rings::incoming, place)
+        }
+
+        card.status = is_done
+        card.look = Rings::incoming
+
+        Some(ready)
+    } $ {
+        public
+    }
+
+    clear_memory(change memory: Region) = none {
+        for word in 0..(memory_size / 4 - 1) {
+            Memory::write(memory, bits(memory.start +% (word *% 4), addr), 0 as u32)
+        }
+    }
+
+    @function """
+    Waits until the card has let go of all memory, which it may still use after a fault of the
+    program. Gives false when it doesn't.
+    """
+    reset_card(change card: Registers) = bool {
+        card.status = 0
+
+        when wait card.status == 0 within 100_000_000 cycles {
+            Done(_) -> true
+            Late -> false
+        }
+    }
+
+    @function """
+    Tells the card what the driver wants. Gives false when the card doesn't offer it or refuses.
+    """
+    agree_on_parts(change card: Registers) = bool {
+        card.status = is_seen
+        card.status = has_driver
+
+        when offers_part(card, 0, wants_name) and offers_part(card, 1, wants_version_1) {
+            true -> none
+            false -> ret false
+        }
+
+        card.wants_part = 0
+        card.wants = wants_name
+        card.wants_part = 1
+        card.wants = wants_version_1
+        card.status = is_agreed
+
+        card.status == is_agreed
+    }
+
+    offers_part(change card: Registers, part: u32, wanted: u32) = bool {
+        card.offers_part = part
+        offered = card.offers
+
+        (offered & wanted) == wanted
+    }
+
+    @function """
+    Tells the card where a ring lies. Gives false when the ring is in use or too small.
+    """
+    prepare(ready: Ready, change card: Registers, ring: usize) = bool {
+        card.ring = wrap(ring, u32)
+
+        when card.is_ready == 0 and card.most_places >= Rings::places {
+            true -> none
+            false -> ret false
+        }
+
+        card.places = Rings::places
+        card.table_low = wrap(Rings::find_table(ready, ring), u32)
+        card.table_high = 0
+        card.given_low = wrap(Rings::find_given(ready, ring), u32)
+        card.given_high = 0
+        card.back_low = wrap(Rings::find_returned(ready, ring), u32)
+        card.back_high = 0
+        card.is_ready = 1
+
+        true
+    }
+
+    @function """
+    Takes the next frame that has come: its front, and what it carries into packet. Gives false when
+    there is none. A frame that is too short or doesn't fit leaves packet empty.
+    """
+    receive(
+        ready: Ready,
+        change driver: Driver,
+        change card: Registers,
+        change memory: Region,
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        returned = when Rings::take_back(ready, driver, memory, Rings::incoming) {
+            Some(returned) -> returned
+            Nothing -> ret false
+        }
+
+        Bounded::clear(packet)
+        place: usize = (returned.place as usize) % Rings::places
+        size: usize = min([returned.size as usize, Rings::buffer_size]) -| card_front
+        first = Rings::find_buffer(ready, Rings::incoming, place) +% card_front
+        count = size -| Ethernet::front_size
+
+        when count > 0 and count <= room {
+            true -> {
+                front = validate(Memory::read_array(memory, bits(first, addr)))
+                begin = bits(first +% Ethernet::front_size, addr)
+                Memory::view(memory, begin, count, (bytes) -> keep_bytes(packet, bytes))
+            }
+            false -> none
+        }
+
+        Rings::give(ready, driver, memory, Rings::incoming, place)
+        card.look = Rings::incoming
+
+        true
+    } $ {
+        public
+    }
+
+    keep_bytes(change packet: Bounded<u8, room>, bytes: untrusted [u8; ..2048]) = none {
+        when length(packet) + length(bytes) <= room {
+            true -> Bounded::append_all(packet, validate(bytes))
+            false -> none
+        }
+    }
+
+    @function """
+    Sends a frame with this front and what it carries. Gives false when all places still wait for
+    the card. A frame that is shorter than 60 bytes gets zeros behind it.
+    """
+    send(
+        ready: Ready,
+        change driver: Driver,
+        change card: Registers,
+        change memory: Region,
+        front: Ethernet::Front,
+        packet: [u8; ..1500],
+    ) = bool {
+        take_all_back(ready, driver, memory)
+        count: u16 = driver.given[Rings::outgoing]
+
+        when count -% driver.back[Rings::outgoing] < Rings::places {
+            true -> none
+            false -> ret false
+        }
+
+        place: usize = count % Rings::places
+        size: usize = max([Ethernet::front_size + length(packet), Ethernet::least])
+        write_frame(memory, Rings::find_buffer(ready, Rings::outgoing, place), front, packet, size)
+        Rings::describe_outgoing(ready, memory, place, card_front +% size)
+        Rings::give(ready, driver, memory, Rings::outgoing, place)
+        card.look = Rings::outgoing
+
+        true
+    } $ {
+        public
+    }
+
+    take_all_back(ready: Ready, change driver: Driver, change memory: Region) = none {
+        for _ in 1..Rings::places {
+            when Rings::take_back(ready, driver, memory, Rings::outgoing) {
+                Some(_) -> none
+                Nothing -> ret
+            }
+        }
+    }
+
+    @function """
+    Writes a frame of size bytes into the buffer that begins at first, with zeros behind a packet
+    that is too short for a cable.
+    """
+    write_frame(
+        change memory: Region,
+        first: usize,
+        front: Ethernet::Front,
+        packet: [u8; ..1500],
+        size: usize,
+    ) = none {
+        zeros: [u8; Ethernet::least] = map(0..(Ethernet::least - 1), (_) -> 0)
+        begin = first +% card_front
+
+        when size > Ethernet::least {
+            true -> Memory::write_all(memory, bits(first, addr), zeros[0..(card_front - 1)])
+            false -> {
+                Memory::write_all(memory, bits(first, addr), zeros)
+                Memory::write_all(memory, bits(begin, addr), zeros)
+            }
+        }
+
+        Memory::write_all(memory, bits(begin, addr), front)
+        Memory::write_all(memory, bits(begin +% Ethernet::front_size, addr), packet)
+    }
+
+    @function """
+    Tells the card that its interrupt was seen.
+    """
+    answer_interrupt(change card: Registers) = none {
+        card.seen = card.events
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the hardware address of the card, 6 bytes.
+    """
+    read_name(card: Registers) = Ethernet::Card {
+        low = card.card_low
+        high = card.card_high
+
+        map(
+            0..5,
+            (index) -> when index < 4 {
+                true -> wrap(low >> ((index & 3) * 8), u8)
+                false -> wrap(high >> ((index & 3) * 8), u8)
+            },
+        )
+    } $ {
+        public
+    }
+}

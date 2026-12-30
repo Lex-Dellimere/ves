@@ -1,0 +1,262 @@
+module Thumb::Selection::Operands {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Selection::Numbers
+    use Thumb::Encoding::Registers
+    use Thumb::Calls::State
+    use Thumb::Selection::Sums
+    use Thumb::Encoding::UnitCodes
+    use Work
+
+    is_fixed(held: Program::Operation) = bool {
+        held.kind == Constant or held.kind == StaticAddress or held.kind == FrameAddress
+    } $ {
+        public
+    }
+
+    number_of(work: Work::Tables, operand: u32) = Maybe<u32> {
+        held = work.program.operations[Shape::source(work, operand)]
+
+        when held.kind == Constant {
+            true -> Some(wrap(held.constant, u32))
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    is_joined(work: Work::Tables, operand: u32) = bool {
+        Shape::role_of(work, Shape::source(work, operand)) == Joined
+    } $ {
+        public
+    }
+
+    inner(work: Work::Tables, operand: u32) = Program::Operation {
+        work.program.operations[Shape::source(work, operand)]
+    } $ {
+        public
+    }
+
+    load_stack(change work: Work::Tables, to: u8, distance: u32) = none {
+        place = distance +% work.thumb.pushed
+        is_even = place % 4 == 0
+
+        when (is_even and place <= 1020 and Encoder::is_low(to), place <= 4095) {
+            (true, _) -> Encoder::half(work, 0x9800 | ((to as u32) *% 256) | (place / 4))
+            (false, true) -> Encoder::pair(work, 0xF8DD, ((to as u32) *% 4096) | place)
+            (false, false) -> {
+                Numbers::load(work, to, place)
+                Encoder::pair(work, 0xF85D, ((to as u32) *% 4096) | to)
+            }
+        }
+    } $ {
+        public
+    }
+
+    store_stack(change work: Work::Tables, from: u8, distance: u32) = none {
+        place = distance +% work.thumb.pushed
+        is_even = place % 4 == 0
+
+        when (is_even and place <= 1020 and Encoder::is_low(from), place <= 4095) {
+            (true, _) -> Encoder::half(work, 0x9000 | ((from as u32) *% 256) | (place / 4))
+            (false, true) -> Encoder::pair(work, 0xF8CD, ((from as u32) *% 4096) | place)
+            (false, false) -> {
+                before = work.thumb.taken
+                Registers::hold(work, from)
+                held = Registers::spare(work)
+                Numbers::load(work, held, distance +% work.thumb.pushed)
+                Encoder::pair(work, 0xF84D, ((from as u32) *% 4096) | held)
+                work.thumb.taken = before
+            }
+        }
+    } $ {
+        public
+    }
+
+    load_unit(change work: Work::Tables, to: u8, distance: u32) = none {
+        place = distance +% work.thumb.pushed
+
+        when place <= 1020 and place % 4 == 0 {
+            true -> UnitCodes::memory(work, true, to, Encoder::stack, place)
+            false -> {
+                spare = Registers::spare(work)
+                load_stack(work, spare, distance)
+                UnitCodes::move(work, to, spare)
+            }
+        }
+    } $ {
+        public
+    }
+
+    store_unit(change work: Work::Tables, from: u8, distance: u32) = none {
+        place = distance +% work.thumb.pushed
+
+        when place <= 1020 and place % 4 == 0 {
+            true -> UnitCodes::memory(work, false, from, Encoder::stack, place)
+            false -> {
+                spare = Registers::spare(work)
+                UnitCodes::move(work, spare, from)
+                store_stack(work, spare, distance)
+            }
+        }
+    } $ {
+        public
+    }
+
+    make_in_unit(change work: Work::Tables, value: u32, to: u8) = none {
+        held = work.program.operations[value]
+        number: u32 = wrap(held.constant, u32)
+
+        when held.kind == Constant and Numbers::load_unit(work, to, number) {
+            true -> none
+            false -> {
+                spare = Registers::spare(work)
+                make_whole(work, value, spare)
+                UnitCodes::move(work, to, spare)
+            }
+        }
+
+        when held.kind {
+            Constant -> UnitCodes::note_number(work, to, number)
+            _ -> none
+        }
+    }
+
+    make(change work: Work::Tables, value: u32, to: u8) = none {
+        when UnitCodes::is_unit(to) {
+            true -> make_in_unit(work, value, to)
+            false -> make_whole(work, value, to)
+        }
+    } $ {
+        public
+    }
+
+    make_whole(change work: Work::Tables, value: u32, to: u8) = none {
+        held = work.program.operations[value]
+
+        when held.kind {
+            StaticAddress -> Numbers::load_static(work, to, wrap(held.constant, u32), 0)
+            FrameAddress -> {
+                distance = Frame::slot_distance(work, held.constant) +% work.thumb.pushed
+                Sums::add_number(work, to, Encoder::stack, distance)
+            }
+            _ -> Numbers::load(work, to, wrap(held.constant, u32))
+        }
+    }
+
+    into(change work: Work::Tables, operand: u32, to: u8) = none {
+        value = Shape::source(work, operand)
+        is_plain = Shape::role_of(work, value) == Plain
+
+        when is_plain {
+            true -> none
+            false -> {
+                make(work, value, to)
+
+                ret
+            }
+        }
+
+        held = held_register(work, value)
+
+        when (held, is_fixed(work.program.operations[value])) {
+            (^nowhere, true) -> make(work, value, to)
+            (^nowhere, false) -> load_stack(work, to, Frame::spot(work, value).distance)
+            _ -> UnitCodes::move(work, to, held)
+        }
+    } $ {
+        public
+    }
+
+    is_listed(work: Work::Tables, value: u32) = bool {
+        first = work.shape.values[Shape::index_of(work, value)].uses
+
+        _ = for _ in 1..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret false
+                _ -> none
+            }
+
+            held = work.shape.uses[at]
+
+            when held.user == work.thumb.current {
+                true -> ret true
+                false -> held.next
+            }
+        }
+
+        false
+    }
+
+    nowhere: u8 = 255 $ {
+        public
+    }
+
+    held_register(work: Work::Tables, operand: u32) = u8 {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> none
+            _ -> ret nowhere
+        }
+
+        when is_fixed(work.program.operations[value]) and not is_listed(work, value) {
+            true -> ret nowhere
+            false -> none
+        }
+
+        spot = Frame::spot(work, value)
+
+        when spot.is_memory {
+            true -> nowhere
+            false -> spot.register
+        }
+    } $ {
+        public
+    }
+
+    in_register(change work: Work::Tables, operand: u32) = u8 {
+        held = held_register(work, operand)
+
+        when held < UnitCodes::first {
+            true -> {
+                Registers::hold(work, held)
+                held
+            }
+            false -> {
+                spare = Registers::spare(work)
+                into(work, operand, spare)
+                spare
+            }
+        }
+    } $ {
+        public
+    }
+
+    target(change work: Work::Tables, number: u32) = u8 {
+        spot = Frame::spot(work, number)
+
+        when spot.is_memory or UnitCodes::is_unit(spot.register) {
+            true -> Registers::spare(work)
+            false -> {
+                Registers::hold(work, spot.register)
+                spot.register
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep(change work: Work::Tables, number: u32, from: u8) = none {
+        spot = Frame::spot(work, number)
+
+        when spot.is_memory {
+            true -> store_stack(work, from, spot.distance)
+            false -> UnitCodes::move(work, spot.register, from)
+        }
+    } $ {
+        public
+    }
+}

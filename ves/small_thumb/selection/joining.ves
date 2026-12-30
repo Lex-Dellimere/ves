@@ -1,0 +1,246 @@
+module SmallThumb::Selection::Joining {
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Shape
+    use SmallThumb::Selection::Fits
+    use SmallThumb::Selection::MemoryAccess
+    use SmallThumb::Selection::OperandOrder
+    use Thumb::Encoding::Fields
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Work
+
+    find(change work: Work::Tables) = none {
+        Bounded::clear(work.thumb.vetoes)
+        count: u32 = length(work.shape.values)
+        each(1..count, (_) -> Bounded::append(work.thumb.vetoes, false))
+
+        for index in 1..count {
+            when work.shape.values[index -% 1].role {
+                Plain -> veto_address(work, work.shape.first +% index -% 1)
+                _ -> none
+            }
+        }
+
+        for back in 1..count {
+            number = work.shape.first +% count -% back
+
+            when Shape::role_of(work, number) {
+                Plain -> join(work, number)
+                _ -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_single(work: Work::Tables, value: u32) = bool {
+        held = work.shape.values[Shape::index_of(work, value)]
+
+        held.role == Plain and held.use_count == 1
+    }
+
+    set_joined(change work: Work::Tables, value: u32) = none {
+        work.shape.values[Shape::index_of(work, value)].role = Joined
+    }
+
+    width_of(operation: Program::Operation) = u8 {
+        when operation.kind {
+            Load -> clamp(operation.second, u8)
+            _ -> operation.width
+        }
+    }
+
+    is_frame_address(work: Work::Tables, operand: u32) = bool {
+        Operands::inner(work, operand).kind == FrameAddress
+    }
+
+    fits_access(
+        work: Work::Tables,
+        operation: Program::Operation,
+        sum: Program::Operation,
+        distance: u32,
+    ) = bool {
+        whole = distance +% wrap(operation.constant, u32)
+        width = width_of(operation)
+
+        when is_frame_address(work, sum.first) {
+            true -> whole < 1024
+            false -> MemoryAccess::reaches(whole, width)
+        }
+    }
+
+    veto_address(change work: Work::Tables, number: u32) = none {
+        operation = work.program.operations[number]
+        _ = (operation.kind == Load or operation.kind == Store) or ret
+        address = Shape::source(work, operation.first)
+        sum = work.program.operations[address]
+        _ = sum.kind == Add or ret
+
+        fits = when Operands::number_of(work, sum.second) {
+            Some(distance) -> fits_access(work, operation, sum, distance)
+            Nothing -> operation.constant == 0
+        }
+
+        when fits {
+            true -> none
+            false -> work.thumb.vetoes[Shape::index_of(work, address)] = true
+        }
+    }
+
+    join(change work: Work::Tables, number: u32) = none {
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Add -> when joins_address(work, number) {
+                true -> set_joined(work, number)
+                false -> none
+            }
+            AndBits -> join_mask(work, operation)
+            OrBits -> join_turn(work, number, operation)
+            ExtendSign -> join_field(work, operation.first, clamp(operation.constant, u32))
+            Branch -> join_test(work, operation.first, true)
+            FaultWhen -> join_test(work, operation.first, true)
+            Select -> join_choice(work, number, operation)
+            CompareWide -> set_joined(work, operation.third)
+            _ -> none
+        }
+    }
+
+    joins_address(work: Work::Tables, number: u32) = bool {
+        index = Shape::index_of(work, number)
+        held = work.shape.values[index]
+        only_addresses = held.address_uses == held.use_count and held.use_count > 0
+
+        only_addresses and not work.thumb.vetoes[index] and not Patterns::is_low_half(work, number)
+    }
+
+    join_bytes(change work: Work::Tables, operand: u32, root: u32) = none {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        _ = value != root or ret
+        set_joined(work, value)
+        join_bytes(work, held.first, root)
+
+        when held.kind {
+            OrBits -> join_bytes(work, held.second, root)
+            _ -> none
+        }
+    } $ {
+        depth 64
+    }
+
+    join_turn(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when Fields::reversed(work, number, held) {
+            Some(root) -> {
+                join_bytes(work, held.first, root)
+                join_bytes(work, held.second, root)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when Fields::rotation(work, held) {
+            Some(turn) -> {
+                set_joined(work, turn.left)
+                set_joined(work, turn.right)
+            }
+            Nothing -> none
+        }
+    }
+
+    join_turned(change work: Work::Tables, operand: u32) = bool {
+        value = Shape::source(work, operand)
+        fits = is_single(work, value) and Patterns::is_turned(work, work.program.operations[value])
+
+        when fits {
+            true -> set_joined(work, value)
+            false -> none
+        }
+
+        fits
+    }
+
+    join_mask(change work: Work::Tables, operation: Program::Operation) = none {
+        (masked, masks) = OperandOrder::ordered(work, operation)
+
+        when Operands::number_of(work, masks) {
+            Some(mask) -> join_field(work, masked, Immediates::low_bits(mask))
+            Nothing -> when join_turned(work, operation.second) {
+                true -> none
+                false -> {
+                    _ = join_turned(work, operation.first)
+                }
+            }
+        }
+    }
+
+    join_field(change work: Work::Tables, operand: u32, bits_kept: u32) = none {
+        value = Shape::source(work, operand)
+        inner = work.program.operations[value]
+        is_right = inner.kind == ShiftRight or inner.kind == ShiftRightSigned
+        _ = (is_right and is_single(work, value) and bits_kept != 0) or ret
+
+        by = when Operands::number_of(work, inner.second) {
+            Some(count) -> count
+            Nothing -> ret
+        }
+
+        is_extended = (bits_kept == 8 or bits_kept == 16) and by != 0
+
+        when by != 0 and by +% bits_kept <= 32 and not is_extended {
+            true -> set_joined(work, value)
+            false -> none
+        }
+    }
+
+    is_test(kind: Program::OperationKind) = bool -> kind == Compare or kind == CompareWide
+
+    join_test(change work: Work::Tables, operand: u32, is_alone: bool) = none {
+        value = Shape::source(work, operand)
+        test = work.program.operations[value]
+        fits = is_test(test.kind) and (is_single(work, value) or not is_alone)
+        _ = fits or ret
+        set_joined(work, value)
+
+        when test.kind {
+            CompareWide -> set_joined(work, test.third)
+            _ -> join_bits(work, test)
+        }
+    }
+
+    join_choice(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        value = Shape::source(work, operation.first)
+        held = work.shape.values[Shape::index_of(work, value)]
+        after = work.program.operations[operation.next]
+        is_secret = Builder::is_secret(work, number) or Builder::is_secret(work, value)
+
+        is_pair = (held.use_count == 2 and after.kind == Select and
+            Shape::source(work, after.first) == value and
+            Shape::role_of(work, operation.next) == Plain)
+
+        when held.role == Plain and (held.use_count == 1 or is_pair) and not is_secret {
+            true -> join_test(work, value, false)
+            false -> none
+        }
+    }
+
+    join_bits(change work: Work::Tables, test: Program::Operation) = none {
+        is_equality = test.condition == Equal or test.condition == NotEqual
+
+        when Patterns::compared_number(work, test) {
+            Some(value) if is_equality and value == 0 -> {
+                inner = Shape::source(work, test.first)
+                is_masked = work.program.operations[inner].kind == AndBits
+
+                when is_masked and is_single(work, inner) {
+                    true -> set_joined(work, inner)
+                    false -> none
+                }
+            }
+            _ -> none
+        }
+    }
+}

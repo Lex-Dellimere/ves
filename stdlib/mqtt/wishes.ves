@@ -1,0 +1,226 @@
+@module """
+The topics that a client asks for (MQTT 3.1.1, 3.8 and 3.9).
+"""
+module MQTT::Wishes {
+    use MQTT::Outbox
+    use MQTT::Packet
+
+    @type """
+    list has the wishes as they stand in a packet: each is a topic with its length in two bytes in
+    front, and its quality behind it. number belongs to the packet that waits for an answer.
+    """
+    type Wishes<room: usize>: record {
+        list: Bounded<u8, room>
+        place: Outbox::Place
+        number: u16
+    } $ {
+        public
+    }
+
+    @type """
+    Where a wish stands in the list: size bytes of topic from first on, and its quality.
+    """
+    type Wish: record {
+        first: usize
+        size: usize
+        quality: usize
+    }
+
+    @type """
+    What an answer says. Taken tells whether the broker took all wishes as they are.
+    """
+    type Answer: choice -> u8 {
+        NotOurs
+        Wrong
+        Taken: bool
+    } $ {
+        public
+    }
+
+    first_byte: u8 = 0x82
+
+    @doc """
+    The bytes that a wish has more than its topic, and those of the number before all of them.
+    """
+    extra_size: usize = 3
+
+    number_size: usize = 2
+
+    @doc """
+    The least bytes of a wish, one with a topic of one letter.
+    """
+    least_size: usize = 4
+
+    refused: u8 = 0x80
+
+    @function """
+    Forgets the wishes for topics.
+    """
+    clear(change wishes: Wishes<room>) = none {
+        Bounded::clear(wishes.list)
+        wishes.place = Free
+        wishes.number = 0
+    } $ {
+        public
+    }
+
+    read_wish(list: Bounded<u8, room>, start: usize) = Maybe<Wish> {
+        low: usize = start +| 1
+
+        when start < length(list) and low < length(list) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        size: usize = ((list[start] as usize) << 8) | list[low]
+        first: usize = start +| 2
+
+        Some(Wish { first = first, size = size, quality = first +| size })
+    }
+
+    find(wishes: Wishes<room>, topic: [u8; ..256]) = Maybe<Wish> {
+        var start: usize = 0
+
+        for _ in 1..(room / least_size) {
+            wish = when read_wish(wishes.list, start) {
+                Some(wish) -> wish
+                Nothing -> ret Nothing
+            }
+
+            when wish.size == length(topic) and stands_at(wishes.list, wish.first, topic) {
+                true -> ret Some(wish)
+                false -> start = wish.quality +| 1
+            }
+        }
+
+        Nothing
+    }
+
+    stands_at(list: Bounded<u8, room>, first: usize, text: [u8; ..256]) = bool {
+        for (index, letter) in enumerate(text) {
+            place = first +| index
+
+            when place < length(list) and list[place] == letter {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    @function """
+    The size of the rest of a packet that asks for this topic alone.
+    """
+    count_bytes_with(topic: [u8; ..256]) = usize {
+        number_size + length(topic) + extra_size
+    } $ {
+        public
+    }
+
+    @function """
+    A second wish for a topic gives the first one another quality. Gives false when all wishes
+    together don't fit into one packet.
+    """
+    add(change wishes: Wishes<room>, topic: [u8; ..256], quality: u8) = bool {
+        when find(wishes, topic) {
+            Some(wish) -> set_quality(wishes, wish.quality, quality)
+            Nothing -> when Packet::fits(room, count_bytes_with(topic) +| length(wishes.list)) {
+                true -> {
+                    Packet::put_text(wishes.list, topic)
+                    Packet::put(wishes.list, quality)
+                }
+                false -> ret false
+            }
+        }
+
+        wishes.place = Waiting
+
+        true
+    } $ {
+        public
+    }
+
+    set_quality(change wishes: Wishes<room>, place: usize, quality: u8) = none {
+        when place < length(wishes.list) {
+            true -> wishes.list[place] = quality
+            false -> none
+        }
+    }
+
+    @function """
+    A broker may have forgotten the wishes, so they go out on each new line.
+    """
+    tell_again(change wishes: Wishes<room>) = none {
+        wishes.place = when length(wishes.list) {
+            0 -> Free
+            _ -> Waiting
+        }
+    } $ {
+        public
+    }
+
+    write(change wishes: Wishes<room>, change line: Bounded<u8, space>, number: u16) = none {
+        wishes.place = Sent
+        wishes.number = number
+        Packet::put_front(line, first_byte, length(wishes.list) +| number_size)
+        Packet::put_number(line, number)
+
+        Packet::put_all(line, wishes.list)
+    } $ {
+        public
+    }
+
+    @function """
+    An answer has a code for each wish, in the same order.
+    """
+    take_answer(change wishes: Wishes<room>, body: Bounded<u8, room>) = Answer {
+        number = when body {
+            [high, low, _, ..] -> ((high as u16) << 8) | low
+            _ -> ret Wrong
+        }
+
+        when wishes.place == Sent and number == wishes.number {
+            true -> none
+            false -> ret NotOurs
+        }
+
+        wishes.place = Free
+
+        compare(wishes.list, body)
+    } $ {
+        public
+    }
+
+    compare(list: Bounded<u8, room>, body: Bounded<u8, room>) = Answer {
+        var start: usize = 0
+        var place: usize = number_size
+        var are_taken: bool = true
+
+        for _ in 0..(room / least_size) {
+            wish = when read_wish(list, start) {
+                Some(wish) -> wish
+                Nothing -> when place == length(body) {
+                    true -> ret Taken(are_taken)
+                    false -> ret Wrong
+                }
+            }
+
+            when place < length(body) and wish.quality < length(list) {
+                true -> none
+                false -> ret Wrong
+            }
+
+            when body[place] {
+                0..2 -> are_taken = are_taken and body[place] >= list[wish.quality]
+                ^refused -> are_taken = false
+                _ -> ret Wrong
+            }
+
+            start = wish.quality +| 1
+            place = place +| 1
+        }
+
+        Wrong
+    }
+}

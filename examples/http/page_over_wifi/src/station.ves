@@ -1,0 +1,188 @@
+@module """
+What the board is in its network: an address from the router, and a web server behind it.
+"""
+module Station {
+    use HTTP
+    use HTTP::WebServer
+    use Net::Card::ESPHosted
+    use Net::DHCP
+    use Net::DHCP::Client
+    use Net::Ethernet
+    use Net::IP
+    use Net::IP::Header
+    use Net::TCP
+    use Net::UDP
+
+    @type """
+    mark is a number that changes with everything that comes, for what nobody shall guess.
+    """
+    type Station: record {
+        port: Ethernet::Port<8>
+        host: IP::Host
+        lease: Client::Client
+        web: WebServer::WebServer<4, 4096, 64>
+        question: HTTP::Question<64>
+        mark: u32
+    } $ {
+        public
+    }
+
+    open(change station: Station, mark: u32) = none {
+        station.mark = mark
+        WebServer::open(station.web, 80)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins in a network that has let the board in. Its address comes from there.
+    """
+    begin(change station: Station, card: Ethernet::Card) = none {
+        Ethernet::open(station.port, card, DHCP::nobody)
+        IP::open(station.host, DHCP::nobody)
+        Client::clear(station.lease, station.host, card, make_next_mark(station))
+    } $ {
+        public
+    }
+
+    make_next_mark(change station: Station) = u32 {
+        passed = wrap(Bare::time_now(), u32)
+        station.mark = station.mark *% 1_664_525 +% passed +% 1_013_904_223
+
+        station.mark ^ (station.mark >> 15)
+    }
+
+    @function """
+    Reads a packet of the network: a question about the address, a ping, the router, or a visitor.
+    """
+    hear(
+        change station: Station,
+        change card: ESPHosted::Card,
+        front: Ethernet::Front,
+        packet: Bounded<u8, 1500>,
+        now: u32,
+    ) = none {
+        var back: Ethernet::Front = front
+        var answer: Bounded<u8, 28> = Bounded()
+
+        when Ethernet::receive(station.port, front, packet, now, back, answer) {
+            NoNews -> none
+            Answer -> {
+                _ = ESPHosted::send(card, back, answer, now)
+            }
+            Packet -> {
+                from: IP::Address = map(0..3, (index) -> Header::read_byte(packet, index + 12))
+                Ethernet::learn(station.port, from, Ethernet::read_sender(front), now)
+                take_packet(station, card, packet, now)
+            }
+        }
+    } $ {
+        public
+    }
+
+    take_packet(
+        change station: Station,
+        change card: ESPHosted::Card,
+        packet: Bounded<u8, 1500>,
+        now: u32,
+    ) = none {
+        var answer: Bounded<u8, 1500> = Bounded()
+
+        part = when IP::receive(station.host, packet, answer) {
+            NoNews -> ret
+            Answer -> {
+                send(station, card, answer, now)
+
+                ret
+            }
+            Came(part) -> part
+        }
+
+        when UDP::read(packet, part) {
+            Some(message) -> {
+                when Client::receive(station.lease, station.host, packet, message, now) {
+                    true -> show_address(station)
+                    false -> none
+                }
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        is_taken = WebServer::receive(station.web, packet, part, now)
+
+        when not is_taken and TCP::refuse(station.host, packet, part, answer) {
+            true -> send(station, card, answer, now)
+            false -> none
+        }
+    }
+
+    show_address(change station: Station) = none {
+        station.port.address = station.host.address
+        (a, b) = (station.host.address[0], station.host.address[1])
+        (c, d) = (station.host.address[2], station.host.address[3])
+        Log::info("the page is at http://{a}.{b}.{c}.{d}")
+    }
+
+    @function """
+    Sends what is due, one packet at a time: the ESP32 has to take one before the next.
+    """
+    update(change station: Station, change card: ESPHosted::Card, now: u32) = none {
+        WebServer::update(station.web, make_next_mark(station), now)
+
+        when ESPHosted::is_free(card) {
+            true -> none
+            false -> ret
+        }
+
+        var packet: Bounded<u8, 1500> = Bounded()
+        had = station.host.address
+
+        when Client::transmit(station.lease, station.host, now, packet) {
+            true -> {
+                send(station, card, packet, now)
+
+                ret
+            }
+            false -> none
+        }
+
+        when station.host.address == had {
+            true -> none
+            false -> show_address(station)
+        }
+
+        when WebServer::transmit(station.web, station.host, now, packet) {
+            true -> send(station, card, packet, now)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends a packet to the computer that it goes to first. When its card is not known, the board asks
+    for it, and whoever sent the packet sends it again.
+    """
+    send(
+        change station: Station,
+        change card: ESPHosted::Card,
+        packet: [u8; ..1500],
+        now: u32,
+    ) = none {
+        to: IP::Address = map(0..3, (index) -> Header::read_byte(packet, index + 16))
+        next = Client::find_next_computer(station.lease, to)
+
+        when Ethernet::find_front(station.port, next, now) {
+            Some(front) -> {
+                _ = ESPHosted::send(card, front, packet, now)
+            }
+            Nothing -> {
+                var question: Bounded<u8, 28> = Bounded()
+                front = Ethernet::ask(station.port, question, next)
+                _ = ESPHosted::send(card, front, question, now)
+            }
+        }
+    }
+}

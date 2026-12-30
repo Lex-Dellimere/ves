@@ -1,0 +1,264 @@
+@module """
+A router between a home, the world, which it hides the home from, and guests.
+"""
+module Gate {
+    use Net::IP
+    use Net::IP::Header
+    use Net::Router
+    use Net::Router::Routes
+    use Net::UDP
+
+    @type """
+    packet is the one in work, answer a report of the router, and way where packet goes.
+    """
+    type Gate: record {
+        router: Router::Router<3, 64>
+        packet: Bounded<u8, 1500>
+        answer: Bounded<u8, 100>
+        way: Routes::Way
+        now: u32
+    } $ {
+        public
+    }
+
+    @type """
+    What the router did with a packet.
+    """
+    type Fate: choice -> u8 {
+        Stopped
+        Kept
+        Answered
+        Carried
+    } $ {
+        public
+    }
+
+    @type """
+    The ends of a message.
+    """
+    type Line: record {
+        from: IP::Address
+        from_port: u16
+        to: IP::Address
+        to_port: u16
+    } $ {
+        public
+    }
+
+    inside: u8 = 0 $ {
+        public
+    }
+
+    outside: u8 = 1 $ {
+        public
+    }
+
+    guests: u8 = 2 $ {
+        public
+    }
+
+    routes: [Routes::Route; 4] = [
+        Routes::Route { network = [10, 1, 0, 0], bits = 24, side = inside, next = Routes::direct },
+        Routes::Route { network = [10, 2, 0, 0], bits = 24, side = outside, next = Routes::direct },
+        Routes::Route { network = [10, 3, 0, 0], bits = 24, side = guests, next = Routes::direct },
+        Routes::Route { network = [9, 0, 0, 0], bits = 8, side = outside, next = [10, 2, 0, 9] },
+    ]
+
+    @doc """
+    The routes of a router that sends everything else to the world.
+    """
+    wide_routes: [Routes::Route; 3] = [
+        Routes::Route { network = [10, 1, 0, 0], bits = 24, side = inside, next = Routes::direct },
+        Routes::Route { network = [10, 2, 0, 0], bits = 24, side = outside, next = Routes::direct },
+        Routes::Route { network = [0, 0, 0, 0], bits = 0, side = outside, next = [10, 2, 0, 9] },
+    ]
+
+    judge(wish: Router::Wish) = Router::Verdict {
+        when wish.from_side {
+            ^inside -> Pass
+            ^guests -> Refuse
+            _ -> Ignore
+        }
+    }
+
+    own: IP::Address = [10, 2, 0, 1] $ {
+        public
+    }
+
+    home: IP::Address = [10, 1, 0, 5] $ {
+        public
+    }
+
+    guest: IP::Address = [10, 3, 0, 7] $ {
+        public
+    }
+
+    far: IP::Address = [9, 9, 9, 9] $ {
+        public
+    }
+
+    open(change gate: Gate) = none {
+        Router::open(gate.router)
+        gate.router.sides[0] = Router::Side { address = [10, 1, 0, 1], most = 1500, hides = false }
+        gate.router.sides[1] = Router::Side { address = own, most = 1000, hides = true }
+        gate.router.sides[2] = Router::Side { address = [10, 3, 0, 1], most = 1500, hides = false }
+        gate.now = 0xFFFF_0000
+    } $ {
+        public
+    }
+
+    @function """
+    Sends a message of UDP into the router.
+    """
+    send(change gate: Gate, side: u8, line: Line, words: [u8; ..1472]) = Fate {
+        var host: IP::Host = IP::Host { address = line.from, number = 0 }
+        _ = UDP::write(host, gate.packet, line.to, line.to_port, line.from_port, words)
+
+        pass(gate, side)
+    } $ {
+        public
+    }
+
+    pass(change gate: Gate, side: u8) = Fate {
+        decision = Router::forward(
+            gate.router,
+            routes,
+            side,
+            gate.packet,
+            gate.answer,
+            gate.now,
+            (wish) -> judge(wish),
+        )
+
+        note(gate, decision)
+    } $ {
+        public
+    }
+
+    @function """
+    Lets a packet pass a router that sends everything it doesn't know to the world.
+    """
+    pass_wide(change gate: Gate, side: u8) = Fate {
+        decision = Router::forward(
+            gate.router,
+            wide_routes,
+            side,
+            gate.packet,
+            gate.answer,
+            gate.now,
+            (wish) -> judge(wish),
+        )
+
+        note(gate, decision)
+    } $ {
+        public
+    }
+
+    @function """
+    Lets a packet pass with another place for a report of the router.
+    """
+    pass_into(change gate: Gate, side: u8, change answer: Bounded<u8, room>) = Fate {
+        decision = Router::forward(
+            gate.router,
+            routes,
+            side,
+            gate.packet,
+            answer,
+            gate.now,
+            (wish) -> judge(wish),
+        )
+
+        note(gate, decision)
+    } $ {
+        public
+    }
+
+    note(change gate: Gate, decision: Router::Decision) = Fate {
+        when decision {
+            Leave -> Stopped
+            Here -> Kept
+            Reply -> Answered
+            Carry(way) -> {
+                gate.way = way
+                Carried
+            }
+        }
+    }
+
+    @function """
+    Tells whether the packet is whole, goes out by a side, and has these ends and words. It has
+    crossed one network, and its sum says that there is one.
+    """
+    is_message(gate: Gate, side: u8, line: Line, words: [u8; ..1472]) = bool {
+        part = when Header::read(gate.packet) {
+            Some(part) -> part
+            Nothing -> ret false
+        }
+
+        message = when UDP::read(gate.packet, part) {
+            Some(message) -> message
+            Nothing -> ret false
+        }
+
+        has_sum = (Header::read_pair(gate.packet, 26) != 0 and
+            Header::read_byte(gate.packet, 8) == 63)
+
+        is_way = gate.way.side == side and part.from == line.from and part.to == line.to
+        is_long = message.to_port == line.to_port and message.count == length(words)
+
+        is_same = all(
+            enumerate(words),
+            ((index, byte)) -> Header::read_byte(gate.packet, message.first +| index) == byte,
+        )
+
+        has_sum and is_way and is_long and is_same
+    } $ {
+        public
+    }
+
+    read_from_port(gate: Gate) = u16 {
+        Header::read_pair(gate.packet, 20)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the answer of the router is a whole report of this kind and code.
+    """
+    is_report(gate: Gate, to: IP::Address, kind: u8, code: u8) = bool {
+        part = when Header::read(gate.answer) {
+            Some(part) -> part
+            Nothing -> ret false
+        }
+
+        is_whole = Header::finish(Header::add_up(gate.answer, part.first, part.count, 0)) == 0
+        has_kind = Header::read_byte(gate.answer, 20) == kind
+        has_code = Header::read_byte(gate.answer, 21) == code
+
+        is_whole and has_kind and has_code and part.to == to and part.protocol == 1
+    } $ {
+        public
+    }
+
+    say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+        Linux::write_bytes(out, words)
+        Show::truth(out, is_right)
+
+        Linux::write(out, 0x0A)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the packet another life, and keeps its sum right.
+    """
+    set_life(change gate: Gate, life: u8) = none {
+        old = Header::read_pair(gate.packet, 8)
+        value: u16 = ((life as u16) << 8) | (old & 0xFF)
+        Header::set_sum(gate.packet, 8, value)
+
+        Header::adjust_sum(gate.packet, 10, old, value)
+    } $ {
+        public
+    }
+}

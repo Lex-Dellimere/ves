@@ -1,0 +1,315 @@
+@module """
+Runs a copy of this process beside it, and shares memory between the two.
+"""
+module Process {
+    use SystemCalls
+    use ToolCalls
+
+    @type """
+    A copy of this process. line is the end of a pipe that closes when the copy ends.
+    """
+    type Copy: record {
+        is_copy: bool
+        is_running: bool
+        number: usize
+        line: usize
+    } $ {
+        public
+    }
+
+    @doc """
+    The place of a copy that was not started.
+    """
+    none_running: Copy = Copy { is_copy = false, is_running = false, number = 0, line = 0 } $ {
+        public
+    }
+
+    @type """
+    How a copy ended: with an exit code, or by a signal of the system. Unknown: the system no longer
+    knows it.
+    """
+    type End: choice -> u8 {
+        Exited: u8
+        Stopped: u8
+        Unknown
+    } $ {
+        public
+    }
+
+    call_3(number: usize, first: usize, second: usize, third: usize) = i64 {
+        Native::system_call(number, first, second, third, 0, 0, 0)
+    }
+
+    @function """
+    Makes the whole pages inside a value the same memory in this process and in every copy it starts
+    later. They hold zeros afterwards. Gives false when the system refuses.
+    """
+    share(change value: T) = bool {
+        start = bits(ref value, usize)
+        page: usize = 4096
+        first: usize = ((start +% page) -% 1) & (0 -% page)
+        end: usize = (start +% T::size) & (0 -% page)
+        size = end -% first
+        nowhere: usize = 0 -% 1
+        got = Native::system_call(SystemCalls::map_call, first, size, 3, 0x31, nowhere, 0)
+
+        wrap(got, usize) == first
+    } $ {
+        public
+    }
+
+    clear(start: usize, end: usize) = none {
+        each(1..(end -| start), (index) -> Native::store_byte(start +% index -% 1, 0))
+    }
+
+    @function """
+    Fills a value with zeros and gives the memory of its whole pages back to the system. Gives false
+    when the system refuses.
+    """
+    empty(change value: T) = bool {
+        start = bits(ref value, usize)
+        page: usize = 4096
+        first: usize = ((start +% page) -% 1) & (0 -% page)
+        last = start +% T::size
+        end: usize = last & (0 -% page)
+        clear(start, min([first, last]))
+        clear(max([end, first]), last)
+
+        when end > first {
+            true -> none
+            false -> ret true
+        }
+
+        nowhere: usize = 0 -% 1
+        size = end -% first
+        got = Native::system_call(SystemCalls::map_call, first, size, 3, 0x32, nowhere, 0)
+
+        wrap(got, usize) == first
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the system keep how a process ended until this one asks. It forgets that at once in a
+    program that was started with the signal for it ignored.
+    """
+    keep_ends() = none {
+        child_signal: usize = 17
+        var usual: [u64; 4] = [0, 0, 0, 0]
+        address = bits(ref usual, usize)
+        _ = Native::system_call(ToolCalls::signal_call, child_signal, address, 0, 8, 0, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives how a process that this one started ended, and waits for that.
+    """
+    wait_for(number: usize) = End {
+        one_process: usize = 1
+        ended: usize = 4
+        var told: [u32; 32] = map(0..31, (_) -> 0)
+        address = bits(ref told, usize)
+
+        for _ in 1..1000 {
+            found = Native::system_call(
+                SystemCalls::wait_call,
+                one_process,
+                number,
+                address,
+                ended,
+                0,
+                0,
+            )
+
+            when found {
+                0 -> ret end_of(told)
+                -4 -> none
+                _ -> ret Unknown
+            }
+        }
+
+        Unknown
+    } $ {
+        public
+    }
+
+    end_of(told: [u32; 32]) = End {
+        value = when usize::high > 0xFFFF_FFFF {
+            true -> told[6]
+            false -> told[5]
+        }
+
+        when told[2] {
+            1 -> Exited(wrap(value, u8))
+            2..3 -> Stopped(wrap(value, u8))
+            _ -> Unknown
+        }
+    }
+
+    @function """
+    Starts a copy of this process that goes on from the same place with the same memory. is_copy
+    says which of the two is running. The copy gets a stack that may grow, and programs that this
+    process starts keep the usual one.
+    """
+    start_copy() = Copy {
+        var ends: [u32; 2] = [0, 0]
+
+        when call_3(SystemCalls::pipe_call, bits(ref ends, usize), 0, 0) {
+            0 -> none
+            _ -> ret none_running
+        }
+
+        line: usize = ends[0]
+        other: usize = ends[1]
+        keep_ends()
+        number = Native::system_call(SystemCalls::copy_call, 17, 0, 0, 0, 0, 0)
+
+        when number {
+            0 -> {
+                _ = call_3(SystemCalls::close_call, line, 0, 0)
+                _ = Linux::raise_stack()
+                Copy { is_copy = true, is_running = true, number = 0, line = other }
+            }
+            1..9_223_372_036_854_775_807 -> {
+                _ = call_3(SystemCalls::close_call, other, 0, 0)
+
+                Copy {
+                    is_copy = false,
+                    is_running = true,
+                    number = wrap(number, usize),
+                    line = line,
+                }
+            }
+            _ -> {
+                _ = call_3(SystemCalls::close_call, line, 0, 0)
+                _ = call_3(SystemCalls::close_call, other, 0, 0)
+                none_running
+            }
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    A line the system watches for bytes, as its poll call takes it.
+    """
+    type Watched: record {
+        handle: u32
+        wanted: u16
+        got: u16
+    }
+
+    @type """
+    What ended a wait: bytes or the end of the input, a word from the copy, its end, or the time.
+    """
+    type Event: choice -> u8 {
+        InputReady
+        CopyTold
+        CopyEnded
+        TimeOver
+    } $ {
+        public
+    }
+
+    @function """
+    Waits until standard input has bytes, until the copy tells something or ends, or until the time
+    in milliseconds is over, whichever comes first.
+    """
+    next_event(source: Stdin, copied: Copy, milliseconds: u32) = Event {
+        first = Watched { handle = wrap(bits(source, usize), u32), wanted = 1, got = 0 }
+        second = Watched { handle = wrap(copied.line, u32), wanted = 1, got = 0 }
+        var watched: [Watched; 2] = [first, second]
+        var time: [u64; 2] = [milliseconds / 1000, (milliseconds % 1000) * 1_000_000]
+
+        count: usize = when copied.is_running {
+            true -> 2
+            false -> 1
+        }
+
+        address = bits(ref watched, usize)
+        until = bits(ref time, usize)
+        found = Native::system_call(SystemCalls::pause_call, address, count, until, 0, 0, 0)
+
+        when found {
+            1..2 -> when watched[0].got {
+                0 -> copy_event(copied, watched[1].got)
+                _ -> InputReady
+            }
+            _ -> TimeOver
+        }
+    } $ {
+        public
+    }
+
+    copy_event(copied: Copy, state: u16) = Event {
+        when state & 1 {
+            0 -> CopyEnded
+            _ -> {
+                var letter: [u8; 1] = [0]
+                _ = call_3(SystemCalls::read_call, copied.line, bits(ref letter, usize), 1)
+                CopyTold
+            }
+        }
+    }
+
+    @function """
+    Called in a copy: wakes the process that started it.
+    """
+    tell(copied: Copy) = none {
+        when copied.is_copy {
+            true -> {
+                var letter: [u8; 1] = [1]
+                _ = call_3(SystemCalls::write_call, copied.line, bits(ref letter, usize), 1)
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Waits for a copy to end and says how it did. Unknown: none was running, or the system doesn't
+    know.
+    """
+    finish(change copied: Copy) = End {
+        when copied.is_running {
+            true -> none
+            false -> ret Unknown
+        }
+
+        copied.is_running = false
+        _ = call_3(SystemCalls::close_call, copied.line, 0, 0)
+
+        wait_for(copied.number)
+    } $ {
+        public
+    }
+
+    @function """
+    Stops a copy at once. finish still has to follow.
+    """
+    stop(copied: Copy) = none {
+        when copied.is_running {
+            true -> {
+                _ = call_3(SystemCalls::stop_call, copied.number, 9, 0)
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Milliseconds since the machine started.
+    """
+    clock() = u64 {
+        var time: [u64; 2] = [0, 0]
+        _ = call_3(SystemCalls::clock_call, 1, bits(ref time, usize), 0)
+        rest: u64 = time[1] / 1_000_000
+
+        (time[0] *% 1000) +% rest
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,522 @@
+module Check::Reactions::Waits {
+    use Base::Wide
+    use Check::Memory::Buffers
+    use Check::Looping::Changes
+    use Check::Evaluation::Constants
+    use Check::Reactions::CycleCounters
+    use Check::Reactions::Elapsed
+    use Check::Ownership::Endings
+    use Check::Evaluation::Expressions
+    use Check::States::HeldStates
+    use Check::Calling::ListCalls
+    use Check::Looping::Loops
+    use Check::Looping::Places
+    use Check::Choices::RowGuards
+    use Check::Choices::Rows
+    use Check::Naming::Scope
+    use Check::Naming::Shadows
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Typing::Wanted
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Prove::Facts
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    most_cycles: u64 = 0x7FFF_FFFF
+
+    type Waiting: record {
+        done: u32
+        late: u32
+        condition: u32
+        base: u32
+        facts: u32
+        known: u32
+        started: bool
+        token: Terms::Term
+        held: u32
+    }
+
+    cycles_of(change work: Work::Tables, node: u32) = u64 {
+        given = when Constants::evaluate(work, work.scope.module_number, node, 0) {
+            Some(cycles) -> when cycles.negative or cycles.high != 0 {
+                true -> u64::high
+                false -> cycles.low
+            }
+            Nothing -> {
+                Report::simple(
+                    work,
+                    110,
+                    node,
+                    "the limit of a wait is a number known at build time",
+                )
+
+                ret 1
+            }
+        }
+
+        when given <= most_cycles and given != 0 {
+            true -> given
+            false -> {
+                Report::simple(work, 501, node, "a wait lasts 1 to 2,147,483,647 cycles")
+                1
+            }
+        }
+    }
+
+    type Rounds: record {
+        left: u32
+        last: u32
+        next_left: u32
+        now: u32
+    }
+
+    merge_ways(change work: Work::Tables, entered: u32, first: u32, kind: u32) = u32 {
+        (low, high) = Places::range_of(work, kind)
+        held = work.program.operations[first]
+
+        var made: Program::Operation = when held.kind {
+            Constant -> Builder::ranged(Merge, Wide::zero, Program::high_of(held))
+            _ -> Builder::ranged(Merge, low, high)
+        }
+
+        made.first = length(work.program.operands)
+        made.second = 2
+        Builder::add_operand(work, entered)
+        Builder::add_operand(work, first)
+        Builder::add_operand(work, 0)
+        Builder::add_operand(work, 0)
+
+        Builder::emit(work, made)
+    }
+
+    gone_by(change work: Work::Tables, last: u32, now: u32) = u32 {
+        gone = CycleCounters::gone(work, last, now)
+        nothing = Builder::number(work, 0)
+        stands = Builder::compare(work, Equal, gone, nothing)
+        var one: Program::Operation = Builder::ranged(Constant, Wide::one, Wide::one)
+        one.constant = 1
+        least = Builder::emit(work, one)
+
+        Builder::select(work, stands, least, gone)
+    }
+
+    take_round(change work: Work::Tables, entered: u32, first: u32, started: u32) = Rounds {
+        left = merge_ways(work, entered, first, Types::unsigned_32)
+
+        last = when started {
+            0 -> 0
+            _ -> merge_ways(work, entered, started, CycleCounters::kind_of(work))
+        }
+
+        most = Builder::high(work, left)
+
+        when last {
+            0 -> {
+                one = Builder::number(work, 1)
+                next = Builder::binary(work, Subtract, left, one, Wide::zero, most)
+
+                ret Rounds { left = left, last = 0, next_left = next, now = 0 }
+            }
+            _ -> none
+        }
+
+        now = CycleCounters::read(work)
+        gone = gone_by(work, last, now)
+        ends = Builder::compare(work, BelowOrEqual, left, gone)
+        taken = Builder::select(work, ends, left, gone)
+        next = Builder::binary(work, Subtract, left, taken, Wide::zero, most)
+
+        Rounds { left = left, last = last, next_left = next, now = now }
+    }
+
+    poll(change work: Work::Tables, given: Tree::Node) = Waiting {
+        cycles = cycles_of(work, given.second)
+        Elapsed::note_wait(work, cycles)
+        token = Buffers::token_of(work, given.first)
+        runs = HeldStates::calls_something(work, given.first)
+        held_states = HeldStates::note(work, given.first)
+
+        when runs {
+            true -> Places::forget_all(work)
+            false -> Places::forget_values(work)
+        }
+
+        has_counter = CycleCounters::has_one(work)
+
+        started = when has_counter {
+            true -> CycleCounters::start(work)
+            false -> 0
+        }
+
+        first = Builder::number(work, max([cycles, 1]))
+        entered = work.building.block
+        header = Builder::new_block(work)
+        again = Builder::new_block(work)
+
+        var waiting: Waiting = Waiting {
+            done = Builder::new_block(work),
+            late = Builder::new_block(work),
+            condition = 0,
+            base = 0,
+            facts = length(work.forms.facts),
+            known = length(work.known),
+            started = Builder::is_reached(work),
+            token = token,
+            held = held_states,
+        }
+
+        Builder::jump(work, header)
+        Builder::start_block(work, header)
+        merges = open_names(work, given.first, entered)
+        rounds = take_round(work, entered, first, started)
+        repeats = work.making.repeats
+        work.making.repeats = repeats *| cycles as u32
+
+        when runs {
+            true -> HeldStates::assume(work, held_states)
+            false -> none
+        }
+
+        held = Scope::save(work)
+        flags = Shadows::enter_loop(work)
+
+        condition = when token.form {
+            BrokenTerm -> Expressions::fitted(work, given.first, Types::truth)
+            _ -> Buffers::call(work, given.first, Words::word_is_done, token)
+        }
+
+        work.making.repeats = repeats
+        Endings::keep_round(work, held, given.first)
+        Shadows::leave_loop(work, flags)
+        waiting.condition = condition.value
+        waiting.base = Scope::save(work)
+        Builder::branch(work, condition.value, waiting.done, again)
+        Builder::start_block(work, again)
+        nothing = Builder::number(work, 0)
+        goes_on = Builder::compare(work, NotEqual, rounds.next_left, nothing)
+        close(work, rounds.left, rounds.next_left)
+        close_names(work, merges, given.first)
+
+        when rounds.last {
+            0 -> none
+            _ -> close(work, rounds.last, rounds.now)
+        }
+
+        is_live = Builder::is_reached(work)
+        Builder::branch(work, goes_on, header, waiting.late)
+
+        when is_live and has_counter {
+            true -> {
+                last = length(work.program.operations) -| 1
+                work.program.operations[last].constant = cycles
+            }
+            false -> none
+        }
+
+        waiting
+    }
+
+    open_names(change work: Work::Tables, condition: u32, entered: u32) = usize {
+        first = length(work.kinds)
+
+        for number in work.scope.first..(length(work.locals) - 1) {
+            local = work.locals[number]
+
+            when local.form == ValueLocal and local.changes {
+                true -> {
+                    merged = open_name(work, number as u32, condition, entered)
+                    Bounded::append(work.kinds, number as u32)
+                    Bounded::append(work.kinds, local.value)
+                    Bounded::append(work.kinds, merged)
+                }
+                false -> none
+            }
+        }
+
+        first
+    }
+
+    is_changed(change work: Work::Tables, number: u32, condition: u32) = bool {
+        target = Changes::Target { root = 0, local = number, field = 0 }
+
+        (Loops::may_change(work, number, condition) and
+            (Changes::runs_function(work, condition) or Changes::happen(work, condition, target)))
+    }
+
+    open_name(change work: Work::Tables, number: u32, condition: u32, entered: u32) = u32 {
+        local = work.locals[number]
+
+        when Types::is_number(work.types, local.kind) and is_changed(work, number, condition) {
+            true -> none
+            false -> ret 0
+        }
+
+        merged = Loops::open_merge(work, local, entered)
+
+        when Types::is_secret(work.types, local.kind) {
+            true -> Builder::mark_secret(work, merged)
+            false -> none
+        }
+
+        work.locals[number].value = merged
+
+        merged
+    }
+
+    close_names(change work: Work::Tables, first: usize, condition: u32) = none {
+        count: usize = (length(work.kinds) -| first) / 3
+
+        for index in 0..(count - 1) {
+            number = work.kinds[first +% index *% 3]
+            before = work.kinds[first +% index *% 3 +% 1]
+            merged = work.kinds[first +% index *% 3 +% 2]
+            now = work.locals[number].value
+            is_open = Builder::is_reached(work) and before != 0
+            is_kept = Builder::source_of(work, before) == Builder::source_of(work, now)
+
+            when (is_open, merged != 0, is_kept) {
+                (true, true, _) -> close(work, merged, now)
+                (true, false, false) -> when is_changed(work, number, condition) {
+                    true -> refuse_change(work, condition, number)
+                    false -> work.locals[number].value = before
+                }
+                _ -> none
+            }
+        }
+
+        Bounded::shorten(work.kinds, first)
+    }
+
+    refuse_change(change work: Work::Tables, condition: u32, number: u32) = none {
+        Report::start(work, 523, condition)
+        Report::source(work, condition)
+        Report::add(work, " changes ")
+        Report::word(work, work.locals[number].word)
+        Report::add(work, ", and a wait looks at it many times")
+        Report::end_title(work)
+        Report::add(work, "help: the row for Done and the row for Late can change ")
+        Report::word(work, work.locals[number].word)
+        Report::add(work, "\n")
+        Report::finish(work)
+    }
+
+    close(change work: Work::Tables, merged: u32, next: u32) = none {
+        held = work.program.operations[merged]
+
+        when held.kind == Merge {
+            true -> {
+                work.program.operands[held.first + 2] = work.building.block
+                work.program.operands[held.first + 3] = next
+            }
+            false -> none
+        }
+    }
+
+    waited_kind(change work: Work::Tables, node: u32, given: Tree::Node) = u32 {
+        token = Buffers::token_of(work, given.first)
+
+        inner = when token.form {
+            BrokenTerm -> Types::truth
+            _ -> Buffers::held_kind(work, token, given.first)
+        }
+
+        when inner {
+            0 -> 0
+            _ -> ListCalls::library_choice(work, node, Words::name_waited, inner)
+        }
+    }
+
+    answer(
+        change work: Work::Tables,
+        node: u32,
+        kind: u32,
+        waiting: Waiting,
+        is_done: bool,
+    ) = Terms::Term {
+        place = Places::new_place(work, kind)
+        write_answer(work, node, place, waiting, is_done)
+
+        place
+    }
+
+    write_answer(
+        change work: Work::Tables,
+        node: u32,
+        place: Terms::Term,
+        waiting: Waiting,
+        is_done: bool,
+    ) = none {
+        when is_done {
+            true -> {
+                held = done_value(work, node, waiting)
+                ListCalls::put_word(work, node, place, Words::name_done, held)
+            }
+            false -> ListCalls::put_word(work, node, place, Words::name_late, Terms::nothing)
+        }
+    }
+
+    done_value(change work: Work::Tables, node: u32, waiting: Waiting) = Terms::Term {
+        when waiting.token.form {
+            BrokenTerm -> Terms::value_of(Types::truth, Builder::truth(work, true))
+            _ -> Buffers::call(work, node, Words::word_finish, waiting.token)
+        }
+    }
+
+    enter(change work: Work::Tables, waiting: Waiting, is_done: bool) = none {
+        Bounded::shorten(work.forms.facts, waiting.facts)
+        Bounded::shorten(work.known, waiting.known)
+        Scope::restore(work, waiting.base)
+
+        block = when is_done {
+            true -> waiting.done
+            false -> waiting.late
+        }
+
+        when waiting.started {
+            true -> Builder::start_block(work, block)
+            false -> none
+        }
+
+        when waiting.condition {
+            0 -> none
+            _ -> Facts::assume(work, waiting.condition, is_done)
+        }
+    }
+
+    choose(
+        change work: Work::Tables,
+        node: u32,
+        item: Tree::Node,
+        wanted: Wanted::Wanted,
+    ) = Terms::Term {
+        when RowGuards::refuses_act(work, node, RowGuards::waits) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        given = work.tree.nodes[item.first]
+        kind = waited_kind(work, node, given)
+
+        when kind {
+            0 -> ret Terms::broken
+            _ -> none
+        }
+
+        waiting = poll(work, given)
+
+        var choosing: Rows::Choosing = Rows::Choosing {
+            wanted = wanted,
+            after = Builder::new_block(work),
+            base = waiting.base,
+            subjects = 0,
+            subject_count = 0,
+            columns = 0,
+            ends = length(work.ends),
+            values = length(work.kinds),
+            kind = wanted.kind,
+            kept_facts = length(work.kept_forms),
+            first_fact = waiting.facts,
+            nodes = length(work.end_nodes),
+            paths = 0,
+            unreached_value = 0,
+            begins_unreached = false,
+            held = waiting.held,
+            is_mixed = false,
+            makes_place = false,
+            counts = length(work.chosen_counts),
+            is_view = false,
+            is_waited = false,
+        }
+
+        head = work.scope.head
+
+        for path in 0..1 {
+            enter(work, waiting, path == 0)
+            work.waited = answer(work, node, kind, waiting, path == 0)
+            Rows::reach_place(work, choosing)
+            var rows_wanted: Wanted::Wanted = choosing.wanted
+
+            when rows_wanted.kind == 0 and not rows_wanted.is_statement {
+                true -> rows_wanted.kind = choosing.kind
+                false -> none
+            }
+
+            work.matching.is_waited = true
+            result = Rows::choose(work, node, rows_wanted)
+            Rows::keep_result(work, choosing, node, result)
+            work.scope.head = head
+            Rows::end_row(work, choosing, node)
+        }
+
+        ends = choosing.ends
+        values = choosing.values
+        kept = choosing.kept_facts
+        Bounded::shorten(work.forms.facts, waiting.facts)
+        Bounded::shorten(work.known, waiting.known)
+        result = Rows::meet(work, node, choosing, wanted.has_place)
+        Bounded::shorten(work.ends, ends)
+        Bounded::shorten(work.kinds, values)
+        Bounded::shorten(work.kept_forms, kept)
+
+        result
+    } $ {
+        public
+        depth 128
+    }
+
+    value(change work: Work::Tables, node: u32, given: Tree::Node) = Terms::Term {
+        when RowGuards::refuses_act(work, node, RowGuards::waits) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        kind = waited_kind(work, node, given)
+
+        when kind {
+            0 -> ret Terms::broken
+            _ -> none
+        }
+
+        place = Places::new_place(work, kind)
+        waiting = poll(work, given)
+        ends: u32 = length(work.ends)
+        after = Builder::new_block(work)
+
+        for path in 0..1 {
+            enter(work, waiting, path == 0)
+            write_answer(work, node, place, waiting, path == 0)
+
+            when Builder::is_reached(work) {
+                true -> {
+                    state = Scope::save(work)
+                    Bounded::append(work.ends, state)
+                    Builder::jump(work, after)
+                }
+                false -> none
+            }
+        }
+
+        Bounded::shorten(work.forms.facts, waiting.facts)
+        Bounded::shorten(work.known, waiting.known)
+        paths = (length(work.ends) - ends) as u32
+
+        when paths {
+            0 -> Scope::restore(work, waiting.base)
+            _ -> {
+                Builder::start_block(work, after)
+                Scope::join(work, waiting.base, ends, paths)
+            }
+        }
+
+        Bounded::shorten(work.ends, ends)
+        Bounded::shorten(work.held_states, waiting.held)
+
+        place
+    } $ {
+        public
+    }
+}

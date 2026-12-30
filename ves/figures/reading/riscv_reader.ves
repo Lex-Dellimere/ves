@@ -1,0 +1,214 @@
+module Figures::Reading::RISCVReader {
+    use Figures::Reading::RISCVShort
+    use Figures::Counting::Steps
+    use Work
+
+    stack: u32 = 2
+
+    unread: Steps::Step = Steps::of_kind(4, Unread)
+    passes: Steps::Step = Steps::passing(4)
+
+    is_wide(work: Work::Tables) = bool -> work.settings.address_bits == 64
+
+    plain_size(work: Work::Tables, at: u32) = u32 {
+        code = Steps::byte_at(work, at)
+
+        when (code & 3, code) {
+            (0, 1..255) -> 2
+            (3, _) -> when code & 0x7F {
+                0x23 -> 4
+                _ -> 0
+            }
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    read(work: Work::Tables, at: u32) = Steps::Step {
+        first = Steps::half_at(work, at)
+
+        when first & 3 {
+            3 -> read_whole(work, at, first | (Steps::half_at(work, at +% 2) *% 0x1_0000))
+            _ -> RISCVShort::read(at, first, is_wide(work))
+        }
+    } $ {
+        public
+    }
+
+    signed_number(code: u32) = u32 -> ((code >> 20) ^ 0x800) -% 0x800
+
+    read_whole(work: Work::Tables, at: u32, code: u32) = Steps::Step {
+        to = (code >> 7) & 31
+        from = (code >> 15) & 31
+
+        when code & 0x7F {
+            0x13 -> when (code, sets_first_stack(work, at, code)) {
+                (^takes_own_stack, false) -> calls_apart(work, at)
+                (_, true) -> passes
+                _ -> with_number(code, to, from)
+            }
+            0x17 -> far_call(work, at, to)
+            0x23 -> passes
+            0x27 -> passes
+            0x33 -> between(code, to, from)
+            0x37 -> when to {
+                ^stack -> unread
+                _ -> Steps::loading(4, WholeLoad, wrap(to, u8), code & 0xFFFF_F000)
+            }
+            0x63 -> Steps::going(4, Branches, at +% branch_distance(code))
+            0x67 -> when (to, from, code >> 20) {
+                (0, 1, 0) -> Steps::of_kind(4, Returns)
+                (1, 10, 0) -> passes
+                (0, 10, 0) -> Steps::of_kind(4, Stops)
+                _ -> unread
+            }
+            0x6F -> when to {
+                0 -> Steps::going(4, Jumps, at +% jump_distance(code))
+                _ -> Steps::of_kind(4, Calls)
+            }
+            0x73 -> when code {
+                0x73 -> Steps::of_kind(4, AsksSystem)
+                0x10_0073 -> Steps::of_kind(4, Stops)
+                0x3020_0073 -> Steps::of_kind(4, Stops)
+                _ -> plain_result(to)
+            }
+            0x0F -> passes
+            0x03 -> when to {
+                ^stack -> returns_to_guard(work, at, code)
+                _ -> passes
+            }
+            0x07 -> passes
+            0x1B -> word_number(code, to, from)
+            0x2F -> plain_result(to)
+            0x3B -> plain_result(to)
+            0x43 -> passes
+            0x53 -> plain_result(to)
+            _ -> unread
+        }
+    }
+
+    takes_own_stack: u32 = 0x0005_0113
+    lost_on_own_stack: u32 = 24
+
+    calls_apart(work: Work::Tables, at: u32) = Steps::Step {
+        size: u32 = when Steps::word_at(work, at +% 4) & 0xFFF {
+            0xEF -> 4
+            0x97 -> 8
+            _ -> ret unread
+        }
+
+        keeps_old = when Steps::word_at(work, at -% 4) {
+            0x0025_2023 -> true
+            0x0025_3023 -> true
+            _ -> false
+        }
+
+        comes_back = when Steps::word_at(work, at +% 4 +% size) {
+            0x0001_2103 -> true
+            0x0001_3103 -> true
+            _ -> false
+        }
+
+        when keeps_old and comes_back {
+            true -> {
+                var step: Steps::Step = Steps::of_kind(size +% 8, CallsApart)
+                step.number = lost_on_own_stack
+                step
+            }
+            false -> unread
+        }
+    }
+
+    aligned_first_stack: u32 = 0xFF05_7113
+
+    sets_first_stack(work: Work::Tables, at: u32, code: u32) = bool {
+        code == aligned_first_stack and at < work.image.functions[0].size
+    }
+
+    returns_to_guard(work: Work::Tables, at: u32, code: u32) = Steps::Step {
+        place = Steps::word_at(work, at +% 4)
+        leaves = Steps::word_at(work, at +% 8) == 0x8282_4505
+
+        when (code, place, leaves) {
+            (0x0605_3103, 0x0685_3283, true) -> Steps::of_kind(12, Stops)
+            (0x0305_2103, 0x0345_2283, true) -> Steps::of_kind(12, Stops)
+            (0x0305_2103, 0x0073_4505, _) -> Steps::of_kind(10, Stops)
+            (0x0605_3103, 0x0073_4505, _) -> Steps::of_kind(10, Stops)
+            _ -> unread
+        }
+    }
+
+    plain_result(to: u32) = Steps::Step {
+        when to {
+            ^stack -> unread
+            _ -> passes
+        }
+    }
+
+    word_number(code: u32, to: u32, from: u32) = Steps::Step {
+        when ((code >> 12) & 7) == 0 and to == from {
+            true -> Steps::loading(4, AddedLoad, wrap(to, u8), signed_number(code))
+            false -> plain_result(to)
+        }
+    }
+
+    with_number(code: u32, to: u32, from: u32) = Steps::Step {
+        number = signed_number(code)
+        register: u8 = wrap(to, u8)
+        kind = (code >> 12) & 7
+
+        when to {
+            ^stack -> when kind == 0 and from == stack {
+                true -> ret Steps::pushing(4, 0 -% number)
+                false -> ret unread
+            }
+            _ -> none
+        }
+
+        when (kind, from == 0, from == to) {
+            (0, true, _) -> Steps::loading(4, WholeLoad, register, number)
+            (0, false, true) -> Steps::loading(4, AddedLoad, register, number)
+            (1, _, true) -> Steps::loading(4, ShiftedLoad, register, (code >> 20) & 63)
+            _ -> passes
+        }
+    }
+
+    between(code: u32, to: u32, from: u32) = Steps::Step {
+        second: u8 = wrap(code >> 20, u8) & 31
+
+        when (code & 0xFE00_7000, to, from) {
+            (0, 2, 2) -> Steps::moving_stack(4, second, false)
+            (0x4000_0000, 2, 2) -> Steps::moving_stack(4, second, true)
+            _ -> plain_result(to)
+        }
+    }
+
+    branch_distance(code: u32) = u32 {
+        high = ((code >> 31) *% 0x1000) | (((code >> 7) & 1) *% 0x800)
+        low = (((code >> 25) & 63) *% 32) | (((code >> 8) & 15) *% 2)
+
+        ((high | low) ^ 0x1000) -% 0x1000
+    }
+
+    jump_distance(code: u32) = u32 {
+        high = ((code >> 31) *% 0x10_0000) | (code & 0xF_F000)
+        low = (((code >> 20) & 1) *% 0x800) | (((code >> 21) & 0x3FF) *% 2)
+
+        ((high | low) ^ 0x10_0000) -% 0x10_0000
+    }
+
+    far_call(work: Work::Tables, at: u32, to: u32) = Steps::Step {
+        next = Steps::word_at(work, at +% 4)
+        is_joined = (next & 0x707F) == 0x67 and ((next >> 15) & 31) == to
+
+        when is_joined {
+            true -> when (next >> 7) & 31 {
+                0 -> Steps::going(8, Jumps, at)
+                1 -> Steps::of_kind(8, Calls)
+                _ -> unread
+            }
+            false -> plain_result(to)
+        }
+    }
+}

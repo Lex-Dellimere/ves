@@ -1,0 +1,177 @@
+use Base::Float
+use Base::FloatConversion
+use Base::FloatDecimal
+use Base::FloatRange
+use Base::Text
+
+type Buffers: record {
+    cases: Bounded<u8, 67_108_864>
+    case_path: Bounded<u8, 4096>
+    result_path: Bounded<u8, 4096>
+    job: Bounded<u8, 16>
+    results: Text::Buffer
+}
+
+store: Buffers $ {
+    zeroed
+}
+
+type Job: record {
+    operation: u8
+    format: Float::Format
+    other: Float::Format
+    rounding: Float::Rounding
+}
+
+read_word(cases: Bounded<u8, 67_108_864>, at: u64) = u64 {
+    for index in 0..7, reduce word: u64 = 0 {
+        byte: u64 = cases[(at +% 7) -% index]
+        (word << 8) | byte
+    }
+}
+
+write_word(change results: Text::Buffer, word: u64) = none {
+    each(0..7, (index) -> Text::write_byte(results, wrap(word >> (index * 8), u8)))
+}
+
+truth(holds: bool) = u64 {
+    when holds {
+        true -> 1
+        false -> 0
+    }
+}
+
+calculate(job: Job, one: u64, two: u64) = u64 {
+    format = job.format
+
+    when job.operation {
+        0x61 -> Float::add(one, two, format, job.rounding)
+        0x73 -> Float::subtract(one, two, format, job.rounding)
+        0x6D -> Float::multiply(one, two, format, job.rounding)
+        0x64 -> Float::divide(one, two, format, job.rounding)
+        0x71 -> Float::square_root(one, format, job.rounding)
+        0x72 -> Float::remainder(one, two, format)
+        0x6C -> truth(Float::is_less(one, two, format))
+        0x74 -> truth(Float::is_at_most(one, two, format))
+        0x65 -> truth(Float::is_equal(one, two, format))
+        0x6E -> Float::negate(one, format)
+        0x62 -> Float::absolute(one, format)
+        0x7A -> FloatConversion::resize(one, format, job.other, job.rounding)
+        0x75 -> FloatConversion::from_unsigned(one, format, job.rounding)
+        0x69 -> FloatConversion::from_signed(one, format, job.rounding)
+        0x63 -> FloatDecimal::from_decimal(one, clamp(two, u32), format, job.rounding)
+        0x6F -> FloatConversion::from_order(FloatConversion::to_order(one, format), format)
+        _ -> 0
+    }
+}
+
+write_whole(change results: Text::Buffer, whole: Maybe<u64>) = none {
+    when whole {
+        Some(number) -> {
+            write_word(results, number)
+            write_word(results, 1)
+        }
+        Nothing -> {
+            write_word(results, 0)
+            write_word(results, 0)
+        }
+    }
+}
+
+range_of(job: Job, left: FloatRange::Range, right: FloatRange::Range) = FloatRange::Range {
+    when job.operation {
+        0x31 -> FloatRange::add(left, right, job.format)
+        0x32 -> FloatRange::subtract(left, right, job.format)
+        0x33 -> FloatRange::multiply(left, right, job.format)
+        _ -> FloatRange::divide(left, right, job.format)
+    }
+}
+
+run_ranges(job: Job, cases: Bounded<u8, 67_108_864>, change results: Text::Buffer) = none {
+    for index in 1..(length(cases) / 32) {
+        at: u64 = (index - 1) * 32
+        left = FloatRange::Range { low = read_word(cases, at), high = read_word(cases, at +% 8) }
+        right = FloatRange::Range {
+            low = read_word(cases, at +% 16),
+            high = read_word(cases, at +% 24),
+        }
+
+        range = range_of(job, left, right)
+        write_word(results, range.low)
+        write_word(results, range.high)
+    }
+}
+
+run_pairs(job: Job, cases: Bounded<u8, 67_108_864>, change results: Text::Buffer) = none {
+    for index in 1..(length(cases) / 16) {
+        at: u64 = (index - 1) * 16
+        one = read_word(cases, at)
+
+        when job.operation {
+            0x77 -> {
+                FloatDecimal::write(results, one, job.format)
+                Text::write_byte(results, 0x0A)
+            }
+            0x78 -> {
+                write_whole(results, FloatConversion::to_unsigned(one, job.format, job.rounding))
+            }
+            0x79 -> {
+                write_whole(results, FloatConversion::to_signed(one, job.format, job.rounding))
+            }
+            _ -> {
+                write_word(results, calculate(job, one, read_word(cases, at +% 8)))
+                write_word(results, 0)
+            }
+        }
+    }
+}
+
+job_from(letters: Bounded<u8, 16>) = Job {
+    Job {
+        operation = letters[0],
+        format = Float::format_of(wrap(letters[1] -% 0x30, u8)),
+        other = Float::format_of(wrap(0x3C -% letters[1], u8)),
+        rounding = when letters[2] {
+            0x6E -> Nearest
+            0x64 -> Down
+            _ -> Up
+        },
+    }
+}
+
+reactor Checker {
+    owns errors: Stdout = stderr
+    owns disk: Files = files
+    owns given: Arguments = arguments
+    owns held: Buffers = store
+
+    on start {
+        _ = Linux::argument(given, 1, held.job)
+        _ = Linux::argument(given, 2, held.case_path)
+        _ = Linux::argument(given, 3, held.result_path)
+        good = Linux::read_file(disk, held.case_path, held.cases)
+
+        when good and length(held.job) == 3 {
+            true -> none
+            false -> {
+                Linux::write_bytes(errors, "give a job, a file of cases and a file for results\n")
+                Linux::exit(1)
+            }
+        }
+
+        job = job_from(held.job)
+
+        when job.operation {
+            0x31..0x34 -> run_ranges(job, held.cases, held.results)
+            _ -> run_pairs(job, held.cases, held.results)
+        }
+
+        is_written = Linux::write_file(disk, held.result_path, held.results.bytes, false)
+        Linux::exit(
+            when is_written and not held.results.overfull {
+                true -> 0
+                false -> 1
+            },
+        )
+    }
+}

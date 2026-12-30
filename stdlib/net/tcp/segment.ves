@@ -1,0 +1,272 @@
+@module """
+The front of a TCP segment (RFC 9293, 3.1): it is read from a packet, or put into one.
+"""
+module Net::TCP::Segment {
+    use Net::IP
+    use Net::IP::Header
+
+    @type """
+    number is that of its first byte, and answer that of the byte which the sender expects next.
+    count bytes stand in the packet from first on. most is the largest part it takes, or 0.
+    """
+    type Segment: record {
+        from_port: u16
+        to_port: u16
+        number: u32
+        answer: u32
+        flags: u8
+        window: u16
+        most: u16
+        first: usize
+        count: usize
+    } $ {
+        public
+    }
+
+    @doc """
+    The flag that says no more bytes come.
+    """
+    ends: u8 = 0x01 $ {
+        public
+    }
+
+    @doc """
+    The flag that opens a stream.
+    """
+    begins: u8 = 0x02 $ {
+        public
+    }
+
+    @doc """
+    The flag that breaks a stream off.
+    """
+    resets: u8 = 0x04 $ {
+        public
+    }
+
+    @doc """
+    The flag that asks to hand the bytes on at once.
+    """
+    pushes: u8 = 0x08 $ {
+        public
+    }
+
+    @doc """
+    The flag that says the number of the answer counts.
+    """
+    answers: u8 = 0x10 $ {
+        public
+    }
+
+    @doc """
+    The number of TCP in the front of a packet.
+    """
+    protocol: u8 = 6 $ {
+        public
+    }
+
+    @doc """
+    The bytes of a front without options.
+    """
+    front_size: usize = 20 $ {
+        public
+    }
+
+    @doc """
+    The bytes of the option that names the largest part.
+    """
+    option_size: usize = 4
+
+    @doc """
+    The bytes of the smallest packet that holds every segment without bytes of the stream.
+    """
+    least_room: usize = 44 $ {
+        public
+    }
+
+    type Front: layout {
+        from_port: u16 big
+        to_port: u16 big
+        number: u32 big
+        answer: u32 big
+        size: u8
+        flags: u8
+        window: u16 big
+        sum: u16 big
+        urgent: u16 big
+    }
+
+    @function """
+    Reads the segment in a packet that IP::receive has passed on. Gives Nothing when it is no TCP or
+    is damaged.
+    """
+    read(packet: [u8; ..1500], part: Header::Part) = Maybe<Segment> {
+        when part.protocol == protocol {
+            true -> none
+            false -> ret Nothing
+        }
+
+        first = part.first
+
+        bytes: [u8; front_size] = for index in 0..(front_size - 1), collect {
+            Header::read_byte(packet, first +% index)
+        }
+
+        front = when Front::view(bytes) {
+            Ok(front) -> front
+            Bad(_) -> ret Nothing
+        }
+
+        size: usize = ((front.size >> 4) as usize) * 4
+        start = Header::add_up_ends(part.from, part.to, protocol, part.count)
+        is_right = Header::finish(Header::add_up(packet, first, part.count, start)) == 0
+
+        when size >= front_size and size <= part.count and is_right {
+            true -> none
+            false -> ret Nothing
+        }
+
+        segment = Segment {
+            from_port = front.from_port,
+            to_port = front.to_port,
+            number = front.number,
+            answer = front.answer,
+            flags = front.flags,
+            window = front.window,
+            most = read_most(packet, first +% front_size, first +% size),
+            first = first +% size,
+            count = part.count -| size,
+        }
+
+        Some(segment)
+    } $ {
+        public
+    }
+
+    @function """
+    The largest part that the options of a segment name, or 0. An option that goes on behind the end
+    of the front counts for nothing.
+    """
+    read_most(packet: [u8; ..1500], first: usize, end: usize) = u16 {
+        var place: usize = first
+
+        for _ in 1..most_options {
+            kind = Header::read_byte(packet, place)
+
+            size: u8 = when kind {
+                1 -> 1
+                _ -> Header::read_byte(packet, place +% 1)
+            }
+
+            is_broken = kind > 1 and size < 2
+
+            when kind == 0 or is_broken or place +| size > end {
+                true -> ret 0
+                false -> none
+            }
+
+            when (kind, size) {
+                (2, 4) -> ret Header::read_pair(packet, place +% 2)
+                _ -> place = place +% size
+            }
+        }
+
+        0
+    }
+
+    @doc """
+    The front has room for 40 bytes of options, and the smallest one is a byte.
+    """
+    most_options: usize = 40
+
+    @function """
+    Says whether a segment has a flag.
+    """
+    has(segment: Segment, flag: u8) = bool {
+        (segment.flags & flag) != 0
+    } $ {
+        public
+    }
+
+    @function """
+    How many places in a stream these flags take. The begin and the end take one each.
+    """
+    count_marks(flags: u8) = u32 {
+        begin: u32 = when flags & begins {
+            0 -> 0
+            _ -> 1
+        }
+
+        when flags & ends {
+            0 -> begin
+            _ -> begin +| 1
+        }
+    } $ {
+        public
+    }
+
+    check count_marks(begins | answers) == 1
+    check count_marks(ends | begins) == 2
+    check count_marks(answers) == 0
+
+    @function """
+    Begins a packet with the front of a segment. Then add the count bytes of the segment, and call
+    finish. Only a segment that begins a stream says most.
+    """
+    begin(
+        change host: IP::Host,
+        change packet: Bounded<u8, room>,
+        to: IP::Address,
+        segment: Segment,
+    ) = none {
+        is_first = has(segment, begins)
+
+        front: usize = when is_first {
+            true -> front_size + option_size
+            false -> front_size
+        }
+
+        count: usize = front +% segment.count
+        number = IP::take_next_number(host)
+        Header::begin(packet, protocol, host.address, to, count, number)
+        Header::put_number(packet, segment.from_port)
+        Header::put_number(packet, segment.to_port)
+        put_long(packet, segment.number)
+        put_long(packet, segment.answer)
+        Header::put(packet, wrap(front / 4, u8) << 4)
+        Header::put(packet, segment.flags)
+        Header::put_number(packet, segment.window)
+        Header::put_number(packet, 0)
+        Header::put_number(packet, 0)
+
+        when is_first {
+            true -> {
+                Header::put(packet, 2)
+                Header::put(packet, 4)
+                Header::put_number(packet, segment.most)
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    put_long(change packet: Bounded<u8, room>, number: u32) = none {
+        Header::put_number(packet, wrap(number >> 16, u16))
+
+        Header::put_number(packet, wrap(number, u16))
+    }
+
+    @function """
+    Puts the sum into a packet whose bytes are all there.
+    """
+    finish(host: IP::Host, change packet: Bounded<u8, room>, to: IP::Address) = none {
+        count = length(packet) -| Header::size
+        start = Header::add_up_ends(host.address, to, protocol, count)
+        total = Header::add_up(packet, Header::size, count, start)
+
+        Header::set_sum(packet, Header::size + 16, Header::finish(total))
+    } $ {
+        public
+    }
+}

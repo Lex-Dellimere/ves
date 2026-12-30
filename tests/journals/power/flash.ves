@@ -1,0 +1,339 @@
+@module """
+Flash whose content, cuts of power and doubtful bits come from tests/journals/power/run.lisp,
+through memory that both processes share. One process stands for one start: a cut ends it.
+"""
+module Flash {
+    use SystemCalls
+
+    @type """
+    Sectors of one size that follow each other. longest_erase is in milliseconds.
+    """
+    type Run: record {
+        count: usize
+        size: usize
+        longest_erase: u32
+    } $ {
+        public
+    }
+
+    start: usize = 0x0800_0000 $ {
+        public
+    }
+
+    runs: [Run; 1] = [Run { count = 2, size = 512, longest_erase = 0 }] $ {
+        public
+    }
+
+    @doc """
+    The bytes that one write programs.
+    """
+    unit: usize = 4 $ {
+        public
+    }
+
+    @doc """
+    Whether a unit takes the same words a second time.
+    """
+    repeats: bool = true $ {
+        public
+    }
+
+    start_number() = u16 {
+        0
+    } $ {
+        public
+    }
+
+    @doc """
+    How many erases a sector stands.
+    """
+    endurance: u32 = 10_000 $ {
+        public
+    }
+
+    @doc """
+    The words both processes share: where a start finds its own flash, and what the test wants. A
+    batch holds many starts, and each has a slot with a flash, commands and a log of its own.
+    """
+    shared: usize = 0x3000_0000
+
+    slot_now: usize = shared
+    slots_left: usize = shared + 4
+    slot_size: usize = shared + 8
+    flash_size: usize = shared + 12
+    log_size: usize = shared + 16
+    entry: usize = shared + 20
+    memory_start: usize = shared + 24
+    memory_size: usize = shared + 28
+    first_memory: usize = shared + 0x1_0000
+    noise: usize = shared + 0x10_0000
+    first_slot: usize = shared + 0x20_0000
+    shared_size: usize = 0x400_0000
+    pattern_size: usize = 0x2_0000
+    each_reading: usize = 7
+
+    steps_taken: usize = 0
+    cut_step: usize = 4
+    log_end: usize = 8
+    readings: usize = 12
+    turn_reading: usize = 16
+    failing_step: usize = 20
+    command_total: usize = 24
+    result: usize = 28
+    first_pattern: usize = 32
+    later_pattern: usize = 36
+    failing_kind: usize = 40
+    commands: usize = 0x100
+    seen: usize = 0x1000
+
+    slot() = usize -> first_slot +% ((load(slot_now) *% load(slot_size)) as usize)
+
+    doubtful() = usize -> seen +% load(flash_size)
+
+    log() = usize -> seen +% ((2 *% load(flash_size)) as usize)
+
+    load(at: usize) = u32 -> wrap(Native::load_word(at), u32)
+
+    store(at: usize, value: u32) = none {
+        Native::store_byte(at, wrap(value, u8))
+        Native::store_byte(at +% 1, wrap(value >> 8, u8))
+        Native::store_byte(at +% 2, wrap(value >> 16, u8))
+        Native::store_byte(at +% 3, wrap(value >> 24, u8))
+    }
+
+    @function """
+    Ends a start as a loss of power does: memory is as at a first start, and the program begins anew
+    with the next slot.
+    """
+    leave(code: u32) = never {
+        store(slot() +% result, code +% 1)
+        store(slot_now, load(slot_now) +% 1)
+        store(slots_left, load(slots_left) -% 1)
+        stack = Native::process_stack()
+        size = load(memory_size)
+        memory = load(memory_start)
+        for place in 1..size {
+            byte = Native::load_byte(first_memory +% place -% 1)
+            Native::store_byte((memory +% place -% 1) as usize, byte)
+        }
+
+        _ = Native::x86("48 89 C4 FF E2", stack, load(entry))
+        Native::exit(74)
+    }
+
+    note(word: u32) = none {
+        base = slot()
+        place: usize = load(base +% log_end)
+        when place < load(log_size) {
+            true -> none
+            false -> leave(71)
+        }
+
+        store(base +% log() +% place, word)
+        store(base +% log_end, wrap(place, u32) +% 4)
+    }
+
+    distance(address: usize) = usize {
+        away = address -% start
+        when away < load(flash_size) {
+            true -> away
+            false -> leave(72)
+        }
+    }
+
+    @function """
+    What the doubtful bits of a word read as: a number for each reading, or a pattern over the flash
+    that changes for another one after some readings.
+    """
+    doubted(base: usize, away: usize) = u32 {
+        count = load(base +% readings)
+        store(base +% readings, count +% 1)
+        number: usize = when count < load(base +% turn_reading) {
+            true -> load(base +% first_pattern)
+            false -> load(base +% later_pattern)
+        }
+
+        place: usize = when number {
+            ^each_reading -> (count *% 4) as usize
+            _ -> away
+        }
+
+        load(noise +% (number *% pattern_size) +% (place % pattern_size))
+    }
+
+    @function """
+    Reads a word.
+    """
+    read(address: usize) = u32 {
+        away = distance(address)
+        base = slot()
+        doubt = load(base +% doubtful() +% away)
+        held = load(base +% seen +% away)
+        when doubt {
+            0 -> held
+            _ -> (held & (doubt ^ 0xFFFF_FFFF)) | (doubt & doubted(base, away))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Counts a step and gives how it goes wrong with the power on: 0 when it does not, 1 when nothing
+    is written, 2 when all is written and the flash says that it was not, 3 when a part is written
+    and the flash says that all was.
+    """
+    begin_step() = u32 {
+        base = slot()
+        count = load(base +% steps_taken) +% 1
+        store(base +% steps_taken, count)
+        when count == load(base +% cut_step) {
+            true -> leave(75)
+            false -> none
+        }
+
+        when count == load(base +% failing_step) {
+            true -> load(base +% failing_kind)
+            false -> 0
+        }
+    }
+
+    @function """
+    The bits of a word that a step does not write.
+    """
+    left_out(kind: u32, away: usize) = u32 {
+        when kind {
+            3 -> load(noise +% (2 *% pattern_size) +% (away % pattern_size))
+            _ -> 0
+        }
+    }
+
+    @function """
+    Writes one unit with the words from first on. Gives false when the flash did not take it.
+    """
+    program(address: usize, list: [u32; ..1024], first: usize) = bool {
+        away = distance(address)
+        note(1)
+        note(wrap(away, u32))
+        for index in 0..((unit / 4) - 1) {
+            when first +% index < length(list) {
+                true -> note(list[first +% index])
+                false -> leave(73)
+            }
+        }
+
+        kind = begin_step()
+        when kind {
+            1 -> ret false
+            _ -> none
+        }
+
+        for index in 0..((unit / 4) - 1) {
+            bits_at = slot() +% seen +% away +% (index *% 4)
+            doubt_at = slot() +% doubtful() +% away +% (index *% 4)
+            when first +% index < length(list) {
+                true -> {
+                    word = list[first +% index] | left_out(kind, away +% (index *% 4))
+                    store(bits_at, load(bits_at) & word)
+                    store(doubt_at, load(doubt_at) & word)
+                }
+                false -> none
+            }
+        }
+
+        kind != 2
+    } $ {
+        public
+    }
+
+    @function """
+    Erases the sector that starts at an address. Gives false when the flash did not erase.
+    """
+    erase(address: usize) = bool {
+        away = distance(address)
+        note(2)
+        note(wrap(away, u32))
+        kind = begin_step()
+        when kind {
+            1 -> ret false
+            _ -> none
+        }
+
+        for index in 1..(runs[0].size / 4) {
+            at = away +% ((index -% 1) *% 4)
+            store(slot() +% seen +% at, 0xFFFF_FFFF ^ left_out(kind, at))
+            store(slot() +% doubtful() +% at, 0)
+        }
+
+        kind != 2
+    } $ {
+        public
+    }
+
+    @function """
+    Tells the test a result of the program.
+    """
+    tell(what: u32, value: u32) = none {
+        note(3)
+        note(what)
+        note(value)
+    } $ {
+        public
+    }
+
+    @function """
+    How many commands this start carries out.
+    """
+    command_count() = usize {
+        load(slot() +% command_total)
+    } $ {
+        public
+    }
+
+    @function """
+    A command and its value.
+    """
+    command(index: usize) = (u32, u32) {
+        at = slot() +% commands +% (index *% 8)
+        (load(at), load(at +% 4))
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a start whose commands are all done.
+    """
+    finish() = never {
+        leave(0)
+    } $ {
+        public
+    }
+
+    call(number: usize, first: usize, second: usize, third: usize) = i64 {
+        Native::system_call(number, first, second, third, 0, 0, 0)
+    }
+
+    byte_passes(number: usize, handle: usize) = bool {
+        var one: [u8; 1] = [0]
+        call(number, handle, bits(ref one, usize), 1) == 1
+    }
+
+    @function """
+    Opens the memory of the test at the first start, and waits for a batch when none is left.
+    """
+    serve() = none {
+        map = SystemCalls::map_call
+        _ = Native::system_call(map, shared, shared_size, 3, 0x11, 3, 0)
+        when load(slots_left) {
+            0 -> none
+            _ -> ret
+        }
+
+        _ = byte_passes(SystemCalls::write_call, 1)
+        when byte_passes(SystemCalls::read_call, 0) {
+            true -> none
+            false -> Native::exit(0)
+        }
+    } $ {
+        public
+    }
+}

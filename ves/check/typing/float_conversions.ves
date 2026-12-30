@@ -1,0 +1,486 @@
+module Check::Typing::FloatConversions {
+    use Base::Float
+    use Base::FloatConversion
+    use Base::Wide
+    use Check::Contracts::Causes
+    use Check::Typing::Conversions
+    use Check::Typing::Fitting
+    use Check::Evaluation::FloatTerms
+    use Check::Evaluation::Operators
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeNames
+    use Check::Typing::Types
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Floats
+    use IR::Program
+    use Project::Settings
+    use Prove::Facts
+    use Prove::Forms
+    use Prove::Questions
+    use Source::Words
+    use Work
+
+    involves(work: Work::Tables, given: Terms::Term, kind: u32) = bool {
+        FloatTerms::is_float(given) or work.types.list[kind].form == FloatForm
+    } $ {
+        public
+    }
+
+    leaves(work: Work::Tables, given: Terms::Term, kind: u32) = bool {
+        FloatTerms::is_float(given) and work.types.list[kind].form != FloatForm
+    } $ {
+        public
+    }
+
+    type Ends: record {
+        low: Wide::Wide
+        high: Wide::Wide
+    }
+
+    half_past(limit: Wide::Wide, is_high: bool, format: Float::Format) = u64 {
+        twice = Wide::add(limit, limit)
+
+        near = when is_high {
+            true -> Wide::add(twice, Wide::one)
+            false -> Wide::subtract(twice, Wide::one)
+        }
+
+        rounding: Float::Rounding = when is_high {
+            true -> Down
+            false -> Up
+        }
+
+        parts = when near.high {
+            0 -> Float::Parts { negative = near.negative, exponent = -1, size = near.low }
+            _ -> Float::Parts { negative = limit.negative, exponent = 0, size = limit.low }
+        }
+
+        Float::join(parts, format, rounding)
+    }
+
+    last_inside(limit: Wide::Wide, is_high: bool, scale: u8) = Wide::Wide {
+        format = Float::format_of(Types::float_bytes(scale))
+        bits = half_past(limit, is_high, format)
+        order = FloatConversion::to_order(bits, format)
+
+        whole = when FloatConversion::to_signed(bits, format, Nearest) {
+            Some(number) -> Wide::from_signed(number)
+            Nothing -> limit
+        }
+
+        when is_high {
+            true -> when Wide::is_less(limit, whole) {
+                true -> Wide::subtract(order, Wide::one)
+                false -> order
+            }
+            false -> when Wide::is_less(whole, limit) {
+                true -> Wide::add(order, Wide::one)
+                false -> order
+            }
+        }
+    }
+
+    ends_for(entry: Types::Entry, scale: u8) = Ends {
+        low = last_inside(entry.low, false, scale)
+        is_unsigned = not entry.low.negative
+
+        Ends {
+            low = when is_unsigned {
+                true -> Wide::larger(low, Wide::zero)
+                false -> low
+            },
+            high = last_inside(entry.high, true, scale),
+        }
+    }
+
+    steps(change work: Work::Tables, given: Terms::Term, scale: u8) = u32 {
+        when scale {
+            0 -> given.value
+            _ -> {
+                bytes = Types::float_bytes(given.scale)
+                factor = FloatTerms::power_of_two(scale, bytes)
+                step = Floats::constant(work, factor, bytes)
+                Floats::binary(work, FloatMultiply, given.value, step)
+            }
+        }
+    }
+
+    cast(
+        change work: Work::Tables,
+        node: u32,
+        inner: u32,
+        given: Terms::Term,
+        kind: u32,
+    ) = Terms::Term {
+        entry = work.types.list[kind]
+        whole = steps(work, given, entry.scale)
+        value = without_small_sign(work, whole, given.scale, entry)
+        ends = ends_for(entry, given.scale)
+
+        when Fitting::lies_in(work, value, ends.low, ends.high) {
+            true -> Builder::proven(work, value)
+            false -> test(work, node, inner, given, value, ends, kind)
+        }
+
+        inside = Builder::narrowed(work, value, ends.low, ends.high)
+        number = Floats::to_integer(work, inside)
+        narrow = Builder::narrowed(work, number, entry.low, entry.high)
+        Fitting::keep_rule(work, narrow, kind, node)
+
+        Conversions::marked(work, given, kind, narrow)
+    } $ {
+        public
+    }
+
+    without_small_sign(
+        change work: Work::Tables,
+        value: u32,
+        scale: u8,
+        entry: Types::Entry,
+    ) = u32 {
+        when entry.low.negative or not Builder::low(work, value).negative {
+            true -> ret value
+            false -> none
+        }
+
+        least = last_inside(Wide::zero, false, scale)
+        nothing = FloatTerms::constant(work, Wide::zero, scale)
+        edge = FloatTerms::constant(work, least, scale)
+        is_past = Floats::compare(work, LessOrEqual, nothing, value)
+        is_far = Floats::compare(work, Less, value, edge)
+        is_kept = Builder::select(work, is_past, is_past, is_far)
+        chosen = Builder::select(work, is_kept, value, nothing)
+
+        when Wide::is_at_most(least, Builder::low(work, value)) {
+            true -> {
+                high = Wide::larger(Builder::high(work, value), Wide::zero)
+                Builder::narrowed(work, chosen, Wide::zero, high)
+            }
+            false -> chosen
+        }
+    }
+
+    test(
+        change work: Work::Tables,
+        node: u32,
+        inner: u32,
+        given: Terms::Term,
+        value: u32,
+        ends: Ends,
+        kind: u32,
+    ) = none {
+        low = Builder::low(work, value)
+        high = Builder::high(work, value)
+        never_fits = Wide::is_less(high, ends.low) or Wide::is_less(ends.high, low)
+
+        when never_fits or Settings::needs(work.settings, ErrorsLevel) {
+            true -> report(work, node, inner, given, kind)
+            false -> {
+                when Wide::is_less(low, ends.low) {
+                    true -> {
+                        end = FloatTerms::constant(work, ends.low, given.scale)
+                        is_below = Operators::compare(work, Words::mark_less, value, end)
+                        Builder::fault_when(work, is_below, 508)
+                    }
+                    false -> none
+                }
+
+                when Wide::is_less(ends.high, high) {
+                    true -> {
+                        end = FloatTerms::constant(work, ends.high, given.scale)
+                        is_above = Operators::compare(work, Words::mark_greater, value, end)
+                        Builder::fault_when(work, is_above, 508)
+                    }
+                    false -> none
+                }
+            }
+        }
+    }
+
+    report(change work: Work::Tables, node: u32, inner: u32, given: Terms::Term, kind: u32) = none {
+        entry = work.types.list[kind]
+        low = Builder::low(work, given.value)
+        high = Builder::high(work, given.value)
+        Report::start(work, 508, node)
+        Report::source(work, inner)
+        Report::add(work, " is not proven to fit in ")
+        TypeNames::add(work, kind)
+        Report::end_title(work)
+        Causes::add_ends(work, inner, given, (low, high), given.scale)
+        TypeNames::add_as_subject(work, kind)
+        TypeNames::add_between(work, entry.low, entry.high, entry.scale)
+        Report::add(work, ".\n")
+        Fitting::add_clamp(work, node, inner, kind)
+        Report::finish(work)
+    }
+
+    clamp_to(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        entry = work.types.list[kind]
+        value = steps(work, given, entry.scale)
+        ends = ends_for(entry, given.scale)
+        var held: Types::Entry = entry
+        held.low = ends.low
+        held.high = ends.high
+        held.scale = given.scale
+        number = Floats::to_integer(work, Operators::limited(work, value, held))
+        above = at_end(work, value, number, ends.high, entry.high, given.scale, true)
+        whole = at_end(work, value, above, ends.low, entry.low, given.scale, false)
+        narrow = Builder::narrowed(work, whole, entry.low, entry.high)
+
+        Conversions::ruled(work, given, kind, narrow, node)
+    } $ {
+        public
+    }
+
+    at_end(
+        change work: Work::Tables,
+        value: u32,
+        number: u32,
+        edge: Wide::Wide,
+        limit: Wide::Wide,
+        scale: u8,
+        is_high: bool,
+    ) = u32 {
+        end = FloatTerms::constant(work, edge, scale)
+        whole_end = Floats::to_integer(work, end)
+        reached = Builder::low(work, whole_end)
+
+        is_past = when is_high {
+            true -> Wide::is_less(edge, Builder::high(work, value))
+            false -> Wide::is_less(Builder::low(work, value), edge)
+        }
+
+        when is_past and not Wide::is_equal(reached, limit) {
+            true -> none
+            false -> ret number
+        }
+
+        word = when is_high {
+            true -> Words::mark_greater
+            false -> Words::mark_less
+        }
+
+        passes = Operators::compare(work, word, value, end)
+
+        Builder::select(work, passes, Builder::constant(work, limit), number)
+    }
+
+    refuse_wrap(change work: Work::Tables, node: u32) = Terms::Term {
+        Report::start(work, 509, node)
+        Report::source(work, node)
+        Report::add(work, " is on a float or goes into one, and wrap takes whole numbers")
+        Report::finish(work)
+
+        Terms::broken
+    } $ {
+        public
+    }
+
+    bits_as(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        entry = work.types.list[kind]
+
+        when FloatTerms::is_float(given) {
+            true -> when entry.form {
+                FloatForm -> Fitting::fit(work, given, kind, node)
+                _ -> Conversions::marked(work, given, kind, read_bits(work, given.value, entry))
+            }
+            false -> make_float(work, given, kind, node)
+        }
+    } $ {
+        public
+    }
+
+    read_bits(change work: Work::Tables, value: u32, entry: Types::Entry) = u32 {
+        held = work.program.operations[value]
+
+        when held.kind == Constant {
+            true -> ret Conversions::cut_bits(work, Builder::number(work, held.constant), entry)
+            false -> none
+        }
+
+        whole = Wide::subtract(Wide::power_of_two(entry.bits), Wide::one)
+
+        var made: Program::Operation = Builder::ranged(
+            AndBits,
+            lowest_pattern(held, entry),
+            highest_pattern(held, entry),
+        )
+
+        made.width = held.width
+        made.first = value
+        made.second = Builder::constant(work, whole)
+        number = Builder::pure(work, made)
+
+        when entry.signed {
+            true -> Conversions::cut_bits(work, number, entry)
+            false -> number
+        }
+    } $ {
+        public
+    }
+
+    lowest_pattern(held: Program::Operation, entry: Types::Entry) = Wide::Wide {
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+
+        when (Wide::is_less(Wide::zero, low), Wide::is_less(high, Wide::zero)) {
+            (true, _) -> low
+            (false, true) -> Wide::subtract(Wide::power_of_two(entry.bits -| 1), high)
+            (false, false) -> Wide::zero
+        }
+    }
+
+    highest_pattern(held: Program::Operation, entry: Types::Entry) = Wide::Wide {
+        low = Program::low_of(held)
+        format = Float::format_of(held.width)
+        least = FloatConversion::to_order(Float::largest(true, format), format)
+
+        when (Wide::is_less(Wide::zero, low), Wide::is_at_most(least, low)) {
+            (true, _) -> Program::high_of(held)
+            (false, true) -> Wide::subtract(Wide::power_of_two(entry.bits -| 1), low)
+            (false, false) -> Wide::subtract(Wide::power_of_two(entry.bits), Wide::one)
+        }
+    }
+
+    make_float(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        entry = work.types.list[kind]
+        bytes = Types::float_bytes(entry.scale)
+        format = Float::format_of(bytes)
+        held = work.program.operations[given.value]
+
+        when held.kind == Constant and Float::is_number(held.constant, format) {
+            true -> {
+                number = Floats::constant(work, held.constant, bytes)
+                var known: Terms::Term = Terms::exact_of(number, entry.scale)
+                known.local = given.local
+
+                ret Fitting::fit(work, known, kind, node)
+            }
+            false -> none
+        }
+
+        largest = Wide::from_unsigned(Float::largest(false, format))
+        is_inside = Fitting::lies_in(work, given.value, Wide::zero, largest)
+        sign = Wide::from_unsigned(format.sign)
+        is_below = Fitting::lies_in(work, given.value, sign, Wide::add(sign, largest))
+        has_one_sign = is_inside or is_below
+        size = size_bits(work, given.value, format)
+
+        when has_one_sign or Fitting::lies_in(work, size, Wide::zero, largest) {
+            true -> Builder::proven(work, given.value)
+            false -> test_bits(work, given.value, node, bytes)
+        }
+
+        (low, high) = when (is_inside, is_below) {
+            (true, _) -> (
+                Wide::larger(Builder::low(work, given.value), Wide::zero),
+                Wide::smaller(Builder::high(work, given.value), largest),
+            )
+            (false, true) -> (
+                Wide::larger(
+                    Wide::subtract(sign, Builder::high(work, given.value)),
+                    Wide::negate(largest),
+                ),
+                Wide::smaller(Wide::subtract(sign, Builder::low(work, given.value)), Wide::zero),
+            )
+            (false, false) -> (Wide::negate(largest), largest)
+        }
+
+        var made: Program::Operation = Floats::ranged(AndBits, low, high, bytes)
+        made.first = given.value
+        made.second = Builder::number(work, format.sign | (format.sign -% 1))
+        value = Builder::pure(work, made)
+
+        when has_one_sign {
+            true -> none
+            false -> keep_size(work, value, size)
+        }
+
+        var term: Terms::Term = Terms::exact_of(value, entry.scale)
+
+        term.kind = Types::with_marks(
+            work.types,
+            Types::exact,
+            work.types.list[given.kind].marks & 3,
+        )
+
+        Fitting::fit(work, term, kind, node)
+    }
+
+    size_bits(change work: Work::Tables, value: u32, format: Float::Format) = u32 {
+        most = format.sign -% 1
+        mask = Builder::number(work, most)
+
+        Builder::binary(work, AndBits, value, mask, Wide::zero, Wide::from_unsigned(most))
+    }
+
+    keep_size(change work: Work::Tables, value: u32, size: u32) = none {
+        _ = Facts::keep(work, Forms::difference(work, size, value, 0))
+        var least: Forms::Form = Forms::start(work)
+        Forms::add_value(work, least, value, Wide::one)
+        Forms::add_value(work, least, size, Wide::one)
+        _ = Facts::keep(work, least)
+    }
+
+    from_bits(change work: Work::Tables, value: u32, bytes: u8) = u32 {
+        format = Float::format_of(bytes)
+        largest = Wide::from_unsigned(Float::largest(false, format))
+
+        var made: Program::Operation = Floats::ranged(
+            AndBits,
+            Wide::negate(largest),
+            largest,
+            bytes,
+        )
+
+        made.first = value
+        made.second = Builder::number(work, format.sign | (format.sign -% 1))
+
+        Builder::pure(work, made)
+    } $ {
+        public
+    }
+
+    help_bits(change work: Work::Tables, node: u32, bytes: u8) = none {
+        Report::end_title(work)
+        Helps::show(work, "this test is true for the bits of a number, and false for all others")
+        Report::add(work, "(")
+        Report::whole_source(work, node)
+
+        when bytes {
+            4 -> Report::add(work, " & 0x7FFF_FFFF) < 0x7F80_0000")
+            _ -> {
+                Report::add(work, " & 0x7FFF_FFFF_FFFF_FFFF) < ")
+                Report::add(work, "0x7FF0_0000_0000_0000")
+            }
+        }
+
+        Helps::close(work)
+    }
+
+    test_bits(change work: Work::Tables, value: u32, node: u32, bytes: u8) = none {
+        format = Float::format_of(bytes)
+        mask = Builder::number(work, format.infinity)
+        end = Wide::from_unsigned(format.infinity)
+        power = Builder::binary(work, AndBits, value, mask, Wide::zero, end)
+        is_endless = Builder::compare(work, Equal, power, mask)
+
+        when Questions::proves(work, is_endless, false) {
+            true -> ret
+            false -> none
+        }
+
+        when Settings::needs(work.settings, ErrorsLevel) {
+            true -> {
+                Report::start(work, 508, node)
+                Report::source(work, node)
+                Report::add(work, " may hold the bits of an infinity or of no number")
+                help_bits(work, node, bytes)
+                Report::finish(work)
+            }
+            false -> Builder::fault_when(work, is_endless, 508)
+        }
+    }
+}

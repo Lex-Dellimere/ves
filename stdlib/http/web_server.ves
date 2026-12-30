@@ -1,0 +1,228 @@
+@module """
+A small web server over TCP: it lets visitors in, reads their questions and sends the answers.
+"""
+module HTTP::WebServer {
+    use HTTP
+    use HTTP::Visitor
+    use Net::IP
+    use Net::IP::Header
+    use Net::TCP
+    use Time
+
+    @type """
+    How many visitors are there at once. A browser opens some streams together, so four are good.
+    """
+    type Count: usize ? 1..32 $ {
+        public
+    }
+
+    @type """
+    The bytes that a visitor's stream keeps. A whole answer with its front has to fit.
+    """
+    type Room: usize ? 512..65_535 $ {
+        public
+    }
+
+    @type """
+    body is how many bytes a Post may bring.
+    """
+    type WebServer<places: Count, room: Room, body: usize>: record {
+        visitors: [Visitor::Visitor<room, body>; places]
+        backlog: TCP::Backlog<8>
+        port: u16
+        last_number: u32
+    } $ {
+        public
+    }
+
+    @type """
+    Names the visitor who has asked, for the answer.
+    """
+    type Ticket: record {
+        place: usize
+        number: u32
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a server without visitors. Call it once before anything else here.
+    """
+    open(change server: WebServer<places, room, body>, port: u16) = none {
+        each(0..(places - 1), (index) -> TCP::clear(server.visitors[index].stream))
+        Bounded::clear(server.backlog.wishes)
+        server.port = port
+        server.last_number = 0
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a packet to the visitor it is for. Gives false when it is for nobody here, and TCP::refuse
+    can say so to its sender then.
+    """
+    receive(
+        change server: WebServer<places, room, body>,
+        packet: [u8; ..1500],
+        part: Header::Part,
+        now: Time::Moment,
+    ) = bool {
+        when give(server, packet, part, false, now) or give(server, packet, part, true, now) {
+            true -> true
+            false -> TCP::keep_wish(server.backlog, packet, part, server.port, now)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    A visitor who is here goes first, so its wish that comes twice does not fill a second place.
+    """
+    give(
+        change server: WebServer<places, room, body>,
+        packet: [u8; ..1500],
+        part: Header::Part,
+        is_new: bool,
+        now: Time::Moment,
+    ) = bool {
+        for index in 0..(places - 1) {
+            is_listening = server.visitors[index].stream.stage == Listening
+
+            when is_listening == is_new {
+                true -> when TCP::receive(server.visitors[index].stream, packet, part, now) {
+                    true -> ret true
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Lets the visitors go on, and the next one in. Call it every few milliseconds, with a random
+    start each time, as for TCP::open.
+    """
+    update(change server: WebServer<places, room, body>, start: u32, now: Time::Moment) = none {
+        for index in 0..(places - 1) {
+            when TCP::update_stage(server.visitors[index].stream, now) {
+                Open -> Visitor::go_on(server.visitors[index], now)
+                _ -> none
+            }
+        }
+
+        when find_free_place(server) {
+            Some(place) if place < places -> {
+                server.last_number = server.last_number +% 1
+                number = server.last_number
+                Visitor::begin(server.visitors[place], number, server.port, start, now)
+                TCP::take_wish(server.backlog, server.visitors[place].stream, now)
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives Nothing while a place waits for a visitor. A closed stream goes before one that rests,
+    since the other end of that one may still ask for its last bytes.
+    """
+    find_free_place(server: WebServer<places, room, body>) = Maybe<usize> {
+        var resting: Maybe<usize> = Nothing
+        var closed: Maybe<usize> = Nothing
+
+        for index in 0..(places - 1) {
+            when server.visitors[index].stream.stage {
+                Listening -> ret Nothing
+                Closed -> closed = Some(index)
+                Resting -> resting = Some(index)
+                _ -> none
+            }
+        }
+
+        when closed {
+            Some(_) -> closed
+            Nothing -> resting
+        }
+    }
+
+    @function """
+    Gives each question once. Call it until it gives Nothing. The answer may come later, but the
+    visitor leaves 15 seconds after it came.
+    """
+    take_question(
+        change server: WebServer<places, room, body>,
+        change question: HTTP::Question<body>,
+    ) = Maybe<Ticket> {
+        for index in 0..(places - 1) {
+            is_open = server.visitors[index].stream.stage == Open
+
+            when is_open and server.visitors[index].stage == Asked {
+                true -> {
+                    server.visitors[index].stage = Waiting
+                    question = server.visitors[index].question
+
+                    ret Some(Ticket { place = index, number = server.visitors[index].number })
+                }
+                false -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    @function """
+    Sends an answer. kind names what the page is, such as text/html. Gives false when the visitor
+    has left, or when the answer has no room and the visitor was told of a failure.
+    """
+    answer(
+        change server: WebServer<places, room, body>,
+        ticket: Ticket,
+        status: HTTP::Status,
+        kind: [u8; ..64],
+        page: [u8; ..65_535],
+    ) = bool {
+        place = ticket.place
+
+        when place < places {
+            true -> none
+            false -> ret false
+        }
+
+        is_same = server.visitors[place].number == ticket.number
+        is_open = server.visitors[place].stream.stage == Open
+
+        when is_same and is_open {
+            true -> Visitor::answer(server.visitors[place], status, kind, page)
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a packet with the next segment that is due, and gives true when there is one. Call it
+    until it gives false.
+    """
+    transmit(
+        change server: WebServer<places, room, body>,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, size>,
+    ) = bool {
+        for index in 0..(places - 1) {
+            when TCP::transmit(server.visitors[index].stream, host, now, packet) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+}

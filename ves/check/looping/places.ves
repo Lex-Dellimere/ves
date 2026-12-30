@@ -1,0 +1,695 @@
+module Check::Looping::Places {
+    use Base::Wide
+    use Check::Typing::AnyBits
+    use Check::Memory::Buffers
+    use Check::Layouts::Fields
+    use Check::Evaluation::FloatTerms
+    use Check::Looping::JoinedLoads
+    use Check::Layouts::LoosePlaces
+    use Check::Layouts::OutsideBits
+    use Check::Memory::Regions
+    use Check::Naming::Scope
+    use Check::Naming::Shadows
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeNames
+    use Check::Typing::Types
+    use Check::Layouts::Views
+    use Check::Layouts::WholeRegisters
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Machine::Secrecy::SecretTypes
+    use Prove::Facts
+    use Prove::Questions
+    use Work
+
+    range_of(work: Work::Tables, kind: u32) = (Wide::Wide, Wide::Wide) {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            ChoiceForm -> tag_range(work, entry)
+            BoolForm -> (Wide::zero, Wide::one)
+            _ -> (entry.low, entry.high)
+        }
+    } $ {
+        public
+    }
+
+    tag_range(work: Work::Tables, entry: Types::Entry) = (Wide::Wide, Wide::Wide) {
+        count = entry.member_count
+
+        when count {
+            0 -> ret (Wide::zero, Wide::zero)
+            _ -> none
+        }
+
+        first = work.types.members[entry.members].value
+
+        low = for index in 0..(count - 1), reduce least: u64 = first {
+            min([least, work.types.members[entry.members + index].value])
+        }
+
+        high = for index in 0..(count - 1), reduce most: u64 = first {
+            max([most, work.types.members[entry.members + index].value])
+        }
+
+        (Wide::from_unsigned(low), Wide::from_unsigned(high))
+    }
+
+    stored_width(work: Work::Tables, kind: u32) = u8 {
+        clamp(work.types.list[kind].size, u8)
+    } $ {
+        public
+    }
+
+    load(change work: Work::Tables, place: Terms::Term) = u32 {
+        when place.form == FieldTerm {
+            true -> ret Fields::load(work, place)
+            false -> none
+        }
+
+        Fields::check_item(work, place, false)
+
+        when place.device and AnyBits::refusing(work, place.kind) != 0 {
+            true -> ret load_tested(work, place, 412)
+            false -> none
+        }
+
+        when find_load(work, place) {
+            Some(value) -> ret kept_secret(work, place.kind, Builder::plain_of(work, value))
+            Nothing -> none
+        }
+
+        (low, high) = range_of(work, place.kind)
+        width = stored_width(work, place.kind)
+        value = load_number(work, place, width, low, high)
+        assume_read_before(work, place, value)
+
+        when is_shared(work, place) {
+            true -> none
+            false -> JoinedLoads::append(
+                work,
+                Scope::KnownLoad {
+                    address = place.value,
+                    value = value,
+                    offset = place.offset,
+                    size = width,
+                    root = place.root,
+                    kind = work.types.list[place.kind].plain,
+                    fixed = not (place.changes or place.varies),
+                    under = 0,
+                    under_holds = true,
+                    earlier = 0,
+                    is_covered = false,
+                },
+            )
+        }
+
+        value
+    } $ {
+        public
+    }
+
+    load_tested(change work: Work::Tables, place: Terms::Term, code: u64) = u32 {
+        entry = work.types.list[place.kind]
+        var raw: Terms::Term = place
+        raw.kind = Views::raw_kind(work, entry)
+        (low, high) = whole_range(entry)
+        value = load_number(work, raw, stored_width(work, place.kind), low, high)
+
+        OutsideBits::number(work, value, place.kind, code)
+    } $ {
+        public
+    }
+
+    whole_range(entry: Types::Entry) = (Wide::Wide, Wide::Wide) {
+        bits: u32 = clamp(entry.size *| 8, u32)
+
+        when entry.signed and bits > 0 {
+            true -> {
+                half = Wide::power_of_two(bits -% 1)
+                (Wide::negate(half), Wide::subtract(half, Wide::one))
+            }
+            false -> (Wide::zero, Wide::subtract(Wide::power_of_two(bits), Wide::one))
+        }
+    } $ {
+        public
+    }
+
+    is_shared(work: Work::Tables, place: Terms::Term) = bool {
+        when place.device or place.root == 0 or is_atomic(work, place.kind) {
+            true -> true
+            false -> any(work.lent_roots, (root) -> root == place.root)
+        }
+    } $ {
+        public
+    }
+
+    is_atomic(work: Work::Tables, kind: u32) = bool {
+        (work.types.list[kind].marks & Types::mark_atomic) != 0
+    }
+
+    lend(change work: Work::Tables, place: Terms::Term) = none {
+        forget(work, place.root, 0, 0, 0)
+        Bounded::append(work.lent_roots, place.root)
+    } $ {
+        public
+    }
+
+    load_number(
+        change work: Work::Tables,
+        place: Terms::Term,
+        width: u8,
+        low: Wide::Wide,
+        high: Wide::Wide,
+    ) = u32 {
+        from = when width > 1 and LoosePlaces::lies_loose(work, place) {
+            true -> LoosePlaces::taken(work, place, width)
+            false -> place
+        }
+
+        var operation: Program::Operation = Builder::ranged(Load, low, high)
+        operation.first = from.value
+        operation.second = width
+        operation.constant = from.offset
+        operation.device = place.device or is_atomic(work, place.kind)
+        FloatTerms::mark(work, operation, place.kind)
+        operation.shown_type = place.kind
+        operation.is_secret = Types::is_secret(work.types, place.kind)
+
+        Builder::emit(work, operation)
+    } $ {
+        public
+    }
+
+    kept_secret(change work: Work::Tables, kind: u32, value: u32) = u32 {
+        when Types::is_secret(work.types, kind) {
+            true -> Builder::closed(work, value)
+            false -> value
+        }
+    } $ {
+        public
+    }
+
+    most_loads_read: u32 = 512 $ {
+        public
+    }
+
+    assume_read_before(change work: Work::Tables, place: Terms::Term, value: u32) = none {
+        when place.device or not Builder::is_reached(work) {
+            true -> ret
+            false -> none
+        }
+
+        plain = work.types.list[place.kind].plain
+        count: u32 = length(work.loads)
+
+        for back in 1..min([count, most_loads_read]) {
+            held = work.loads[count - back]
+
+            same = (held.value != 0 and held.offset == place.offset and held.kind == plain and
+                held.under != 0 and not Builder::is_unused(work, held.value))
+
+            when same and is_same_address(work, held.address, place.value) {
+                true -> when Questions::holds_already(work, held.under, held.under_holds) {
+                    true -> Facts::assume_same(work, value, held.value)
+                    false -> none
+                }
+                false -> none
+            }
+        }
+    }
+
+    is_same_address(work: Work::Tables, left: u32, right: u32) = bool {
+        var one: u32 = left
+        var two: u32 = right
+
+        for _ in 0..7 {
+            when Builder::source_of(work, one) == Builder::source_of(work, two) {
+                true -> ret true
+                false -> none
+            }
+
+            first = work.program.operations[one]
+            second = work.program.operations[two]
+
+            when first.kind == Add and second.kind == Add {
+                true -> none
+                false -> ret false
+            }
+
+            when is_same_step(work, first.second, second.second) {
+                true -> none
+                false -> ret false
+            }
+
+            one = first.first
+            two = second.first
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    is_same_step(work: Work::Tables, left: u32, right: u32) = bool {
+        first = work.program.operations[Builder::source_of(work, left)]
+        second = work.program.operations[Builder::source_of(work, right)]
+
+        when first.kind == Multiply and second.kind == Multiply {
+            true -> none
+            false -> ret is_same_index(work, left, right)
+        }
+
+        size = work.program.operations[first.second]
+        other = work.program.operations[second.second]
+
+        is_same_size = (size.kind == Constant and other.kind == Constant and
+            size.constant == other.constant)
+
+        is_same_size and is_same_index(work, first.first, second.first)
+    }
+
+    is_same_index(work: Work::Tables, left: u32, right: u32) = bool {
+        one = Builder::source_of(work, left)
+        two = Builder::source_of(work, right)
+
+        when one == two {
+            true -> ret true
+            false -> none
+        }
+
+        first = work.program.operations[one]
+        second = work.program.operations[two]
+        is_step = first.kind == Add or first.kind == Subtract
+
+        when is_step and first.kind == second.kind and first.width == second.width {
+            true -> none
+            false -> ret false
+        }
+
+        size = work.program.operations[first.second]
+        other = work.program.operations[second.second]
+
+        (size.kind == Constant and other.kind == Constant and size.constant == other.constant and
+            Builder::source_of(work, first.first) == Builder::source_of(work, second.first))
+    }
+
+    find_load(work: Work::Tables, place: Terms::Term) = Maybe<u32> {
+        plain = work.types.list[place.kind].plain
+        count: u32 = length(work.loads)
+
+        for back in 1..min([count, most_loads_read]) {
+            held = work.loads[count - back]
+
+            same = (held.value != 0 and held.address == place.value and
+                held.offset == place.offset and held.kind == plain and held.under == 0)
+
+            when same and not place.device {
+                true -> ret when Builder::is_unused(work, held.value) {
+                    true -> Nothing
+                    false -> Some(held.value)
+                }
+                false -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    store(change work: Work::Tables, place: Terms::Term, value: u32) = none {
+        when place.form == FieldTerm {
+            true -> {
+                Fields::store(work, place, value)
+
+                ret
+            }
+            false -> none
+        }
+
+        Fields::check_item(work, place, true)
+        width = stored_width(work, place.kind)
+        store_number(work, place, value, width)
+        remember(work, place, value)
+    } $ {
+        public
+    }
+
+    remember(change work: Work::Tables, place: Terms::Term, value: u32) = none {
+        when is_shared(work, place) or not Builder::is_reached(work) {
+            true -> none
+            false -> JoinedLoads::append(
+                work,
+                Scope::KnownLoad {
+                    address = place.value,
+                    value = value,
+                    offset = place.offset,
+                    size = stored_width(work, place.kind),
+                    root = place.root,
+                    kind = work.types.list[place.kind].plain,
+                    fixed = false,
+                    under = 0,
+                    under_holds = true,
+                    earlier = 0,
+                    is_covered = false,
+                },
+            )
+        }
+    } $ {
+        public
+    }
+
+    store_number(change work: Work::Tables, place: Terms::Term, value: u32, width: u8) = none {
+        forget(work, place.root, place.value, place.offset, width)
+        forget_waits(work, place)
+
+        when width > 1 and LoosePlaces::lies_loose(work, place) {
+            true -> LoosePlaces::put(work, place, value, width)
+            false -> store_even(work, place, value, width)
+        }
+    } $ {
+        public
+    }
+
+    store_even(change work: Work::Tables, place: Terms::Term, value: u32, width: u8) = none {
+        var operation: Program::Operation = Program::empty
+        operation.kind = Store
+        operation.first = place.value
+        operation.second = value
+        operation.constant = place.offset
+        operation.width = width
+        operation.device = place.device or is_atomic(work, place.kind)
+        operation.shown_type = place.kind
+        _ = Builder::emit(work, operation)
+    } $ {
+        public
+    }
+
+    forget_waits(change work: Work::Tables, place: Terms::Term) = none {
+        when place.device {
+            true -> Shadows::note_write(work, place.value)
+            false -> none
+        }
+    }
+
+    type Extent: record {
+        base: u32
+        low: u64
+        high: u64
+    } $ {
+        public
+    }
+
+    extent_of(work: Work::Tables, address: u32, offset: u64, size: u64) = Extent {
+        var extent: Extent = Extent {
+            base = Builder::source_of(work, address),
+            low = offset,
+            high = offset +| size,
+        }
+
+        for _ in 1..16 {
+            sum = work.program.operations[extent.base]
+            distance = work.program.operations[Reading::second_source(work, sum)]
+            is_sum = sum.kind == Add and sum.third == 0 and not distance.negative
+
+            when is_sum {
+                true -> {
+                    extent.base = Builder::source_of(work, sum.first)
+                    extent.low = extent.low +| distance.low
+                    extent.high = extent.high +| distance.high
+                }
+                false -> ret extent
+            }
+        }
+
+        extent
+    } $ {
+        public
+    }
+
+    is_same_base(work: Work::Tables, one: u32, two: u32) = bool {
+        left = work.program.operations[one]
+        right = work.program.operations[two]
+        is_fixed = left.kind == FrameAddress or left.kind == StaticAddress or left.kind == Constant
+        same_value = left.kind == right.kind and left.constant == right.constant
+
+        one == two or (is_fixed and same_value)
+    }
+
+    are_apart(work: Work::Tables, one: Extent, two: Extent) = bool {
+        same = is_same_base(work, one.base, two.base)
+
+        same and (one.high <= two.low or two.high <= one.low)
+    } $ {
+        public
+    }
+
+    forget(change work: Work::Tables, root: u32, address: u32, offset: u64, size: u64) = none {
+        whole = address == 0 and size == 0
+        written = extent_of(work, address, offset, size)
+
+        for index in 0..(length(work.loads) - 1) {
+            held = work.loads[index]
+
+            when held.root == root and held.value != 0 {
+                true -> {
+                    kept = extent_of(work, held.address, held.offset, held.size)
+
+                    when not whole and are_apart(work, written, kept) {
+                        true -> none
+                        false -> work.loads[index].value = 0
+                    }
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    forget_all(change work: Work::Tables) = none {
+        for index in 0..(length(work.loads) - 1) {
+            when work.loads[index].fixed {
+                true -> none
+                false -> work.loads[index].value = 0
+            }
+        }
+    } $ {
+        public
+    }
+
+    forget_values(change work: Work::Tables) = none {
+        for index in 0..(length(work.loads) - 1) {
+            held = work.loads[index]
+
+            when held.fixed or held.address == Shadows::marker {
+                true -> none
+                false -> work.loads[index].value = 0
+            }
+        }
+    } $ {
+        public
+    }
+
+    address_of(change work: Work::Tables, place: Terms::Term) = u32 {
+        Builder::moved(work, place.value, place.offset)
+    } $ {
+        public
+    }
+
+    copy_into(change work: Work::Tables, to: Terms::Term, from: Terms::Term, size: u64) = none {
+        when size {
+            0 -> ret
+            _ -> none
+        }
+
+        when WholeRegisters::lies_in_a_device(work, from) {
+            true -> ret WholeRegisters::refuse(work, from, work.building.node)
+            false -> none
+        }
+
+        when WholeRegisters::lies_in_a_device(work, to) {
+            true -> ret WholeRegisters::refuse(work, to, work.building.node)
+            false -> none
+        }
+
+        forget(work, to.root, to.value, to.offset, size)
+        forget_waits(work, to)
+        target = address_of(work, to)
+        source = address_of(work, from)
+        var operation: Program::Operation = Program::empty
+        operation.kind = CopyMemory
+        operation.first = target
+        operation.second = source
+        operation.constant = size
+        is_loose = LoosePlaces::lies_loose(work, to) or LoosePlaces::lies_loose(work, from)
+
+        operation.width = when is_loose {
+            true -> 1
+            false -> align_of(work, to.kind)
+        }
+
+        operation.is_secret = (SecretTypes::holds(work, to.kind) or
+            SecretTypes::holds(work, from.kind))
+
+        _ = Builder::emit(work, operation)
+    } $ {
+        public
+    }
+
+    align_of(work: Work::Tables, kind: u32) = u8 {
+        min([work.types.list[kind].align, 8]) as u8
+    } $ {
+        public
+    }
+
+    clear(change work: Work::Tables, place: Terms::Term, size: u64) = none {
+        forget(work, place.root, place.value, place.offset, size)
+        forget_waits(work, place)
+        target = address_of(work, place)
+        var operation: Program::Operation = Program::empty
+        operation.kind = ClearMemory
+        operation.first = target
+        operation.constant = size
+
+        operation.width = when LoosePlaces::lies_loose(work, place) {
+            true -> 1
+            false -> align_of(work, place.kind)
+        }
+
+        _ = Builder::emit(work, operation)
+    } $ {
+        public
+    }
+
+    most_of_a_frame: u64 = 1_073_741_824
+
+    new_place(change work: Work::Tables, kind: u32) = Terms::Term {
+        entry = work.types.list[kind]
+        inspect_home(work, kind)
+
+        when entry.size > most_of_a_frame {
+            true -> {
+                Report::start(work, 424, work.building.node)
+                TypeNames::add(work, kind)
+                Report::add(work, " takes ")
+                Report::number(work, entry.size)
+                Report::add(work, " bytes of stack, and one value may take 1 GiB")
+                Report::finish(work)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        slot = Builder::new_slot(work, entry.size, entry.align, kind)
+        address = Builder::slot_address(work, slot)
+        root = Scope::new_root(work)
+
+        Terms::place_of(kind, address, 0, root, true)
+    } $ {
+        public
+    }
+
+    stack_align: u64 = 8
+
+    inspect_home(change work: Work::Tables, kind: u32) = none {
+        align = work.types.list[kind].align
+        is_told = work.making.is_value or Buffers::holds_pool(work, kind)
+
+        when align > stack_align and not is_told {
+            true -> {
+                Report::start(work, 423, work.building.node)
+                TypeNames::add(work, kind)
+                Report::add(work, " lies at a multiple of ")
+                Report::number(work, align)
+                Report::add(work, ", and the stack of a function keeps multiples of 8")
+                Report::end_title(work)
+
+                Helps::say(
+                    work,
+                    "a var of a reactor can hold it, and functions take it by its name",
+                )
+
+                Report::finish(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        word = work.types.list[kind].region
+        is_free = word == 0 or work.making.is_value or Types::is_handle(work.types, kind)
+
+        when is_free or Regions::home_of(work, word) == 0 {
+            true -> none
+            false -> {
+                Report::start(work, 423, work.building.node)
+                TypeNames::add(work, kind)
+                Report::add(work, " lies in ")
+                Report::word(work, word)
+                Report::add(work, ", and a function keeps its values on the stack")
+                Report::finish(work)
+            }
+        }
+    }
+
+    part_of(change work: Work::Tables, place: Terms::Term, kind: u32, offset: u64) = Terms::Term {
+        inner = Types::marked_as(work.types, kind, work.types.list[place.kind].marks)
+
+        part(place, inner, offset)
+    } $ {
+        public
+    }
+
+    part(place: Terms::Term, kind: u32, offset: u64) = Terms::Term {
+        var inner: Terms::Term = place
+        inner.kind = kind
+        inner.offset = place.offset +% offset
+
+        inner
+    } $ {
+        public
+    }
+
+    item(change work: Work::Tables, first: Terms::Term, kind: u32, index: u32) = Terms::Term {
+        size = WholeRegisters::step_of(work, kind, first.device)
+        held = work.program.operations[index]
+
+        when held.kind == Constant {
+            true -> ret part(first, kind, held.constant *% size)
+            false -> none
+        }
+
+        step = Builder::number(work, size)
+        end = Builder::address_end(work)
+        high = Wide::multiply(Program::high_of(held), Wide::from_unsigned(size))
+
+        distance = Builder::binary(
+            work,
+            Multiply,
+            index,
+            step,
+            Wide::zero,
+            Wide::smaller(high, end),
+        )
+
+        var inner: Terms::Term = first
+        inner.kind = kind
+        inner.value = Builder::binary(work, Add, first.value, distance, Wide::zero, end)
+        is_register = first.device and work.types.list[kind].form != LayoutForm
+
+        when is_register and first.layout_address == 0 {
+            true -> inner.layout_address = first.value
+            false -> none
+        }
+
+        inner
+    } $ {
+        public
+    }
+}

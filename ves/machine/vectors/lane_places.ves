@@ -1,0 +1,442 @@
+module Machine::Vectors::LanePlaces {
+    use Base::Wide
+    use IR::Builder
+    use IR::Program
+    use Machine::Vectors::LoopShapes
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Work
+
+    type Place: record {
+        is_good: bool
+        base: u32
+        distance: u64
+        step: u64
+    } $ {
+        public
+    }
+
+    unknown: Place = Place { is_good = false, base = 0, distance = 0, step = 0 }
+
+    is_steady(work: Work::Tables, value: u32) = bool {
+        when LoopShapes::is_made_inside(work, value) {
+            true -> none
+            false -> ret true
+        }
+
+        when work.program.operations[value].kind {
+            Constant -> true
+            StaticAddress -> true
+            FrameAddress -> true
+            _ -> {
+                node = work.vectors.node_of[Shape::index_of(work, value)]
+                node != 0 and VectorNodes::is_fixed(work, node)
+            }
+        }
+    } $ {
+        public
+    }
+
+    outside(change work: Work::Tables, value: u32) = u32 {
+        fixed = work.program.operations[value]
+
+        when fixed.kind {
+            Constant -> ret fixed_value(work, fixed)
+            StaticAddress -> ret fixed_value(work, fixed)
+            FrameAddress -> ret fixed_value(work, fixed)
+            _ -> none
+        }
+
+        when LoopShapes::is_made_inside(work, value) {
+            true -> none
+            false -> ret value
+        }
+
+        held = work.program.operations[value]
+        var made: Program::Operation = held
+        made.next = 0
+
+        when held.kind {
+            Known -> {
+                first = outside(work, held.first)
+                low = Program::low_of(held)
+                high = Program::high_of(held)
+
+                ret Builder::narrowed(work, first, low, high)
+            }
+            ExtendSign -> made.first = outside(work, held.first)
+            Load -> {
+                made.first = outside(work, held.first)
+
+                ret Builder::emit(work, made)
+            }
+            Select -> {
+                made.first = outside(work, held.first)
+                made.second = outside(work, held.second)
+                made.third = outside(work, held.third)
+            }
+            _ -> {
+                made.first = outside(work, held.first)
+                made.second = outside(work, held.second)
+            }
+        }
+
+        Builder::pure(work, made)
+    } $ {
+        public
+        depth 1000
+    }
+
+    fixed_value(change work: Work::Tables, held: Program::Operation) = u32 {
+        var made: Program::Operation = held
+        made.next = 0
+        made.third = 0
+
+        Builder::pure(work, made)
+    }
+
+    most_nested: u32 = 990
+
+    place_of(change work: Work::Tables, shape: LoopShapes::CountedLoop, value: u32) = Place {
+        when work.nests.places >= most_nested {
+            true -> ret unknown
+            false -> none
+        }
+
+        work.nests.places = work.nests.places +% 1
+        place = found_place(work, shape, value)
+        work.nests.places = work.nests.places -| 1
+
+        place
+    } $ {
+        public
+        depth 1000
+    }
+
+    found_place(change work: Work::Tables, shape: LoopShapes::CountedLoop, value: u32) = Place {
+        held = work.program.operations[value]
+
+        when held.kind == Constant {
+            true -> ret Place { is_good = true, base = 0, distance = held.constant, step = 0 }
+            false -> none
+        }
+
+        when value == shape.counter {
+            true -> {
+                start = place_of(work, shape, shape.start)
+
+                ret Place {
+                    is_good = start.is_good and start.step == 0,
+                    base = start.base,
+                    distance = start.distance,
+                    step = 1,
+                }
+            }
+            false -> none
+        }
+
+        is_sum = held.third == 0 and (held.kind == Add or held.kind == Subtract)
+
+        when is_sum {
+            true -> ret sum_of(work, shape, held)
+            false -> none
+        }
+
+        is_product = held.third == 0 and held.kind == Multiply
+        by = work.program.operations[held.second]
+
+        when is_product and by.kind == Constant {
+            true -> ret scaled(work, place_of(work, shape, held.first), by.constant)
+            false -> none
+        }
+
+        when is_steady(work, value) {
+            true -> ret Place {
+                is_good = true,
+                base = outside(work, value),
+                distance = 0,
+                step = 0,
+            }
+            false -> none
+        }
+
+        when held.kind {
+            Known -> place_of(work, shape, held.first)
+            _ -> unknown
+        }
+    } $ {
+        depth 1000
+    }
+
+    sum_of(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        held: Program::Operation,
+    ) = Place {
+        one = place_of(work, shape, held.first)
+        two = place_of(work, shape, held.second)
+
+        when one.is_good and two.is_good {
+            true -> none
+            false -> ret unknown
+        }
+
+        var sum: Place = one
+
+        when held.kind {
+            Subtract -> {
+                sum.distance = one.distance -% two.distance
+                sum.step = one.step -% two.step
+            }
+            _ -> {
+                sum.distance = one.distance +% two.distance
+                sum.step = one.step +% two.step
+            }
+        }
+
+        sum.base = when (one.base, two.base, held.kind == Add) {
+            (_, 0, _) -> one.base
+            (0, 1..0xFFFF_FFFF, true) -> two.base
+            (0, 1..0xFFFF_FFFF, false) -> {
+                sum.is_good = false
+                0
+            }
+            (1..0xFFFF_FFFF, 1..0xFFFF_FFFF, _) -> {
+                made = combined(work, held.kind, one.base, two.base)
+                sum.is_good = made != 0
+                made
+            }
+        }
+
+        sum
+    } $ {
+        depth 1000
+    }
+
+    combined(change work: Work::Tables, kind: Program::OperationKind, one: u32, two: u32) = u32 {
+        left_low = Builder::low(work, one)
+        left_high = Builder::high(work, one)
+        right_low = Builder::low(work, two)
+        right_high = Builder::high(work, two)
+
+        (low, high) = when kind {
+            Subtract -> (Wide::subtract(left_low, right_high), Wide::subtract(left_high, right_low))
+            _ -> (Wide::add(left_low, right_low), Wide::add(left_high, right_high))
+        }
+
+        is_address = left_high.high == 0 and left_high.low >= 0x8000_0000_0000_0000
+
+        when is_address {
+            true -> ret Builder::binary(
+                work,
+                kind,
+                one,
+                two,
+                Wide::zero,
+                Builder::address_end(work),
+            )
+            false -> none
+        }
+
+        when Program::fits(low, high) {
+            true -> Builder::binary(work, kind, one, two, low, high)
+            false -> 0
+        }
+    }
+
+    scaled(change work: Work::Tables, place: Place, by: u64) = Place {
+        var made: Place = place
+        made.distance = place.distance *% by
+        made.step = place.step *% by
+
+        when place.base == 0 or not place.is_good {
+            true -> ret made
+            false -> none
+        }
+
+        size = Wide::from_unsigned(by)
+        low = Wide::multiply(Builder::low(work, place.base), size)
+        high = Wide::multiply(Builder::high(work, place.base), size)
+
+        when by < 0x1_0000_0000 and Program::fits(low, high) {
+            true -> {
+                factor = Builder::number(work, by)
+                made.base = Builder::binary(work, Multiply, place.base, factor, low, high)
+            }
+            false -> made.is_good = false
+        }
+
+        made
+    }
+
+    settled(change work: Work::Tables, place: Place) = u32 {
+        when place.base {
+            0 -> ret Builder::constant(work, Wide::from_signed(place.distance))
+            _ -> none
+        }
+
+        when place.distance {
+            0 -> ret place.base
+            _ -> none
+        }
+
+        distance = Wide::from_signed(place.distance)
+        low = Wide::add(Builder::low(work, place.base), distance)
+        high = Wide::add(Builder::high(work, place.base), distance)
+
+        when Program::fits(low, high) {
+            true -> none
+            false -> ret 0
+        }
+
+        by = Builder::constant(work, distance)
+
+        Builder::binary(work, Add, place.base, by, low, high)
+    } $ {
+        public
+    }
+
+    root_of(work: Work::Tables, base: u32) = u32 {
+        for _ in 1..1000, reduce at: u32 = Builder::source_of(work, base) {
+            held = work.program.operations[at]
+
+            when held.kind == Add and held.third == 0 {
+                true -> Builder::source_of(work, held.first)
+                false -> ret at
+            }
+        }
+    }
+
+    are_apart(work: Work::Tables, one: u32, two: u32) = bool {
+        left = work.program.operations[root_of(work, one)]
+        right = work.program.operations[root_of(work, two)]
+        is_same = left.kind == right.kind and left.constant == right.constant
+
+        when (left.kind, right.kind) {
+            (Parameter, Parameter) -> not is_same
+            (FrameAddress, FrameAddress) -> not is_same
+            (StaticAddress, StaticAddress) -> not is_same
+            (Parameter, FrameAddress) -> true
+            (FrameAddress, Parameter) -> true
+            (StaticAddress, FrameAddress) -> true
+            (FrameAddress, StaticAddress) -> true
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    compare_all(change work: Work::Tables) = none {
+        count: u32 = length(work.vectors.accesses)
+
+        for later in 1..count {
+            for earlier in 1..(later -| 1) {
+                first = VectorNodes::access(work, earlier -% 1)
+                second = VectorNodes::access(work, later -% 1)
+                compare_two(work, first, second)
+            }
+        }
+    } $ {
+        public
+    }
+
+    compare_two(
+        change work: Work::Tables,
+        first: VectorNodes::Access,
+        second: VectorNodes::Access,
+    ) = none {
+        when first.is_store or second.is_store {
+            true -> none
+            false -> ret
+        }
+
+        is_steady = first.is_steady or second.is_steady
+
+        when is_steady {
+            true -> {
+                when are_apart(work, first.base, second.base) or stays_below(first, second) {
+                    true -> none
+                    false -> VectorReasons::refuse(work, MayOverlap, second.place)
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        when first.base == second.base {
+            true -> {
+                compare_distances(work, first, second)
+
+                ret
+            }
+            false -> none
+        }
+
+        when are_apart(work, first.base, second.base) {
+            true -> ret
+            false -> none
+        }
+
+        is_full = length(work.vectors.tests) >= 8
+
+        when first.size != second.size or is_full {
+            true -> VectorReasons::refuse(work, MayOverlap, second.place)
+            false -> Bounded::append(
+                work.vectors.tests,
+                VectorNodes::OverlapTest {
+                    first = first.base,
+                    second = second.base,
+                    first_distance = first.distance,
+                    second_distance = second.distance,
+                    size = first.size,
+                },
+            )
+        }
+    }
+
+    stays_below(first: VectorNodes::Access, second: VectorNodes::Access) = bool {
+        (steady, moving) = when first.is_steady {
+            true -> (first, second)
+            false -> (second, first)
+        }
+
+        end = steady.distance +% steady.size
+
+        first.base == second.base and end <= moving.distance and moving.distance < 0x4000_0000
+    }
+
+    compare_distances(
+        change work: Work::Tables,
+        first: VectorNodes::Access,
+        second: VectorNodes::Access,
+    ) = none {
+        ahead = second.distance -% first.distance
+
+        when first.size == second.size {
+            true -> none
+            false -> {
+                VectorReasons::refuse(work, MayOverlap, second.place)
+
+                ret
+            }
+        }
+
+        size: u64 = max([first.size, 1])
+        is_before = ahead == 0 or ahead >= 0x8000_0000_0000_0000
+
+        when is_before {
+            true -> none
+            false -> {
+                items: u64 = ahead / size
+                work.vectors.most_items = min([work.vectors.most_items, items])
+
+                when items < 2 {
+                    true -> VectorReasons::refuse(work, MayOverlap, second.place)
+                    false -> none
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,190 @@
+@module """
+Random bytes from a tested noise source and HMAC_DRBG, as NIST SP 800-90C builds them.
+"""
+module Crypto::Random {
+    use Crypto::HMACGenerator
+    use Crypto::Noise
+    use Crypto::Secrets
+    use Crypto::SHA256
+
+    @doc """
+    The entropy that goes into each seed, in tenths of a bit. SP 800-90C asks for 64 bits more than
+    the 256 that come out.
+    """
+    enough: u32 = 3200
+
+    @doc """
+    How many bytes come out between two seeds, 2^17 bits.
+    """
+    most_bytes: u32 = 16_384
+
+    type Ready: u8 ? 0..2
+
+    @type """
+    Gathers samples of one noise source until two seeds are ready.
+    """
+    type Collector: record {
+        health: Noise::Health
+        hasher: SHA256::Hasher
+        gathered: u32
+        ready: Ready
+        seeds: secret [u8; 64]
+    } $ {
+        public
+        sealed
+        linear
+        release stop
+    }
+
+    @type """
+    The source of random bytes for a program. It can't be copied, since a copy would repeat them.
+    """
+    type Source: record {
+        generator: HMACGenerator::Generator
+        given: u32
+    } $ {
+        public
+        sealed
+        linear
+        release close
+    }
+
+    @function """
+    Starts to gather after a reset. The limits say how good the source is on this chip.
+    """
+    listen(limits: Noise::Limits) = Collector {
+        Collector {
+            health = Noise::start(limits),
+            hasher = SHA256::start(),
+            gathered = 0,
+            ready = 0,
+            seeds = map(0..63, (_) -> 0),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases what was gathered.
+    """
+    stop(take collector: Collector) = none {
+        collector.seeds = map(0..63, (_) -> 0)
+
+        SHA256::forget(collector.hasher)
+    } $ {
+        public
+    }
+
+    keep_seed(change collector: Collector) = none {
+        when collector.ready {
+            2 -> none
+            ready -> {
+                first: usize = ready * 32
+
+                seed: Secrets::Held<u8, 32> = Secrets::Held {
+                    items = SHA256::renew(collector.hasher),
+                }
+
+                for (index, byte) in enumerate(seed.items) {
+                    collector.seeds[first + index] = byte
+                }
+
+                collector.ready = ready + 1
+                collector.gathered = 0
+            }
+        }
+    }
+
+    @function """
+    Takes one raw sample. Gives false when the source has failed a test and must not be used. Two
+    ready seeds are enough, so there is no need to gather all the time.
+    """
+    gather(change collector: Collector, sample: secret u32) = bool {
+        _ = Noise::test(collector.health, sample)
+        SHA256::add(collector.hasher, map(0..3, (index) -> wrap(sample >> (index * 8), u8)))
+        collector.gathered = collector.gathered +| collector.health.limits.tenths
+
+        when collector.gathered >= enough {
+            true -> keep_seed(collector)
+            false -> none
+        }
+
+        not Noise::is_broken(collector.health)
+    } $ {
+        public
+    }
+
+    spend_seeds(change collector: Collector) = none {
+        collector.seeds = map(0..63, (_) -> 0)
+        collector.ready = 0
+    }
+
+    @function """
+    Opens a source, or gives Nothing until two seeds are ready and the source is healthy. The label
+    tells devices and programs apart and may be empty.
+    """
+    open(change collector: Collector, label: [u8; ..1_073_741_824]) = Maybe<Source> {
+        when Noise::is_healthy(collector.health) and collector.ready == 2 {
+            true -> {
+                source = Source {
+                    generator = HMACGenerator::instantiate(
+                        collector.seeds[0..31],
+                        collector.seeds[32..63],
+                        label,
+                    ),
+                    given = 0,
+                }
+
+                spend_seeds(collector)
+                Some(source)
+            }
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a source that is not wanted any more.
+    """
+    close(take source: Source) = none {
+        HMACGenerator::forget(source.generator)
+    } $ {
+        public
+    }
+
+    @function """
+    Mixes new seeds into a source. Gives false and changes nothing until one is ready.
+    """
+    refresh(change source: Source, change collector: Collector) = bool {
+        when Noise::is_healthy(collector.health) and collector.ready > 0 {
+            true -> {
+                HMACGenerator::reseed(source.generator, collector.seeds, [])
+                source.given = 0
+                spend_seeds(collector)
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a list with random bytes. Gives false and changes nothing when the source needs a new seed
+    first, after 16 KiB.
+    """
+    fill(change source: Source, change bytes: secret [u8; ..16_384]) = bool {
+        after = source.given +| length(bytes)
+
+        when after <= most_bytes and HMACGenerator::generate(source.generator, [], bytes) {
+            true -> {
+                source.given = after
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

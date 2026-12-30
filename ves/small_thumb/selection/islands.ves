@@ -1,0 +1,232 @@
+module SmallThumb::Selection::Islands {
+    use ConstantTime::Spans
+    use Image::Image
+    use SmallThumb::Selection::State
+    use Thumb::Encoding::Encoder
+    use Thumb::Selection::Jumps
+    use Thumb::Encoding::Patching
+    use Thumb::Calls::Sites
+    use Work
+
+    no_limit: u32 = 0xFFFF_FFFF
+    pool_reach: u32 = 1020
+    stub_reach: u32 = 254
+
+    room_for_pool: u32 = 128
+    room_for_stubs: u32 = 48
+    early_pool: u32 = 480
+    early_stubs: u32 = 180
+
+    clear(change work: Work::Tables) = none {
+        Bounded::clear(work.small_thumb.literals)
+        Bounded::clear(work.small_thumb.literal_uses)
+        Bounded::clear(work.small_thumb.stubs)
+        work.small_thumb.pool_limit = no_limit
+        work.small_thumb.stub_limit = no_limit
+        work.small_thumb.barrier = no_limit
+    } $ {
+        public
+    }
+
+    is_same(one: State::Literal, two: State::Literal) = bool {
+        one.kind == two.kind and one.number == two.number and one.target == two.target
+    }
+
+    find(change work: Work::Tables, wanted: State::Literal) = u32 {
+        count: u32 = length(work.small_thumb.literals)
+
+        for index in 1..count {
+            when is_same(work.small_thumb.literals[index -% 1], wanted) {
+                true -> ret index -% 1
+                false -> none
+            }
+        }
+
+        Bounded::append(work.small_thumb.literals, wanted)
+        base = (wrap(length(work.image.code), u32) +% 4) & 0xFFFF_FFFC
+        limit = (base +% pool_reach) -% (count *% 4)
+        work.small_thumb.pool_limit = min([work.small_thumb.pool_limit, limit])
+
+        count
+    }
+
+    load(change work: Work::Tables, to: u8, wanted: State::Literal) = none {
+        number = find(work, wanted)
+        at: u32 = length(work.image.code)
+
+        Bounded::append(
+            work.small_thumb.literal_uses,
+            State::LiteralUse { at = at, literal = number },
+        )
+
+        Encoder::half(work, 0x4800 | ((to as u32) *% 256))
+    } $ {
+        public
+    }
+
+    add_stub(change work: Work::Tables, condition: u8, fault_code: u32, node: u32) = none {
+        at: u32 = length(work.image.code)
+        count: u32 = length(work.small_thumb.stubs)
+        limit = (at +% 4 +% stub_reach) -% (count *% 4)
+        work.small_thumb.stub_limit = min([work.small_thumb.stub_limit, limit])
+
+        Bounded::append(
+            work.small_thumb.stubs,
+            State::Stub { at = at, code = fault_code, node = node },
+        )
+
+        Encoder::half(work, 0xD000 | ((condition as u32) *% 256))
+    } $ {
+        public
+    }
+
+    call_fault(change work: Work::Tables, fault_code: u32, node: u32) = none {
+        fault_function = work.image.fault_function
+        Jumps::call(work, fault_function)
+
+        Bounded::append(
+            work.image.faults,
+            Image::FaultPlace { at = length(work.image.code), code = fault_code, node = node },
+        )
+    } $ {
+        public
+    }
+
+    write_stubs(change work: Work::Tables) = none {
+        Spans::begin(work, 0)
+
+        for index in 1..length(work.small_thumb.stubs) {
+            stub = work.small_thumb.stubs[index -% 1]
+            distance = (wrap(length(work.image.code), u32) -% stub.at) -% 4
+            Sites::demand(work, distance <= stub_reach)
+            Sites::add_bits(work, stub.at, (distance >> 1) & 0xFF)
+            call_fault(work, stub.code, stub.node)
+        }
+
+        Bounded::clear(work.small_thumb.stubs)
+        work.small_thumb.stub_limit = no_limit
+    }
+
+    settle_uses(change work: Work::Tables, pool: u32) = none {
+        for index in 1..length(work.small_thumb.literal_uses) {
+            held = work.small_thumb.literal_uses[index -% 1]
+            base = (held.at +% 4) & 0xFFFF_FFFC
+            distance = (pool +% (held.literal *% 4)) -% base
+            Sites::demand(work, distance <= pool_reach)
+            Sites::add_bits(work, held.at, (distance / 4) & 0xFF)
+        }
+
+        Bounded::clear(work.small_thumb.literal_uses)
+    }
+
+    write_literal(change work: Work::Tables, literal: State::Literal) = none {
+        kind: Image::FixupKind = when literal.kind {
+            NumberLiteral -> {
+                Encoder::pair(work, literal.number & 0xFFFF, literal.number >> 16)
+
+                ret
+            }
+            StaticLiteral -> StaticFixup
+            DepthLiteral -> ClearFixup
+        }
+
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = length(work.image.code),
+                target = literal.target,
+                distance = literal.number,
+                kind = kind,
+                form = Patching::word_form,
+            },
+        )
+
+        Encoder::pair(work, 0, 0)
+    }
+
+    write_pool(change work: Work::Tables) = none {
+        count = length(work.small_thumb.literals)
+        _ = count != 0 or ret
+        Spans::begin(work, Spans::no_code)
+
+        when length(work.image.code) % 4 {
+            0 -> none
+            _ -> Encoder::half(work, 0xBF00)
+        }
+
+        pool: u32 = length(work.image.code)
+        settle_uses(work, pool)
+
+        for index in 1..count {
+            literal = work.small_thumb.literals[index -% 1]
+            write_literal(work, literal)
+        }
+
+        Bounded::clear(work.small_thumb.literals)
+        work.small_thumb.pool_limit = no_limit
+    }
+
+    size_of_stubs(work: Work::Tables) = u32 -> (length(work.small_thumb.stubs) *% 4) as u32
+
+    is_near(work: Work::Tables, limit: u32, room: u32) = bool {
+        here: u32 = length(work.image.code)
+
+        limit != no_limit and here +% room >= limit
+    }
+
+    needs_pool(work: Work::Tables, room: u32) = bool {
+        is_near(work, work.small_thumb.pool_limit, room +% size_of_stubs(work) +% 4)
+    }
+
+    flush_due(change work: Work::Tables) = none {
+        has_near_stub = is_near(work, work.small_thumb.stub_limit, room_for_stubs)
+        has_near_pool = needs_pool(work, room_for_pool)
+        _ = (has_near_stub or has_near_pool) or ret
+        takes_pool = has_near_pool or needs_pool(work, early_pool)
+        at: u32 = length(work.image.code)
+        Encoder::half(work, 0xE000)
+        write_stubs(work)
+
+        when takes_pool {
+            true -> write_pool(work)
+            false -> none
+        }
+
+        distance = (wrap(length(work.image.code), u32) -% at) -% 4
+        Sites::demand(work, distance <= 2046)
+        Sites::add_bits(work, at, (distance >> 1) & 0x7FF)
+        Spans::begin(work, work.thumb.current)
+    } $ {
+        public
+    }
+
+    note_barrier(change work: Work::Tables) = none {
+        work.small_thumb.barrier = length(work.image.code)
+    } $ {
+        public
+    }
+
+    use_barrier(change work: Work::Tables) = none {
+        here: u32 = length(work.image.code)
+        _ = work.small_thumb.barrier == here or ret
+
+        when is_near(work, work.small_thumb.stub_limit, early_stubs) {
+            true -> write_stubs(work)
+            false -> none
+        }
+
+        when needs_pool(work, early_pool) {
+            true -> write_pool(work)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    finish(change work: Work::Tables) = none {
+        write_stubs(work)
+        write_pool(work)
+    } $ {
+        public
+    }
+}

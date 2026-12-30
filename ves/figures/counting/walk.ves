@@ -1,0 +1,479 @@
+module Figures::Counting::Walk {
+    use Figures::Counting::Blocks
+    use Figures::Counting::Circles
+    use Figures::Reading::Reader
+    use Figures::Counting::Steps
+    use Figures::Reading::Table
+    use Image::Image
+    use Project::Settings
+    use Source::Words
+    use Work
+
+    type Held: record {
+        register: u8
+        number: u32
+    }
+
+    type Walker: record {
+        place: u32
+        depth: u32
+        held: Held
+        chosen: u32
+    }
+
+    nothing_held: Held = Held { register = Steps::no_register, number = 0 }
+
+    place_mask: u32 = 0x3FF_FFFF
+
+    fixup_from(work: Work::Tables, place: u32) = u32 {
+        var low: u32 = 0
+        var high: u32 = length(work.image.fixups)
+
+        for _ in 1..32 {
+            when low < high {
+                true -> none
+                false -> ret low
+            }
+
+            middle: u32 = (low +% high) / 2
+
+            when work.image.fixups[middle].at < place {
+                true -> low = middle +% 1
+                false -> high = middle
+            }
+        }
+
+        low
+    } $ {
+        public
+    }
+
+    called_at(work: Work::Tables, place: u32, size: u32) = u32 {
+        number = fixup_from(work, place)
+
+        when number < length(work.image.fixups) {
+            true -> none
+            false -> ret 0
+        }
+
+        fixup = work.image.fixups[number]
+
+        when fixup.kind == CallFixup and fixup.at < place +% size {
+            true -> fixup.target
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    doubt(change work: Work::Tables, function: u32, kind: Table::Doubt, place: u32) = none {
+        when work.figures.list[function].doubt {
+            NoDoubt -> {
+                work.figures.list[function].doubt = kind
+                work.figures.list[function].doubt_place = place
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    read(change work: Work::Tables, function: u32) = none {
+        placed = work.image.functions[function]
+        work.figures.list[function].is_read = true
+        work.figures.list[function].first_call = length(work.figures.calls)
+        work.figures.list[function].code_end = placed.start +% placed.size
+        read_once(work, function, placed)
+        pool = work.figures.first_literal
+
+        when pool -% placed.start < placed.size and not work.settings.is_small {
+            true -> work.figures.list[function].code_end = pool
+            false -> none
+        }
+
+        when work.figures.farthest >= work.figures.list[function].code_end {
+            true -> {
+                forget(work, function, placed)
+                read_once(work, function, placed)
+            }
+            false -> none
+        }
+
+        first = work.figures.list[function].first_call
+        calls = wrap(length(work.figures.calls) -% first, u32)
+        work.figures.list[function].call_count = calls
+    } $ {
+        public
+    }
+
+    forget(change work: Work::Tables, function: u32, placed: Image::Placed) = none {
+        for index in 1..placed.size {
+            place = ((placed.start +% index) -% 1) & place_mask
+            work.figures.depths[place] = 0
+            work.figures.starts[place] = 0
+        }
+
+        Bounded::shorten(work.figures.calls, work.figures.list[function].first_call)
+        work.figures.list[function].doubt = NoDoubt
+        work.figures.list[function].doubt_place = 0
+        work.figures.list[function].is_given = false
+    }
+
+    read_once(change work: Work::Tables, function: u32, placed: Image::Placed) = none {
+        work.figures.list[function].own = Reader::return_room(work)
+        work.figures.first_literal = 0xFFFF_FFFF
+        work.figures.farthest = placed.start
+        Bounded::clear(work.figures.ways)
+        add_way(work, placed.start, Reader::return_room(work))
+
+        for _ in 1..100_000_000 {
+            count = length(work.figures.ways)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            way = work.figures.ways[count - 1]
+            Bounded::shorten(work.figures.ways, count - 1)
+            follow(work, function, placed, way)
+        }
+    }
+
+    add_way(change work: Work::Tables, place: u32, depth: u32) = none {
+        Bounded::append(work.figures.ways, Table::Way { place = place, depth = depth })
+    }
+
+    follow(
+        change work: Work::Tables,
+        function: u32,
+        placed: Image::Placed,
+        way: Table::Way,
+    ) = none {
+        var walker: Walker = Walker {
+            place = way.place,
+            depth = way.depth,
+            held = nothing_held,
+            chosen = 0,
+        }
+
+        for _ in 1..100_000_000 {
+            end = work.figures.list[function].code_end
+            is_code = walker.place >= placed.start and walker.place < end
+
+            when is_code and mark(work, function, walker) {
+                true -> none
+                false -> ret
+            }
+
+            size = Reader::plain_size(work, walker.place)
+
+            goes_on = when size {
+                0 -> take_step(work, function, walker)
+                _ -> {
+                    walker.place = walker.place +% size
+                    walker.held = nothing_held
+                    walker.chosen = walker.chosen -| 1
+                    true
+                }
+            }
+
+            when goes_on {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    mark(change work: Work::Tables, function: u32, walker: Walker) = bool {
+        index = walker.place & place_mask
+
+        when work.figures.depths[index] {
+            0 -> {
+                work.figures.depths[index] = walker.depth +% 1
+                work.figures.farthest = max([work.figures.farthest, walker.place])
+                true
+            }
+            seen -> {
+                when seen == walker.depth +% 1 {
+                    true -> none
+                    false -> doubt(work, function, UnevenStack, walker.place)
+                }
+
+                false
+            }
+        }
+    }
+
+    take_step(change work: Work::Tables, function: u32, change walker: Walker) = bool {
+        place = walker.place
+        step = Reader::read(work, place)
+
+        when step.literal {
+            0 -> none
+            place_read -> {
+                first = work.figures.first_literal
+                work.figures.first_literal = min([first, place_read])
+            }
+        }
+
+        when step.is_float {
+            true -> work.figures.uses_floats = true
+            false -> none
+        }
+
+        is_chosen = walker.chosen > 0
+
+        walker.chosen = when step.kind == Chooses {
+            true -> step.number
+            false -> walker.chosen -| 1
+        }
+
+        when move_stack(work, function, walker, step, is_chosen) {
+            true -> none
+            false -> ret false
+        }
+
+        depth = walker.depth
+
+        goes_on = when step.kind {
+            Passes -> true
+            Chooses -> true
+            Jumps -> is_chosen
+            Branches -> true
+            Returns -> is_chosen
+            Stops -> is_chosen
+            Calls -> call(work, function, place, step, depth) or is_chosen
+            CallsApart -> call(work, function, place, step, step.number)
+            CallsAddress -> call_address(work, function, place, depth) or is_chosen
+            AsksSystem -> not ends_process(work, walker.held)
+            Unread -> {
+                doubt(work, function, UnreadCode, place)
+                false
+            }
+        }
+
+        is_jump = step.kind == Branches or step.kind == Jumps
+
+        when (is_jump, called_at(work, place, step.size) != 0) {
+            (true, true) -> {
+                _ = call(work, function, place, step, depth)
+            }
+            (true, false) -> go_to(work, function, place, step, depth)
+            (false, _) -> none
+        }
+
+        walker.held = after(walker.held, step)
+        walker.place = place +% step.size
+
+        goes_on
+    }
+
+    move_stack(
+        change work: Work::Tables,
+        function: u32,
+        change walker: Walker,
+        step: Steps::Step,
+        is_chosen: bool,
+    ) = bool {
+        pushed = pushed_by(work, function, walker.place, step, walker.held)
+
+        when pushed {
+            0 -> ret true
+            _ -> none
+        }
+
+        depth = walker.depth +% pushed
+        walker.depth = depth
+
+        when is_chosen or depth >= 0x8000_0000 {
+            true -> {
+                doubt(work, function, UnknownStack, walker.place)
+
+                ret false
+            }
+            false -> none
+        }
+
+        most = work.figures.list[function].own
+        work.figures.list[function].own = max([most, depth])
+
+        true
+    }
+
+    ends_process(work: Work::Tables, held: Held) = bool {
+        (register, number) = Reader::exit_calls(work)
+
+        work.settings.ground == LinuxGround and held.register == register and held.number == number
+    }
+
+    after(held: Held, step: Steps::Step) = Held {
+        when step.loading {
+            NoLoad -> ret nothing_held
+            WholeLoad -> ret Held { register = step.loaded, number = step.number }
+            _ -> none
+        }
+
+        when (step.loading, step.loaded == held.register) {
+            (HighLoad, true) -> Held {
+                register = step.loaded,
+                number = (held.number & 0xFFFF) | (step.number << 16),
+            }
+            (AddedLoad, true) -> Held {
+                register = step.loaded,
+                number = held.number +% step.number,
+            }
+            (ShiftedLoad, true) -> Held {
+                register = step.loaded,
+                number = shifted(held.number, step.number),
+            }
+            _ -> nothing_held
+        }
+    }
+
+    shifted(value: u32, by: u32) = u32 {
+        when by {
+            0..31 -> value << by
+            _ -> 0
+        }
+    }
+
+    pushed_by(
+        change work: Work::Tables,
+        function: u32,
+        place: u32,
+        step: Steps::Step,
+        held: Held,
+    ) = u32 {
+        when step.by_register {
+            ^Steps::no_register -> ret step.pushed
+            _ -> none
+        }
+
+        when step.by_register == held.register {
+            true -> when step.takes_away {
+                true -> held.number
+                false -> 0 -% held.number
+            }
+            false -> {
+                doubt(work, function, UnknownStack, place)
+                0
+            }
+        }
+    }
+
+    go_to(
+        change work: Work::Tables,
+        function: u32,
+        place: u32,
+        step: Steps::Step,
+        depth: u32,
+    ) = none {
+        target = when step.target == place {
+            true -> called_at(work, place, step.size)
+            false -> 0
+        }
+
+        placed = work.image.functions[function]
+
+        when target == 0 and step.target -% placed.start > placed.size {
+            true -> {
+                doubt(work, function, UnknownTarget, place)
+
+                ret
+            }
+            false -> none
+        }
+
+        work.figures.starts[step.target & place_mask] = Blocks::leads
+
+        when target {
+            0 -> add_way(work, step.target, depth)
+            _ -> add_call(work, target, place, depth, false)
+        }
+    }
+
+    most_between: u32 = 24
+
+    clears_after(work: Work::Tables, target: u32, place: u32) = bool {
+        first = fixup_from(work, place)
+
+        for index in 1..3 {
+            number = first +% index
+
+            when number < length(work.image.fixups) {
+                true -> none
+                false -> ret false
+            }
+
+            fixup = work.image.fixups[number]
+            is_near = fixup.at -% place <= most_between
+
+            when fixup.kind == ClearFixup and fixup.target == target and is_near {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    add_call(
+        change work: Work::Tables,
+        target: u32,
+        place: u32,
+        depth: u32,
+        is_apart: bool,
+    ) = none {
+        Bounded::append(
+            work.figures.calls,
+            Table::Call {
+                function = target,
+                depth = depth,
+                at = place,
+                is_apart = is_apart,
+                clears = clears_after(work, target, place),
+            },
+        )
+    }
+
+    call(
+        change work: Work::Tables,
+        function: u32,
+        place: u32,
+        step: Steps::Step,
+        depth: u32,
+    ) = bool {
+        target = called_at(work, place, step.size)
+
+        when target {
+            0 -> {
+                doubt(work, function, UnknownTarget, place)
+
+                ret false
+            }
+            _ -> none
+        }
+
+        add_call(work, target, place, depth, step.kind == CallsApart)
+
+        work.program.functions[target].ends
+    }
+
+    call_address(change work: Work::Tables, function: u32, place: u32, depth: u32) = bool {
+        claim = Circles::claim_of(work, function, Words::word_stack)
+
+        when Circles::stated_number(work, function, claim) {
+            Some(given) -> {
+                most = work.figures.list[function].own
+                work.figures.list[function].own = max([most, depth +| clamp(given, u32)])
+                work.figures.list[function].is_given = true
+                true
+            }
+            Nothing -> {
+                doubt(work, function, UnknownCall, place)
+                false
+            }
+        }
+    }
+}

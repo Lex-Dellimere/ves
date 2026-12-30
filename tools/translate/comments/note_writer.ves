@@ -1,0 +1,468 @@
+module Translate::Comments::NoteWriter {
+    use Translate::Comments::NoteText
+    use Translate::Comments::Notes
+    use Translate::Writing::Output
+    use Translate::Store
+
+    type LeadKind: choice -> u8 {
+        NoLead
+        PlaceLead
+        NameLead
+    }
+
+    type Lead: record {
+        kind: LeadKind
+        word: u32
+    }
+
+    type Doc: record {
+        start: u32
+        has_text: bool
+        wants_break: bool
+    }
+
+    no_lead: Lead = Lead { kind = NoLead, word = 0 }
+
+    place_lead: Lead = Lead { kind = PlaceLead, word = 0 }
+
+    begin_doc(change store: Store::Table, tag: [u8; ..16]) = Doc {
+        start = Output::end_of(store)
+        Output::write(store, "@")
+        Output::write(store, tag)
+        Output::write(store, " \"\"\"\n")
+
+        Doc { start = start, has_text = false, wants_break = false }
+    }
+
+    end_doc(change store: Store::Table, doc: Doc) = none {
+        when doc.has_text {
+            true -> Output::write(store, "\"\"\"\n")
+            false -> Output::cut(store, doc.start)
+        }
+    }
+
+    write_lead(change store: Store::Table, note: Store::Note, lead: Lead) = none {
+        when lead.kind {
+            NoLead -> none
+            PlaceLead -> {
+                Output::write_word(store, store.files[note.file].path)
+                Output::write(store, ":")
+                Output::write_number(store, note.line)
+                Output::write(store, ": ")
+            }
+            NameLead -> {
+                Output::write_word(store, lead.word)
+                Output::write(store, ": ")
+            }
+        }
+    }
+
+    write_indent(change store: Store::Table, lead: Lead) = none {
+        when lead.kind {
+            NoLead -> none
+            _ -> Output::write(store, "    ")
+        }
+    }
+
+    find_tag_end(store: Store::Table, line: NoteText::Span) = u32 {
+        for at in (line.start +| 1)..(line.end - 1) {
+            when store.letters[at] {
+                0x61..0x7A -> none
+                0x5B -> none
+                0x5D -> none
+                0x2C -> none
+                _ -> ret at
+            }
+        }
+
+        line.end
+    }
+
+    has_tag(store: Store::Table, line: NoteText::Span, wanted: [u8; ..32]) = bool {
+        after = NoteText::Span { start = line.start +| 1, end = find_tag_end(store, line) }
+
+        NoteText::begins_with(store, after, wanted)
+    }
+
+    skip_tag(change store: Store::Table, line: NoteText::Span) = NoteText::Span {
+        first = store.letters[line.start]
+
+        when first == 0x40 or first == 0x5C {
+            true -> none
+            false -> ret line
+        }
+
+        rest = NoteText::Span { start = find_tag_end(store, line), end = line.end }
+
+        is_result = has_tag(store, line, "ret")
+
+        is_silent = (has_tag(store, line, "brief") or has_tag(store, line, "param") or
+            has_tag(store, line, "details") or has_tag(store, line, "file"))
+
+        when is_result {
+            true -> Output::write(store, "Returns ")
+            false -> none
+        }
+
+        when is_result or is_silent {
+            true -> NoteText::trim(store, rest)
+            false -> line
+        }
+    }
+
+    write_letters(change store: Store::Table, line: NoteText::Span) = none {
+        _ = for _ in line.start..line.end, reduce at: u32 = line.start {
+            when at < line.end {
+                true -> none
+                false -> ret
+            }
+
+            rest = NoteText::Span { start = at, end = line.end }
+            letter = store.letters[at]
+
+            when letter {
+                0x09 -> {
+                    Output::write(store, "    ")
+                    at +| 1
+                }
+                0x22 if NoteText::begins_with(store, rest, "\"\"\"") -> {
+                    Output::write(store, "'")
+                    at +| 1
+                }
+                _ -> write_wide(store, rest)
+            }
+        }
+    }
+
+    write_wide(change store: Store::Table, rest: NoteText::Span) = u32 {
+        letter = store.letters[rest.start]
+        size = NoteText::letter_size(store, rest)
+
+        when size {
+            0 -> {
+                Output::write_letter(store, 0xC0 | (letter >> 6))
+                Output::write_letter(store, 0x80 | (letter & 0x3F))
+            }
+            _ -> for place in rest.start..(rest.start + size - 1) {
+                Output::write_letter(store, store.letters[place])
+            }
+        }
+
+        rest.start +| max([size, 1])
+    }
+
+    write_line(change store: Store::Table, change doc: Doc, line: NoteText::Span) = none {
+        kept = skip_tag(store, line)
+        write_letters(store, kept)
+        Output::write(store, "\n")
+        doc.has_text = true
+    }
+
+    write_break(change store: Store::Table, change doc: Doc) = none {
+        when doc.wants_break and doc.has_text {
+            true -> Output::write(store, "\n")
+            false -> none
+        }
+
+        doc.wants_break = false
+    }
+
+    write_note(change store: Store::Table, change doc: Doc, number: u32, lead: Lead) = none {
+        note = store.notes[number]
+        inside = NoteText::find_inside(store, note)
+        var is_led: bool = false
+        var indent: u32 = 1000
+
+        when note.goes_on {
+            true -> indent = 1
+            false -> none
+        }
+
+        store.notes[number].is_told = true
+
+        _ = for _ in inside.start..(inside.end +| 1), reduce at: u32 = inside.start {
+            end = NoteText::find_line_end(store, NoteText::Span { start = at, end = inside.end })
+
+            line = NoteText::clean_line(store, NoteText::Span { start = at, end = end }, indent)
+
+            when line.start < line.end {
+                true -> {
+                    write_break(store, doc)
+
+                    when is_led or note.goes_on {
+                        true -> write_indent(store, lead)
+                        false -> {
+                            write_lead(store, note, lead)
+                            indent = NoteText::column_of(store, line.start)
+                        }
+                    }
+
+                    is_led = true
+                    write_line(store, doc, line)
+                }
+                false -> doc.wants_break = doc.has_text
+            }
+
+            when end >= inside.end {
+                true -> ret
+                false -> end +| 1
+            }
+        }
+    }
+
+    is_repeated(store: Store::Table, number: u32, owner: Store::Owner) = bool {
+        note = store.notes[number]
+
+        any(
+            0..(number - 1),
+            (at) -> (store.notes[at].count == note.count and store.notes[at].is_front and
+                Notes::owner_of(store, store.notes[at]) == owner and
+                NoteText::is_same(store, store.notes[at], note)),
+        )
+    }
+
+    write_fronts(change store: Store::Table, change doc: Doc, owner: Store::Owner) = none {
+        for number in 0..(length(store.notes) - 1) {
+            note = store.notes[number]
+            is_here = note.is_front and Notes::owner_of(store, note) == owner
+
+            when (is_here, is_here and is_repeated(store, number as u32, owner)) {
+                (false, _) -> none
+                (true, true) -> store.notes[number].is_told = true
+                (true, false) -> {
+                    doc.wants_break = doc.wants_break or not note.goes_on
+                    write_note(store, doc, number as u32, no_lead)
+                }
+            }
+        }
+    }
+
+    write_inner(change store: Store::Table, change doc: Doc, owner: Store::Owner) = none {
+        doc.wants_break = true
+
+        for number in 0..(length(store.notes) - 1) {
+            note = store.notes[number]
+
+            when not note.is_front and Notes::owner_of(store, note) == owner {
+                true -> write_note(store, doc, number as u32, place_lead)
+                false -> none
+            }
+        }
+    }
+
+    write_named(
+        change store: Store::Table,
+        change doc: Doc,
+        owner: Store::Owner,
+        name: u32,
+    ) = none {
+        for number in 0..(length(store.notes) - 1) {
+            when Notes::owner_of(store, store.notes[number]) == owner {
+                true -> {
+                    lead = Lead { kind = NameLead, word = name }
+                    write_note(store, doc, number as u32, lead)
+                }
+                false -> none
+            }
+        }
+    }
+
+    write_symbol(change store: Store::Table, number: u32, tag: [u8; ..16]) = none {
+        when store.is_comparing {
+            true -> ret
+            false -> none
+        }
+
+        symbol = store.symbols[number]
+        held = store.records[symbol.record_number]
+        is_first = symbol.record_number != 0 and held.first_field == number and held.is_enum
+        var doc: Doc = begin_doc(store, tag)
+
+        when is_first {
+            true -> {
+                owner = Store::Owner { kind = RecordOwner, number = symbol.record_number }
+                write_fronts(store, doc, owner)
+            }
+            false -> none
+        }
+
+        owner = Store::Owner { kind = SymbolOwner, number = number }
+        write_fronts(store, doc, owner)
+        write_inner(store, doc, owner)
+        end_doc(store, doc)
+    } $ {
+        public
+    }
+
+    write_cases(change store: Store::Table, change doc: Doc, number: u32) = none {
+        _ = for _ in 1..65_536, reduce field: u32 = store.records[number].first_field {
+            when field {
+                0 -> ret
+                _ -> none
+            }
+
+            owner = Store::Owner { kind = SymbolOwner, number = field }
+            write_named(store, doc, owner, store.symbols[field].name)
+            store.symbols[field].next_parameter
+        }
+    }
+
+    write_fields(change store: Store::Table, change doc: Doc, number: u32) = none {
+        _ = for _ in 1..131_072, reduce field: u32 = store.records[number].first_field {
+            when field {
+                0 -> ret
+                _ -> none
+            }
+
+            owner = Store::Owner { kind = FieldOwner, number = field }
+            write_named(store, doc, owner, store.fields[field].name)
+            store.fields[field].next
+        }
+    }
+
+    write_type(change store: Store::Table, number: u32) = none {
+        when store.is_comparing {
+            true -> ret
+            false -> none
+        }
+
+        owner = Store::Owner { kind = RecordOwner, number = number }
+        held = store.records[number]
+        var doc: Doc = begin_doc(store, "type")
+        write_fronts(store, doc, owner)
+        doc.wants_break = true
+
+        when (held.is_enum, held.is_device) {
+            (true, _) -> write_cases(store, doc, number)
+            (false, true) -> none
+            (false, false) -> write_fields(store, doc, number)
+        }
+
+        write_inner(store, doc, owner)
+        end_doc(store, doc)
+    } $ {
+        public
+    }
+
+    write_field(change store: Store::Table, number: u32) = none {
+        when store.is_comparing {
+            true -> ret
+            false -> none
+        }
+
+        owner = Store::Owner { kind = FieldOwner, number = number }
+        var doc: Doc = begin_doc(store, "doc")
+        write_fronts(store, doc, owner)
+        write_inner(store, doc, owner)
+        end_doc(store, doc)
+    } $ {
+        public
+    }
+
+    write_state(change store: Store::Table) = none {
+        when store.is_comparing {
+            true -> ret
+            false -> none
+        }
+
+        var doc: Doc = begin_doc(store, "type")
+
+        for number in 1..(length(store.symbols) - 1) {
+            symbol = store.symbols[number]
+
+            when symbol.is_state and symbol.module_number == store.module_number {
+                true -> {
+                    owner = Store::Owner { kind = SymbolOwner, number = number as u32 }
+                    write_named(store, doc, owner, symbol.name)
+                }
+                false -> none
+            }
+        }
+
+        end_doc(store, doc)
+    } $ {
+        public
+    }
+
+    is_loose(store: Store::Table, note: Store::Note) = bool {
+        is_here = store.files[note.file].module_number == store.module_number
+
+        is_here and note.owner.kind == NoOwner
+    }
+
+    is_head(store: Store::Table, note: Store::Note) = bool {
+        file = store.files[note.file]
+
+        when file.first_token < file.last_token {
+            true -> note.next_line == store.tokens[file.first_token].line and note.stands_alone
+            false -> true
+        }
+    }
+
+    is_same_head(store: Store::Table, number: u32) = bool {
+        note = store.notes[number]
+
+        any(
+            0..(number - 1),
+            (at) -> (is_loose(store, store.notes[at]) and is_head(store, store.notes[at]) and
+                NoteText::is_same(store, store.notes[at], note)),
+        )
+    }
+
+    write_heads(change store: Store::Table, change doc: Doc) = none {
+        for number in 0..(length(store.notes) - 1) {
+            note = store.notes[number]
+            is_here = is_loose(store, note) and is_head(store, note)
+
+            when is_here and not is_same_head(store, number as u32) {
+                true -> {
+                    doc.wants_break = doc.wants_break or not note.goes_on
+                    write_note(store, doc, number as u32, no_lead)
+                }
+                false -> none
+            }
+
+            store.notes[number].is_told = note.is_told or is_here
+        }
+    }
+
+    write_loose(change store: Store::Table, change doc: Doc) = none {
+        doc.wants_break = true
+
+        for number in 0..(length(store.notes) - 1) {
+            note = store.notes[number]
+
+            when is_loose(store, note) and not is_head(store, note) {
+                true -> write_note(store, doc, number as u32, place_lead)
+                false -> none
+            }
+        }
+    }
+
+    write_module(change store: Store::Table) = none {
+        when store.is_comparing {
+            true -> ret
+            false -> none
+        }
+
+        var doc: Doc = begin_doc(store, "module")
+        write_heads(store, doc)
+        write_loose(store, doc)
+        end_doc(store, doc)
+    } $ {
+        public
+    }
+
+    take_back(change store: Store::Table, kind: Store::NoteOwner, number: u32) = none {
+        owner = Store::Owner { kind = kind, number = number }
+
+        for at in 0..(length(store.notes) - 1) {
+            when Notes::owner_of(store, store.notes[at]) == owner {
+                true -> store.notes[at].is_told = false
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,424 @@
+module Translate::Firmware::DriverWriter {
+    use Translate::Reading::BasicTypes
+    use Translate::Reading::BitFields
+    use Translate::Study::Choices
+    use Translate::Reading::CTypes
+    use Translate::Writing::Output
+    use Translate::Comparison::Pages
+    use Translate::Store
+    use Translate::Writing::TypeWriter
+
+    type Path: Bounded<u8, 1024> $ {
+        public
+    }
+
+    type Side: choice -> u8 {
+        InC
+        InVes
+    } $ {
+        public
+    }
+
+    add_text(change path: Path, letters: [u8; ..64]) = none {
+        for letter in letters {
+            when length(path) < 1024 {
+                true -> Bounded::append(path, letter)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_number(change path: Path, value: u32) = none {
+        when value {
+            0..9 -> none
+            _ -> add_number(path, value / 10)
+        }
+
+        digit: u8 = value % 10
+        add_text(path, [digit + 0x30])
+    } $ {
+        public
+        depth 16
+    }
+
+    add_word(change path: Path, store: Store::Table, word: u32) = none {
+        span = store.words.spans[word]
+
+        for at in 0..(span.count - 1) {
+            when length(path) < 1024 {
+                true -> Bounded::append(path, store.words.letters[span.start + at])
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_path(change store: Store::Table, path: Path) = none {
+        each(path, (letter) -> Pages::write_byte(store.out, letter))
+    } $ {
+        public
+    }
+
+    write_c_basic(change store: Store::Table, basic: u32) = none {
+        when basic {
+            ^BasicTypes::truth_type -> Output::write(store, "bool")
+            ^BasicTypes::i8_type -> Output::write(store, "int8_t")
+            ^BasicTypes::u8_type -> Output::write(store, "uint8_t")
+            ^BasicTypes::i16_type -> Output::write(store, "int16_t")
+            ^BasicTypes::u16_type -> Output::write(store, "uint16_t")
+            ^BasicTypes::i32_type -> Output::write(store, "int32_t")
+            ^BasicTypes::u32_type -> Output::write(store, "uint32_t")
+            ^BasicTypes::i64_type -> Output::write(store, "int64_t")
+            ^BasicTypes::u64_type -> Output::write(store, "uint64_t")
+            ^BasicTypes::f32_type -> Output::write(store, "float")
+            _ -> Output::write(store, "double")
+        }
+    } $ {
+        public
+    }
+
+    write_c_type(change store: Store::Table, c_type: u32) = none {
+        held = store.types[c_type]
+        record_held = store.records[held.record_number]
+
+        when held.kind {
+            ListType -> write_c_type(store, held.item)
+            EnumType -> write_tagged(store, record_held, "enum ")
+            RecordType -> write_tagged(store, record_held, "struct ")
+            _ -> write_c_basic(store, c_type)
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    write_tagged(change store: Store::Table, record_held: Store::Record, front: [u8; ..8]) = none {
+        when record_held.type_word {
+            0 -> none
+            word -> {
+                Output::write_word(store, word)
+
+                ret
+            }
+        }
+
+        when record_held.word {
+            0 -> Output::write(store, "int")
+            word -> {
+                Output::write(store, front)
+                Output::write_word(store, word)
+            }
+        }
+    }
+
+    write_c_sizes(change store: Store::Table, c_type: u32) = none {
+        held = store.types[c_type]
+
+        when held.kind {
+            ListType -> {
+                Output::write(store, "[")
+                Output::write_number(store, held.count)
+                Output::write(store, "]")
+                write_c_sizes(store, held.item)
+            }
+            _ -> none
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    begin_places(
+        change store: Store::Table,
+        change path: Path,
+        count: u32,
+        side: Side,
+        level: u32,
+    ) = none {
+        var name: Path = Bounded("place_")
+        add_number(name, level)
+
+        when side {
+            InC -> {
+                Output::write(store, "for (int ")
+                write_path(store, name)
+                Output::write(store, " = 0; ")
+                write_path(store, name)
+                Output::write(store, " < ")
+                Output::write_number(store, count)
+                Output::write(store, "; ")
+                write_path(store, name)
+                Output::write(store, "++) \{\n")
+            }
+            InVes -> {
+                Output::write(store, "for ")
+                write_path(store, name)
+                Output::write(store, " in 0..")
+                Output::write_number(store, count -| 1)
+                Output::write(store, " \{\n")
+            }
+        }
+
+        add_text(path, "[")
+        each(name, (letter) -> add_text(path, [letter]))
+        add_text(path, "]")
+    } $ {
+        public
+    }
+
+    write_drawn_case(
+        change store: Store::Table,
+        path: Path,
+        record_number: u32,
+        side: Side,
+    ) = none {
+        count = Choices::count_cases(store, record_number)
+        write_path(store, path)
+
+        when side {
+            InC -> Output::write(store, " = ((const int[])\{")
+            InVes -> {
+                Output::write(store, " = when CompareTools::below(dice, ")
+                Output::write_number(store, count)
+                Output::write(store, ") \{\n")
+            }
+        }
+
+        var at: u32 = 0
+
+        _ = for _ in 1..65_536, reduce held: u32 = store.records[record_number].first_field {
+            when held {
+                0 -> 0
+                _ -> {
+                    write_one_case(store, held, at, count, side)
+                    at = at +| 1
+                    store.symbols[held].next_parameter
+                }
+            }
+        }
+
+        when side {
+            InC -> {
+                Output::write(store, "\})[compare_below(")
+                Output::write_number(store, count)
+                Output::write(store, ")];\n")
+            }
+            InVes -> Output::write(store, "\}\n")
+        }
+    }
+
+    write_one_case(change store: Store::Table, held: u32, at: u32, count: u32, side: Side) = none {
+        symbol = store.symbols[held]
+
+        when side {
+            InC -> {
+                Output::write_number(store, symbol.value)
+                Output::write(store, ", ")
+            }
+            InVes -> {
+                when at + 1 == count {
+                    true -> Output::write(store, "_")
+                    false -> Output::write_number(store, at)
+                }
+
+                Output::write(store, " -> ")
+                Output::write_word(store, symbol.name)
+                Output::write(store, "\n")
+            }
+        }
+    }
+
+    write_drawn(
+        change store: Store::Table,
+        path: Path,
+        c_type: u32,
+        side: Side,
+        is_item: bool,
+    ) = none {
+        choice_number = Choices::choice_of(store, c_type)
+        basic = CTypes::basic_of(store, c_type)
+
+        when choice_number {
+            0 -> none
+            _ -> {
+                write_drawn_case(store, path, choice_number, side)
+
+                ret
+            }
+        }
+
+        write_path(store, path)
+        Output::write(store, " = ")
+
+        when side {
+            InC -> write_c_draw(store, c_type, basic, is_item)
+            InVes -> write_ves_draw(store, c_type, basic, is_item)
+        }
+    }
+
+    write_c_draw(change store: Store::Table, c_type: u32, basic: u32, is_item: bool) = none {
+        when CTypes::kind_of(store, c_type) {
+            EnumType -> Output::write(store, "(int)compare_below(17);\n")
+            TruthType -> Output::write(store, "compare_below(2) == 1;\n")
+            FloatType -> Output::write(store, "compare_pick_float();\n")
+            _ -> when is_item and basic == BasicTypes::u8_type {
+                true -> Output::write(store, "compare_pick_byte(compare_number);\n")
+                false -> {
+                    Output::write(store, "(")
+                    write_c_basic(store, basic)
+                    Output::write(store, ")compare_pick();\n")
+                }
+            }
+        }
+    }
+
+    write_ves_draw(change store: Store::Table, c_type: u32, basic: u32, is_item: bool) = none {
+        when CTypes::kind_of(store, c_type) {
+            EnumType -> Output::write(store, "wrap(CompareTools::below(dice, 17), i32)\n")
+            TruthType -> Output::write(store, "CompareTools::below(dice, 2) == 1\n")
+            FloatType -> Output::write(store, "CompareTools::pick_float(dice)\n")
+            _ -> when is_item and basic == BasicTypes::u8_type {
+                true -> Output::write(store, "CompareTools::pick_byte(dice, round)\n")
+                false -> {
+                    Output::write(store, "wrap(CompareTools::pick(dice), ")
+                    TypeWriter::write_basic(store, basic)
+                    Output::write(store, ")\n")
+                }
+            }
+        }
+    }
+
+    write_said(change store: Store::Table, path: Path, c_type: u32, side: Side) = none {
+        basic = CTypes::basic_of(store, c_type)
+        choice_number = Choices::choice_of(store, c_type)
+
+        when side {
+            InC -> Output::write(store, "compare_say")
+            InVes -> Output::write(store, "CompareTools::say")
+        }
+
+        when basic {
+            ^BasicTypes::u64_type -> Output::write(store, "_big")
+            ^BasicTypes::f32_type -> Output::write(store, "_float")
+            ^BasicTypes::f64_type -> Output::write(store, "_double")
+            ^BasicTypes::truth_type -> when side {
+                InC -> none
+                InVes -> Output::write(store, "_truth")
+            }
+            _ -> none
+        }
+
+        when side {
+            InC -> {
+                Output::write(store, "(")
+                write_path(store, path)
+                Output::write(store, ");\n")
+            }
+            InVes -> {
+                Output::write(store, "(page, ")
+
+                when choice_number {
+                    0 -> write_path(store, path)
+                    _ -> {
+                        Output::write(store, "bits(")
+                        write_path(store, path)
+                        Output::write(store, ", ")
+                        choice_basic = Choices::basic_of_choice(store, choice_number)
+                        TypeWriter::write_basic(store, choice_basic)
+                        Output::write(store, ")")
+                    }
+                }
+
+                Output::write(store, ")\n")
+            }
+        }
+    }
+
+    type Work: choice -> u8 {
+        Draws
+        Says
+    } $ {
+        public
+    }
+
+    walk(
+        change store: Store::Table,
+        path: Path,
+        c_type: u32,
+        work: Work,
+        side: Side,
+        level: u32,
+    ) = none {
+        held = store.types[c_type]
+
+        when held.kind {
+            ListType -> {
+                var inner: Path = path
+                begin_places(store, inner, held.count, side, level)
+                walk(store, inner, held.item, work, side, level +| 1)
+                Output::write(store, "\}\n")
+            }
+            RecordType -> walk_fields(store, path, held.record_number, work, side, level)
+            _ -> when work {
+                Draws -> write_drawn(store, path, c_type, side, level > 0)
+                Says -> write_said(store, path, c_type, side)
+            }
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    write_masked_draw(change store: Store::Table, path: Path, part: Store::Field) = none {
+        write_path(store, path)
+        Output::write(store, " = wrap(CompareTools::pick(dice) & ")
+        Output::write_hex(store, BitFields::mask_of(part.width))
+        Output::write(store, ", ")
+        TypeWriter::write_basic(store, CTypes::basic_of(store, part.c_type))
+        Output::write(store, ")\n")
+    } $ {
+        public
+    }
+
+    walk_fields(
+        change store: Store::Table,
+        path: Path,
+        record_number: u32,
+        work: Work,
+        side: Side,
+        level: u32,
+    ) = none {
+        _ = for _ in 1..131_072, reduce field: u32 = store.records[record_number].first_field {
+            when field {
+                0 -> ret
+                _ -> none
+            }
+
+            part = store.fields[field]
+            is_known = TypeWriter::is_plain(store, part.c_type) and not part.is_bits
+
+            when is_known and not part.has_gap {
+                true -> {
+                    var inner: Path = path
+                    add_text(inner, ".")
+
+                    when side {
+                        InC -> add_word(inner, store, part.word)
+                        InVes -> add_word(inner, store, part.name)
+                    }
+
+                    when BitFields::needs_mask(store, part) and side == InVes and work == Draws {
+                        true -> write_masked_draw(store, inner, part)
+                        false -> walk(store, inner, part.c_type, work, side, level)
+                    }
+                }
+                false -> none
+            }
+
+            part.next
+        }
+    }
+}

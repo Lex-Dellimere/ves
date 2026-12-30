@@ -1,0 +1,387 @@
+module Improve::Storage::Slots {
+    use Improve::Arithmetic::Folding
+    use Improve::Storage::Spots
+    use Improve::Flow::State
+    use IR::Program
+    use IR::Reading
+    use Work
+
+    find(change work: Work::Tables) = bool {
+        held = work.program.functions[work.improve.function]
+
+        when held.slot_count {
+            0 -> ret false
+            _ -> none
+        }
+
+        prepare(work, held.slot_count)
+        each(work.improve.order, (block) -> scan_block(work, block))
+
+        for _ in 1..30 {
+            work.improve.changed = false
+            each(work.improve.copies, (number) -> match_copy(work, number))
+
+            when work.improve.changed {
+                true -> none
+                false -> ret number_cells(work)
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    prepare(change work: Work::Tables, count: u32) = none {
+        Bounded::clear(work.improve.slots)
+        Bounded::clear(work.improve.cells)
+        Bounded::clear(work.improve.copies)
+
+        Bounded::append(
+            work.improve.cells,
+            State::Cell {
+                offset = 0,
+                size = 0,
+                next = 0,
+                number = 0,
+                loaded = Spots::unknown,
+                stored = Spots::unknown,
+                is_secret = false,
+            },
+        )
+
+        for _ in 1..count {
+            Bounded::append(
+                work.improve.slots,
+                State::SlotState {
+                    is_whole = true,
+                    cells = 0,
+                    cell_count = 0,
+                    meets_memory = false,
+                },
+            )
+        }
+    }
+
+    scan_block(change work: Work::Tables, block: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            scan_operation(work, at, held)
+            held.next
+        }
+    }
+
+    scan_operation(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.kind {
+            Load -> {
+                spot = Spots::find(work, held.first, held.constant)
+
+                when Spots::is_whole(work, spot) {
+                    true -> scan_load(work, spot, held)
+                    false -> none
+                }
+            }
+            Store -> {
+                spot = Spots::find(work, held.first, held.constant)
+
+                when Spots::is_whole(work, spot) {
+                    true -> {
+                        given = work.program.operations[held.second]
+                        cell = Spots::add_cell(work, spot, held.width)
+                        Spots::note_secret(work, cell, given)
+                        Spots::note_store(work, cell, given)
+                    }
+                    false -> none
+                }
+
+                escape(work, held.second)
+            }
+            CopyMemory -> Bounded::append(work.improve.copies, number)
+            ClearMemory -> Bounded::append(work.improve.copies, number)
+            Known -> none
+            Add -> scan_sum(work, held)
+            Merge -> for way in 1..held.second {
+                place = held.first +% ((way -% 1) *% 2)
+
+                when work.program.operands[place] {
+                    0 -> none
+                    _ -> escape(work, work.program.operands[place +% 1])
+                }
+            }
+            _ -> scan_operands(work, held)
+        }
+    }
+
+    scan_load(change work: Work::Tables, spot: State::Spot, held: Program::Operation) = none {
+        cell = Spots::add_cell(work, spot, held.second)
+
+        when (cell, held.device) {
+            (0, _) -> none
+            (1..0xFFFF_FFFF, true) -> Spots::spoil(work, spot)
+            _ -> Spots::note_load(work, cell, held)
+        }
+    }
+
+    scan_sum(change work: Work::Tables, held: Program::Operation) = none {
+        spot = Spots::find(work, held.first, 0)
+
+        when Folding::is_number(work, held.second) {
+            true -> none
+            false -> {
+                Spots::spoil(work, spot)
+                escape(work, held.second)
+            }
+        }
+    }
+
+    escape(change work: Work::Tables, value: u32) = none {
+        when value {
+            0 -> none
+            _ -> Spots::spoil(work, Spots::find(work, value, 0))
+        }
+    }
+
+    scan_operands(change work: Work::Tables, held: Program::Operation) = none {
+        reads = Reading::reads(held.kind)
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                escape(work, work.program.operands[held.first +% index -% 1])
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> escape(work, held.first)
+            false -> none
+        }
+
+        when reads.second {
+            true -> escape(work, held.second)
+            false -> none
+        }
+
+        when reads.third {
+            true -> escape(work, held.third)
+            false -> none
+        }
+    }
+
+    most_near_memory: u32 = 8
+
+    meet_memory(change work: Work::Tables, spot: State::Spot, held: Program::Operation) = none {
+        index = spot.slot -% 1
+        work.improve.slots[index].meets_memory = true
+
+        when work.improve.slots[index].cell_count > most_near_memory {
+            true -> Spots::spoil(work, spot)
+            false -> none
+        }
+
+        is_too_long = held.constant > 64
+
+        when is_too_long {
+            true -> Spots::spoil(work, spot)
+            false -> none
+        }
+    }
+
+    cuts_cell(work: Work::Tables, spot: State::Spot, size: u64) = bool {
+        end = spot.offset +% size
+
+        _ = for _ in 1..64, reduce at: u32 = work.improve.slots[spot.slot - 1].cells {
+            when at {
+                0 -> ret false
+                _ -> none
+            }
+
+            cell = work.improve.cells[at]
+            cell_end = cell.offset +% cell.size
+            meets = cell.offset < end and spot.offset < cell_end
+
+            when meets and (cell.offset < spot.offset or cell_end > end) {
+                true -> ret true
+                false -> cell.next
+            }
+        }
+
+        false
+    }
+
+    match_copy(change work: Work::Tables, number: u32) = none {
+        held = work.program.operations[number]
+        to = Spots::find(work, held.first, 0)
+
+        from = when held.kind {
+            CopyMemory -> Spots::find(work, held.second, 0)
+            _ -> Spots::nowhere
+        }
+
+        for spot in [to, from] {
+            when Spots::is_whole(work, spot) {
+                true -> when cuts_cell(work, spot, held.constant) {
+                    true -> Spots::spoil(work, spot)
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        is_same = to.slot == from.slot and to.slot != 0
+
+        when is_same {
+            true -> {
+                Spots::spoil(work, to)
+
+                ret
+            }
+            false -> none
+        }
+
+        when (Spots::is_whole(work, to), Spots::is_whole(work, from)) {
+            (true, true) -> {
+                give_cells(work, from, to, held.constant)
+                give_cells(work, to, from, held.constant)
+            }
+            (true, false) -> when held.kind {
+                CopyMemory -> {
+                    meet_memory(work, to, held)
+                    note_cells(work, to, held.constant, Spots::anything)
+                }
+                _ -> note_cells(work, to, held.constant, Spots::cleared)
+            }
+            (false, true) -> {
+                meet_memory(work, from, held)
+                fill_gaps(work, from, held)
+            }
+            (false, false) -> none
+        }
+    }
+
+    note_cells(change work: Work::Tables, to: State::Spot, size: u64, range: State::Range) = none {
+        _ = for _ in 1..64, reduce at: u32 = work.improve.slots[to.slot - 1].cells {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            cell = work.improve.cells[at]
+
+            when cell.offset >= to.offset and cell.offset < to.offset +% size {
+                true -> Spots::share_range(work, at, range)
+                false -> none
+            }
+
+            cell.next
+        }
+    }
+
+    give_cells(change work: Work::Tables, from: State::Spot, to: State::Spot, size: u64) = none {
+        _ = for _ in 1..64, reduce at: u32 = work.improve.slots[from.slot - 1].cells {
+            when at == 0 or not Spots::is_whole(work, to) {
+                true -> ret
+                false -> none
+            }
+
+            cell = work.improve.cells[at]
+            inside = cell.offset >= from.offset and cell.offset < from.offset +% size
+
+            when inside {
+                true -> {
+                    offset = (cell.offset -% from.offset) +% to.offset
+                    place = State::Spot { slot = to.slot, offset = offset }
+                    other = Spots::add_cell(work, place, cell.size)
+                    Spots::share(work, other, cell)
+                }
+                false -> none
+            }
+
+            cell.next
+        }
+    }
+
+    chunk(offset: u64, left: u64, align: u64) = u64 {
+        sizes: [u64; 3] = [8, 4, 2]
+
+        for size in sizes {
+            when offset % size == 0 and size <= left and size <= align {
+                true -> ret size
+                false -> none
+            }
+        }
+
+        1
+    }
+
+    fill_gaps(change work: Work::Tables, from: State::Spot, held: Program::Operation) = none {
+        end = from.offset +% held.constant
+        word: u64 = work.settings.address_bits / 8
+        align = min([max([held.width, 1]), word])
+
+        _ = for _ in 1..64, reduce offset: u64 = from.offset {
+            when offset >= end or not Spots::is_whole(work, from) {
+                true -> ret
+                false -> none
+            }
+
+            place = State::Spot { slot = from.slot, offset = offset }
+            found = Spots::cell_at(work, place, 1)
+
+            when found {
+                0 -> {
+                    size = free_chunk(work, place, chunk(offset, end -% offset, align))
+                    _ = Spots::add_cell(work, place, size)
+                    offset +% size
+                }
+                _ -> work.improve.cells[found].offset +% work.improve.cells[found].size
+            }
+        }
+    }
+
+    free_chunk(work: Work::Tables, place: State::Spot, most: u64) = u64 {
+        _ = for _ in 1..4, reduce size: u64 = most {
+            when size == 1 or Spots::cell_at(work, place, size) == 0 {
+                true -> ret size
+                false -> size / 2
+            }
+        }
+
+        1
+    }
+
+    number_cells(change work: Work::Tables) = bool {
+        blocks: u64 = work.improve.block_count
+        work.improve.cell_count = 0
+
+        for index in 0..(length(work.improve.slots) - 1) {
+            held = work.improve.slots[index]
+            count: u64 = work.improve.cell_count + held.cell_count
+
+            when (held.is_whole, count *| blocks < 4_000_000) {
+                (true, true) -> number_slot(work, held)
+                (true, false) -> ret false
+                (false, _) -> none
+            }
+        }
+
+        any(work.improve.slots, (slot) -> slot.is_whole)
+    }
+
+    number_slot(change work: Work::Tables, held: State::SlotState) = none {
+        _ = for _ in 1..64, reduce at: u32 = held.cells {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            work.improve.cells[at].number = work.improve.cell_count
+            work.improve.cell_count = work.improve.cell_count +% 1
+            work.improve.cells[at].next
+        }
+    }
+}

@@ -1,0 +1,882 @@
+module Check::Evaluation::Evaluator {
+    use Base::Wide
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Floats
+    use IR::Program
+    use Work
+
+    memory_size: u32 = 67_108_864
+    value_count: u32 = 8_388_608
+
+    type Pointer: record {
+        at: u64
+        value: u64
+    } $ {
+        public
+    }
+
+    type OpenCalls: record {
+        number: u32
+        count: u64
+    } $ {
+        public
+    }
+
+    type Table: record {
+        memory: [u8; memory_size]
+        top: u32
+        written_end: u32
+        values: [u64; value_count]
+        value_top: u32
+        pointers: Bounded<Pointer, 65_536>
+        open_calls: Bounded<OpenCalls, 65_536>
+        fuel: u64
+        level: u32
+        reason: u32
+        node: u32
+        own_node: u32
+        stopped_in: u32
+        first_owner: u32
+    } $ {
+        public
+    }
+
+    type Frame: record {
+        function: u32
+        first: u32
+        values: u32
+        slots: u32
+        first_slot: u32
+        arguments: u32
+        block: u32
+        result: u64
+    }
+
+    memory_space: u64 = 0x2000_0000_0000_0000 $ {
+        public
+    }
+
+    static_space: u64 = 0x4000_0000_0000_0000 $ {
+        public
+    }
+
+    function_space: u64 = 0x6000_0000_0000_0000 $ {
+        public
+    }
+
+    space_of(address: u64) = u64 {
+        address & 0xE000_0000_0000_0000
+    } $ {
+        public
+    }
+
+    unfinished: u32 = 1 $ {
+        public
+    }
+
+    full_fuel: u64 = 100_000_000 $ {
+        public
+    }
+
+    stop(change work: Work::Tables, reason: u32, node: u32) = none {
+        when work.machine.reason {
+            0 -> {
+                work.machine.reason = reason
+                work.machine.node = node
+            }
+            _ -> none
+        }
+    }
+
+    is_stopped(work: Work::Tables) = bool -> work.machine.reason != 0
+
+    most_levels: u32 = 1000
+
+    fixed_address(static_and_offset: u64) = u64 {
+        static_space | (static_and_offset << 32)
+    } $ {
+        public
+    }
+
+    take_room(change work: Work::Tables, size: u64) = u64 {
+        start = work.machine.top
+        end = Types::round_up(size +| start, 16)
+
+        when end < memory_size {
+            true -> {
+                clean_room(work, start, wrap(end, u32))
+                work.machine.top = wrap(end, u32)
+            }
+            false -> stop(work, 1702, 0)
+        }
+
+        memory_space | start
+    } $ {
+        public
+    }
+
+    clean_room(change work: Work::Tables, start: u32, end: u32) = none {
+        written_end = min([end, work.machine.written_end])
+        work.machine.written_end = max([end, work.machine.written_end])
+
+        when start < written_end {
+            true -> none
+            false -> ret
+        }
+
+        forget_pointers(work, memory_space | start, written_end -| start)
+
+        for place in start..(written_end - 1) {
+            work.machine.memory[place] = 0
+        }
+    }
+
+    run(change work: Work::Tables, function: u32, arguments: u32) = u64 {
+        held = work.program.functions[function]
+        value_top = work.machine.value_top
+        memory_top = work.machine.top
+        needed: u64 = held.slot_count + held.operation_count + value_top
+        is_deep = work.machine.level >= most_levels
+
+        when needed >= value_count or is_deep or not held.is_done {
+            true -> {
+                stop(
+                    work,
+                    when held.is_done {
+                        true -> 1702
+                        false -> unfinished
+                    },
+                    held.node,
+                )
+
+                ret 0
+            }
+            false -> none
+        }
+
+        var frame: Frame = Frame {
+            function = function,
+            first = held.first_operation,
+            values = (value_top + held.slot_count) as u32,
+            slots = value_top,
+            first_slot = held.first_slot,
+            arguments = arguments,
+            block = held.first_block,
+            result = 0,
+        }
+
+        when work.machine.level {
+            0 -> Bounded::clear(work.machine.open_calls)
+            _ -> none
+        }
+
+        work.machine.value_top = needed as u32
+        work.machine.level = work.machine.level +% 1
+        place_slots(work, frame, held.slot_count)
+
+        when is_stopped(work) {
+            true -> none
+            false -> run_blocks(work, frame)
+        }
+
+        work.machine.level = work.machine.level -| 1
+        work.machine.value_top = value_top
+        work.machine.top = memory_top
+
+        frame.result
+    } $ {
+        public
+        depth 4000
+    }
+
+    place_slots(change work: Work::Tables, frame: Frame, count: u32) = none {
+        for index in 0..(count - 1) {
+            slot = work.program.slots[frame.first_slot + index]
+            start = Types::round_up(work.machine.top, max([slot.align, 1]))
+            end = start +% slot.size
+
+            when end >= memory_size {
+                true -> {
+                    stop(work, 1702, work.program.functions[frame.function].node)
+
+                    ret
+                }
+                false -> none
+            }
+
+            clean_room(work, wrap(start, u32), wrap(end, u32))
+            work.machine.values[frame.slots + index] = memory_space | start
+            work.machine.top = wrap(end, u32)
+        }
+    }
+
+    run_blocks(change work: Work::Tables, change frame: Frame) = none {
+        for _ in 1..4_000_000_000 {
+            next = run_block(work, frame)
+
+            when next {
+                0 -> ret
+                _ -> {
+                    enter(work, frame, next)
+                    frame.block = next
+                }
+            }
+        }
+    }
+
+    value_of(work: Work::Tables, frame: Frame, operation: u32) = u64 {
+        when work.program.operations[operation].kind == Constant {
+            true -> work.program.operations[operation].constant
+            false -> work.machine.values[(frame.values +% operation) -% frame.first]
+        }
+    }
+
+    keep(change work: Work::Tables, frame: Frame, operation: u32, value: u64) = none {
+        work.machine.values[(frame.values +% operation) -% frame.first] = value
+    }
+
+    enter(change work: Work::Tables, frame: Frame, block: u32) = none {
+        first = work.program.blocks[block].first
+        top = work.machine.value_top
+
+        count = for index in 0..10_000_000, reduce at: u32 = first {
+            operation = work.program.operations[at]
+
+            when operation.kind == Merge and at != 0 {
+                true -> {
+                    given = merged_value(work, frame, operation)
+                    work.machine.values[top + index] = given
+                    operation.next
+                }
+                false -> {
+                    write_merges(work, frame, first, top, index as u32)
+
+                    ret
+                }
+            }
+        }
+
+        _ = count
+    }
+
+    write_merges(change work: Work::Tables, frame: Frame, first: u32, top: u32, count: u32) = none {
+        _ = for index in 0..(count - 1), reduce at: u32 = first {
+            value = work.machine.values[top + index]
+            keep(work, frame, at, value)
+            work.program.operations[at].next
+        }
+    }
+
+    merged_value(work: Work::Tables, frame: Frame, operation: Program::Operation) = u64 {
+        for index in 0..(operation.second - 1) {
+            at: u64 = operation.first + (index * 2)
+
+            when work.program.operands[at] == frame.block {
+                true -> ret value_of(work, frame, work.program.operands[at + 1])
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    run_block(change work: Work::Tables, change frame: Frame) = u32 {
+        first = work.program.blocks[frame.block].first
+
+        _ = for _ in 1..100_000_000, reduce at: u32 = first {
+            operation = work.program.operations[at]
+
+            when work.machine.fuel {
+                0 -> stop(work, 1702, operation.node)
+                _ -> work.machine.fuel = work.machine.fuel -| 1
+            }
+
+            when at == 0 or is_stopped(work) {
+                true -> ret 0
+                false -> none
+            }
+
+            when operation.kind {
+                Merge -> none
+                Jump -> ret operation.first
+                Branch -> ret when value_of(work, frame, operation.first) {
+                    0 -> operation.third
+                    _ -> operation.second
+                }
+                Return -> {
+                    frame.result = when operation.first {
+                        0 -> 0
+                        _ -> value_of(work, frame, operation.first)
+                    }
+
+                    ret 0
+                }
+                Unreachable -> {
+                    stop(work, 211, operation.node)
+
+                    ret 0
+                }
+                _ -> {
+                    value = result_of(work, frame, operation)
+                    keep(work, frame, at, value)
+                }
+            }
+
+            operation.next
+        }
+
+        0
+    }
+
+    result_of(change work: Work::Tables, frame: Frame, operation: Program::Operation) = u64 {
+        when operation.kind {
+            Constant -> operation.constant
+            StaticAddress -> static_space | (operation.constant << 32)
+            FrameAddress -> {
+                index = operation.constant -% frame.first_slot
+                work.machine.values[index +% frame.slots]
+            }
+            Parameter -> work.machine.values[operation.constant +% frame.arguments]
+            Known -> value_of(work, frame, operation.first)
+            Compare -> {
+                left = value_of(work, frame, operation.first)
+                right = value_of(work, frame, operation.second)
+
+                when Arithmetic::compare(operation.condition, left, right) {
+                    true -> 1
+                    false -> 0
+                }
+            }
+            Select -> when value_of(work, frame, operation.first) {
+                0 -> value_of(work, frame, operation.third)
+                _ -> value_of(work, frame, operation.second)
+            }
+            ExtendSign -> {
+                value = value_of(work, frame, operation.first)
+                bytes: u8 = clamp(operation.constant / 8, u8)
+                Arithmetic::cut(value, bytes, true)
+            }
+            FaultWhen -> {
+                when value_of(work, frame, operation.first) {
+                    0 -> none
+                    _ -> {
+                        stop(work, wrap(operation.constant, u32), operation.node)
+                        work.machine.stopped_in = frame.function
+                    }
+                }
+
+                0
+            }
+            Load -> load(work, frame, operation)
+            Store -> {
+                address = value_of(work, frame, operation.first) +% operation.constant
+                value = value_of(work, frame, operation.second)
+                store(work, address, value, operation)
+                0
+            }
+            CopyMemory -> {
+                target = value_of(work, frame, operation.first)
+                source = value_of(work, frame, operation.second)
+                copy_bytes(work, target, source, operation.constant, operation.node)
+                0
+            }
+            ClearMemory -> {
+                clear(work, value_of(work, frame, operation.first), operation)
+                0
+            }
+            Call -> call(work, frame, operation)
+            FloatAdd -> run_float(work, frame, operation)
+            FloatSubtract -> run_float(work, frame, operation)
+            FloatMultiply -> run_float(work, frame, operation)
+            FloatDivide -> run_float(work, frame, operation)
+            FloatCompare -> run_float(work, frame, operation)
+            FloatFromInteger -> run_float(work, frame, operation)
+            FloatToInteger -> run_float(work, frame, operation)
+            FloatResize -> run_float(work, frame, operation)
+            FloatRoot -> run_float(work, frame, operation)
+            Instruction -> when operation.third {
+                0 -> stop_here(work, operation.node)
+                _ -> run_meaning(work, frame, operation)
+            }
+            _ -> calculate(work, frame, operation)
+        }
+    }
+
+    run_float(work: Work::Tables, frame: Frame, operation: Program::Operation) = u64 {
+        one = value_of(work, frame, operation.first)
+
+        two = when operation.second {
+            0 -> 0
+            _ -> value_of(work, frame, operation.second)
+        }
+
+        Floats::apply(operation, work.program.operations[operation.first], one, two)
+    }
+
+    moves_address(work: Work::Tables, operation: Program::Operation) = bool {
+        moves = operation.kind == Add or operation.kind == Subtract or operation.kind == AndBits
+        end = Builder::address_end(work)
+        is_whole = operation.high == Wide::to_bits(end) and not operation.negative
+
+        moves and is_whole
+    }
+
+    is_address(work: Work::Tables, value: u32, held: u64) = bool {
+        has_sign = work.program.operations[value].negative or Builder::low(work, value).negative
+        is_past = not Wide::is_at_most(Wide::from_unsigned(held), Builder::high(work, value))
+
+        space_of(held) != 0 and is_past and not has_sign
+    }
+
+    address_in(
+        work: Work::Tables,
+        operation: Program::Operation,
+        left: u64,
+        right: u64,
+    ) = Maybe<u64> {
+        is_left = is_address(work, operation.first, left)
+        is_right = is_address(work, operation.second, right)
+
+        when (is_left, is_right) {
+            (true, false) -> Some(left)
+            (false, true) -> when operation.kind == Add {
+                true -> Some(right)
+                false -> Nothing
+            }
+            _ -> Nothing
+        }
+    }
+
+    moved_to(address: u64, whole: u64) = u64 {
+        (address & 0xFFFF_FFFF_0000_0000) | (whole & 0xFFFF_FFFF)
+    }
+
+    calculate(change work: Work::Tables, frame: Frame, operation: Program::Operation) = u64 {
+        is_plain = when operation.kind {
+            Add -> true
+            Subtract -> true
+            Multiply -> true
+            MultiplyHigh -> true
+            MultiplyHighSigned -> true
+            DivideUnsigned -> true
+            DivideSigned -> true
+            RemainderUnsigned -> true
+            RemainderSigned -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            ShiftLeft -> true
+            ShiftRight -> true
+            ShiftRightSigned -> true
+            _ -> false
+        }
+
+        when is_plain {
+            true -> {
+                left = value_of(work, frame, operation.first)
+                right = value_of(work, frame, operation.second)
+                whole = Arithmetic::apply(operation.kind, left, right)
+                cut = Arithmetic::cut(whole, operation.width, has_sign(operation))
+                _ = moves_address(work, operation) or ret cut
+
+                when address_in(work, operation, left, right) {
+                    Some(address) -> moved_to(address, whole)
+                    Nothing -> cut
+                }
+            }
+            false -> {
+                stop(work, 211, operation.node)
+                0
+            }
+        }
+    }
+
+    has_sign(operation: Program::Operation) = bool -> operation.negative and not operation.is_float
+
+    note_own(change work: Work::Tables, node: u32) = none {
+        when node != 0 and Report::is_own(work, node) {
+            true -> work.machine.own_node = node
+            false -> none
+        }
+    }
+
+    call(change work: Work::Tables, frame: Frame, operation: Program::Operation) = u64 {
+        when work.program.functions[operation.constant].is_trace {
+            true -> ret 0
+            false -> none
+        }
+
+        mark = work.machine.value_top
+
+        for index in 0..(operation.second - 1) {
+            argument = work.program.operands[operation.first + index]
+            value = value_of(work, frame, argument)
+            work.machine.values[mark + index] = value
+        }
+
+        work.machine.value_top = (mark + operation.second) as u32
+        result = run(work, wrap(operation.constant, u32), mark)
+
+        when is_stopped(work) and work.machine.own_node == 0 {
+            true -> note_own(work, operation.node)
+            false -> none
+        }
+
+        work.machine.value_top = mark
+
+        result
+    }
+
+    stop_here(change work: Work::Tables, node: u32) = u64 {
+        stop(work, 211, node)
+
+        0
+    }
+
+    run_meaning(change work: Work::Tables, frame: Frame, operation: Program::Operation) = u64 {
+        meaning = work.program.functions[operation.third]
+        first = operation.first +% operation.second
+        mark = work.machine.value_top
+
+        for index in 1..meaning.parameter_count {
+            argument = work.program.operands[(first +% index) -% 1]
+            value = value_of(work, frame, argument)
+            work.machine.values[(mark +% index) -% 1] = value
+        }
+
+        work.machine.value_top = mark +% meaning.parameter_count
+        result = run(work, operation.third, mark)
+        work.machine.value_top = mark
+
+        result
+    }
+
+    in_memory(address: u64, size: u64) = bool {
+        place = address & 0xFFFF_FFFF
+
+        space_of(address) == memory_space and size <= memory_size and place <= memory_size -| size
+    }
+
+    data_place(work: Work::Tables, address: u64, size: u64) = Maybe<u32> {
+        static_number: u32 = wrap((address >> 32) & 0x1FFF_FFFF, u32)
+        offset = address & 0xFFFF_FFFF
+        held = work.program.statics[static_number]
+        is_fixed = not held.changes or is_first_value(work, static_number)
+
+        good = (space_of(address) == static_space and size <= held.size and
+            offset <= held.size -| size and is_fixed and not held.zeroed and not held.is_waiting)
+
+        when good {
+            true -> Some(wrap(held.data + offset, u32))
+            false -> Nothing
+        }
+    }
+
+    is_first_value(work: Work::Tables, static_number: u32) = bool {
+        owner = work.machine.first_owner
+
+        (owner != 0 and
+            any(
+                work.members,
+                (member) -> (member.owner == owner and member.declaration != 0 and
+                    work.names.list[member.declaration].number == static_number),
+            ))
+    }
+
+    is_first_zero(work: Work::Tables, address: u64) = bool {
+        when space_of(address) == static_space {
+            true -> none
+            false -> ret false
+        }
+
+        static_number: u32 = wrap((address >> 32) & 0x1FFF_FFFF, u32)
+        held = work.program.statics[static_number]
+
+        held.zeroed and (address & 0xFFFF_FFFF) < held.size and is_first_value(work, static_number)
+    }
+
+    is_counter(work: Work::Tables, address: u64) = bool {
+        when space_of(address) == static_space {
+            true -> none
+            false -> ret false
+        }
+
+        number = counter_number(address)
+
+        number < length(work.program.statics) and work.program.statics[number].counts
+    }
+
+    counter_number(address: u64) = u32 -> wrap((address >> 32) & 0x0FFF_FFFF, u32)
+
+    count_at(work: Work::Tables, address: u64) = u64 {
+        number = counter_number(address)
+
+        when find(work.machine.open_calls, (held) -> held.number == number) {
+            Some(held) -> held.count
+            Nothing -> 0
+        }
+    }
+
+    set_count(change work: Work::Tables, address: u64, count: u64) = none {
+        number = counter_number(address)
+
+        for index in 0..(length(work.machine.open_calls) - 1) {
+            when work.machine.open_calls[index].number == number {
+                true -> {
+                    work.machine.open_calls[index].count = count
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        Bounded::append(work.machine.open_calls, OpenCalls { number = number, count = count })
+    }
+
+    load(change work: Work::Tables, frame: Frame, operation: Program::Operation) = u64 {
+        address = value_of(work, frame, operation.first) +% operation.constant
+        bytes: u8 = clamp(operation.second, u8)
+
+        when is_counter(work, address) {
+            true -> ret count_at(work, address)
+            false -> none
+        }
+
+        when find_pointer(work, address) {
+            Some(pointer) -> ret pointer
+            Nothing -> none
+        }
+
+        read_number(work, address, bytes, has_sign(operation), operation.node)
+    }
+
+    byte_at(change work: Work::Tables, address: u64, node: u32) = u8 {
+        when in_memory(address, 1) {
+            true -> ret work.machine.memory[address & 0xFFFF_FFFF]
+            false -> none
+        }
+
+        when is_first_zero(work, address) {
+            true -> ret 0
+            false -> none
+        }
+
+        when data_place(work, address, 1) {
+            Some(place) -> work.program.data[place]
+            Nothing -> {
+                stop(work, 211, node)
+                0
+            }
+        }
+    } $ {
+        public
+    }
+
+    read_number(
+        change work: Work::Tables,
+        address: u64,
+        width: u8,
+        negative: bool,
+        node: u32,
+    ) = u64 {
+        whole = for index in 0..(width - 1), reduce total: u64 = 0 {
+            byte: u64 = byte_at(work, address +% index, node)
+            total | (byte << (index * 8))
+        }
+
+        Arithmetic::cut(whole, width, negative)
+    }
+
+    address_of(held: Program::Relocation) = u64 {
+        target: u64 = held.target
+
+        (static_space | (target << 32)) +% held.offset
+    }
+
+    find_pointer(work: Work::Tables, address: u64) = Maybe<u64> {
+        for pointer in work.machine.pointers {
+            when pointer.at == address {
+                true -> ret Some(pointer.value)
+                false -> none
+            }
+        }
+
+        when length(work.program.relocations) {
+            0 -> ret Nothing
+            _ -> none
+        }
+
+        when data_place(work, address, 1) {
+            Some(place) -> for held in work.program.relocations {
+                when held.at == place {
+                    true -> ret Some(address_of(held))
+                    false -> none
+                }
+            }
+            Nothing -> none
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    forget_pointers(change work: Work::Tables, address: u64, size: u64) = none {
+        for index in 0..(length(work.machine.pointers) - 1) {
+            at = work.machine.pointers[index].at
+
+            when at >= address and at < address +% size {
+                true -> work.machine.pointers[index].at = 0
+                false -> none
+            }
+        }
+    }
+
+    keep_pointer(change work: Work::Tables, at: u64, value: u64) = none {
+        for index in 0..(length(work.machine.pointers) - 1) {
+            when work.machine.pointers[index].at {
+                0 -> {
+                    work.machine.pointers[index] = Pointer { at = at, value = value }
+
+                    ret
+                }
+                _ -> none
+            }
+        }
+
+        Bounded::append(work.machine.pointers, Pointer { at = at, value = value })
+    }
+
+    store(
+        change work: Work::Tables,
+        address: u64,
+        value: u64,
+        operation: Program::Operation,
+    ) = none {
+        width = operation.width
+
+        when is_counter(work, address) {
+            true -> {
+                set_count(work, address, value)
+
+                ret
+            }
+            false -> none
+        }
+
+        when in_memory(address, width) {
+            true -> none
+            false -> {
+                stop(work, 211, operation.node)
+
+                ret
+            }
+        }
+
+        forget_pointers(work, address, width)
+
+        when work.types.list[operation.shown_type].form == AddressForm {
+            true -> keep_pointer(work, address, value)
+            false -> none
+        }
+
+        place: u32 = wrap(address, u32)
+
+        for index in 0..(width - 1) {
+            work.machine.memory[place + index] = wrap(value >> (index * 8), u8)
+        }
+    }
+
+    copy_bytes(change work: Work::Tables, target: u64, source: u64, size: u64, node: u32) = none {
+        when in_memory(target, size) {
+            true -> none
+            false -> {
+                stop(work, 211, node)
+
+                ret
+            }
+        }
+
+        when target == source {
+            true -> ret
+            false -> none
+        }
+
+        forget_pointers(work, target, size)
+        copy_pointers(work, target, source, size)
+        place: u32 = wrap(target, u32)
+
+        when in_memory(source, size) {
+            true -> {
+                from: u32 = wrap(source, u32)
+
+                for index in 1..size {
+                    distance: u64 = index - 1
+                    work.machine.memory[distance +% place] = work.machine.memory[distance +% from]
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        when data_place(work, source, size) {
+            Some(from) -> for index in 1..size {
+                distance: u64 = index - 1
+                work.machine.memory[distance +% place] = work.program.data[distance +% from]
+            }
+            Nothing -> stop(work, 211, node)
+        }
+    }
+
+    copy_pointers(change work: Work::Tables, target: u64, source: u64, size: u64) = none {
+        count = length(work.machine.pointers)
+
+        for index in 0..(count - 1) {
+            pointer = work.machine.pointers[index]
+
+            when pointer.at >= source and pointer.at < source +% size and pointer.at != 0 {
+                true -> keep_pointer(work, target +% (pointer.at -% source), pointer.value)
+                false -> none
+            }
+        }
+
+        when data_place(work, source, size) {
+            Some(place) -> for held in work.program.relocations {
+                when held.at >= place and held.at -| place < size {
+                    true -> {
+                        distance: u64 = held.at -| place
+                        keep_pointer(work, target +% distance, address_of(held))
+                    }
+                    false -> none
+                }
+            }
+            Nothing -> none
+        }
+    }
+
+    clear(change work: Work::Tables, address: u64, operation: Program::Operation) = none {
+        size = operation.constant
+
+        when in_memory(address, size) {
+            true -> none
+            false -> {
+                stop(work, 211, operation.node)
+
+                ret
+            }
+        }
+
+        forget_pointers(work, address, size)
+        place: u32 = wrap(address, u32)
+
+        for index in 1..size {
+            distance: u64 = index - 1
+            work.machine.memory[distance +% place] = 0
+        }
+    }
+}

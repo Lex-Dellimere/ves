@@ -1,0 +1,299 @@
+@module """
+How the boards of a ring let in a new start of another board, and never an earlier one again.
+"""
+module Alph::Cluster::RingGreeting {
+    use Alph::Cluster::Plan
+    use Alph::Cluster::Ring
+    use Alph::Cluster::RingBytes
+    use Alph::Cluster::RingKeys
+    use Crypto::ChaCha20Poly1305
+    use Link::Seal::Keys
+
+    @type """
+    mark is the start that this board counts packets from, and last the newest number of it. settled
+    is how many packets this board had sealed when it let that start in.
+    """
+    type Other: record {
+        mark: [u8; 16]
+        last: u32
+        settled: u32
+        is_known: bool
+        has_greeted: bool
+        question: Question
+    } $ {
+        public
+    }
+
+    @type """
+    A start that asked for a hello, and the number of its question. answered is the last start that
+    got one.
+    """
+    type Question: record {
+        mark: [u8; 16]
+        number: u32
+        is_open: bool
+        answered: [u8; 16]
+    } $ {
+        public
+    }
+
+    nobody: Other = Other {
+        mark = RingBytes::no_mark,
+        last = 0,
+        settled = 0,
+        is_known = false,
+        has_greeted = false,
+        question = Question {
+            mark = RingBytes::no_mark,
+            number = 0,
+            is_open = false,
+            answered = RingBytes::no_mark,
+        },
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a packet with the hello that is owed to another board, and gives true when there is one.
+    """
+    greet(
+        change ring: Ring::Ring<boards>,
+        board: usize,
+        change packet: Bounded<u8, room>,
+    ) = bool ? board < boards {
+        other = ring.others[board]
+
+        when (other.is_known and not other.has_greeted, other.question.is_open) {
+            (true, _) -> {
+                ring.others[board].has_greeted = true
+                hello = Hello { listener = other.mark, target = board as u8, heard = other.last }
+
+                say_hello(ring, hello, packet)
+            }
+            (false, true) -> {
+                ring.others[board].question.is_open = false
+                ring.others[board].question.answered = other.question.mark
+
+                hello = Hello {
+                    listener = other.question.mark,
+                    target = board as u8,
+                    heard = other.question.number,
+                }
+
+                say_hello(ring, hello, packet)
+            }
+            (false, false) -> false
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    What a hello is sealed for: the present start of its target, and the newest number heard of it.
+    """
+    type Hello: record {
+        listener: [u8; 16]
+        target: u8
+        heard: u32
+    }
+
+    say_hello(
+        change ring: Ring::Ring<boards>,
+        hello: Hello,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        covered = RingBytes::Covered {
+            listener = hello.listener,
+            speaker = ring.me,
+            kind = IsHello,
+            heard = hello.heard,
+            target = hello.target,
+        }
+
+        speak(ring, covered, packet)
+    }
+
+    @function """
+    Fills a packet with a question to all boards. Each one that hears it owes this one a hello.
+    """
+    ask_all(change ring: Ring::Ring<boards>, change packet: Bounded<u8, room>) = bool {
+        covered = RingBytes::Covered {
+            listener = RingBytes::no_mark,
+            speaker = ring.me,
+            kind = IsQuestion,
+            heard = 0,
+            target = Plan::nobody,
+        }
+
+        speak(ring, covered, packet)
+    } $ {
+        public
+    }
+
+    speak(
+        change ring: Ring::Ring<boards>,
+        covered: RingBytes::Covered,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        var empty: Bounded<u8, 1> = Bounded()
+
+        stamp = when Keys::seal(ring.sender, RingBytes::cover(covered), empty) {
+            Some(stamp) -> stamp
+            Nothing -> {
+                Bounded::clear(packet)
+
+                ret false
+            }
+        }
+
+        RingBytes::write_hello(packet, ring.sender.mark, covered.heard, covered.target)
+        RingBytes::write_tail(packet, ring.me, stamp, covered.kind)
+
+        true
+    }
+
+    @function """
+    Reads a hello or a question. Gives false when it is false, damaged or for an earlier start.
+    """
+    hear(change ring: Ring::Ring<boards>, packet: Bounded<u8, room>, seen: RingBytes::Seen) = bool {
+        hello = when RingBytes::Hello::view(packet) {
+            Ok(hello) if length(packet) == RingBytes::greeting_size -> hello
+            _ -> ret false
+        }
+
+        mark = hello.mark
+
+        covered = RingBytes::Covered {
+            listener = find_listener(ring, seen.kind),
+            speaker = seen.board,
+            kind = seen.kind,
+            heard = hello.heard,
+            target = hello.target,
+        }
+
+        when covered.kind == IsHello and covered.target != ring.me {
+            true -> ret true
+            false -> none
+        }
+
+        is_own = mark == ring.sender.mark or mark == RingBytes::no_mark
+
+        when not is_own and is_genuine(ring, mark, seen, covered) {
+            true -> take_greeting(ring, mark, seen, covered.heard)
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    A hello is sealed for the present start of its listener, and a question for nobody.
+    """
+    find_listener(ring: Ring::Ring<boards>, kind: RingBytes::Kind) = [u8; 16] {
+        when kind {
+            IsHello -> ring.sender.mark
+            _ -> RingBytes::no_mark
+        }
+    }
+
+    take_greeting(
+        change ring: Ring::Ring<boards>,
+        mark: [u8; 16],
+        seen: RingBytes::Seen,
+        heard: u32,
+    ) = bool {
+        board: usize = seen.board
+
+        when (board < boards, seen.kind == IsHello) {
+            (true, true) -> hear_hello(ring, board, mark, seen.number, heard)
+            (true, false) -> {
+                hear_question(ring.others[board], mark, seen.number)
+                true
+            }
+            (false, _) -> false
+        }
+    }
+
+    is_genuine(
+        ring: Ring::Ring<boards>,
+        mark: [u8; 16],
+        seen: RingBytes::Seen,
+        covered: RingBytes::Covered,
+    ) = bool {
+        var empty: Bounded<u8, 1> = Bounded()
+        key = RingKeys::make_key(ring.root, seen.board, mark)
+        seal = ChaCha20Poly1305::Seal { nonce = Keys::make_nonce(seen.number), tag = seen.tag }
+
+        ChaCha20Poly1305::open(key, seal, RingBytes::cover(covered), empty)
+    }
+
+    @function """
+    Lets a new start of a board in when its hello names a number that this board has sealed after it
+    let the last one in. Gives false for a hello of an earlier start.
+    """
+    hear_hello(
+        change ring: Ring::Ring<boards>,
+        board: usize,
+        mark: [u8; 16],
+        number: u32,
+        heard: u32,
+    ) = bool ? board < boards {
+        other = ring.others[board]
+
+        when mark == other.mark {
+            true -> ret true
+            false -> none
+        }
+
+        when heard <= ring.sender.count and heard > other.settled {
+            true -> none
+            false -> ret false
+        }
+
+        ring.others[board] = Other {
+            mark = mark,
+            last = number,
+            settled = ring.sender.count,
+            is_known = true,
+            has_greeted = other.question.answered == mark,
+            question = other.question,
+        }
+
+        true
+    }
+
+    @function """
+    A question of the present start gets a hello again. One of another start changes nothing else,
+    since anybody can play an old one.
+    """
+    hear_question(change other: Other, mark: [u8; 16], number: u32) = none {
+        when (mark == other.mark, number > other.last) {
+            (true, true) -> {
+                other.last = number
+                other.has_greeted = false
+            }
+            (true, false) -> none
+            (false, _) -> note_question(other.question, mark, number)
+        }
+    }
+
+    @function """
+    Only a newer question of the same start counts again. While one start waits for its hello, no
+    other takes its place.
+    """
+    note_question(change question: Question, mark: [u8; 16], number: u32) = none {
+        may_replace = when question.mark == mark {
+            true -> number > question.number
+            false -> not question.is_open
+        }
+
+        when may_replace {
+            true -> {
+                question.mark = mark
+                question.number = number
+                question.is_open = true
+            }
+            false -> none
+        }
+    }
+}

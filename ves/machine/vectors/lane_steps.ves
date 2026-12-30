@@ -1,0 +1,526 @@
+module Machine::Vectors::LaneSteps {
+    use Base::Wide
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Machine::Vectors::VectorSteps
+    use Machine::Vectors::VectorTargets
+    use Work
+
+    make(change work: Work::Tables) = u32 {
+        loop_number: u32 = length(work.vectors.loops)
+        first_step = steps_before(work)
+        Bounded::shorten(work.vectors.steps, first_step)
+        Bounded::clear(work.vectors.operands)
+        _ = operand_of(work, EndOperand, 0)
+        _ = operand_of(work, BeginOperand, 0)
+
+        for number in 1..(length(work.vectors.nodes) - 1) {
+            when VectorReasons::is_refused(work) {
+                true -> ret 0
+                false -> none
+            }
+
+            make_node(work, number as u32)
+            make_totals(work, number as u32)
+        }
+
+        count: u32 = (length(work.vectors.steps) -| first_step) as u32
+
+        Bounded::append(
+            work.vectors.loops,
+            VectorSteps::Loop {
+                first_step = first_step,
+                step_count = count,
+                items = 0,
+                end = 0,
+                is_single = false,
+                is_once = false,
+                total_count = length(work.vectors.carried),
+                most_items = 0,
+                most_passes = 0,
+            },
+        )
+
+        find_last_uses(work, first_step, count)
+
+        loop_number
+    } $ {
+        public
+    }
+
+    add(change work: Work::Tables, step: VectorSteps::Step) = u32 {
+        base = steps_before(work)
+
+        when length(work.vectors.steps) >= 60_000 {
+            true -> {
+                VectorReasons::refuse(work, IsTooLarge, work.vectors.reason_node)
+                0
+            }
+            false -> {
+                Bounded::append(work.vectors.steps, step)
+                (length(work.vectors.steps) -| base) as u32
+            }
+        }
+    }
+
+    steps_before(work: Work::Tables) = u32 {
+        when length(work.vectors.loops) {
+            0 -> 0
+            count -> {
+                last = work.vectors.loops[count - 1]
+                last.first_step +% last.step_count
+            }
+        }
+    }
+
+    operand_of(change work: Work::Tables, role: VectorNodes::OperandRole, value: u32) = u32 {
+        for index in 1..length(work.vectors.operands) {
+            held = work.vectors.operands[index - 1]
+
+            when held.role == role and held.value == value {
+                true -> ret (index - 1) as u32
+                false -> none
+            }
+        }
+
+        when length(work.vectors.operands) >= 1000 {
+            true -> {
+                VectorReasons::refuse(work, IsTooLarge, work.vectors.reason_node)
+
+                ret 0
+            }
+            false -> none
+        }
+
+        Bounded::append(
+            work.vectors.operands,
+            VectorNodes::Operand { role = role, value = value, made = 0 },
+        )
+
+        (length(work.vectors.operands) - 1) as u32
+    }
+
+    place_of_width(width: u8) = u32 {
+        when width {
+            1 -> 0
+            2 -> 1
+            4 -> 2
+            _ -> 3
+        }
+    }
+
+    keep(change work: Work::Tables, number: u32, width: u8, step: u32) = none {
+        work.vectors.nodes[number].made[place_of_width(width)] = step
+    }
+
+    at_width(change work: Work::Tables, number: u32, width: u8) = u32 {
+        node = work.vectors.nodes[number]
+        known = node.made[place_of_width(width)]
+
+        when known {
+            0 -> none
+            _ -> ret known
+        }
+
+        var step: VectorSteps::Step = VectorSteps::empty_step
+        step.width = width
+
+        when node.kind == FillLanes {
+            true -> {
+                step.kind = FillLanes
+                step.is_constant = VectorNodes::is_number(work, number)
+                step.constant = Wide::to_bits(node.low)
+
+                step.operand = when step.is_constant {
+                    true -> 0
+                    false -> operand_of(work, ValueOperand, node.operand)
+                }
+            }
+            false -> {
+                step.first = node.made[place_of_width(node.width)]
+                step.from = node.width
+                step.is_signed = node.low.negative
+                step.fit = fit_of(node, width)
+
+                step.kind = when width > node.width {
+                    true -> WidenLanes
+                    false -> NarrowLanes
+                }
+
+                when step.first {
+                    0 -> VectorReasons::refuse(work, LacksInstruction, work.vectors.reason_node)
+                    _ -> none
+                }
+            }
+        }
+
+        made = add(work, step)
+        keep(work, number, width, made)
+
+        made
+    }
+
+    fit_of(node: VectorNodes::Node, width: u8) = VectorSteps::Fit {
+        when VectorNodes::fits_signed(node, width) {
+            true -> FitsSigned
+            false -> when VectorNodes::fits_unsigned(node, width) {
+                true -> FitsUnsigned
+                false -> FitsNeither
+            }
+        }
+    }
+
+    make_node(change work: Work::Tables, number: u32) = none {
+        node = work.vectors.nodes[number]
+        is_store = node.kind == StoreLanes
+
+        when is_store or node.demand != 0 {
+            true -> none
+            false -> ret
+        }
+
+        var step: VectorSteps::Step = VectorSteps::empty_step
+        step.kind = node.kind
+        step.width = node.width
+        step.from = node.width
+        step.is_signed = node.is_signed
+
+        when node.kind {
+            FillLanes -> ret
+            CountLanes -> step.operand = operand_of(work, CountOperand, 0)
+            LoadLanes -> add_place(work, step, node)
+            StoreLanes -> {
+                step.width = node.size
+                step.first = at_width(work, node.first, node.size)
+                add_place(work, step, node)
+            }
+            SameLanes -> {
+                made = at_width(work, node.first, node.width)
+                keep(work, number, node.width, made)
+
+                ret
+            }
+            SignLanes -> {
+                made = at_width(work, node.first, node.width)
+                keep(work, number, node.width, made)
+
+                ret
+            }
+            MultiplyLanes -> make_product(work, step, node)
+            ShiftLeftLanes -> make_shift(work, step, node)
+            ShiftRightLanes -> make_shift(work, step, node)
+            ShiftRightSignedLanes -> make_shift(work, step, node)
+            HoldLanes -> make_hold(work, step, node)
+            TruthLanes -> make_truth(work, number, step, node)
+            SelectLanes -> make_choice(work, step, node)
+            _ -> make_pair(work, number, step, node)
+        }
+
+        when step.kind {
+            SameLanes -> keep(work, number, step.width, step.first)
+            _ -> {
+                made = add(work, step)
+                keep(work, number, step.width, made)
+            }
+        }
+    }
+
+    add_place(
+        change work: Work::Tables,
+        change step: VectorSteps::Step,
+        node: VectorNodes::Node,
+    ) = none {
+        access = work.vectors.accesses[node.access]
+        is_near = access.distance < 0x4000_0000 or access.distance >= 0xFFFF_FFFF_C000_0000
+
+        when is_near {
+            true -> none
+            false -> VectorReasons::refuse(work, ReadsApart, access.place)
+        }
+
+        step.operand = operand_of(work, ValueOperand, access.base)
+        step.distance = wrap(access.distance, u32)
+    }
+
+    make_pair(
+        change work: Work::Tables,
+        number: u32,
+        change step: VectorSteps::Step,
+        node: VectorNodes::Node,
+    ) = none {
+        is_mask_pair = node.is_mask and node.kind != EqualLanes and node.kind != GreaterLanes
+
+        when is_mask_pair {
+            true -> {
+                one = mask_width(work, node.first)
+                two = mask_width(work, node.second)
+                step.width = max([one, two])
+                step.from = step.width
+                work.vectors.nodes[number].width = step.width
+            }
+            false -> none
+        }
+
+        step.first = at_width(work, node.first, step.width)
+
+        when keeps_first(work, node, step.width) {
+            true -> step.kind = SameLanes
+            false -> step.second = at_width(work, node.second, step.width)
+        }
+    }
+
+    keeps_first(work: Work::Tables, node: VectorNodes::Node, width: u8) = bool {
+        when VectorNodes::is_number(work, node.second) {
+            true -> none
+            false -> ret false
+        }
+
+        end = VectorNodes::unsigned_end(width).low
+        low = Wide::to_bits(work.vectors.nodes[node.second].low) & end
+
+        when node.kind {
+            AndLanes -> low == end
+            OrLanes -> low == 0
+            XorLanes -> low == 0
+            AddLanes -> low == 0
+            SubtractLanes -> low == 0
+            _ -> false
+        }
+    }
+
+    mask_width(work: Work::Tables, number: u32) = u8 -> max([work.vectors.nodes[number].width, 1])
+
+    make_truth(
+        change work: Work::Tables,
+        number: u32,
+        change step: VectorSteps::Step,
+        node: VectorNodes::Node,
+    ) = none {
+        width = mask_width(work, node.first)
+        work.vectors.nodes[number].width = width
+        step.width = width
+        step.from = width
+        step.first = at_width(work, node.first, width)
+        step.is_signed = node.is_negated
+    }
+
+    make_product(
+        change work: Work::Tables,
+        change step: VectorSteps::Step,
+        node: VectorNodes::Node,
+    ) = none {
+        power = power_of(work, node.second, node.width)
+
+        when power {
+            0 -> none
+            _ -> {
+                step.kind = ShiftLeftLanes
+                step.first = at_width(work, node.first, node.width)
+                step.is_constant = true
+                step.constant = power
+
+                ret
+            }
+        }
+
+        half: u8 = node.width / 2
+        is_wide = VectorTargets::widens_products(work, node.width) and node.constant == 0
+        first = work.vectors.nodes[node.first]
+        second = work.vectors.nodes[node.second]
+
+        are_signed = (VectorNodes::fits_signed(first, max([half, 1])) and
+            VectorNodes::fits_signed(second, max([half, 1])))
+
+        are_unsigned = (VectorNodes::fits_unsigned(first, half) and
+            VectorNodes::fits_unsigned(second, half))
+
+        when is_wide and (are_signed or are_unsigned) {
+            true -> {
+                step.kind = MultiplyWideLanes
+                step.from = half
+                step.is_signed = are_signed
+            }
+            false -> none
+        }
+
+        step.first = at_width(work, node.first, step.from)
+        step.second = at_width(work, node.second, step.from)
+    }
+
+    power_of(work: Work::Tables, number: u32, width: u8) = u64 {
+        when VectorNodes::is_number(work, number) {
+            true -> none
+            false -> ret 0
+        }
+
+        end = VectorNodes::unsigned_end(width).low
+        value = Wide::to_bits(work.vectors.nodes[number].low) & end
+
+        for power in 1..63 {
+            is_same = value == ((1 as u64) << power)
+
+            when is_same {
+                true -> ret power
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    is_nothing(work: Work::Tables, number: u32) = bool {
+        VectorNodes::is_number(work, number) and Wide::is_zero(work.vectors.nodes[number].low)
+    }
+
+    make_choice(
+        change work: Work::Tables,
+        change step: VectorSteps::Step,
+        node: VectorNodes::Node,
+    ) = none {
+        step.first = at_width(work, node.first, node.width)
+
+        when is_nothing(work, node.third) {
+            true -> {
+                step.kind = AndLanes
+                step.second = at_width(work, node.second, node.width)
+
+                ret
+            }
+            false -> none
+        }
+
+        when is_nothing(work, node.second) {
+            true -> {
+                step.kind = AndNotLanes
+                step.second = at_width(work, node.third, node.width)
+            }
+            false -> {
+                step.second = at_width(work, node.second, node.width)
+                step.third = at_width(work, node.third, node.width)
+            }
+        }
+    }
+
+    make_shift(
+        change work: Work::Tables,
+        change step: VectorSteps::Step,
+        node: VectorNodes::Node,
+    ) = none {
+        step.first = at_width(work, node.first, node.width)
+        step.is_constant = VectorNodes::is_number(work, node.second)
+
+        when step.is_constant {
+            true -> step.constant = work.vectors.nodes[node.second].low.low
+            false -> step.second = at_width(work, node.second, 8)
+        }
+    }
+
+    make_hold(
+        change work: Work::Tables,
+        change step: VectorSteps::Step,
+        node: VectorNodes::Node,
+    ) = none {
+        from = work.vectors.nodes[node.first]
+        width = VectorNodes::width_of(from.low, from.high)
+        step.from = width
+        step.first = at_width(work, node.first, width)
+    }
+
+    make_totals(change work: Work::Tables, number: u32) = none {
+        for index in 1..length(work.vectors.contributions) {
+            held = work.vectors.contributions[index - 1]
+
+            when ready_after(work, held) == number {
+                true -> make_total(work, held)
+                false -> none
+            }
+        }
+    }
+
+    ready_after(work: Work::Tables, held: VectorNodes::Contribution) = u32 {
+        node = work.vectors.nodes[held.node]
+
+        when held.kind {
+            TotalProducts -> max([node.first, node.second])
+            _ -> max([held.node, held.mask])
+        }
+    }
+
+    make_total(change work: Work::Tables, held: VectorNodes::Contribution) = none {
+        carried = work.vectors.carried[held.total]
+        node = work.vectors.nodes[held.node]
+        var step: VectorSteps::Step = VectorSteps::empty_step
+        step.kind = held.kind
+        step.width = carried.width
+        step.constant = held.total
+        step.operand = operand_of(work, TotalOperand, held.total)
+
+        when held.kind {
+            TotalProducts -> {
+                step.from = 2
+                step.first = at_width(work, node.first, 2)
+                step.second = at_width(work, node.second, 2)
+                step.is_signed = true
+            }
+            _ -> {
+                is_sum = held.kind == TotalAdd or held.kind == TotalSubtract
+                range_width = VectorNodes::width_of(node.low, node.high)
+                is_exact = range_width <= max([node.width, 1]) and node.kind != FillLanes
+                counting = VectorTargets::counting_width(work, held)
+                stays_narrow = is_sum and is_exact and node.width < carried.width
+                counts = is_sum and counting != 0 and counting < carried.width
+
+                step.from = when (stays_narrow, counts) {
+                    (true, _) -> node.width
+                    (false, true) -> counting
+                    (false, false) -> carried.width
+                }
+
+                step.fit = fit_of(node, step.from)
+                value = at_width(work, held.node, step.from)
+                step.first = masked(work, value, held.mask, step.from)
+
+                step.is_signed = when is_sum {
+                    true -> node.low.negative
+                    false -> carried.is_signed
+                }
+            }
+        }
+
+        _ = add(work, step)
+    }
+
+    masked(change work: Work::Tables, value: u32, mask: u32, width: u8) = u32 {
+        when mask {
+            0 -> ret value
+            _ -> none
+        }
+
+        var step: VectorSteps::Step = VectorSteps::empty_step
+        step.kind = AndLanes
+        step.width = width
+        step.from = width
+        step.first = value
+        step.second = at_width(work, mask, width)
+
+        add(work, step)
+    }
+
+    find_last_uses(change work: Work::Tables, first: u32, count: u32) = none {
+        for number in 1..count {
+            step = work.vectors.steps[(first +% number) -% 1]
+
+            for used in [step.first, step.second, step.third] {
+                when used {
+                    0 -> none
+                    _ -> {
+                        place = (first +% used) -% 1
+                        work.vectors.steps[place].last_use = number
+                        uses = work.vectors.steps[place].use_count
+                        work.vectors.steps[place].use_count = uses +| 1
+                    }
+                }
+            }
+        }
+    }
+}

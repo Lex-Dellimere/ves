@@ -1,0 +1,227 @@
+@module """
+A control loop with three terms, which holds a speed, a temperature or an angle at the value wanted.
+The program measures at a fixed pace and calls step each time. The loop calculates in whole numbers
+of 64 bits, so it gives the same numbers on every processor and needs no float unit. Its sum also
+keeps errors that are too small for the steps of an f32.
+"""
+module PID {
+    @type """
+    A gain.
+    """
+    type Gain: f32 ? 0.0..50_000.0 $ {
+        public
+    }
+
+    @type """
+    The three gains, in units of the output. proportional counts for each unit of the error,
+    integral for each unit of the error in each second, and derivative for each unit a second that
+    the measured value moves.
+    """
+    type Gains: record {
+        proportional: Gain
+        integral: Gain
+        derivative: Gain
+    } $ {
+        public
+    }
+
+    @type """
+    The time from one step to the next, from a microsecond to an hour.
+    """
+    type Period: u64 ? 1us..3600s $ {
+        public
+    }
+
+    @type """
+    A number in steps of 1/65536.
+    """
+    type Steps: i64 ? -281_474_976_710_656..281_474_976_710_656
+
+    @type """
+    A difference in steps of 1/65536, up to 100,000 either way.
+    """
+    type Difference: i64 ? -6_553_600_000..6_553_600_000
+
+    @type """
+    What one unit counts in one step of the loop, in steps of 2^-28, up to 50,000.
+    """
+    type Weight: i64 ? 0..13_421_772_800_000
+
+    @type """
+    A part of the output in steps of 2^-28.
+    """
+    type Part: i64 ? -1_342_177_280_000_000_000..1_342_177_280_000_000_000
+
+    one_step: fixed32 = 0.0000152587890625
+
+    @type """
+    A loop whose output is a number of the type T from low to high.
+    """
+    type Loop<T>: record {
+        proportional: Weight
+        integral: Weight
+        derivative: Weight
+        low: T
+        high: T
+        sum: Part
+        before: Maybe<Steps>
+    } ? low <= high $ {
+        public
+        sealed
+    }
+
+    weight(gain: f32) = Weight -> clamp(gain * 268_435_456.0, Weight)
+
+    @function """
+    A loop at rest, whose output stays from low to high. For a cooler, give a range below zero, such
+    as -100 to 0, and turn the sign of the output. For one step, integral is multiplied by the
+    seconds of the period and derivative divided by them. The period is the time from one call of
+    step to the next, so it has to match the on every of the program. Each result is rounded to
+    steps of 2^-28 and counts as at most 50,000.
+    """
+    start(gains: Gains, period: Period, low: T, high: T) = Loop<T> ? low <= high {
+        seconds: f32 = (period as f32) / 1_000_000_000.0
+
+        Loop {
+            proportional = weight(gains.proportional),
+            integral = weight(clamp(gains.integral * seconds, f32)),
+            derivative = weight(clamp(gains.derivative / seconds, f32)),
+            low = low,
+            high = high,
+            sum = 0,
+            before = Nothing,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a loop that runs other gains, or tells it another period. The sum stays, so the output
+    moves only by what the first and the third term change.
+    """
+    tune(change loop: Loop<T>, gains: Gains, period: Period) = none {
+        seconds: f32 = (period as f32) / 1_000_000_000.0
+        loop.proportional = weight(gains.proportional)
+        loop.integral = weight(clamp(gains.integral * seconds, f32))
+        loop.derivative = weight(clamp(gains.derivative / seconds, f32))
+    } $ {
+        public
+    }
+
+    part(weight: Weight, difference: Difference) = Part -> (((weight * difference) >> 15) + 1) >> 1
+
+    @function """
+    Takes the value wanted and the value measured and gives the output. The sum stands still while
+    the output is at an end and the error would push it further, so a long time at that end adds
+    nothing to it. The third term follows the measured value alone and is 0 in the first step, so a
+    jump of the value wanted gives it no kick. A difference above 100,000 counts as 100,000. The
+    output is the nearest number of its type.
+    """
+    step(change loop: Loop<T>, wanted: U, measured: U) = T {
+        goal = clamp(wanted * 65536, Steps)
+        place = clamp(measured * 65536, Steps)
+        error = clamp(goal - place, Difference)
+
+        moved = when loop.before {
+            Some(before) -> clamp(place - before, Difference)
+            Nothing -> 0
+        }
+
+        sum = clamp(loop.sum + part(loop.integral, error), Part)
+        total: i64 = part(loop.proportional, error) + sum - part(loop.derivative, moved)
+        near = clamp(clamp(((total >> 11) + 1) >> 1, Steps) * one_step, T)
+        given = min([max([near, loop.low]), loop.high])
+        loop.before = Some(place)
+
+        when (given == loop.high and error > 0) or (given == loop.low and error < 0) {
+            true -> none
+            false -> loop.sum = sum
+        }
+
+        given
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on from an output that something else has set, as after control by hand: with no error the
+    next step gives that output. The next step gives no third term.
+    """
+    take_over(change loop: Loop<T>, given: T) = none {
+        loop.sum = clamp(clamp(given * 65536, Steps) * 4096, Part)
+        loop.before = Nothing
+    } $ {
+        public
+    }
+
+    @function """
+    Starts a loop again, as after a pause: the sum is 0, and the next step gives no third term. The
+    gains and the range stay.
+    """
+    restart(change loop: Loop<T>) = none {
+        loop.sum = 0
+        loop.before = Nothing
+    } $ {
+        public
+    }
+
+    type Percent: i16 ? -100..100
+
+    steady: Gains = Gains { proportional = 2.0, integral = 1.0, derivative = 0.5 }
+
+    first_step(wanted: i16, measured: i16) = Percent {
+        var loop: Loop<Percent> = start(steady, 1s, Percent::low, Percent::high)
+
+        step(loop, wanted, measured)
+    }
+
+    second_step(wanted: i16, first: i16, second: i16) = Percent {
+        var loop: Loop<Percent> = start(steady, 1s, Percent::low, Percent::high)
+        _ = step(loop, first, first)
+
+        step(loop, wanted, second)
+    }
+
+    @function """
+    The output of the first step behind 1000 steps at the upper end, once the error has turned.
+    """
+    turned() = Percent {
+        var loop: Loop<Percent> = start(steady, 1s, Percent::low, Percent::high)
+
+        for _ in 1..1000 {
+            _ = step(loop, 500, 0 as i16)
+        }
+
+        step(loop, 0, 10 as i16)
+    }
+
+    @function """
+    The output behind five steps with an error of 10, once only the integral gain is left.
+    """
+    tuned() = Percent {
+        var loop: Loop<Percent> = start(steady, 1s, Percent::low, Percent::high)
+
+        for _ in 1..5 {
+            _ = step(loop, 10, 0 as i16)
+        }
+
+        tune(loop, Gains { proportional = 0.0, integral = 1.0, derivative = 0.0 }, 1s)
+
+        step(loop, 0, 0 as i16)
+    }
+
+    check tuned() == 50
+
+    taken_over(given: Percent) = Percent {
+        var loop: Loop<Percent> = start(steady, 1s, Percent::low, Percent::high)
+        take_over(loop, given)
+
+        step(loop, 7, 7 as i16)
+    }
+
+    check for every given: Percent { taken_over(given) == given }
+    check first_step(10, 0) == 30 and first_step(1000, 0) == 100 and first_step(-1000, 0) == -100
+    check second_step(10, 0, 0) == 30 and second_step(10, 0, 4) == 16
+    check turned() == -35
+    check for every value: i16 { first_step(value, value) == 0 }
+}

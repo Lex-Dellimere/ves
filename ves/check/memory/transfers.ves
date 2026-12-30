@@ -1,0 +1,370 @@
+module Check::Memory::Transfers {
+    use Check::Memory::Buffers
+    use Check::Evaluation::Evaluator
+    use Check::Evaluation::Expressions
+    use Check::Calling::Functions
+    use Check::Naming::Names
+    use Check::Reactions::Order
+    use Check::Evaluation::Terms
+    use Check::Helps::TransferHelps
+    use Check::Typing::TypeNames
+    use Check::Evaluation::Values
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Shape: record {
+        item: u64
+        count: u64
+        is_ring: bool
+        sends: bool
+    }
+
+    refuse_plain(change work: Work::Tables, node: u32, number: u32, buffer: Terms::Term) = none {
+        Report::start(work, 510, node)
+        Report::source(work, buffer.node)
+        Report::add(work, " is ")
+        TypeNames::add(work, buffer.kind)
+        Report::add(work, ", and DMA::")
+        Report::word(work, work.names.list[number].word)
+        Report::add(work, " takes a buffer whose type says dma")
+        Report::end_title(work)
+        TransferHelps::help_type(work, buffer.kind)
+        Report::finish(work)
+    }
+
+    takes_buffer(change work: Work::Tables, node: u32, number: u32, mark: u32) = bool {
+        word = work.names.list[number].word
+
+        is_transfer = (word == Words::word_start or word == Words::word_send or
+            word == Words::word_circular)
+
+        when is_transfer and length(work.terms) >= mark + 3 {
+            true -> none
+            false -> ret true
+        }
+
+        buffer = work.terms[mark + 1]
+
+        when work.types.list[buffer.kind].form {
+            BufferForm -> true
+            _ -> {
+                when buffer.form {
+                    BrokenTerm -> none
+                    _ -> refuse_plain(work, node, number, buffer)
+                }
+
+                false
+            }
+        }
+    } $ {
+        public
+    }
+
+    inspect(change work: Work::Tables, node: u32, number: u32, mark: u32) = none {
+        home = work.names.list[number].module_number
+        word = work.names.list[number].word
+
+        is_transfer = when word {
+            ^Words::word_start -> true
+            ^Words::word_send -> true
+            ^Words::word_circular -> true
+            _ -> false
+        }
+
+        when is_transfer and length(work.terms) >= mark + 3 {
+            true -> none
+            false -> ret
+        }
+
+        buffer = work.types.list[work.terms[mark + 1].kind]
+
+        when buffer.form {
+            BufferForm -> none
+            _ -> ret
+        }
+
+        shape = Shape {
+            item = work.types.list[buffer.item].size,
+            count = buffer.count,
+            is_ring = word == Words::word_circular,
+            sends = word == Words::word_send,
+        }
+
+        when suits(work, home, shape) {
+            true -> inspect_pair(work, node, home, mark, shape)
+            false -> {
+                Report::start(work, 1004, node)
+                Report::source(work, work.terms[mark + 1].node)
+                Report::add(work, " has items or a length that no stream takes")
+                Report::end_title(work)
+                given = work.terms[mark + 1]
+                help_length(work, home, shape, given)
+                Report::finish(work)
+            }
+        }
+    } $ {
+        public
+    }
+
+    farthest_length: u64 = 65_536
+
+    nearest_length(change work: Work::Tables, home: u32, given: Shape, goes_up: bool) = u64 {
+        var shape: Shape = given
+
+        for distance in 1..farthest_length {
+            shape.count = when goes_up {
+                true -> given.count +| distance
+                false -> given.count -| distance
+            }
+
+            when shape.count > 0 and suits(work, home, shape) {
+                true -> ret shape.count
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    help_length(change work: Work::Tables, home: u32, shape: Shape, buffer: Terms::Term) = none {
+        when shape.item {
+            1 -> none
+            2 -> none
+            4 -> none
+            _ -> ret TransferHelps::help_items(work, buffer.node, buffer.kind)
+        }
+
+        below = nearest_length(work, home, shape, false)
+        above = nearest_length(work, home, shape, true)
+        TransferHelps::help_count(work, buffer.node, buffer.kind, below)
+        TransferHelps::help_count(work, buffer.node, buffer.kind, above)
+    }
+
+    inspect_pair(change work: Work::Tables, node: u32, home: u32, mark: u32, shape: Shape) = none {
+        channel = work.terms[mark]
+        device = work.terms[mark + 2]
+        is_stream = channel.form == ValueTerm and Builder::is_constant(work, channel.value)
+
+        address = when device.form {
+            ValueTerm -> address_of(work, device)
+            _ -> 0
+        }
+
+        when is_stream and address != 0 {
+            true -> none
+            false -> ret
+        }
+
+        stream = Builder::low(work, channel.value).low
+
+        when serves(work, home, (stream, address), shape) {
+            true -> none
+            false -> {
+                Report::start(work, 1004, node)
+                Report::source(work, channel.node)
+                Report::add(work, " has no wire ")
+
+                when shape.sends {
+                    true -> Report::add(work, "to ")
+                    false -> Report::add(work, "from ")
+                }
+
+                Report::source(work, device.node)
+                Report::add(work, " for items of ")
+                Report::number(work, clamp(shape.item, u32))
+                Report::add(work, " bytes")
+                Report::finish(work)
+            }
+        }
+    }
+
+    address_of(change work: Work::Tables, device: Terms::Term) = u64 {
+        when Builder::is_constant(work, device.value) {
+            true -> ret Builder::low(work, device.value).low
+            false -> none
+        }
+
+        base = owned_base(work, first_name(work, device.node))
+        sum = work.program.operations[Builder::source_of(work, device.value)]
+        offset = work.program.operations[Reading::second_source(work, sum)]
+
+        when base {
+            0 -> 0
+            _ -> when sum.kind == Add and offset.kind == Constant {
+                true -> base +% offset.constant
+                false -> base
+            }
+        }
+    }
+
+    first_name(work: Work::Tables, node: u32) = u32 {
+        for _ in 1..16, reduce at: u32 = node {
+            item = work.tree.nodes[at]
+
+            when item.kind {
+                NameNode -> ret item.word
+                FieldNode -> item.first
+                GroupNode -> item.first
+                RefNode -> item.first
+                _ -> ret 0
+            }
+        }
+    }
+
+    owned_base(change work: Work::Tables, word: u32) = u64 {
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+            item = work.tree.nodes[member.node]
+            is_named = item.word == word and word != 0 and member.owner == work.making.owner
+
+            when is_named and member.declaration == 0 {
+                true -> {
+                    may_reach = work.making.may_reach
+                    work.making.may_reach = true
+                    held = Expressions::place(work, item.second)
+                    work.making.may_reach = may_reach
+
+                    when held.form == ValueTerm and Builder::is_constant(work, held.value) {
+                        true -> ret Builder::low(work, held.value).low
+                        false -> ret 0
+                    }
+                }
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    flag(value: bool) = u64 {
+        when value {
+            true -> 1
+            false -> 0
+        }
+    }
+
+    suits(change work: Work::Tables, home: u32, shape: Shape) = bool {
+        given: [u64; 3] = [shape.item, shape.count, flag(shape.is_ring)]
+
+        ask(work, home, Words::word_suits, given)
+    }
+
+    serves(change work: Work::Tables, home: u32, pair: (u64, u64), shape: Shape) = bool {
+        (stream, address) = pair
+        given: [u64; 4] = [stream, address, flag(shape.sends), shape.item]
+
+        ask(work, home, Words::word_serves, given)
+    }
+
+    ask(change work: Work::Tables, home: u32, word: u32, given: [u64; ..4]) = bool {
+        number = when Names::find_in(work.names, home, 0, word) {
+            Some(found) -> found
+            Nothing -> ret true
+        }
+
+        function = work.signatures.list[Functions::signature(work, number)].function
+
+        when work.program.functions[function].is_done {
+            true -> none
+            false -> ret true
+        }
+
+        work.machine.top = 16
+        work.machine.reason = 0
+        work.machine.fuel = Evaluator::full_fuel
+        Bounded::clear(work.machine.pointers)
+
+        for (index, value) in enumerate(given) {
+            work.machine.values[index] = value
+        }
+
+        work.machine.value_top = length(given)
+        answer = Evaluator::run(work, function, 0)
+        good = work.machine.reason != 0 or answer != 0
+        work.machine.value_top = 0
+        work.machine.reason = 0
+
+        good
+    }
+
+    inspect_regions(change work: Work::Tables) = none {
+        home = when Names::find_library(work.names, Words::name_dma) {
+            Some(found) -> found
+            Nothing -> ret
+        }
+
+        number = when Names::find_in(work.names, home, 0, Words::word_reaches) {
+            Some(found) -> found
+            Nothing -> ret
+        }
+
+        for index in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[index]
+            is_library = work.names.modules[declaration.module_number].is_library
+            may_hold = declaration.kind == TypeName or declaration.kind == ValueName
+
+            when may_hold and not is_library and declaration.progress == Finished {
+                true -> when Buffers::holds(work, declaration.kind_number) {
+                    true -> inspect_region(work, declaration, number)
+                    false -> none
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    inspect_region(change work: Work::Tables, declaration: Names::Declaration, number: u32) = none {
+        claims = work.tree.nodes[work.tree.nodes[declaration.node].third]
+
+        for index in 0..(claims.count - 1) {
+            node = Tree::child(work.tree, claims, index)
+            claim = work.tree.nodes[node]
+
+            when claim.word == Words::word_region and claim.count > 0 {
+                true -> {
+                    named = work.tree.nodes[Tree::child(work.tree, claim, 0)].word
+
+                    when reaches(work, number, named) {
+                        true -> none
+                        false -> {
+                            work.messages.quiet = false
+                            Report::start(work, 1005, node)
+                            Report::add(work, "no DMA stream reaches the region ")
+                            Report::word(work, named)
+                            Report::finish(work)
+                        }
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    reaches(change work: Work::Tables, number: u32, named: u32) = bool {
+        for index in 0..(length(work.settings.regions) - 1) {
+            region = work.settings.regions[index]
+
+            when region.word == named {
+                true -> {
+                    Order::visit(work, number)
+                    function = work.signatures.list[Functions::signature(work, number)].function
+                    Values::prepare_visited(work, function)
+                    work.machine.values[0] = region.start
+                    work.machine.value_top = 1
+
+                    ret Evaluator::run(work, function, 0) != 0
+                }
+                false -> none
+            }
+        }
+
+        true
+    }
+}

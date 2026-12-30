@@ -1,0 +1,303 @@
+module Machine::Vectors::LaneTotals {
+    use IR::Program
+    use Machine::Vectors::LanePatterns
+    use Machine::Vectors::LoopShapes
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    type Tracing: record {
+        total: u32
+        phi: u32
+        kind: VectorSteps::StepKind
+        width: u8
+        wraps: u8
+        is_signed: bool
+    } $ {
+        public
+    }
+
+    find(change work: Work::Tables) = none {
+        for index in 1..length(work.vectors.carried) {
+            find_one(work, (index - 1) as u32)
+
+            when VectorReasons::is_refused(work) {
+                true -> ret
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    refuse(change work: Work::Tables, carried: VectorNodes::Carried) = none {
+        VectorReasons::refuse(work, CarriesValue, work.program.operations[carried.next].node)
+    }
+
+    find_one(change work: Work::Tables, total: u32) = none {
+        carried = work.vectors.carried[total]
+
+        when LoopShapes::is_made_inside(work, carried.next) {
+            true -> none
+            false -> {
+                refuse(work, carried)
+
+                ret
+            }
+        }
+
+        next = work.vectors.node_of[Shape::index_of(work, carried.next)]
+        phi = work.vectors.nodes[carried.node]
+        end = work.vectors.nodes[next]
+
+        var tracing: Tracing = Tracing {
+            total = total,
+            phi = carried.node,
+            kind = NoLanes,
+            width = VectorNodes::common_width(phi, end),
+            wraps = 0,
+            is_signed = false,
+        }
+
+        when end.bad {
+            NoReason -> none
+            reason -> {
+                VectorReasons::refuse(work, reason, work.program.operations[carried.next].node)
+
+                ret
+            }
+        }
+
+        when next == 0 or end.carries == 0 {
+            true -> {
+                refuse(work, carried)
+
+                ret
+            }
+            false -> none
+        }
+
+        good = trace(work, tracing, next, carried.node, 0)
+        is_wrapped = tracing.wraps != 0 and tracing.width > tracing.wraps
+
+        when good and tracing.kind != NoLanes and not is_wrapped {
+            true -> none
+            false -> {
+                refuse(work, carried)
+
+                ret
+            }
+        }
+
+        width: u8 = when tracing.wraps {
+            0 -> tracing.width
+            _ -> tracing.wraps
+        }
+
+        work.vectors.carried[total].kind = tracing.kind
+        work.vectors.carried[total].width = width
+        work.vectors.carried[total].is_signed = tracing_sign(work, tracing, width)
+    }
+
+    tracing_sign(work: Work::Tables, tracing: Tracing, width: u8) = bool {
+        phi = work.vectors.nodes[tracing.phi]
+
+        all_fit = (VectorNodes::fits_signed(phi, width) and
+            all(
+                work.vectors.contributions,
+                (held) -> (held.total != tracing.total or
+                    VectorNodes::fits_signed(work.vectors.nodes[held.node], width)),
+            ))
+
+        all_fit
+    }
+
+    trace(
+        change work: Work::Tables,
+        change tracing: Tracing,
+        from: u32,
+        goal: u32,
+        mask: u32,
+    ) = bool {
+        _ = for _ in 1..256, reduce at: u32 = VectorNodes::plain(work, from) {
+            when at == VectorNodes::plain(work, goal) {
+                true -> ret true
+                false -> none
+            }
+
+            held = work.vectors.nodes[at]
+
+            when held.kind {
+                AddLanes -> chained(work, tracing, held, TotalAdd, mask)
+                SubtractLanes -> chained(work, tracing, held, TotalSubtract, mask)
+                AndLanes -> chained(work, tracing, held, TotalAnd, mask)
+                OrLanes -> chained(work, tracing, held, TotalOr, mask)
+                XorLanes -> chained(work, tracing, held, TotalXor, mask)
+                LeastLanes -> chained(work, tracing, held, TotalLeast, mask)
+                MostLanes -> chained(work, tracing, held, TotalMost, mask)
+                SelectLanes -> ret trace_select(work, tracing, held, goal, mask)
+                _ -> ret false
+            }
+        }
+
+        false
+    } $ {
+        depth 64
+    }
+
+    chained(
+        change work: Work::Tables,
+        change tracing: Tracing,
+        held: VectorNodes::Node,
+        kind: VectorSteps::StepKind,
+        mask: u32,
+    ) = u32 {
+        first_carries = work.vectors.nodes[held.first].carries != 0
+        second_carries = work.vectors.nodes[held.second].carries != 0
+        is_backward = held.kind == SubtractLanes and second_carries
+
+        when first_carries == second_carries or is_backward {
+            true -> ret 0
+            false -> none
+        }
+
+        (chain, value) = when first_carries {
+            true -> (held.first, held.second)
+            false -> (held.second, held.first)
+        }
+
+        family: VectorSteps::StepKind = when kind {
+            TotalSubtract -> TotalAdd
+            _ -> kind
+        }
+
+        is_new = tracing.kind == NoLanes
+        takes_mask = family == TotalAdd or family == TotalOr or family == TotalXor
+        is_good = (is_new or tracing.kind == family) and (mask == 0 or takes_mask)
+
+        when is_good {
+            true -> none
+            false -> ret 0
+        }
+
+        tracing.kind = family
+
+        when family {
+            TotalLeast -> widen_ends(work, tracing, value)
+            TotalMost -> widen_ends(work, tracing, value)
+            _ -> note_width(tracing, held)
+        }
+
+        Bounded::append(
+            work.vectors.contributions,
+            VectorNodes::Contribution {
+                total = tracing.total,
+                kind = kind,
+                node = value,
+                mask = mask,
+                is_negated = false,
+            },
+        )
+
+        VectorNodes::plain(work, chain)
+    }
+
+    widen_ends(work: Work::Tables, change tracing: Tracing, value: u32) = none {
+        width = VectorNodes::common_width(
+            work.vectors.nodes[tracing.phi],
+            work.vectors.nodes[value],
+        )
+
+        tracing.width = max([tracing.width, width])
+    }
+
+    note_width(change tracing: Tracing, held: VectorNodes::Node) = none {
+        is_sum = held.kind == AddLanes or held.kind == SubtractLanes
+
+        when is_sum and held.constant == 1 {
+            true -> {
+                is_other = tracing.wraps != 0 and tracing.wraps != held.size
+                tracing.wraps = held.size
+
+                when is_other {
+                    true -> tracing.width = 255
+                    false -> none
+                }
+            }
+            false -> {
+                width = VectorNodes::width_of(held.low, held.high)
+                tracing.width = max([tracing.width, width])
+            }
+        }
+    }
+
+    trace_select(
+        change work: Work::Tables,
+        change tracing: Tracing,
+        held: VectorNodes::Node,
+        goal: u32,
+        mask: u32,
+    ) = bool {
+        when work.vectors.nodes[held.first].carries {
+            0 -> none
+            _ -> ret false
+        }
+
+        opposite = LanePatterns::settled_mask(
+            work,
+            LanePatterns::Mask { node = held.first, is_negated = true },
+        )
+
+        holds = joined_mask(work, mask, held.first)
+        fails = joined_mask(work, mask, opposite)
+
+        when reaches(work, held.second, held.third) {
+            true -> ret (trace(work, tracing, held.second, held.third, holds) and
+                trace(work, tracing, held.third, goal, mask))
+            false -> none
+        }
+
+        when reaches(work, held.third, held.second) {
+            true -> ret (trace(work, tracing, held.third, held.second, fails) and
+                trace(work, tracing, held.second, goal, mask))
+            false -> none
+        }
+
+        (trace(work, tracing, held.second, goal, holds) and
+            trace(work, tracing, held.third, goal, fails))
+    } $ {
+        depth 64
+    }
+
+    joined_mask(change work: Work::Tables, one: u32, two: u32) = u32 {
+        when one {
+            0 -> two
+            _ -> LanePatterns::compared(work, AndLanes, one, two)
+        }
+    }
+
+    reaches(work: Work::Tables, from: u32, goal: u32) = bool {
+        _ = for _ in 1..256, reduce at: u32 = VectorNodes::plain(work, from) {
+            when at == VectorNodes::plain(work, goal) {
+                true -> ret true
+                false -> none
+            }
+
+            held = work.vectors.nodes[at]
+            first_carries = work.vectors.nodes[held.first].carries != 0
+
+            when held.kind {
+                AddLanes -> when first_carries {
+                    true -> VectorNodes::plain(work, held.first)
+                    false -> VectorNodes::plain(work, held.second)
+                }
+                SubtractLanes -> VectorNodes::plain(work, held.first)
+                _ -> ret false
+            }
+        }
+
+        false
+    }
+}

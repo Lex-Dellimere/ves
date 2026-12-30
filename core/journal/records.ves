@@ -1,0 +1,198 @@
+@module """
+Writes one record into a blank place, from memory or from another place of the flash. A record may
+stand in a place that is larger than it needs, with zeros between its fields and its check.
+"""
+module Journal::Records {
+    use Journal::Format
+    use Journal::Places
+    use Journal::Sum
+
+    @type """
+    A place of a sector: where it starts, its bytes, and the two numbers its check starts from.
+    """
+    type Place: record {
+        address: usize
+        size: usize
+        generation: u32
+        number: usize
+    } $ {
+        public
+    }
+
+    @type """
+    What became of a copy. Unsure: the record it was made from did not read as whole this time.
+    """
+    type Copied: choice -> u8 {
+        Done
+        Refused
+        Unsure
+    } $ {
+        public
+    }
+
+    unit_words: usize = Format::unit_words
+
+    body_of(place: Place) = usize -> (place.size / 4) -| unit_words
+
+    @function """
+    Writes one unit and reads it back.
+    """
+    program_unit(address: usize, unit: [u32; unit_words]) = bool {
+        when Flash::program(address, unit, 0) {
+            true -> all(
+                0..(unit_words - 1),
+                (index) -> Flash::read(address +% (index *% 4)) == unit[index],
+            )
+            false -> false
+        }
+    }
+
+    @function """
+    Writes the units of a place that come before an index, once their last word is there.
+    """
+    add_word(place: Place, index: usize, word: u32, change unit: [u32; unit_words]) = bool {
+        at: usize = index % unit_words
+        unit[at] = word
+
+        when at +% 1 == unit_words {
+            true -> program_unit(place.address +% ((index -% at) *% 4), unit)
+            false -> true
+        }
+    }
+
+    write_seal(place: Place, check_word: u32) = bool {
+        unit: [u32; unit_words] = for index in 0..(unit_words - 1), collect {
+            when index {
+                0 -> Format::seal(check_word)
+                _ -> 0
+            }
+        }
+
+        program_unit(place.address +% (body_of(place) *% 4), unit)
+    }
+
+    @function """
+    Writes a record whose label and fields stand in the words from the second unit on, up to end.
+    It does not ask whether the place is blank, so it can finish a record that a cut left half
+    written.
+    """
+    write(place: Place, words: [u32; ..1024], end: usize) = bool {
+        body = body_of(place)
+        var unit: [u32; unit_words] = map(1..unit_words, (_) -> 0 as u32)
+        var check_word: u32 = 0
+
+        _ = for index in 0..(body -| 1), reduce sum: u32 = Format::place_sum(
+            place.generation,
+            place.number,
+        ) {
+            is_check = index +% 1 == body
+            is_field = index >= unit_words and index < end and not is_check
+
+            word: u32 = when (index == 0, is_check) {
+                (true, _) -> Format::opening(place.generation)
+                (false, true) -> Sum::finish(sum)
+                (false, false) -> when is_field and index < length(words) {
+                    true -> words[index]
+                    false -> 0
+                }
+            }
+
+            check_word = word
+
+            when add_word(place, index, word, unit) {
+                true -> Sum::add(sum, word)
+                false -> ret false
+            }
+        }
+
+        write_seal(place, check_word)
+    }
+
+    @function """
+    Says whether a record has no field behind those that a place of so many words has room for.
+    """
+    fits(from: Place, words: usize) = bool {
+        all(
+            (words -| (unit_words +% 1))..(body_of(from) -| 2),
+            (index) -> Flash::read(from.address +% (index *% 4)) == 0,
+        )
+    }
+
+    @function """
+    Copies a record under another label. The check of the old record is worked out from the same
+    readings that the copy is made of, and the copy gets no check when it is wrong. A copy that has
+    no room for all fields says that its shape is unknown.
+    """
+    copy_record(from: Place, to: Place, given: Format::Label) = Copied {
+        var label: Format::Label = given
+
+        when fits(from, to.size / 4) {
+            true -> none
+            false -> label.shape = Format::no_shape
+        }
+
+        var labels: [u32; Format::label_end] = map(1..Format::label_end, (_) -> 0 as u32)
+        Format::write_label(labels, label)
+        source = body_of(from)
+        body = body_of(to)
+        var unit: [u32; unit_words] = map(1..unit_words, (_) -> 0 as u32)
+        var held: u32 = Format::place_sum(from.generation, from.number)
+        var sum: u32 = Format::place_sum(to.generation, to.number)
+
+        for index in 0..(body -| 1) {
+            read: u32 = when index +% 1 < source {
+                true -> Flash::read(from.address +% (index *% 4))
+                false -> 0
+            }
+
+            when index +% 1 < source {
+                true -> held = Sum::add(held, read)
+                false -> none
+            }
+
+            is_check = index +% 1 == body
+            is_begun = index > 0 or read == Format::opening(from.generation)
+
+            when is_begun and (not is_check or is_right(from, index +% 1, held)) {
+                true -> none
+                false -> ret Unsure
+            }
+
+            word: u32 = when (index == 0, is_check) {
+                (true, _) -> Format::opening(to.generation)
+                (false, true) -> Sum::finish(sum)
+                (false, false) -> when index < Format::label_end {
+                    true -> labels[index]
+                    false -> read
+                }
+            }
+
+            sum = Sum::add(sum, word)
+
+            when add_word(to, index, word, unit) {
+                true -> none
+                false -> ret Refused
+            }
+
+            when is_check and not write_seal(to, word) {
+                true -> ret Refused
+                false -> none
+            }
+        }
+
+        Done
+    }
+
+    @function """
+    Reads what is left of a record from an index on, and says whether its check fits all of it.
+    """
+    is_right(from: Place, first: usize, so_far: u32) = bool {
+        source = body_of(from)
+
+        sum = for index in first..(source -| 2), reduce total: u32 = so_far {
+            Sum::add(total, Flash::read(from.address +% (index *% 4)))
+        }
+
+        Flash::read(from.address +% ((source -% 1) *% 4)) == Sum::finish(sum)
+    }
+}

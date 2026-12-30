@@ -1,0 +1,187 @@
+module Arm64::Selection::Jumps {
+    use Arm64::Selection::Comparisons
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::State
+    use Arm64::Plans::TestPlans
+    use Arm64::Encoding::Writer
+    use IR::Program
+    use Image::Image
+    use Machine::Registers::Shape
+    use Machine::Registers::Threads
+    use Work
+
+    return_label(work: Work::Tables) = u32 {
+        work.shape.block_count
+    } $ {
+        public
+    }
+
+    stub_label(work: Work::Tables, stub: u32) = u32 -> work.shape.block_count +% 1 +% stub
+
+    place_label(change work: Work::Tables, label: u32) = none {
+        work.arm64.labels[label] = Writer::here(work)
+        Writer::seal(work)
+        Writer::forget_flags(work)
+    } $ {
+        public
+    }
+
+    wait_for(change work: Work::Tables, label: u32, form: State::JumpForm) = none {
+        at = Writer::here(work)
+        Bounded::append(work.arm64.waiting, State::Waiting { at = at, label = label, form = form })
+    }
+
+    jump(change work: Work::Tables, label: u32) = none {
+        wait_for(work, label, PlainJump)
+        Writer::put(work, Encoder::jump(0))
+    } $ {
+        public
+    }
+
+    code_of(answer: Comparisons::Answer, distance: u32) = u32 {
+        is_zero = answer.condition == TestPlans::equal
+
+        when answer.form {
+            InFlags -> Encoder::jump_when(answer.condition, distance)
+            InZero -> Encoder::jump_on_zero(answer.is_wide, is_zero, answer.register, distance)
+            InBit -> Encoder::jump_on_bit(answer.place, is_zero, answer.register, distance)
+        }
+    }
+
+    jump_if(change work: Work::Tables, answer: Comparisons::Answer, label: u32) = none {
+        form: State::JumpForm = when answer.form {
+            InBit -> BitJump
+            _ -> ConditionJump
+        }
+
+        is_near = when (work.arm64.reach, form) {
+            (NearReach, _) -> true
+            (MiddleReach, ConditionJump) -> true
+            _ -> false
+        }
+
+        when is_near {
+            true -> {
+                wait_for(work, label, form)
+                Writer::put(work, code_of(answer, 0))
+            }
+            false -> {
+                Writer::put(work, code_of(Comparisons::opposite(answer), 8))
+                jump(work, label)
+            }
+        }
+    } $ {
+        public
+    }
+
+    branch(change work: Work::Tables, operation: Program::Operation, next: u32) = none {
+        holds = Threads::label_of(work, operation.second)
+        fails = Threads::label_of(work, operation.third)
+
+        following = when next {
+            0 -> 0xFFFF_FFFF
+            _ -> Threads::label_of(work, next)
+        }
+
+        when holds == fails {
+            true -> {
+                when holds == following {
+                    true -> none
+                    false -> jump(work, holds)
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        answer = Comparisons::ask(work, operation.first)
+
+        when (holds == following, fails == following) {
+            (true, _) -> jump_if(work, Comparisons::opposite(answer), fails)
+            (false, true) -> jump_if(work, answer, holds)
+            (false, false) -> {
+                jump_if(work, answer, holds)
+                jump(work, fails)
+            }
+        }
+    } $ {
+        public
+    }
+
+    fault_when(change work: Work::Tables, operation: Program::Operation) = none {
+        answer = Comparisons::ask(work, operation.first)
+        stub: u32 = length(work.arm64.stubs)
+
+        Bounded::append(
+            work.arm64.stubs,
+            State::Stub { code = wrap(operation.constant, u32), node = operation.node },
+        )
+
+        jump_if(work, answer, stub_label(work, stub))
+    } $ {
+        public
+    }
+
+    write_stubs(change work: Work::Tables) = none {
+        for index in 1..length(work.arm64.stubs) {
+            stub = work.arm64.stubs[index -% 1]
+            place = Writer::here(work)
+            Bounded::append(work.arm64.labels, place)
+            Writer::call(work, work.image.fault_function)
+
+            Bounded::append(
+                work.image.faults,
+                Image::FaultPlace {
+                    at = length(work.image.code),
+                    code = stub.code,
+                    node = stub.node,
+                },
+            )
+        }
+    } $ {
+        public
+    }
+
+    fits(distance: u32, limit: u32) = bool -> distance < limit or distance >= 0 -% limit
+
+    settle(change work: Work::Tables) = none {
+        for index in 1..length(work.arm64.waiting) {
+            waiting = work.arm64.waiting[index -% 1]
+            distance = work.arm64.labels[waiting.label] -% waiting.at
+            held = Writer::read(work, waiting.at)
+
+            (is_near, bits) = when waiting.form {
+                PlainJump -> (true, Encoder::jump(distance))
+                ConditionJump -> (fits(distance, 0x10_0000), Encoder::jump_when(0, distance))
+                BitJump -> (fits(distance, 0x8000), Encoder::jump_on_bit(0, true, 0, distance))
+            }
+
+            mask: u32 = when waiting.form {
+                PlainJump -> 0x03FF_FFFF
+                ConditionJump -> 0x00FF_FFE0
+                BitJump -> 0x0007_FFE0
+            }
+
+            when (is_near, waiting.form) {
+                (true, _) -> Writer::write_over(work, waiting.at, held | (bits & mask))
+                (false, BitJump) -> raise_reach(work, MiddleReach)
+                (false, ConditionJump) -> raise_reach(work, FarReach)
+                (false, PlainJump) -> work.arm64.failed = true
+            }
+        }
+    } $ {
+        public
+    }
+
+    raise_reach(change work: Work::Tables, reach: State::Reach) = none {
+        work.arm64.too_far = true
+
+        when (work.arm64.reach, reach) {
+            (FarReach, _) -> none
+            (NearReach, MiddleReach) -> work.arm64.reach = MiddleReach
+            (MiddleReach, MiddleReach) -> none
+            _ -> work.arm64.reach = FarReach
+        }
+    }
+}

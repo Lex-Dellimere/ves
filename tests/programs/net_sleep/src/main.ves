@@ -1,0 +1,115 @@
+use Linux::Handles
+use Linux::Sockets
+use Linux::Sockets::Sleep
+use Time
+
+type Ends: record {
+    listener: Sockets::Listener
+    near: Sockets::Stream<4096>
+    far: Sockets::Stream<4096>
+}
+
+var ends_memory: Ends $ {
+    zeroed
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+read_clock() = Time::Moment -> wrap(Linux::time_now() / 1_000_000, u32)
+
+@function """
+Sleeps for up to this many milliseconds until something comes for one of the three, and gives how
+long that was.
+"""
+sleep_for(ends: Ends, takes_bytes: bool, longest: u32) = u32 {
+    var list: Bounded<Handles::Watched, 32> = Bounded()
+    Sleep::add_listener(list, ends.listener)
+    Sleep::add_stream(list, ends.near, takes_bytes)
+    Sleep::add_stream(list, ends.far, takes_bytes)
+    begin = read_clock()
+    Handles::wait_for_any(list, longest)
+
+    read_clock() -% begin
+}
+
+@function """
+Goes on with both streams until they are open, for up to a second.
+"""
+join_ends(change ends: Ends, address: Sockets::Address) = bool {
+    Sockets::open(ends.near, address)
+
+    for _ in 1..20 {
+        _ = Sockets::accept(ends.listener, ends.far)
+        is_joined = Sockets::update_stage(ends.near) == Open
+
+        when is_joined and Sockets::update_stage(ends.far) == Open {
+            true -> ret true
+            false -> {
+                _ = sleep_for(ends, true, 50)
+            }
+        }
+    }
+
+    false
+}
+
+try_quiet(change out: Stdout, change ends: Ends) = none {
+    say(out, "a listener sleeps while nobody comes ", sleep_for(ends, true, 60) >= 59)
+    address = Sockets::Address { host = [127, 0, 0, 1], port = Sockets::find_port(ends.listener) }
+    Sockets::open(ends.near, address)
+    say(out, "somebody who comes wakes it ", sleep_for(ends, true, 2000) < 1000)
+    Sockets::cut(ends.near)
+    _ = Sockets::accept(ends.listener, ends.far)
+    Sockets::cut(ends.far)
+    say(out, "two ends join ", join_ends(ends, address))
+
+    say(out, "both sleep while nothing comes ", sleep_for(ends, true, 60) >= 59)
+}
+
+try_bytes(change out: Stdout, change ends: Ends) = none {
+    _ = Sockets::write(ends.near, [1, 2, 3])
+    is_awake = sleep_for(ends, true, 2000) < 1000
+    say(out, "bytes that come wake them ", is_awake)
+    say(out, "unless they have no room ", sleep_for(ends, false, 60) >= 59)
+    var bytes: Bounded<u8, 8> = Bounded()
+    _ = Sockets::read(ends.far, bytes)
+    is_asleep = bytes == [1, 2, 3] and sleep_for(ends, true, 60) >= 59
+    say(out, "read once, they are quiet again ", is_asleep)
+    Sockets::close(ends.near)
+    is_awake_again = sleep_for(ends, true, 2000) < 1000
+    _ = Sockets::read(ends.far, bytes)
+    is_over = Sockets::has_ended(ends.far) and sleep_for(ends, true, 60) >= 59
+    say(out, "the end of a stream wakes them once ", is_awake_again and is_over)
+    Sockets::close(ends.far)
+    _ = Sockets::update_stage(ends.far)
+    _ = sleep_for(ends, true, 200)
+
+    say(out, "both ends are closed ", Sockets::update_stage(ends.near) == Closed)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns ends: Ends = ends_memory
+
+    on start {
+        Sockets::clear_listener(ends.listener)
+        Sockets::clear(ends.near)
+        Sockets::clear(ends.far)
+        here = Sockets::Address { host = [127, 0, 0, 1], port = 0 }
+
+        when Sockets::listen(ends.listener, here) {
+            true -> none
+            false -> Linux::exit(1)
+        }
+
+        try_quiet(out, ends)
+        try_bytes(out, ends)
+
+        Linux::exit(0)
+    }
+}

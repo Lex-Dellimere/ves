@@ -1,0 +1,991 @@
+use Alph::Command
+use Alph::Command::Label
+use Alph::Once
+use Alph::Recovery
+use Alph::Startup
+use Alph::Watch
+use Answers
+use Link
+use Link::Greeting
+use Link::GreetingBytes
+use Link::Incoming
+use Link::Parcel
+use Time
+
+var left_store: Link::End<32, 4> $ {
+    zeroed
+}
+
+var right_store: Link::End<32, 4> $ {
+    zeroed
+}
+
+var asker_store: Command::Asker<25> $ {
+    zeroed
+}
+
+var numbers_store: Once::Ledger<Bounded<u8, 4>, 4> $ {
+    zeroed
+}
+
+var plan_store: Recovery::Plan<2> $ {
+    zeroed
+}
+
+var ledger_store: Once::Ledger<u32, 4> $ {
+    zeroed
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+carry(
+    change from: Link::End<32, 4>,
+    change to: Link::End<32, 4>,
+    now: u32,
+    is_joined: bool,
+) = usize {
+    var line: Bounded<u8, 32> = Bounded()
+    _ = Link::transmit(from, now, line)
+
+    when is_joined {
+        true -> for byte in line {
+            _ = Link::receive(to, byte, now)
+        }
+        false -> none
+    }
+
+    length(line)
+}
+
+test_incoming(change out: Stdout) = none {
+    var incoming: Incoming::Incoming = Incoming::Incoming {
+        due = 5,
+        owes = false,
+        again = false,
+        has_asked = false,
+        is_paused = false,
+    }
+
+    is_taken = Incoming::accept(incoming, 3)
+    is_dropped = not is_taken and incoming.owes and not incoming.again
+    say(out, "a repeated message is dropped and not asked for ", is_dropped)
+    is_early_taken = Incoming::accept(incoming, 7)
+
+    say(out, "an early message is asked for ", not is_early_taken and incoming.again)
+}
+
+test_unplugged(
+    change out: Stdout,
+    change left: Link::End<32, 4>,
+    change right: Link::End<32, 4>,
+) = none {
+    pace: Link::Pace = Link::Pace { patience = 10, longest = 200, idle = 100_000 }
+    Link::open(left, 1, 1, pace, 0)
+    Link::open(right, 2, 1, pace, 0)
+
+    for now in 1..100 {
+        _ = carry(left, right, now as u32, true)
+        _ = carry(right, left, now as u32, true)
+    }
+
+    message: [u8; 3] = [1, 2, 3]
+    outcome = Link::send(left, message)
+
+    last_try = for now in 101..60_000, reduce last_try: u32 = 0 {
+        sent = carry(left, right, now as u32, false)
+
+        when sent {
+            0 -> last_try
+            _ -> now as u32
+        }
+    }
+
+    say(out, "an unplugged board still tries ", last_try > 59_700)
+
+    for now in 60_001..60_300 {
+        _ = carry(left, right, now as u32, true)
+        _ = carry(right, left, now as u32, true)
+    }
+
+    is_kept = when outcome {
+        Kept -> true
+        _ -> false
+    }
+
+    say(out, "and goes on when it is plugged in ", is_kept and Link::count_waiting(left) == 0)
+
+    say(out, "with no message in doubt ", left.counts.renewed == 0 and right.counts.renewed == 0)
+}
+
+test_pause(
+    change out: Stdout,
+    change left: Link::End<32, 4>,
+    change right: Link::End<32, 4>,
+) = none {
+    pace: Link::Pace = Link::Pace { patience = 500, longest = 4000, idle = 100_000 }
+    Link::open(left, 1, 1, pace, 0)
+    Link::open(right, 2, 1, pace, 0)
+
+    for now in 1..20 {
+        _ = carry(left, right, now as u32, true)
+        _ = carry(right, left, now as u32, true)
+    }
+
+    Link::pause(right, true)
+    message: [u8; 3] = [1, 2, 3]
+    _ = Link::send(left, message)
+
+    for now in 21..2000 {
+        _ = carry(left, right, now as u32, true)
+        _ = carry(right, left, now as u32, true)
+    }
+
+    is_held = Link::count_waiting(left) == 1
+    Link::pause(right, false)
+
+    for now in 2001..2005 {
+        _ = carry(right, left, now as u32, true)
+        _ = carry(left, right, now as u32, true)
+    }
+
+    say(out, "a paused board turns messages away ", is_held)
+
+    say(out, "and gets them at once afterwards ", Link::count_waiting(left) == 0)
+}
+
+is_too_long(outcome: Link::Outcome) = bool {
+    when outcome {
+        TooLong -> true
+        _ -> false
+    }
+}
+
+test_size(change out: Stdout, change left: Link::End<32, 4>) = none {
+    fits: [u8; 25] = map(0..24, (_) -> 1)
+    too_long: [u8; 26] = map(0..25, (_) -> 1)
+    say(out, "the longest message fits ", not is_too_long(Link::send(left, fits)))
+    say(out, "one byte more does not ", is_too_long(Link::send(left, too_long)))
+
+    say(out, "nor in an update ", is_too_long(Link::update(left, too_long)))
+}
+
+number_verdict(verdict: Once::Verdict<u32>) = u32 {
+    when verdict {
+        Run -> 1
+        Running -> 2
+        Answered(_) -> 3
+        InDoubt -> 4
+        Forgotten -> 5
+        Busy -> 6
+        Elsewhere(standing) -> 100_000 + standing.run
+    }
+}
+
+make_ticket(number: u16) = Once::Ticket {
+    Once::Ticket { run = 5, number = max([number, 1]), mark = 1 }
+}
+
+ask_number(change ledger: Once::Ledger<u32, 4>, number: u16) = u32 {
+    number_verdict(Once::ask(ledger, make_ticket(number), (_) -> true))
+}
+
+test_places(change out: Stdout, change ledger: Once::Ledger<u32, 4>) = none {
+    Once::clear(ledger, 1)
+
+    for number in 1..4 {
+        _ = ask_number(ledger, number as u16)
+    }
+
+    say(out, "a full ledger is busy ", ask_number(ledger, 5) == 6)
+
+    for number in 2..4 {
+        _ = Once::finish(ledger, make_ticket(number as u16), 0)
+    }
+
+    is_run_now = ask_number(ledger, 5) == 1 and ask_number(ledger, 6) == 1
+    say(out, "a slow command blocks no other ", is_run_now and ask_number(ledger, 1) == 2)
+    is_known = ask_number(ledger, 4) == 3 and ask_number(ledger, 2) == 5
+    say(out, "the oldest finished ones leave first ", is_known)
+    Once::clear(ledger, 1)
+    is_late_run = ask_number(ledger, 9) == 1 and ask_number(ledger, 7) == 1
+
+    say(
+        out,
+        "a ticket that comes late still runs once ",
+        is_late_run and ask_number(ledger, 7) == 2,
+    )
+
+    Once::clear(ledger, 1)
+    _ = ask_number(ledger, 1)
+    later: Once::Ticket = Once::Ticket { run = 6, number = 1, mark = 1 }
+    is_held = number_verdict(Once::ask(ledger, later, (_) -> true)) == 6
+    _ = Once::finish(ledger, make_ticket(1), 0)
+    is_free = number_verdict(Once::ask(ledger, later, (_) -> true)) == 1
+
+    say(out, "a later run waits for the commands of the last one ", is_held and is_free)
+}
+
+is_run(verdict: Once::Verdict<u32>) = bool {
+    when verdict {
+        Run -> true
+        _ -> false
+    }
+}
+
+make_ticket_of(run: Link::Run) = Once::Ticket -> Once::Ticket { run = run, number = 1, mark = 1 }
+
+@function """
+A command may start only when the ledger has been stored with the note that it starts.
+"""
+test_store(change out: Stdout, change ledger: Once::Ledger<u32, 4>) = none {
+    Once::clear(ledger, 1)
+    is_held = number_verdict(Once::ask(ledger, make_ticket(1), (_) -> false)) == 6
+    say(out, "nothing starts when the ledger can not be stored ", is_held)
+    is_noted = number_verdict(Once::ask(ledger, make_ticket(1), (whole) -> has_started(whole))) == 1
+    say(out, "the stored ledger says that the command starts ", is_noted)
+    is_running = number_verdict(Once::ask(ledger, make_ticket(1), (_) -> false)) == 2
+    say(out, "a command that runs is not stored again ", is_running)
+    lost: Once::Ticket = Once::Ticket { run = 5, number = 1, mark = 2 }
+    is_ignored = not Once::finish(ledger, lost, 9)
+    still_runs = number_verdict(Once::ask(ledger, make_ticket(1), (_) -> true)) == 2
+
+    say(out, "an answer for a ledger with another mark is ignored ", is_ignored and still_runs)
+
+    Once::clear(ledger, 1)
+
+    for number in 1..4 {
+        _ = ask_number(ledger, number as u16)
+        _ = Once::finish(ledger, make_ticket(number as u16), number as u32)
+    }
+
+    is_busy = number_verdict(Once::ask(ledger, make_ticket(5), (_) -> false)) == 6
+    is_kept = ask_number(ledger, 1) == 3
+    is_later = ask_number(ledger, 5) == 1 and ask_number(ledger, 1) == 5
+
+    say(
+        out,
+        "and its old answers stay when it can not be stored ",
+        is_busy and is_kept and is_later,
+    )
+}
+
+has_started(ledger: Once::Ledger<u32, 4>) = bool {
+    any(ledger.entries, (entry) -> entry.number == 1 and entry.progress == Started)
+}
+
+@function """
+Tells whether a label carries a mark with only this bit set.
+"""
+carries(bit: usize) = bool ? bit <= 31 {
+    first: u32 = 1
+    sent: Once::Ticket = Once::Ticket { run = 0x1234, number = 0x5678, mark = first << bit }
+    var message: Bounded<u8, 16> = Bounded()
+    _ = Label::add(message, Label::Label { kind = Asks, ticket = sent })
+
+    when Label::read(message) {
+        Some(label) -> label.ticket == sent and label.kind == Asks
+        Nothing -> false
+    }
+}
+
+test_label(change out: Stdout) = none {
+    say(out, "a label carries every bit of a mark ", all(0..31, (bit) -> carries(bit)))
+}
+
+hear_greeting(change talk: Greeting::Talk, from: Greeting::Talk) = none {
+    when GreetingBytes::Greeting::view(GreetingBytes::write(from, 32)) {
+        Ok(greeting) -> {
+            _ = Greeting::hear(talk, greeting, 32, false)
+        }
+        Bad(_) -> none
+    }
+}
+
+@function """
+How many greetings each way it takes until both boards are open.
+"""
+greet(change one: Greeting::Talk, change two: Greeting::Talk) = u32 {
+    for turn in 1..10 {
+        hear_greeting(one, two)
+        hear_greeting(two, one)
+
+        when one.stage == Open and two.stage == Open and one.other_run == two.run {
+            true -> ret turn as u32
+            false -> none
+        }
+    }
+
+    0
+}
+
+@function """
+A board that parts must greet as if it had never met the other one, or the first greeting is lost.
+"""
+test_part(change out: Stdout) = none {
+    start: Greeting::Talk = Greeting::Talk {
+        board = 1,
+        run = 7,
+        other_board = 1,
+        other_run = 0,
+        claimed = 0,
+        only_asks = false,
+        stage = Alone,
+        must_answer = false,
+        in_doubt = 0,
+    }
+
+    var one: Greeting::Talk = start
+    var two: Greeting::Talk = start
+    Greeting::begin(two, 2, 9)
+    is_met = greet(one, two) == 2
+    Greeting::begin_again(one)
+
+    say(
+        out,
+        "a board that starts over is open after two greetings ",
+        is_met and greet(one, two) == 2,
+    )
+}
+
+@function """
+How many times a board that hears its own run takes another one, until it has the first one again.
+"""
+count_other_runs(first: Link::Run) = u32 {
+    var talk: Greeting::Talk = Greeting::Talk {
+        board = 1,
+        run = first,
+        other_board = 1,
+        other_run = 0,
+        claimed = 0,
+        only_asks = false,
+        stage = Alone,
+        must_answer = false,
+        in_doubt = 0,
+    }
+
+    for step in 1..70_000 {
+        run = talk.run
+        low = wrap(run, u8)
+        high = wrap(run >> 8, u8)
+        Greeting::begin(talk, 1, clamp(run, Link::Run))
+
+        when GreetingBytes::Greeting::view([1, 2, 32, 9, 0, low, high]) {
+            Ok(greeting) -> {
+                _ = Greeting::hear(talk, greeting, 32, false)
+            }
+            Bad(_) -> none
+        }
+
+        when talk.run == first {
+            true -> ret wrap(step, u32)
+            false -> none
+        }
+    }
+
+    0
+}
+
+test_other_runs(change out: Stdout) = none {
+    is_full = count_other_runs(7) == 65_535 and count_other_runs(1) == 65_535
+
+    say(out, "a run comes back after all the others ", is_full)
+}
+
+test_runs(change out: Stdout, change ledger: Once::Ledger<u32, 4>) = none {
+    Once::clear(ledger, 1)
+
+    say(
+        out,
+        "a first run is served ",
+        is_run(Once::ask(ledger, make_ticket_of(65_535), (_) -> true)),
+    )
+
+    say(
+        out,
+        "an older run is refused ",
+        number_verdict(Once::ask(ledger, make_ticket_of(65_534), (_) -> true)) == 165_535,
+    )
+
+    _ = Once::finish(ledger, make_ticket_of(65_535), 0)
+
+    say(
+        out,
+        "and may go on after the later one ",
+        is_run(Once::ask(ledger, Once::make_ticket_after(65_535, 1), (_) -> true)),
+    )
+
+    Once::clear(ledger, 1)
+    _ = Once::ask(ledger, make_ticket_of(65_535), (_) -> true)
+    _ = Once::finish(ledger, make_ticket_of(65_535), 0)
+
+    say(
+        out,
+        "the run after the last is newer ",
+        is_run(Once::ask(ledger, make_ticket_of(1), (_) -> true)),
+    )
+
+    say(out, "an old run finishes nothing ", not Once::finish(ledger, make_ticket_of(65_535), 9))
+}
+
+choose_part(change plan: Recovery::Plan<2>, now: u32) = u8 {
+    when Recovery::choose_step(plan, now) {
+        Rest -> 0
+        Start(part) -> 10 + (part % 10)
+        Stop(part) -> 20 + (part % 10)
+        ResetBoard(part) -> 30 + (part % 10)
+    }
+}
+
+test_plan(change out: Stdout, change plan: Recovery::Plan<2>) = none {
+    parts: [Recovery::Part; 2] = [
+        Recovery::Part { needs = 0, limit = 4, steady = 10_000, pause = 10, patience = 50 },
+        Recovery::Part { needs = 1, limit = 4, steady = 10_000, pause = 10, patience = 50 },
+    ]
+
+    _ = Recovery::begin(plan, parts, 0)
+    is_first = choose_part(plan, 0) == 10
+    is_on_time_1 = choose_part(plan, 49) == 0 and choose_part(plan, 50) == 20
+    say(out, "a part that does not start in time stops ", is_first and is_on_time_1)
+    Recovery::note_stopped(plan, 0)
+    is_on_time_2 = choose_part(plan, 59) == 0 and choose_part(plan, 60) == 10
+    say(out, "and starts after its pause ", is_on_time_2)
+    Recovery::note_started(plan, 0)
+    Recovery::note_failed(plan, 0, 70)
+    is_stopped = choose_part(plan, 70) == 20
+    Recovery::note_stopped(plan, 0)
+    is_on_time_3 = choose_part(plan, 89) == 0 and choose_part(plan, 90) == 10
+    say(out, "the second pause is twice as long ", is_stopped and is_on_time_3)
+    Recovery::note_started(plan, 0)
+    Recovery::note_failed(plan, 0, 100)
+    is_stopped_again = choose_part(plan, 100) == 20
+    Recovery::note_stopped(plan, 0)
+    is_on_time_4 = choose_part(plan, 139) == 0 and choose_part(plan, 140) == 10
+    say(out, "and the third four times ", is_stopped_again and is_on_time_4)
+    Recovery::note_started(plan, 0)
+    Recovery::note_failed(plan, 0, 150)
+    is_last_stop = choose_part(plan, 150) == 20
+    may_sleep = Recovery::find_sleep_time(plan, 160) == 40
+    say(out, "a board that waits for a stop sleeps until it is late ", may_sleep)
+    is_on_time_5 = choose_part(plan, 199) == 0 and choose_part(plan, 200) == 30
+
+    say(out, "a part that does not stop resets the board ", is_last_stop and is_on_time_5)
+}
+
+serve(
+    change end: Link::End<32, 4>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 4>,
+    line: [u8; ..64],
+    now: u32,
+) = u32 {
+    for byte in line, reduce acts: u32 = 0 {
+        when Link::receive(end, byte, now) {
+            Message -> when Command::serve(numbers, end.arrived.message, (_) -> true) {
+                Act(ticket) -> {
+                    var message: Bounded<u8, 25> = Bounded()
+                    _ = Command::finish(numbers, ticket, Answers::make_answer(7), message)
+                    _ = Link::send(end, message)
+                    acts +% 1
+                }
+                Answer -> {
+                    answer = end.arrived.message
+                    _ = Link::send(end, answer)
+                    acts
+                }
+                NoTask -> acts
+            }
+            _ -> acts
+        }
+    }
+}
+
+test_command(
+    change out: Stdout,
+    change left: Link::End<32, 4>,
+    change right: Link::End<32, 4>,
+    change asker: Command::Asker<25>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 4>,
+) = none {
+    pace: Link::Pace = Link::Pace { patience = 10, longest = 200, idle = 100_000 }
+    Link::open(left, 1, 1, pace, 0)
+    Link::open(right, 2, 1, pace, 0)
+    Command::open(asker, 1, 1_000_000)
+    Once::clear(numbers, 1)
+    longest: [u8; 16] = map(0..15, (_) -> 1)
+    too_long: [u8; 17] = map(0..16, (_) -> 1)
+
+    say(
+        out,
+        "a command that is too long is refused ",
+        not Answers::is_taken(Command::ask(asker, too_long)),
+    )
+
+    say(out, "the longest command is taken ", Answers::is_taken(Command::ask(asker, longest)))
+    say(out, "a second one has to wait ", not Answers::is_taken(Command::ask(asker, longest)))
+    first = run_command(left, right, asker, numbers, 1, 50)
+    _ = Command::ask(asker, longest)
+    var lost: Bounded<u8, 25> = Bounded()
+    is_lost = Command::transmit(asker, lost, 51)
+    Link::open(right, 2, 2, pace, 100)
+    Once::clear(numbers, 1)
+    second = run_command(left, right, asker, numbers, 101, 1000)
+
+    say(
+        out,
+        "a command goes again when the link opens again ",
+        is_lost and first == 1 and second == 1,
+    )
+}
+
+test_lost_count(
+    change out: Stdout,
+    change left: Link::End<32, 4>,
+    change right: Link::End<32, 4>,
+    change asker: Command::Asker<25>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 4>,
+) = none {
+    longest: [u8; 16] = map(0..15, (_) -> 1)
+    Once::clear(numbers, 1)
+    numbers.run = 40_000
+    Command::open(asker, 30_000, 1_000_000)
+    is_given = Answers::is_taken(Command::ask(asker, longest))
+    third = run_command(left, right, asker, numbers, 1001, 2000)
+    say(out, "a board that lost its count of starts is served ", is_given and third == 1)
+    say(out, "and goes on after the run it had ", asker.run == 40_001)
+    Command::open(asker, 40_001, 1_000_000)
+    _ = Command::ask(asker, longest)
+    fourth = run_command(left, right, asker, numbers, 2001, 3000)
+    is_new = fourth == 1 and asker.run == 40_002
+
+    say(out, "a board with an old run again gets no old answer ", is_new)
+}
+
+@function """
+Carries one message of the asker to the ledger and the answer back. Gives false when the answer is
+to be lost on the way, and tells in acts whether the command was carried out.
+"""
+ask_once(
+    change asker: Command::Asker<25>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 4>,
+    change acts: u32,
+    is_lost: bool,
+) = Command::Reply {
+    var message: Bounded<u8, 25> = Bounded()
+    _ = Command::transmit(asker, message, 0)
+
+    when Command::serve(numbers, message, (_) -> true) {
+        Act(ticket) -> {
+            acts = acts +% 1
+            _ = Command::finish(numbers, ticket, Answers::make_answer(7), message)
+        }
+        _ -> none
+    }
+
+    when is_lost {
+        true -> NoReply
+        false -> Command::hear(asker, message)
+    }
+}
+
+@function """
+A command is done and its answer is lost. Then later boards take the ledger so many runs further.
+"""
+is_in_doubt_after(
+    change asker: Command::Asker<25>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 4>,
+    runs: u16,
+) = bool {
+    Once::clear(numbers, 1)
+    Command::open(asker, 100, 0)
+    _ = Command::ask(asker, [1, 2, 3])
+    var acts: u32 = 0
+    _ = ask_once(asker, numbers, acts, false)
+    _ = ask_once(asker, numbers, acts, true)
+    numbers.run = numbers.run +% runs
+
+    for _ in 1..3 {
+        when ask_once(asker, numbers, acts, false) {
+            InDoubt -> ret acts == 1
+            _ -> none
+        }
+    }
+
+    false
+}
+
+test_passed_runs(
+    change out: Stdout,
+    change asker: Command::Asker<25>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 4>,
+) = none {
+    is_near = is_in_doubt_after(asker, numbers, 1) and is_in_doubt_after(asker, numbers, 32_767)
+    say(out, "a command is in doubt when a later run came in between ", is_near)
+    is_far = is_in_doubt_after(asker, numbers, 32_768)
+
+    say(out, "also when that run is as far away as can be ", is_far)
+}
+
+run_command(
+    change left: Link::End<32, 4>,
+    change right: Link::End<32, 4>,
+    change asker: Command::Asker<25>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 4>,
+    start: u32,
+    end: u32,
+) = u32 {
+    for now in start..end, reduce acts: u32 = 0 {
+        moment = now as u32
+        var line: Bounded<u8, 32> = Bounded()
+        var message: Bounded<u8, 25> = Bounded()
+
+        when Command::transmit(asker, message, moment) {
+            true -> {
+                _ = Link::send(left, message)
+            }
+            false -> none
+        }
+
+        _ = Link::transmit(left, moment, line)
+        served = serve(right, numbers, line, moment)
+        Bounded::clear(line)
+        _ = Link::transmit(right, moment, line)
+
+        for byte in line {
+            when Link::receive(left, byte, moment) {
+                Message -> {
+                    _ = Command::hear(asker, left.arrived.message)
+                }
+                Opened(_) -> Command::renew(asker)
+                _ -> none
+            }
+        }
+
+        acts +% served
+    }
+}
+
+test_offers(change out: Stdout, change sender: Parcel::Sender, change taker: Parcel::Taker) = none {
+    Parcel::clear(taker)
+    Parcel::offer(sender, 9, 1000, 5, 100)
+    var message: Bounded<u8, 25> = Bounded()
+
+    is_offered = (Parcel::transmit(sender, message, 1, (_) -> 7) and
+        not Parcel::transmit(sender, message, 2, (_) -> 7))
+
+    say(out, "a parcel is offered once until the time is over ", is_offered)
+    _ = Parcel::transmit(sender, message, 101, (_) -> 7)
+
+    is_new = when Parcel::hear_piece(taker, message) {
+        NewParcel(1000) -> true
+        _ -> false
+    }
+
+    is_answered = Parcel::reply(taker, message) and not Parcel::reply(taker, message)
+    say(out, "an offer gets one answer ", is_new and is_answered)
+    Parcel::decline(taker)
+    _ = Parcel::reply(taker, message)
+    _ = Parcel::hear(sender, message)
+
+    say(out, "a parcel can be declined ", not Parcel::is_under_way(sender))
+}
+
+test_parcel(change out: Stdout) = none {
+    var sender: Parcel::Sender = Parcel::Sender {
+        name = 0,
+        size = 0,
+        sum = 0,
+        next = 0,
+        progress = Empty,
+        is_due = false,
+        offered_at = 0,
+        patience = 0,
+    }
+
+    var taker: Parcel::Taker = Parcel::Taker {
+        name = 0,
+        size = 0,
+        sum = 0,
+        got = 0,
+        got_sum = 0,
+        coming = 0,
+        coming_sum = 0,
+        is_whole = false,
+        is_declined = false,
+        owes = NoAnswer,
+    }
+
+    test_offers(out, sender, taker)
+    test_pieces(out, sender, taker)
+    test_last_answer(out, sender, taker)
+
+    test_odd_pieces(out, sender, taker)
+}
+
+is_piece(arrival: Parcel::Arrival, place: u32) = bool {
+    when arrival {
+        Piece(found) -> found == place
+        _ -> false
+    }
+}
+
+is_whole(arrival: Parcel::Arrival) = bool {
+    when arrival {
+        Whole -> true
+        _ -> false
+    }
+}
+
+test_pieces(change out: Stdout, change sender: Parcel::Sender, change taker: Parcel::Taker) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    Parcel::clear(taker)
+    sum = Parcel::make_sum(20, (_) -> 7)
+    Parcel::offer(sender, 9, 20, sum, 100)
+    _ = Parcel::transmit(sender, message, 1, (_) -> 7)
+    _ = Parcel::hear_piece(taker, message)
+    _ = Parcel::reply(taker, message)
+    answer = message
+    _ = Parcel::hear(sender, message)
+    _ = Parcel::transmit(sender, message, 2, (_) -> 7)
+    piece = message
+    is_first = is_piece(Parcel::hear_piece(taker, message), 0)
+    message = piece
+    is_same_again = is_piece(Parcel::hear_piece(taker, message), 0)
+    say(out, "a piece that was not written comes again ", is_first and is_same_again)
+    _ = Parcel::finish_writing(taker)
+    message = piece
+    is_refused = not is_piece(Parcel::hear_piece(taker, message), 0)
+    say(out, "a piece nobody wants leaves an empty message ", is_refused and length(message) == 0)
+    Parcel::offer(sender, 9, 21, sum, 100)
+    message = answer
+    _ = Parcel::hear(sender, message)
+    is_offered = Parcel::transmit(sender, message, 3, (_) -> 7) and length(message) == 17
+    say(out, "an answer to an earlier offer changes nothing ", is_offered)
+    Parcel::offer(sender, 10, 0, Parcel::make_sum(0, (_) -> 0), 100)
+    _ = Parcel::transmit(sender, message, 4, (_) -> 7)
+    is_whole_now = is_whole(Parcel::hear_piece(taker, message))
+    _ = Parcel::reply(taker, message)
+    _ = Parcel::hear(sender, message)
+    is_done = not Parcel::is_under_way(sender)
+
+    say(out, "a parcel of no bytes is whole at once ", is_whole_now and is_done)
+}
+
+@function """
+Brings a parcel of 20 bytes across in two pieces, and gives the time after it.
+"""
+carry_pieces(change sender: Parcel::Sender, change taker: Parcel::Taker) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    Parcel::clear(taker)
+    Parcel::offer(sender, 11, 20, Parcel::make_sum(20, (_) -> 7), 100)
+    _ = Parcel::transmit(sender, message, 1, (_) -> 7)
+    _ = Parcel::hear_piece(taker, message)
+    _ = Parcel::reply(taker, message)
+    _ = Parcel::hear(sender, message)
+
+    for now in 2..3 {
+        _ = Parcel::transmit(sender, message, now as u32, (_) -> 7)
+        _ = Parcel::hear_piece(taker, message)
+        _ = Parcel::finish_writing(taker)
+    }
+}
+
+is_offer(message: Bounded<u8, 25>) = bool -> length(message) == 17 and message[16] == 0xB1
+
+test_last_answer(
+    change out: Stdout,
+    change sender: Parcel::Sender,
+    change taker: Parcel::Taker,
+) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    carry_pieces(sender, taker)
+    is_quiet = not Parcel::transmit(sender, message, 102, (_) -> 7)
+    is_asked = Parcel::transmit(sender, message, 103, (_) -> 7) and is_offer(message)
+    say(out, "a lost last answer is asked for again ", is_quiet and is_asked)
+    _ = Parcel::hear_piece(taker, message)
+    _ = Parcel::reply(taker, message)
+    _ = Parcel::hear(sender, message)
+    say(out, "and then the parcel is over ", not Parcel::is_under_way(sender))
+    Parcel::offer(sender, 12, 60, Parcel::make_sum(60, (_) -> 7), 100)
+    _ = Parcel::transmit(sender, message, 200, (_) -> 7)
+    _ = Parcel::hear_piece(taker, message)
+    _ = Parcel::reply(taker, message)
+    _ = Parcel::hear(sender, message)
+    _ = Parcel::transmit(sender, message, 201, (_) -> 7)
+    Parcel::renew(sender)
+    is_asked_first = Parcel::transmit(sender, message, 202, (_) -> 7) and is_offer(message)
+
+    say(out, "a parcel asks for its place when the link opens again ", is_asked_first)
+}
+
+test_odd_pieces(
+    change out: Stdout,
+    change sender: Parcel::Sender,
+    change taker: Parcel::Taker,
+) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    Parcel::clear(taker)
+    Parcel::offer(sender, 13, 20, Parcel::make_sum(20, (_) -> 7), 100)
+    _ = Parcel::transmit(sender, message, 1, (_) -> 7)
+    offer = message
+    _ = Parcel::hear_piece(taker, message)
+    no_bytes: [u8; 9] = [13, 0, 0, 0, 0, 0, 0, 0, 0xB3]
+    message = map(no_bytes, (byte) -> byte)
+    is_refused = not is_piece(Parcel::hear_piece(taker, message), 0)
+    say(out, "a piece with no bytes is no piece ", is_refused)
+    taker.got = 20
+    message = offer
+    _ = Parcel::hear_piece(taker, message)
+
+    say(out, "a parcel cut off before its last look starts again ", taker.got == 0)
+}
+
+count_failures(change plan: Recovery::Plan<2>, part: Recovery::Part, gap: u32, most: u32) = u32 {
+    parts: [Recovery::Part; 2] = [part, part]
+    _ = Recovery::begin(plan, parts, 0)
+
+    for time in 0..10_000_000, reduce count: u32 = 0 {
+        now = time as u32
+
+        when Recovery::choose_step(plan, now) {
+            Start(other) -> {
+                Recovery::note_started(plan, other)
+                count
+            }
+            Stop(other) -> {
+                Recovery::note_stopped(plan, other)
+                count
+            }
+            ResetBoard(_) -> ret count
+            Rest -> when (Recovery::is_up(plan) and now % gap == 0, count < most) {
+                (true, true) -> {
+                    Recovery::note_failed(plan, 0, now)
+                    count +% 1
+                }
+                (_, false) -> ret 1_000_000
+                (false, true) -> count
+            }
+        }
+    }
+}
+
+count_slow_starts(change plan: Recovery::Plan<2>) = u32 {
+    part: Recovery::Part = Recovery::Part {
+        needs = 0,
+        limit = 3,
+        steady = 10_000,
+        pause = 500,
+        patience = 60_000,
+    }
+
+    _ = Recovery::begin(plan, [part, part], 0)
+    var started_at: u32 = 0
+    var fails_at: u32 = 0xFFFF_FFFF
+
+    for time in 0..1_000_000, reduce count: u32 = 0 {
+        now = time as u32
+
+        when Recovery::choose_step(plan, now) {
+            Start(other) -> when other {
+                0 -> started_at = now
+                _ -> none
+            }
+            Stop(other) -> Recovery::note_stopped(plan, other)
+            ResetBoard(_) -> ret count
+            Rest -> none
+        }
+
+        when now == started_at +% 15_000 {
+            true -> {
+                Recovery::note_started(plan, 0)
+                Recovery::note_started(plan, 1)
+                fails_at = now +% 100
+            }
+            false -> none
+        }
+
+        when now == fails_at {
+            true -> {
+                Recovery::note_failed(plan, 0, now)
+                count +% 1
+            }
+            false -> count
+        }
+    }
+}
+
+make_part(limit: u8, steady: u32, pause: u32) = Recovery::Part {
+    Recovery::Part {
+        needs = 0,
+        limit = limit,
+        steady = clamp(steady, Time::Span),
+        pause = clamp(pause, Time::Span),
+        patience = 100,
+    }
+}
+
+test_limits(change out: Stdout, change plan: Recovery::Plan<2>) = none {
+    is_reset = count_failures(plan, make_part(3, 10_000, 50), 9000, 20) == 4
+    say(out, "failures in a row reach the limit ", is_reset)
+    is_never = count_failures(plan, make_part(3, 10_000, 50), 20_000, 20) == 1_000_000
+    say(out, "a part that does well in between never does ", is_never)
+    is_long = count_failures(plan, make_part(8, 60_000, 500), 100, 20) == 9
+    say(out, "long pauses do not hide the limit ", is_long)
+    is_highest = count_failures(plan, make_part(255, 1000, 1), 7, 400) == 256
+    say(out, "the highest limit works too ", is_highest)
+    is_slow = count_slow_starts(plan) == 4
+    say(out, "a slow start does not hide a failure ", is_slow)
+
+    circle: [Recovery::Part; 2] = [
+        Recovery::Part { needs = 2, limit = 3, steady = 1000, pause = 10, patience = 50 },
+        Recovery::Part { needs = 1, limit = 3, steady = 1000, pause = 10, patience = 50 },
+    ]
+
+    say(out, "parts in a circle are refused ", not Recovery::begin(plan, circle, 0))
+}
+
+test_watch(change out: Stdout) = none {
+    var watch: Watch::Watch = Watch::start(100, 0)
+    is_told = Watch::hear(watch, 990) == CameBack
+    say(out, "a silence that look missed is told by hear ", is_told)
+    is_soon = Watch::find_sleep_time(watch, 1090) == 1 and Watch::find_sleep_time(watch, 1091) == 0
+    say(out, "look has news as soon as the silence is too long ", is_soon)
+    is_right = Watch::look(watch, 1090) == Unchanged and Watch::look(watch, 1091) == WentQuiet
+
+    say(out, "and not before ", is_right)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns left: Link::End<32, 4> = left_store
+    owns right: Link::End<32, 4> = right_store
+    owns plan: Recovery::Plan<2> = plan_store
+    owns ledger: Once::Ledger<u32, 4> = ledger_store
+    owns asker: Command::Asker<25> = asker_store
+    owns numbers: Once::Ledger<Bounded<u8, 4>, 4> = numbers_store
+
+    on start {
+        test_incoming(out)
+        test_unplugged(out, left, right)
+        test_pause(out, left, right)
+        test_size(out, left)
+        test_runs(out, ledger)
+        test_store(out, ledger)
+        test_label(out)
+        test_part(out)
+        test_other_runs(out)
+        test_places(out, ledger)
+        test_plan(out, plan)
+        test_limits(out, plan)
+        test_watch(out)
+        test_command(out, left, right, asker, numbers)
+        test_lost_count(out, left, right, asker, numbers)
+        test_passed_runs(out, asker, numbers)
+        test_parcel(out)
+
+        Linux::exit(0)
+    }
+}

@@ -1,0 +1,244 @@
+module Improve::Arithmetic::GatheredParts {
+    use Base::Wide
+    use Improve::Arithmetic::Folding
+    use Improve::Rounds::Settling
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Backend
+    use Work
+
+    most_parts: usize = 8
+
+    bits_in(most: u64) = u32 {
+        for bits in 0..63 {
+            when most >> bits {
+                0 -> ret bits
+                _ -> none
+            }
+        }
+
+        64
+    }
+
+    type Part: record {
+        value: u32
+        by: u32
+        limit: u32
+    }
+
+    type Gathering: record {
+        open: Bounded<Part, 32>
+        parts: Bounded<Part, most_parts>
+        covered: Bounded<u32, 256>
+        is_chained: bool
+    }
+
+    run(change work: Work::Tables) = bool {
+        _ = Backend::takes_words(work) or ret false
+
+        for block in work.improve.order, reduce changed: bool = false {
+            in_block = gather_in(work, block)
+
+            changed or in_block
+        }
+    } $ {
+        public
+    }
+
+    list_unions(change work: Work::Tables, block: u32) = none {
+        Bounded::clear(work.improve.pending)
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            held = work.program.operations[at]
+
+            when held.kind {
+                OrBits -> Bounded::append(work.improve.pending, at)
+                _ -> none
+            }
+
+            held.next
+        }
+    }
+
+    gather_in(change work: Work::Tables, block: u32) = bool {
+        list_unions(work, block)
+        count = length(work.improve.pending)
+
+        var gathering: Gathering = Gathering {
+            open = Bounded(),
+            parts = Bounded(),
+            covered = Bounded(),
+            is_chained = false,
+        }
+
+        for back in 1..count, reduce changed: bool = false {
+            root = work.improve.pending[count - back]
+            is_inner = any(gathering.covered, (value) -> value == root)
+
+            when not is_inner and find_parts(work, gathering, root) {
+                true -> {
+                    rebuild(work, block, root, gathering.parts)
+                    true
+                }
+                false -> changed
+            }
+        }
+    }
+
+    find_parts(work: Work::Tables, change gathering: Gathering, root: u32) = bool {
+        limit: u32 = work.program.operations[root].width * 8
+        Bounded::clear(gathering.open)
+        Bounded::clear(gathering.parts)
+        Bounded::append(gathering.open, Part { value = root, by = 0, limit = limit })
+        gathering.is_chained = false
+
+        for _ in 1..64 {
+            count = length(gathering.open)
+
+            when count {
+                0 -> ret gathering.is_chained and length(gathering.parts) >= 2
+                _ -> none
+            }
+
+            part = gathering.open[count - 1]
+            Bounded::shorten(gathering.open, count - 1)
+            _ = take_part(work, gathering, part) or ret false
+        }
+
+        false
+    }
+
+    has_room(gathering: Gathering) = bool {
+        (length(gathering.open) < 30 and length(gathering.parts) < most_parts and
+            length(gathering.covered) < 256)
+    }
+
+    take_part(work: Work::Tables, change gathering: Gathering, part: Part) = bool {
+        _ = has_room(gathering) or ret false
+        at = Folding::plain_source(work, part.value)
+        held = work.program.operations[at]
+        is_moved = held.kind == ShiftLeft and Folding::is_number(work, held.second)
+
+        when (held.kind, is_moved) {
+            (OrBits, false) -> {
+                Bounded::append(gathering.covered, at)
+                open(gathering, part, held.first)
+                open(gathering, part, held.second)
+                true
+            }
+            (ShiftLeft, true) -> take_moved(work, gathering, part, held)
+            _ -> take_leaf(gathering, part, at, held)
+        }
+    }
+
+    open(change gathering: Gathering, part: Part, value: u32) = none {
+        when length(gathering.open) < 32 {
+            true -> Bounded::append(
+                gathering.open,
+                Part { value = value, by = part.by, limit = part.limit },
+            )
+            false -> none
+        }
+    }
+
+    take_moved(
+        work: Work::Tables,
+        change gathering: Gathering,
+        part: Part,
+        held: Program::Operation,
+    ) = bool {
+        by: u32 = clamp(Folding::bits_of(work, held.second), u32)
+        _ = by < 64 or ret false
+        inner = work.program.operations[Folding::plain_source(work, held.first)]
+        room: u32 = held.width * 8
+        var moved: Part = part
+        moved.value = held.first
+        moved.by = part.by +| by
+        moved.limit = min([part.limit, room +| part.by])
+        gathering.is_chained = gathering.is_chained or inner.kind == OrBits
+        open(gathering, moved, held.first)
+
+        true
+    }
+
+    take_leaf(change gathering: Gathering, part: Part, at: u32, held: Program::Operation) = bool {
+        _ = not (held.negative or held.is_float) or ret false
+        _ = held.high != 0 or ret true
+        fits = part.by < 64 and bits_in(held.high) +| part.by <= part.limit
+
+        when fits and length(gathering.parts) < most_parts {
+            true -> {
+                Bounded::append(
+                    gathering.parts,
+                    Part { value = at, by = part.by, limit = part.limit },
+                )
+
+                true
+            }
+            false -> false
+        }
+    }
+
+    put(
+        change work: Work::Tables,
+        places: (u32, u32),
+        kind: Program::OperationKind,
+        operands: (u32, u32),
+        most: Wide::Wide,
+    ) = u32 {
+        (block, root) = places
+        (first, second) = operands
+        held = work.program.operations[root]
+        var made: Program::Operation = Builder::ranged(kind, Wide::zero, most)
+        made.first = first
+        made.second = second
+        made.node = held.node
+        made.is_secret = held.is_secret
+        number = Folding::float(work, made)
+        Settling::put_before(work, block, root, number)
+
+        number
+    }
+
+    most_of(work: Work::Tables, part: Part) = Wide::Wide {
+        bits = bits_in(work.program.operations[part.value].high)
+
+        Wide::subtract(Wide::power_of_two(bits +| part.by), Wide::one)
+    }
+
+    raise(change work: Work::Tables, places: (u32, u32), part: Part) = u32 {
+        when part.by {
+            0 -> part.value
+            by -> {
+                number = Folding::number(work, by, false)
+                put(work, places, ShiftLeft, (part.value, number), most_of(work, part))
+            }
+        }
+    }
+
+    rebuild(
+        change work: Work::Tables,
+        block: u32,
+        root: u32,
+        parts: Bounded<Part, most_parts>,
+    ) = none {
+        places = (block, root)
+        last = length(parts) -| 1
+        _ = last > 0 or ret
+        first = raise(work, places, parts[0])
+        start = (first, most_of(work, parts[0]))
+
+        (joined, _) = for index in 1..(last -% 1), reduce state: (u32, Wide::Wide) = start {
+            (joined, most) = state
+            raised = raise(work, places, parts[index])
+            new_most = Wide::larger(most, most_of(work, parts[index]))
+
+            (put(work, places, OrBits, (joined, raised), new_most), new_most)
+        }
+
+        raised = raise(work, places, parts[last])
+        work.program.operations[root].first = joined
+        work.program.operations[root].second = raised
+    }
+}

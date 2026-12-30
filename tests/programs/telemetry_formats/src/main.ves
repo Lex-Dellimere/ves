@@ -1,0 +1,259 @@
+use Dice
+use Encoding::CBOR
+use Encoding::Hexadecimal
+use Telemetry::CCSDS
+use Telemetry::MAVLink
+use Telemetry::SenML
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+make_bytes(text: [u8; ..200]) = Bounded<u8, 100> {
+    var bytes: Bounded<u8, 100> = Bounded()
+    _ = Hexadecimal::read(bytes, text)
+
+    bytes
+}
+
+autopilot: MAVLink::Speaker = MAVLink::Speaker { system = 1, component = 1 }
+
+@function """
+The extra byte of a heartbeat, the only message that this program knows.
+"""
+find_extra(message: MAVLink::Message) = Maybe<u8> {
+    when message {
+        0 -> Some(50)
+        0x01_0203 -> Some(7)
+        _ -> Nothing
+    }
+}
+
+@function """
+How many frames a reader finds in some bytes.
+"""
+count_frames(change reader: MAVLink::Reader, bytes: [u8; ..300]) = u32 {
+    var count: u32 = 0
+
+    for byte in bytes {
+        when MAVLink::receive(reader, byte, (message) -> find_extra(message)) {
+            Some(_) -> count = count +| 1
+            Nothing -> none
+        }
+    }
+
+    count
+}
+
+try_mavlink(change out: Stdout) = none {
+    var line: Bounded<u8, 300> = Bounded()
+    heartbeat: [u8; 9] = [0, 0, 0, 0, 2, 3, 81, 4, 3]
+    _ = MAVLink::write(line, autopilot, 7, 0, 50, heartbeat)
+    is_whole = line == make_bytes("fd090000070101000000000000000203510403a4ac")
+    Bounded::clear(line)
+    short: [u8; 9] = [5, 0, 0, 0, 0, 0, 0, 0, 0]
+    _ = MAVLink::write(line, autopilot, 8, 0, 50, short)
+    is_short = line == make_bytes("fd01000008010100000005d17f")
+    say(out, "a heartbeat has the bytes of MAVLink 2 ", is_whole and is_short)
+    var reader: MAVLink::Reader = MAVLink::make_empty()
+    var frame: Maybe<MAVLink::Frame> = Nothing
+
+    for byte in line {
+        when MAVLink::receive(reader, byte, (message) -> find_extra(message)) {
+            Some(found) -> frame = Some(found)
+            Nothing -> none
+        }
+    }
+
+    is_back = when frame {
+        Some(found) -> {
+            is_first = found.count == 8 and found.speaker == autopilot
+
+            is_first and MAVLink::read_data(found, 0) == 5 and MAVLink::read_data(found, 8) == 0
+        }
+        Nothing -> false
+    }
+
+    say(out, "and comes back with the zeros that were left out ", is_back)
+}
+
+@function """
+Sends a frame of a message, and gives how many the reader finds.
+"""
+pass_on(change reader: MAVLink::Reader, message: MAVLink::Message, damaged_at: usize) = u32 {
+    var line: Bounded<u8, 300> = Bounded()
+    data: [u8; 9] = [0xFD, 1, 2, 3, 4, 5, 6, 7, 8]
+    _ = MAVLink::write(line, autopilot, 1, message, 50, data)
+
+    when damaged_at < length(line) {
+        true -> line[damaged_at] = line[damaged_at] ^ 1
+        false -> none
+    }
+
+    count_frames(reader, line)
+}
+
+@function """
+Whatever comes before them, 40 good frames are found, and no more.
+"""
+try_strange_frames(change out: Stdout) = none {
+    var is_right: bool = true
+
+    for damaged_at in 0..20 {
+        var reader: MAVLink::Reader = MAVLink::make_empty()
+        _ = count_frames(reader, [0x00, 0x11, 0xFD])
+        var count: u32 = pass_on(reader, 0, damaged_at)
+        count = count +| pass_on(reader, 9, 300)
+
+        for _ in 1..40 {
+            count = count +| pass_on(reader, 0, 300)
+        }
+
+        is_right = is_right and count == 40
+    }
+
+    say(out, "noise and damage cost no good frame ", is_right)
+
+    var reader: MAVLink::Reader = MAVLink::make_empty()
+    is_none = pass_on(reader, 0, 12) == 0 and reader.damaged == 1
+
+    say(out, "a frame with a wrong sum is counted ", is_none)
+}
+
+@function """
+A message whose number takes three bytes.
+"""
+try_large_number(change out: Stdout) = none {
+    var line: Bounded<u8, 300> = Bounded()
+    var reader: MAVLink::Reader = MAVLink::make_empty()
+    var number: u32 = 0
+    _ = MAVLink::write(line, autopilot, 1, 0x01_0203, 7, [1, 2, 3])
+
+    for byte in line {
+        when MAVLink::receive(reader, byte, (message) -> find_extra(message)) {
+            Some(frame) -> number = frame.message
+            Nothing -> none
+        }
+    }
+
+    has_bytes = when line {
+        [_, _, _, _, _, _, _, 3, 2, 1, ..] -> true
+        _ -> false
+    }
+
+    say(out, "a large number of a message comes back ", has_bytes and number == 0x01_0203)
+}
+
+@function """
+A list with room for one packet and one without, and a list of measurements without a front.
+"""
+try_edges(change out: Stdout) = none {
+    front = CCSDS::Front { is_command = false, has_time = false, source = 1, count = 1 }
+    var list: Bounded<u8, 9> = Bounded()
+    is_whole = CCSDS::write(list, front, [1, 2, 3]) and length(list) == 9
+    Bounded::clear(list)
+    is_refused = not CCSDS::write(list, front, [1, 2, 3, 4]) and length(list) == 0
+    say(out, "a list without room takes no packet ", is_whole and is_refused)
+    var writer: CBOR::Writer<8> = CBOR::make_empty()
+    SenML::begin(writer, 0, "", 0)
+
+    say(out, "measurements may have no common front ", writer.bytes == [0x81, 0xA0])
+}
+
+try_ccsds(change out: Stdout) = none {
+    var list: Bounded<u8, 40> = Bounded()
+
+    telemetry = CCSDS::Front { is_command = false, has_time = true, source = 0x123, count = 0x2ABC }
+
+    command = CCSDS::Front { is_command = true, has_time = false, source = 5, count = 0 }
+    is_first = CCSDS::write(list, telemetry, [1, 2, 3, 4])
+    is_second = CCSDS::write(list, command, [9])
+    is_right = list == make_bytes("0923eabc0003010203041005c000000009")
+    is_empty = not CCSDS::write(list, command, [])
+
+    say(
+        out,
+        "packets stand one behind the other ",
+        is_first and is_second and is_right and is_empty,
+    )
+
+    is_back = when CCSDS::read(list, 0) {
+        Some(packet) -> {
+            is_same = packet.front == telemetry and packet.first == 6 and packet.size == 4
+
+            is_same and packet.behind == 10
+        }
+        Nothing -> false
+    }
+
+    is_next = when CCSDS::read(list, 10) {
+        Some(packet) -> packet.front == command and packet.size == 1 and packet.behind == 17
+        Nothing -> false
+    }
+
+    is_end = when CCSDS::read(list, 17) {
+        Some(_) -> false
+        Nothing -> true
+    }
+
+    say(out, "and come back ", is_back and is_next and is_end)
+    Bounded::shorten(list, min([length(list), 8]))
+
+    is_cut = when CCSDS::read(list, 0) {
+        Some(_) -> false
+        Nothing -> true
+    }
+
+    last: CCSDS::Count = 16_383
+
+    say(
+        out,
+        "a cut one is none, and the count goes round ",
+        is_cut and CCSDS::find_next_count(last) == 0,
+    )
+}
+
+read_byte(bytes: [u8; ..64], place: usize) = u8 {
+    when place < length(bytes) {
+        true -> bytes[place]
+        false -> 0
+    }
+}
+
+try_senml(change out: Stdout) = none {
+    var writer: CBOR::Writer<64> = CBOR::make_empty()
+    SenML::begin(writer, 2, "urn:dev:1/", 1_700_000_000)
+    SenML::write_number(writer, "warmth", "Cel", 21.5)
+    SenML::write_truth(writer, "open", true)
+    first = make_bytes("83a2216a75726e3a6465763a312f221a6553f100a3006677")
+    second = make_bytes("61726d7468016343656c02fa41ac0000a200646f70656e04f5")
+    size = length(first)
+    has_first = all(enumerate(first), ((index, byte)) -> read_byte(writer.bytes, index) == byte)
+
+    has_second = all(
+        enumerate(second),
+        ((index, byte)) -> read_byte(writer.bytes, size +| index) == byte,
+    )
+
+    is_whole = has_first and has_second and length(writer.bytes) == size +| length(second)
+
+    say(out, "measurements have their names and units ", is_whole)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+
+    on start {
+        try_mavlink(out)
+        try_strange_frames(out)
+        try_large_number(out)
+        try_edges(out)
+        try_ccsds(out)
+        try_senml(out)
+
+        Linux::exit(0)
+    }
+}

@@ -1,0 +1,332 @@
+module Archives::Files {
+    use Archives::Bytes
+    use Archives::Contents
+    use Archives::Objects
+    use Archives::Refusing
+    use Diagnostics::Report
+    use Linux::Children
+    use Project::Loading
+    use Source::Words
+    use Work
+
+    first_mark: u64 = 0x0A3E_6863_7261_3C21
+    thin_mark: u64 = 0x0A3E_6E69_6874_3C21
+    end_mark: u16 = 0x0A60
+    header_size: u32 = 60
+    slash: u8 = 0x2F
+    space: u8 = 0x20
+
+    read_all(change work: Work::Tables, disk: Files) = none {
+        when any(work.names.list, (named) -> named.kind == ForeignName) {
+            true -> none
+            false -> ret
+        }
+
+        for number in 1..(length(work.tree.nodes) - 1) {
+            when work.tree.nodes[number].kind == ExternItem {
+                true -> read_one(work, disk, number as u32)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    word_of(work: Work::Tables, item: u32) = u32 {
+        work.tree.nodes[work.tree.nodes[item].first].word
+    }
+
+    read_one(change work: Work::Tables, disk: Files, item: u32) = none {
+        word = word_of(work, item)
+
+        when any(work.archives.files, (held) -> held.word == word) {
+            true -> ret
+            false -> none
+        }
+
+        when length(work.archives.files) < Contents::most_archives {
+            true -> none
+            false -> {
+                Refusing::open(work, item)
+                Report::add(work, "a project names at most 256 archives")
+                Report::finish(work)
+
+                ret
+            }
+        }
+
+        size: u32 = length(work.path)
+        start: u32 = length(work.archives.bytes)
+
+        for index in 1..Words::size_of(work.words, word) {
+            letter = Words::letter(work.words, word, index -% 1)
+            Loading::add_letter(work, letter)
+        }
+
+        found = (Children::is_plain_file(work.path) and
+            Linux::read_file(disk, work.path, work.archives.bytes))
+
+        Bounded::shorten(work.path, size)
+
+        when found {
+            true -> none
+            false -> Bounded::shorten(work.archives.bytes, start)
+        }
+
+        Bounded::append(
+            work.archives.files,
+            Contents::Archive {
+                item = item,
+                word = word,
+                start = start,
+                count = (length(work.archives.bytes) -| start) as u32,
+                is_found = found,
+                is_told = false,
+                long_names = 0,
+                long_count = 0,
+            },
+        )
+    }
+
+    library_of(work: Work::Tables, node: u32) = u32 {
+        for item in node..(length(work.tree.nodes) - 1) {
+            when work.tree.nodes[item].kind == ExternItem {
+                true -> ret word_of(work, item as u32)
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    file_of(work: Work::Tables, function: u32) = Maybe<u32> {
+        when library_of(work, work.program.functions[function].node) {
+            0 -> Nothing
+            word -> file_named(work, word)
+        }
+    } $ {
+        public
+    }
+
+    file_named(work: Work::Tables, word: u32) = Maybe<u32> {
+        for index in 1..length(work.archives.files) {
+            when work.archives.files[index -% 1].word == word {
+                true -> ret Some((index -% 1) as u32)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    split_all(change work: Work::Tables) = none {
+        when work.archives.is_read {
+            true -> ret
+            false -> none
+        }
+
+        work.archives.is_read = true
+
+        for number in 1..length(work.archives.files) {
+            when work.archives.files[number -% 1].is_found {
+                true -> split(work, (number -% 1) as u32)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    split(change work: Work::Tables, number: u32) = none {
+        held = work.archives.files[number]
+
+        when Bytes::long(work, held.start) {
+            ^first_mark -> none
+            ^thin_mark -> {
+                Refusing::file(
+                    work,
+                    number,
+                    " is a thin archive, which holds the paths of its members and not their bytes",
+                )
+
+                ret
+            }
+            _ -> {
+                Refusing::file(work, number, " does not begin as an ar archive does")
+
+                ret
+            }
+        }
+
+        _ = for _ in 0..Contents::most_members, reduce at: u32 = 8 {
+            when at >= held.count {
+                true -> ret
+                false -> none
+            }
+
+            size = when has_header(work, held, at) {
+                true -> size_at(work, held.start +% at +% 48)
+                false -> Nothing
+            }
+
+            when size {
+                Some(count) -> {
+                    room = (held.count -% at) -% header_size
+
+                    when count <= room {
+                        true -> none
+                        false -> {
+                            Refusing::file(work, number, " is cut short inside a member")
+
+                            ret
+                        }
+                    }
+
+                    good = take_member(work, number, held.start +% at, count)
+
+                    when good {
+                        true -> none
+                        false -> ret
+                    }
+
+                    at +% header_size +% ((count +% 1) & 0xFFFF_FFFE)
+                }
+                Nothing -> {
+                    Refusing::file(work, number, " holds a member with a broken header")
+
+                    ret
+                }
+            }
+        }
+
+        Refusing::file(work, number, " holds more members than this compiler reads")
+    }
+
+    has_header(work: Work::Tables, held: Contents::Archive, at: u32) = bool {
+        held.count -| at >= header_size and Bytes::half(work, held.start + at + 58) == end_mark
+    }
+
+    size_at(work: Work::Tables, at: u32) = Maybe<u32> {
+        when Bytes::byte(work, at) {
+            0x30..0x39 -> none
+            _ -> ret Nothing
+        }
+
+        total: u64 = number_at(work, at, 10)
+
+        when total < Contents::most_bytes {
+            true -> Some(wrap(total, u32))
+            false -> Nothing
+        }
+    }
+
+    is_digit(letter: u8) = bool -> letter >= 0x30 and letter <= 0x39
+
+    number_at(work: Work::Tables, at: u32, most: u32) = u64 {
+        for index in 1..most, reduce total: u64 = 0 {
+            digit = Bytes::byte(work, at + (index - 1))
+
+            when digit {
+                0x30..0x39 -> (total *% 10) +% (digit -% 0x30)
+                _ -> ret total
+            }
+        }
+    }
+
+    take_member(change work: Work::Tables, file: u32, header: u32, count: u32) = bool {
+        start = header +% header_size
+        second = Bytes::byte(work, header + 1)
+        is_special = Bytes::byte(work, header) == slash and not is_digit(second)
+
+        when (is_special, second == slash) {
+            (true, true) -> {
+                work.archives.files[file].long_names = start
+                work.archives.files[file].long_count = count
+
+                ret true
+            }
+            (true, false) -> ret true
+            (false, _) -> none
+        }
+
+        when length(work.archives.members) < Contents::most_members {
+            true -> none
+            false -> {
+                Refusing::file(work, file, " holds more members than this compiler reads")
+
+                ret false
+            }
+        }
+
+        name = name_of(work, file, header)
+        var member: Contents::Member = empty_member
+        member.archive = file
+        member.name = name
+        member.start = start
+        member.count = count
+        Bounded::append(work.archives.members, member)
+
+        Objects::read(work, wrap(length(work.archives.members) -% 1, u32))
+    }
+
+    empty_member: Contents::Member = Contents::Member {
+        archive = 0,
+        name = 0,
+        start = 0,
+        count = 0,
+        sections = 0,
+        section_count = 0,
+        symbols = 0,
+        symbol_count = 0,
+        symbol_section = 0,
+        names = 0,
+        names_count = 0,
+        titles = 0,
+        titles_count = 0,
+        first_place = 0,
+        first_definition = 0,
+        definition_count = 0,
+        turn = 0,
+        is_used = false,
+    }
+
+    name_of(change work: Work::Tables, file: u32, header: u32) = u32 {
+        held = work.archives.files[file]
+        is_long = Bytes::byte(work, header) == slash
+
+        distance: u64 = when is_long {
+            true -> number_at(work, header +% 1, 15)
+            false -> 0
+        }
+
+        when is_long and distance >= held.long_count {
+            true -> ret Words::add_text(work.words, "a member with no name")
+            false -> none
+        }
+
+        (start, most) = when is_long {
+            true -> (held.long_names +% wrap(distance, u32), held.long_count -% wrap(distance, u32))
+            false -> (header, 16 as u32)
+        }
+
+        size = size_of_name(work, start, most, is_long)
+
+        Words::add(work.words, work.archives.bytes, start, size)
+    }
+
+    size_of_name(work: Work::Tables, start: u32, most: u32, is_long: bool) = u32 {
+        for index in 1..most {
+            letter = Bytes::byte(work, start + (index - 1))
+            ends = letter == slash or letter == 0x0A or (letter == space and not is_long)
+
+            when ends {
+                true -> ret index -% 1
+                false -> none
+            }
+        }
+
+        most
+    }
+}

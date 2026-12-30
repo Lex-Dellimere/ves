@@ -1,0 +1,292 @@
+@module """
+A web server and six browsers on one cable, with a clock that the test moves.
+"""
+module World {
+    use HTTP
+    use HTTP::Client
+    use HTTP::WebServer
+    use Net::IP
+    use Net::IP::Header
+    use Net::TCP
+
+    @type """
+    news is what the reply has come to. words is what the browser says when its stream is open.
+    """
+    type Browser: record {
+        stream: TCP::Stream<2048>
+        reply: Client::Reply<512>
+        words: Bounded<u8, 256>
+        has_said: bool
+        count: u32
+        news: Client::News
+    } $ {
+        public
+    }
+
+    @type """
+    answers counts the questions that the program has answered. is_slow lets it only take them.
+    While is_cut_off holds, nothing that the board sends arrives.
+    """
+    type World: record {
+        server: WebServer::WebServer<3, 1024, 32>
+        board: IP::Host
+        desk: IP::Host
+        browsers: [Browser; 6]
+        question: HTTP::Question<32>
+        ticket: Maybe<WebServer::Ticket>
+        now: u32
+        questions: u32
+        answers: u32
+        refused: u32
+        last_port: u16
+        is_slow: bool
+        is_cut_off: bool
+        is_fitting: bool
+    } $ {
+        public
+    }
+
+    type Which: usize ? 0..5 $ {
+        public
+    }
+
+    port: u16 = 80 $ {
+        public
+    }
+
+    begin(change world: World) = none {
+        world.board = IP::Host { address = [10, 7, 0, 2], number = 0 }
+        world.desk = IP::Host { address = [10, 7, 0, 1], number = 0 }
+        world.now = 0xFFFF_F000
+        world.last_port = 40_000
+        world.questions = 0
+        world.answers = 0
+        world.refused = 0
+        world.is_slow = false
+        world.is_cut_off = false
+        world.is_fitting = true
+        world.ticket = Nothing
+        WebServer::open(world.server, port)
+
+        each(0..5, (index) -> TCP::clear(world.browsers[index].stream))
+    } $ {
+        public
+    }
+
+    @function """
+    Lets a browser open a stream and say these words. Without words it stays silent.
+    """
+    open_visit(change world: World, which: Which, to_port: u16, words: [u8; ..256]) = none {
+        world.last_port = world.last_port +% 1
+        own_port = world.last_port
+        start = make_start(world)
+        board: IP::Address = [10, 7, 0, 2]
+        TCP::open(world.browsers[which].stream, board, to_port, own_port, start, world.now)
+
+        is_head = when words {
+            [0x48, ..] -> true
+            _ -> false
+        }
+
+        Client::clear(world.browsers[which].reply, is_head)
+        world.browsers[which].count = 0
+        Bounded::clear(world.browsers[which].words)
+        Bounded::append_all(world.browsers[which].words, words)
+        world.browsers[which].has_said = false
+        world.browsers[which].news = NoNews
+    } $ {
+        public
+    }
+
+    make_start(world: World) = u32 -> world.now *% 2_654_435_761
+
+    run(change world: World, steps: usize) = none {
+        each(1..steps, (_) -> step(world))
+    } $ {
+        public
+    }
+
+    @function """
+    Ten milliseconds of the board, the browsers and the cable.
+    """
+    step(change world: World) = none {
+        world.now = world.now +% 10
+        start = make_start(world)
+        now = world.now
+        WebServer::update(world.server, start, now)
+        answer_questions(world)
+        each(0..5, (index) -> go_on(world.browsers[index], now))
+        carry_from_board(world)
+
+        carry_from_desk(world)
+    }
+
+    answer_questions(change world: World) = none {
+        for _ in 1..3 {
+            ticket = when WebServer::take_question(world.server, world.question) {
+                Some(ticket) -> ticket
+                Nothing -> ret
+            }
+
+            world.ticket = Some(ticket)
+            world.questions = world.questions +% 1
+
+            when world.is_slow {
+                true -> none
+                false -> answer(world, ticket)
+            }
+        }
+    }
+
+    @function """
+    The page is the path and the body of the question, or a long one.
+    """
+    answer(change world: World, ticket: WebServer::Ticket) = none {
+        var page: Bounded<u8, 1024> = Bounded()
+        path = world.question.path
+
+        status: HTTP::Status = when path {
+            [0x2F, 0x78, ..] -> NotFound
+            _ -> Fine
+        }
+
+        when path {
+            [0x2F, 0x6C, ..] -> page = map(0..1023, (_) -> 0x61 as u8)
+            _ -> {
+                Bounded::append_all(page, path)
+                Bounded::append_all(page, world.question.body)
+            }
+        }
+
+        world.is_fitting = WebServer::answer(world.server, ticket, status, "text/plain", page)
+        world.answers = world.answers +% 1
+    } $ {
+        public
+    }
+
+    go_on(change browser: Browser, now: u32) = none {
+        when TCP::update_stage(browser.stream, now) == Open and not browser.has_said {
+            true -> browser.has_said = TCP::write(browser.stream, browser.words)
+            false -> none
+        }
+
+        var bytes: Bounded<u8, 512> = Bounded()
+        _ = TCP::read(browser.stream, bytes)
+
+        browser.count = browser.count +% length(bytes) as u32
+
+        for byte in bytes {
+            when Client::receive(browser.reply, byte) {
+                NoNews -> none
+                Whole -> browser.news = Whole
+                Broken -> browser.news = Broken
+            }
+        }
+
+        when TCP::has_ended(browser.stream) {
+            true -> TCP::close(browser.stream)
+            false -> none
+        }
+    }
+
+    carry_from_board(change world: World) = none {
+        for _ in 1..32 {
+            var packet: Bounded<u8, 576> = Bounded()
+            var answer: Bounded<u8, 576> = Bounded()
+
+            when WebServer::transmit(world.server, world.board, world.now, packet) {
+                true -> none
+                false -> ret
+            }
+
+            when world.is_cut_off {
+                true -> none
+                false -> when IP::receive(world.desk, packet, answer) {
+                    Came(part) -> hear_at_desk(world, packet, part)
+                    _ -> none
+                }
+            }
+        }
+    }
+
+    hear_at_desk(change world: World, packet: Bounded<u8, 576>, part: Header::Part) = none {
+        for index in 0..5 {
+            when TCP::receive(world.browsers[index].stream, packet, part, world.now) {
+                true -> ret
+                false -> none
+            }
+        }
+    }
+
+    carry_from_desk(change world: World) = none {
+        for index in 0..5 {
+            for _ in 1..8 {
+                var packet: Bounded<u8, 576> = Bounded()
+                now = world.now
+
+                when TCP::transmit(world.browsers[index].stream, world.desk, now, packet) {
+                    true -> hear_at_board(world, packet)
+                    false -> none
+                }
+            }
+        }
+    }
+
+    hear_at_board(change world: World, packet: Bounded<u8, 576>) = none {
+        var answer: Bounded<u8, 576> = Bounded()
+
+        when IP::receive(world.board, packet, answer) {
+            Came(part) -> when WebServer::receive(world.server, packet, part, world.now) {
+                true -> none
+                false -> refuse(world, packet, part)
+            }
+            _ -> none
+        }
+    }
+
+    refuse(change world: World, packet: Bounded<u8, 576>, part: Header::Part) = none {
+        var answer: Bounded<u8, 576> = Bounded()
+
+        when TCP::refuse(world.board, packet, part, answer) {
+            true -> world.refused = world.refused +% 1
+            false -> ret
+        }
+
+        var other: Bounded<u8, 576> = Bounded()
+
+        when IP::receive(world.desk, answer, other) {
+            Came(reply_part) -> hear_at_desk(world, answer, reply_part)
+            _ -> none
+        }
+    }
+
+    @function """
+    How many places of the server have a visitor at this moment.
+    """
+    count_visitors(world: World) = usize {
+        count(world.server.visitors, (visitor) -> is_busy(visitor.stream.stage))
+    } $ {
+        public
+    }
+
+    is_busy(stage: TCP::Stage) = bool {
+        when stage {
+            Listening -> false
+            Closed -> false
+            Resting -> false
+            _ -> true
+        }
+    }
+
+    @function """
+    Tells whether a browser has a whole reply with this status and this body.
+    """
+    has(world: World, which: Which, status: u16, body: [u8; ..64]) = bool {
+        is_whole = world.browsers[which].news == Whole
+        is_right = world.browsers[which].reply.status == status
+
+        is_whole and is_right and world.browsers[which].reply.body == body
+    } $ {
+        public
+    }
+}

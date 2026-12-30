@@ -1,0 +1,173 @@
+@module """
+Takes free clusters for files and folders, and counts them.
+"""
+module FAT::Growth {
+    use FAT
+    use FAT::Bytes
+    use FAT::Contents
+    use FAT::Making
+    use FAT::Shape
+    use FAT::Stage
+    use FAT::Table
+
+    @type """
+    fresh is the new cluster, last the one in front of it or 0, and left how many blocks the search
+    may read. is_told says that the notes of FAT32 no longer count free clusters.
+    """
+    type Growth: record {
+        is_folder: bool
+        last: u32
+        fresh: u32
+        left: u32
+        step: u32
+        hint: u32
+        is_told: bool
+    } $ {
+        public
+    }
+
+    begin(change volume: FAT::Volume, last: u32, is_folder: bool) = Stage::Want {
+        volume.growth.is_folder = is_folder
+        volume.growth.last = last
+        volume.growth.left = volume.shape.table_blocks +| 1
+        volume.growth.step = 0
+
+        volume.growth.fresh = when Shape::has_cluster(volume.shape, volume.growth.hint) {
+            true -> volume.growth.hint
+            false -> 2
+        }
+
+        look_at_table(volume, Seek)
+    } $ {
+        public
+    }
+
+    look_at_table(change volume: FAT::Volume, stage: Stage::Stage) = Stage::Want {
+        Stage::go(volume, stage, Load(Table::find_block(volume.shape, volume.growth.fresh)))
+    }
+
+    seek(change volume: FAT::Volume) = Stage::Want {
+        when Table::find_free(volume.shape, volume.block, volume.growth.fresh) {
+            Some(cluster) -> {
+                volume.growth.fresh = cluster
+
+                when volume.growth.is_folder {
+                    true -> clear_block(volume)
+                    false -> claim(volume)
+                }
+            }
+            Nothing -> {
+                volume.growth.left = volume.growth.left -| 1
+                volume.growth.fresh = Table::find_next_block(volume.shape, volume.growth.fresh)
+
+                when volume.growth.left {
+                    0 -> Finish(NoRoom)
+                    _ -> look_at_table(volume, Seek)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    clear_block(change volume: FAT::Volume) = Stage::Want {
+        first = Shape::find_cluster(volume.shape, volume.growth.fresh)
+
+        Stage::go(volume, Clear, Renew(first +% volume.growth.step))
+    }
+
+    @function """
+    Empties the blocks of a new cluster of a folder, before anything leads to it.
+    """
+    clear(change volume: FAT::Volume) = Stage::Want {
+        volume.growth.step = volume.growth.step +| 1
+
+        when volume.growth.step < Shape::count_blocks(volume.shape) {
+            true -> clear_block(volume)
+            false -> claim(volume)
+        }
+    } $ {
+        public
+    }
+
+    claim(change volume: FAT::Volume) = Stage::Want {
+        when volume.shape.notes > 0 and not volume.growth.is_told {
+            true -> Stage::go(volume, NoteUnknown, Load(volume.shape.notes))
+            false -> look_at_table(volume, Mark)
+        }
+    }
+
+    @function """
+    Takes the number of free clusters out of the notes, so that other computers count them again.
+    """
+    write_unknown(change volume: FAT::Volume) = Stage::Want {
+        volume.growth.is_told = true
+
+        when Bytes::read_u32(volume.block, 488) {
+            0xFFFF_FFFF -> none
+            _ -> {
+                Bytes::write_u32(volume.block, 488, 0xFFFF_FFFF)
+                Stage::note_change(volume)
+            }
+        }
+
+        look_at_table(volume, Mark)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the new cluster an end, before the file or folder leads to it.
+    """
+    mark(change volume: FAT::Volume) = Stage::Want {
+        Table::write_end(volume.shape, volume.block, volume.growth.fresh)
+        Stage::note_change(volume)
+        volume.growth.hint = volume.growth.fresh +| 1
+
+        when volume.growth.last {
+            0 -> finish(volume)
+            last -> Stage::go(volume, Join, Load(Table::find_block(volume.shape, last)))
+        }
+    } $ {
+        public
+    }
+
+    join(change volume: FAT::Volume) = Stage::Want {
+        Table::write_link(volume.shape, volume.block, volume.growth.last, volume.growth.fresh)
+        Stage::note_change(volume)
+
+        finish(volume)
+    } $ {
+        public
+    }
+
+    finish(change volume: FAT::Volume) = Stage::Want {
+        when volume.growth.is_folder {
+            true -> Making::begin_cluster(volume, volume.growth.fresh)
+            false -> Contents::begin_cluster(volume, volume.growth.fresh)
+        }
+    }
+
+    begin_count(change volume: FAT::Volume) = none {
+        _ = Stage::begin(volume, Measuring) or ret
+        volume.free_clusters = 0
+        volume.growth.fresh = 2
+
+        volume.job.want = look_at_table(volume, Count)
+    } $ {
+        public
+    }
+
+    count(change volume: FAT::Volume) = Stage::Want {
+        found = Table::count_free(volume.shape, volume.block, volume.growth.fresh)
+        volume.free_clusters = volume.free_clusters +| found
+        volume.growth.fresh = Table::find_next_block(volume.shape, volume.growth.fresh)
+
+        when volume.growth.fresh {
+            2 -> Finish(Finished)
+            _ -> look_at_table(volume, Count)
+        }
+    } $ {
+        public
+    }
+}

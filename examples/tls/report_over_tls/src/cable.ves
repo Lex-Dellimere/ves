@@ -1,0 +1,180 @@
+@module """
+The USB cable as a network of two: the board, and the laptop that gets its address from the board.
+"""
+module Cable {
+    use Net::Card::NCM
+    use Net::DHCP
+    use Net::DHCP::Server
+    use Net::Ethernet
+    use Net::IP
+    use Net::IP::Header
+    use Net::TCP
+    use Net::UDP
+
+    @type """
+    arrived is the block that is being read, and leaving the one that waits for the cable. Nothing
+    else is read or sent while leaving is not empty.
+    """
+    type Cable: record {
+        port: Ethernet::Port<4>
+        host: IP::Host
+        server: Server::Server<4>
+        arrived: Bounded<u8, 2048>
+        reader: NCM::Reader
+        leaving: Bounded<u8, 2048>
+        number: u16
+    } $ {
+        public
+    }
+
+    own_address: IP::Address = [10, 7, 0, 1]
+
+    laptop: IP::Address = [10, 7, 0, 2] $ {
+        public
+    }
+
+    own_card: Ethernet::Card = [2, 0, 0, 0, 7, 1]
+
+    laptop_card: Ethernet::Card = [2, 0, 0, 0, 7, 2]
+
+    begin(change cable: Cable) = none {
+        Ethernet::open(cable.port, own_card, own_address)
+        IP::open(cable.host, own_address)
+        Server::clear(cable.server)
+        cable.server.first = laptop
+        cable.server.bits = 24
+        cable.server.span = 3_600_000
+
+        USBNetwork::start(laptop_card)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the block that waits to the cable. Gives true when there is room for another one.
+    """
+    can_send(change cable: Cable) = bool {
+        when length(cable.leaving) == 0 {
+            true -> ret true
+            false -> none
+        }
+
+        when USBNetwork::send(cable.leaving) {
+            true -> {
+                Bounded::clear(cable.leaving)
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    put_frame(change cable: Cable, front: Ethernet::Front, packet: [u8; ..1500]) = none {
+        cable.number = cable.number +% 1
+
+        _ = NCM::write(cable.leaving, cable.number, front, packet)
+    }
+
+    @function """
+    Sends a packet to the laptop. When its card is not known yet, the board asks for it, and whoever
+    sent the packet sends it again.
+    """
+    send(change cable: Cable, packet: [u8; ..1500], now: u32) = none {
+        to: IP::Address = map(0..3, (index) -> Header::read_byte(packet, index + 16))
+
+        when Ethernet::find_front(cable.port, to, now) {
+            Some(front) -> put_frame(cable, front, packet)
+            Nothing -> {
+                var question: Bounded<u8, 28> = Bounded()
+                front = Ethernet::ask(cable.port, question, to)
+                put_frame(cable, front, question)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Reads all that has come, up to eight frames, as long as an answer to each one has room.
+    """
+    take_frames(change cable: Cable, change stream: TCP::Stream<2048>, now: u32) = none {
+        for _ in 1..8 {
+            when can_send(cable) and take_frame(cable, stream, now) {
+                true -> none
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    take_frame(change cable: Cable, change stream: TCP::Stream<2048>, now: u32) = bool {
+        var front: Ethernet::Front = map(0..13, (_) -> 0)
+        var packet: Bounded<u8, 1500> = Bounded()
+
+        when NCM::receive(cable.reader, cable.arrived, front, packet) {
+            true -> none
+            false -> ret take_block(cable)
+        }
+
+        var back: Ethernet::Front = front
+        var answer: Bounded<u8, 28> = Bounded()
+
+        when Ethernet::receive(cable.port, front, packet, now, back, answer) {
+            NoNews -> none
+            Answer -> put_frame(cable, back, answer)
+            Packet -> {
+                from: IP::Address = map(0..3, (index) -> Header::read_byte(packet, index + 12))
+                Ethernet::learn(cable.port, from, Ethernet::read_sender(front), now)
+                hear(cable, stream, packet, now)
+            }
+        }
+
+        true
+    }
+
+    take_block(change cable: Cable) = bool {
+        is_new = USBNetwork::receive(cable.arrived)
+
+        when is_new {
+            true -> cable.reader = NCM::open(cable.arrived)
+            false -> none
+        }
+
+        is_new
+    }
+
+    @function """
+    Gives a packet to what it is for: a ping, a question for an address, or the stream.
+    """
+    hear(
+        change cable: Cable,
+        change stream: TCP::Stream<2048>,
+        packet: Bounded<u8, 1500>,
+        now: u32,
+    ) = none {
+        var answer: Bounded<u8, 1500> = Bounded()
+
+        part = when IP::receive(cable.host, packet, answer) {
+            NoNews -> ret
+            Answer -> {
+                send(cable, answer, now)
+
+                ret
+            }
+            Came(part) -> part
+        }
+
+        is_answered = when UDP::read(packet, part) {
+            Some(message) -> Server::receive(cable.server, cable.host, packet, message, now, answer)
+            Nothing -> (not TCP::receive(stream, packet, part, now) and
+                TCP::refuse(cable.host, packet, part, answer))
+        }
+
+        when is_answered {
+            true -> send(cable, answer, now)
+            false -> none
+        }
+    }
+}

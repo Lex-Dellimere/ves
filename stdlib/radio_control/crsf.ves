@@ -1,0 +1,218 @@
+@module """
+Receivers that speak CRSF, such as Crossfire and ExpressLRS, on a serial port at 420,000 baud.
+"""
+module RadioControl::CRSF {
+    use RadioControl
+    use Time
+
+    @type """
+    A frame that is coming in. Zeroed memory is a reader that waits for its first one.
+    """
+    type Reader: record {
+        frame: Bounded<u8, 64>
+        heard_at: Time::Moment
+    } $ {
+        public
+    }
+
+    @type """
+    How well the receiver hears the radio. quality is the part of the frames that arrive, in
+    percent, and strength is in dBm, such as -60.
+    """
+    type Link: record {
+        quality: u8
+        strength: i16
+        noise_distance: i8
+    } $ {
+        public
+    }
+
+    @type """
+    What a byte brought: nothing yet, the sticks, the state of the radio, or a frame whose sum was
+    wrong.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Sticks: RadioControl::Channels
+        LinkState: Link
+        Damaged
+    } $ {
+        public
+    }
+
+    @type """
+    size counts the kind, the payload and the check byte.
+    """
+    type Frame: layout {
+        address: u8
+        size: u8 length payload + 2
+        kind: u8
+        payload: [u8; ..60]
+        check_byte: u8 checksum find_check from kind
+    }
+
+    first_byte: u8 = 0xC8
+
+    sticks_kind: u8 = 0x16
+
+    link_kind: u8 = 0x14
+
+    @doc """
+    A frame of 64 bytes takes 1.5 milliseconds, so one that takes longer has lost its end.
+    """
+    longest_frame: Time::Span = 3
+
+    @function """
+    Gives a reader that has heard nothing yet.
+    """
+    make_reader() = Reader {
+        Reader { frame = Bounded(), heard_at = 0 }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes one byte from the serial port. now is in milliseconds.
+    """
+    receive(change reader: Reader, byte: untrusted u8, now: Time::Moment) = News {
+        when Time::is_over(reader.heard_at, now, longest_frame) {
+            true -> Bounded::clear(reader.frame)
+            false -> none
+        }
+
+        reader.heard_at = now
+        keep_byte(reader.frame, validate(byte))
+
+        when is_whole(reader.frame) {
+            true -> none
+            false -> ret NoNews
+        }
+
+        news = read_frame(reader.frame)
+        Bounded::clear(reader.frame)
+
+        news
+    } $ {
+        public
+    }
+
+    @function """
+    Begins again when a byte can't stand where it comes.
+    """
+    keep_byte(change frame: Bounded<u8, 64>, byte: u8) = none {
+        when length(frame) {
+            0 -> when byte {
+                ^first_byte -> Bounded::append(frame, byte)
+                _ -> none
+            }
+            1 -> when byte {
+                2..62 -> Bounded::append(frame, byte)
+                ^first_byte -> none
+                _ -> Bounded::clear(frame)
+            }
+            2..63 -> Bounded::append(frame, byte)
+            _ -> Bounded::clear(frame)
+        }
+    }
+
+    is_whole(frame: Bounded<u8, 64>) = bool {
+        length(frame) >= 2 and length(frame) == (frame[1] as usize) + 2
+    }
+
+    read_frame(bytes: Bounded<u8, 64>) = News {
+        frame = when Frame::view(bytes) {
+            Ok(frame) -> frame
+            Bad(_) -> ret Damaged
+        }
+
+        when frame.kind {
+            ^sticks_kind -> when length(frame.payload) == 22 {
+                true -> Sticks(RadioControl::unpack(frame.payload[0..21]))
+                false -> NoNews
+            }
+            ^link_kind -> when length(frame.payload) >= 10 {
+                true -> LinkState(read_link(frame.payload[0..9]))
+                false -> NoNews
+            }
+            _ -> NoNews
+        }
+    }
+
+    @function """
+    The receiver has two antennas, and byte 4 says which one it uses.
+    """
+    read_link(payload: [u8; 10]) = Link {
+        antenna: usize = payload[4] & 1
+
+        Link {
+            quality = payload[2],
+            strength = 0 - (payload[antenna] as i16),
+            noise_distance = bits(payload[3], i8),
+        }
+    }
+
+    @function """
+    A CRC of 8 bits over kind and payload, with the polynomial 0xD5.
+    """
+    find_check(bytes: [u8; ..62]) = u8 {
+        for byte in bytes, reduce code: u8 = 0 {
+            for _ in 1..8, reduce rest: u8 = code ^ byte {
+                when rest & 0x80 {
+                    0 -> wrap(rest << 1, u8)
+                    _ -> wrap(rest << 1, u8) ^ 0xD5
+                }
+            }
+        }
+    }
+
+    @function """
+    Writes a frame for the radio, which shows the battery to the pilot. Send it right behind the
+    sticks. The line needs room for 12 bytes.
+    """
+    write_battery(
+        change line: Bounded<u8, room>,
+        millivolts: u32,
+        milliamperes: u32,
+        used: u32,
+        percent: u8,
+    ) = bool {
+        volts = clamp(millivolts / 100, u16)
+        amperes = clamp(milliamperes / 100, u16)
+        spent = min([used, 0xFF_FFFF])
+
+        write_frame(
+            line,
+            0x08,
+            [
+                wrap(volts >> 8, u8),
+                wrap(volts, u8),
+                wrap(amperes >> 8, u8),
+                wrap(amperes, u8),
+                wrap(spent >> 16, u8),
+                wrap(spent >> 8, u8),
+                wrap(spent, u8),
+                percent,
+            ],
+        )
+    } $ {
+        public
+    }
+
+    @function """
+    Gives false, and writes nothing, when the line has no room.
+    """
+    write_frame(change line: Bounded<u8, room>, kind: u8, payload: [u8; ..60]) = bool {
+        frame = Frame::pack(Frame { address = first_byte, kind = kind, payload = payload })
+
+        when length(line) + length(frame) <= room {
+            true -> {
+                Bounded::append_all(line, frame)
+
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

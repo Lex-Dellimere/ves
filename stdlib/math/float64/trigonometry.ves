@@ -1,0 +1,302 @@
+@module """
+Sine and cosine on the bits of an f64.
+"""
+module Math::Float64::Trigonometry {
+    use Math::Float64::Rounding
+    use Math::Kernel::Arcs64
+    use Math::Kernel::Circle64
+    use Math::Kernel::CircleExact64
+    use Math::Kernel::Products64
+    use Math::Kernel::Turns64
+    use Math::Kernel::Wide
+    use Processor
+
+    one: u64 = 0x3FF0_0000_0000_0000
+    sign_bit: u64 = 0x8000_0000_0000_0000
+
+    @doc """
+    A quarter turn in steps, which makes a cosine from a sine.
+    """
+    quarter: u32 = 128
+
+    find_sign(raw: u64) = u32 -> wrap(raw >> 63, u32)
+
+    clear_sign(raw: u64) = u64 -> raw & (sign_bit - 1)
+
+    @function """
+    Gives the sine of an angle in radians.
+    """
+    sine(raw: u64) = u64 {
+        round_radians(raw, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the cosine of an angle in radians.
+    """
+    cosine(raw: u64) = u64 {
+        round_radians(clear_sign(raw), quarter)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the sine of the size of an angle, start steps further, with the sign of the angle.
+    """
+    round_radians(raw: u64, start: u32) = u64 {
+        exponent = Turns64::find_exponent(raw)
+
+        angle = when exponent {
+            1016..1041 -> Turns64::cut_near(raw, exponent)
+            1042..2046 -> Turns64::cut_far(raw, exponent)
+            _ -> ret round_small(raw, start)
+        }
+
+        found = round_angle(angle, start, find_sign(raw))
+
+        when found {
+            0 -> round_exactly(Arcs64::cut_radians(raw), start, find_sign(raw))
+            _ -> found
+        }
+    }
+
+    @function """
+    Gives the sine of an angle, start steps further, or 0 where the first phase leaves it open. The
+    lowest bit of sign turns the result around.
+    """
+    round_angle(angle: Turns64::Angle, start: u32, sign: u32) = u64 {
+        place = angle.place +% start
+        fold = wrap(wrap(place << 24, i32) >> 31, u32)
+        row = (place ^ fold) & 127
+        flip = angle.flip ^ fold
+
+        when row +% flip {
+            0xFFFF_FFFF -> ret round_beside_zero(angle.size, (place >> 8) ^ sign)
+            _ -> none
+        }
+
+        found = Circle64::find_sine(row, angle.size, flip)
+        var zeros: Products64::Count = 0
+        var size: u64 = found
+
+        when found >> 63 {
+            0 -> {
+                zeros = Processor::zeros_above_32(wrap(found >> 32, u32)) & 31
+                size = Products64::raise_by(found, zeros, 31 - zeros)
+            }
+            _ -> none
+        }
+
+        when Rounding::has_tie(size, 0, 3 << zeros) {
+            true -> 0
+            false -> {
+                (Rounding::round_full(size) +%
+                    Rounding::place_full(1021 - zeros, (place >> 8) ^ sign))
+            }
+        }
+    }
+
+    @function """
+    Gives the same for a point in the half step beside a half turn, from its distance to the middle
+    of the step.
+    """
+    round_beside_zero(size: Turns64::Size, sign: u32) = u64 {
+        rest = Turns64::half_step -| size
+        zeros = Processor::zeros_above_64(rest)
+
+        when zeros {
+            0..7 -> {
+                reduced = Circle64::reduce_small(rest << zeros, rest)
+                error: u32 = 4 << zeros
+
+                when Rounding::has_tie(reduced, error +% 6, error) or reduced < sign_bit {
+                    true -> 0
+                    false -> {
+                        Rounding::round_full(reduced) +% Rounding::place_full(1015 - zeros, sign)
+                    }
+                }
+            }
+            _ -> 0
+        }
+    }
+
+    @function """
+    Gives the sine of an angle, start steps further, from the second phase. A sine of 0 keeps the
+    sign.
+    """
+    round_exactly(cut: Arcs64::Cut, start: u32, sign: u32) = u64 {
+        size = CircleExact64::round_sine(cut, start)
+
+        turned = when size {
+            0 -> sign
+            _ -> ((cut.place +% start) >> 8) ^ sign
+        }
+
+        size | (turned as u64 << 63)
+    }
+
+    @function """
+    Gives the sine or the cosine of an angle that is below 2^-7, or of no number.
+    """
+    round_small(raw: u64, start: u32) = u64 {
+        exponent = Turns64::find_exponent(raw)
+
+        when exponent {
+            996..1015 -> when start {
+                0 -> round_small_sine(raw, exponent)
+                _ -> round_small_cosine(raw, exponent)
+            }
+            _ -> when start {
+                0 -> raw
+                _ -> one
+            }
+        }
+    }
+
+    round_small_sine(raw: u64, exponent: Turns64::SmallExponent) = u64 {
+        fraction = Turns64::find_fraction(raw)
+        reduced = Circle64::reduce_small(fraction, Turns64::find_small_size(raw, exponent))
+
+        when Rounding::has_tie(reduced, 6, 0) or reduced < sign_bit {
+            true -> {
+                arc = Arcs64::make_small(fraction, exponent)
+
+                CircleExact64::round_small_sine(arc) | (raw & sign_bit)
+            }
+            false -> {
+                Rounding::round_full(reduced) +% Rounding::place_full(exponent - 1, find_sign(raw))
+            }
+        }
+    }
+
+    round_small_cosine(raw: u64, exponent: Turns64::SmallExponent) = u64 {
+        found = Circle64::find_small_cosine(Turns64::find_small_size(raw, exponent))
+
+        when Rounding::has_tie(found, 2, 2) {
+            true -> round_exactly(Arcs64::cut_radians(raw), quarter, 0)
+            false -> Rounding::round_full(found) +% Rounding::place_full(1021, 0)
+        }
+    }
+
+    @function """
+    Gives the sine of a number of half turns, which is the sine of pi times the number.
+    """
+    sine_of_half_turns(raw: u64) = u64 {
+        exponent = Turns64::find_exponent(raw)
+
+        when exponent {
+            1014..1075 -> round_half_turns(raw, 0)
+            0..1013 -> round_small_half_turns(raw, exponent)
+            _ -> raw & sign_bit
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the cosine of a number of half turns, which is the cosine of pi times the number.
+    """
+    cosine_of_half_turns(raw: u64) = u64 {
+        exponent = Turns64::find_exponent(raw)
+
+        when exponent {
+            1014..1075 -> round_half_turns(clear_sign(raw), quarter)
+            994..1013 -> round_beside_one(raw, exponent)
+            _ -> one
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the sine of a number of half turns from 2^-9 to 2^53, start steps further.
+    """
+    round_half_turns(raw: u64, start: u32) = u64 {
+        turns = (Turns64::find_fraction(raw) >> 11) << ((wrap(raw >> 52, u32) -% 1012) & 63)
+        found = round_angle(Turns64::cut_turn(turns, 0), start, find_sign(raw))
+
+        when found {
+            0 -> round_exactly(Arcs64::cut_turn(turns, 0), start, find_sign(raw))
+            _ -> found
+        }
+    }
+
+    @type """
+    The exponent of an f64 from 2^-29 to 2^-9.
+    """
+    type BesideOne: u32 ? 994..1013
+
+    @function """
+    Gives the cosine of fewer than 2^-9 half turns.
+    """
+    round_beside_one(raw: u64, exponent: BesideOne) = u64 {
+        fraction = Turns64::find_fraction(raw)
+        size = scale_half_turns(fraction) >> (1014 - exponent)
+        found = Circle64::find_small_cosine(clamp(size, Turns64::Size))
+
+        when Rounding::has_tie(found, 2, 2) {
+            true -> {
+                turns = Wide::raise_by(Wide::Wide { high = 0, low = fraction }, exponent - 959)
+
+                round_exactly(Arcs64::cut_turn(turns.high, turns.low), quarter, 0)
+            }
+            false -> Rounding::round_full(found) +% Rounding::place_full(1021, 0)
+        }
+    }
+
+    @function """
+    Gives fraction * pi / 4.
+    """
+    scale_half_turns(fraction: u64) = u64 {
+        Products64::multiply_high(fraction, Turns64::eighth, 0xC90F_DAA2, 0x2168_C234)
+    }
+
+    type TinyExponent: u32 ? 0..1013
+
+    @function """
+    Gives the sine of fewer than 2^-9 half turns.
+    """
+    round_small_half_turns(raw: u64, exponent: TinyExponent) = u64 {
+        when exponent {
+            0 -> ret round_tiny_half_turns(raw)
+            _ -> none
+        }
+
+        fraction = Turns64::find_fraction(raw)
+        product = scale_half_turns(fraction)
+        step = wrap(product >> 63, u32) ^ 1
+        size = clamp(product >> min([1014 - exponent, 63]), Turns64::Size)
+        reduced = Circle64::reduce_small(product << step, size)
+
+        when Rounding::has_tie(reduced, 7, 9) or reduced < sign_bit {
+            true -> {
+                arc = Arcs64::scale_half_turns(fraction, 1013 - exponent)
+
+                CircleExact64::round_small_sine(arc) | (raw & sign_bit)
+            }
+            false -> {
+                power: u32 = (exponent + 1) - step
+
+                Rounding::round_full(reduced) +% Rounding::place_full(power, find_sign(raw))
+            }
+        }
+    }
+
+    @function """
+    Gives the same for a number below 2^-1022.
+    """
+    round_tiny_half_turns(raw: u64) = u64 {
+        size = clear_sign(raw)
+
+        when size {
+            0 -> raw
+            _ -> {
+                zeros = Processor::zeros_above_64(size) & 63
+                arc = Arcs64::scale_half_turns(size << zeros, zeros + 1001)
+
+                CircleExact64::round_small_sine(arc) | (raw & sign_bit)
+            }
+        }
+    }
+}

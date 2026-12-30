@@ -1,0 +1,271 @@
+module SmallThumb::Selection::ValueMoves {
+    use SmallThumb::Selection::Codes
+    use SmallThumb::Selection::Islands
+    use SmallThumb::Selection::Spares
+    use SmallThumb::Selection::Values
+    use Thumb::Encoding::Encoder
+    use Thumb::Selection::Moves
+    use Thumb::Encoding::Registers
+    use Thumb::Calls::State
+    use Work
+
+    add(change work: Work::Tables, operand: u32, to: State::Spot) = none {
+        Moves::add(work, operand, to)
+    } $ {
+        public
+    }
+
+    add_place(change work: Work::Tables, to: State::Spot, from: State::Spot) = none {
+        Moves::add_place(work, to, from)
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables) = none {
+        hold_all(work)
+        fill_memory(work)
+        run_in_order(work)
+        Bounded::clear(work.thumb.moves)
+    } $ {
+        public
+    }
+
+    hold_all(change work: Work::Tables) = none {
+        for index in 1..length(work.thumb.moves) {
+            move = work.thumb.moves[index -% 1]
+
+            when move.to.is_memory {
+                true -> none
+                false -> Registers::hold(work, move.to.register)
+            }
+
+            when move.from.is_memory or move.value != 0 {
+                true -> none
+                false -> Registers::hold(work, move.from.register)
+            }
+        }
+    }
+
+    fill_memory(change work: Work::Tables) = none {
+        for index in 1..length(work.thumb.moves) {
+            number = index -% 1
+            move = work.thumb.moves[number]
+
+            when move.to.is_memory and not Moves::is_blocked(work, number) {
+                true -> finish_move(work, number)
+                false -> none
+            }
+        }
+    }
+
+    finish_move(change work: Work::Tables, number: usize) = none {
+        Islands::flush_due(work)
+        move = work.thumb.moves[number]
+        write_move(work, move)
+        work.thumb.moves[number].is_done = true
+    }
+
+    is_open_read(move: State::Move, spot: State::Spot) = bool {
+        not move.is_done and move.value == 0 and Moves::is_same(move.from, spot)
+    }
+
+    is_open_write(move: State::Move, spot: State::Spot) = bool {
+        not move.is_done and Moves::is_same(move.to, spot)
+    }
+
+    waiting_register(change work: Work::Tables) = u8 {
+        found = open_register(work)
+
+        when found {
+            ^Values::nowhere -> Spares::next(work)
+            _ -> found
+        }
+    }
+
+    open_register(work: Work::Tables) = u8 {
+        for index in 0..7 {
+            register: u8 = index as u8
+            spot = State::in_register(register)
+            is_read = any(work.thumb.moves, (move) -> is_open_read(move, spot))
+            is_written = any(work.thumb.moves, (move) -> is_open_write(move, spot))
+
+            when is_written and not is_read {
+                true -> ret register
+                false -> none
+            }
+        }
+
+        Values::nowhere
+    }
+
+    is_crowded(work: Work::Tables) = bool {
+        open_register(work) == Values::nowhere and not Spares::has_one(work)
+    }
+
+    lent_for(move: State::Move) = u8 {
+        when move.value == 0 and not move.from.is_memory and move.from.register == 0 {
+            true -> 1
+            false -> 0
+        }
+    }
+
+    move_by_loan(change work: Work::Tables, move: State::Move) = none {
+        before = work.thumb.taken
+        lent = lent_for(move)
+        Spares::put_away(work, lent)
+        fill(work, lent, move)
+
+        when move.to.is_memory {
+            true -> Values::store_stack(work, lent, move.to.distance)
+            false -> Codes::move(work, move.to.register, lent)
+        }
+
+        Spares::give_last(work)
+        work.thumb.taken = before
+    }
+
+    open_by_loan(change work: Work::Tables, source: State::Spot) = none {
+        Registers::hold(work, Encoder::spare_register)
+        Spares::put_away(work, 0)
+        Values::load_stack(work, 0, source.distance)
+        Codes::move(work, Encoder::spare_register, 0)
+        Spares::give_last(work)
+    }
+
+    run_in_order(change work: Work::Tables) = none {
+        for _ in 0..(length(work.thumb.moves) *% 3) {
+            when run_free(work) {
+                true -> none
+                false -> when open_cycle(work) {
+                    true -> none
+                    false -> ret
+                }
+            }
+        }
+    }
+
+    run_free(change work: Work::Tables) = bool {
+        for index in 1..length(work.thumb.moves), reduce moved: bool = false {
+            number = index -% 1
+
+            when work.thumb.moves[number].is_done or Moves::is_blocked(work, number) {
+                true -> moved
+                false -> {
+                    finish_move(work, number)
+                    true
+                }
+            }
+        }
+    }
+
+    first_open(work: Work::Tables) = usize {
+        for index in 1..length(work.thumb.moves) {
+            when work.thumb.moves[index -% 1].is_done {
+                true -> none
+                false -> ret index
+            }
+        }
+
+        0
+    }
+
+    open_cycle(change work: Work::Tables) = bool {
+        index = first_open(work)
+        _ = index != 0 or ret false
+        number = index -% 1
+        source = work.thumb.moves[number].from
+        is_free = not Spares::is_taken(work, Encoder::spare_register)
+
+        held = when (is_free, source.is_memory) {
+            (true, false) -> {
+                Registers::hold(work, Encoder::spare_register)
+                Encoder::spare_register
+            }
+            _ -> when is_free and not Spares::has_one(work) {
+                true -> {
+                    open_by_loan(work, source)
+                    work.thumb.moves[number].from = State::in_register(Encoder::spare_register)
+
+                    ret true
+                }
+                false -> Spares::next(work)
+            }
+        }
+
+        read(work, held, source)
+        work.thumb.moves[number].from = State::in_register(held)
+
+        true
+    }
+
+    read(change work: Work::Tables, to: u8, from: State::Spot) = none {
+        when from.is_memory {
+            true -> Values::load_stack(work, to, from.distance)
+            false -> Codes::move(work, to, from.register)
+        }
+    }
+
+    write_move(change work: Work::Tables, move: State::Move) = none {
+        is_near = Encoder::is_low(move.to.register) and not move.to.is_memory
+        is_plain = move.value == 0 and not move.from.is_memory
+
+        when (is_near, is_plain, move.to.is_memory) {
+            (true, _, _) -> fill(work, move.to.register, move)
+            (false, true, false) -> Codes::move(work, move.to.register, move.from.register)
+            (false, true, true) -> store_plain(work, move)
+            (false, false, true) -> store_through(work, move)
+            (false, false, false) -> fill_high(work, move)
+        }
+    }
+
+    fill_high(change work: Work::Tables, move: State::Move) = none {
+        when is_crowded(work) {
+            true -> {
+                move_by_loan(work, move)
+
+                ret
+            }
+            false -> none
+        }
+
+        before = work.thumb.taken
+        held = waiting_register(work)
+        fill(work, held, move)
+        Codes::move(work, move.to.register, held)
+        Spares::release(work, before)
+    }
+
+    fill(change work: Work::Tables, to: u8, move: State::Move) = none {
+        when move.value {
+            0 -> read(work, to, move.from)
+            value -> Values::make(work, value, to)
+        }
+    }
+
+    store_plain(change work: Work::Tables, move: State::Move) = none {
+        when Encoder::is_low(move.from.register) {
+            true -> Values::store_stack(work, move.from.register, move.to.distance)
+            false -> store_through(work, move)
+        }
+    }
+
+    store_through(change work: Work::Tables, move: State::Move) = none {
+        is_there = move.value == 0 and move.from.is_memory and Moves::is_same(move.from, move.to)
+        _ = not is_there or ret
+
+        when is_crowded(work) {
+            true -> {
+                move_by_loan(work, move)
+
+                ret
+            }
+            false -> none
+        }
+
+        before = work.thumb.taken
+        held = waiting_register(work)
+        fill(work, held, move)
+        Values::store_stack(work, held, move.to.distance)
+        Spares::release(work, before)
+    }
+}

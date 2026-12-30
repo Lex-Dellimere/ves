@@ -1,0 +1,216 @@
+use Crypto::Secrets
+use HTTP::Client
+use Linux::Handles
+use Linux::Sockets
+use Linux::Sockets::Sleep
+use PublicKey
+use Random::Keys
+use TLS
+use TLS::Hello
+use TLS::Pipe
+use Time
+
+var reply_memory: Client::Reply<4096> $ {
+    zeroed
+}
+
+var stream_memory: Sockets::Stream<1024> $ {
+    zeroed
+}
+
+var pipe_memory: Pipe::Pipe<16_640, 800> $ {
+    zeroed
+}
+
+@doc """
+Asks a web server for a page over TLS 1.3. The arguments are the address of the server, such as
+127.0.0.1:4433, its name, the path of the page, and the public key of the server.
+"""
+reactor Main {
+    owns given: Arguments = arguments
+    owns out: Stdout = stdout
+    owns reply: Client::Reply<4096> = reply_memory
+    owns stream: Sockets::Stream<1024> = stream_memory
+    owns pipe: Pipe::Pipe<16_640, 800> = pipe_memory
+    var client: TLS::Client = TLS::make_closed()
+
+    on start {
+        var address: Bounded<u8, 64> = Bounded()
+        _ = Linux::argument(given, 1, address)
+        Client::clear(reply, false)
+        Sockets::clear(stream)
+        Pipe::clear(pipe)
+        is_open = open(given, client, pipe.going)
+
+        when Sockets::read_address(address) {
+            Some(server) if is_open -> Sockets::open(stream, server)
+            _ -> give_up("give an address, a name, a path and a key in hexadecimal digits")
+        }
+    }
+
+    on every 1ms {
+        when Sockets::update_stage(stream) {
+            Closed -> give_up("the server is not there, or was cut off")
+            Joining -> none
+            Open -> {
+                for _ in 1..64 {
+                    _ = Sockets::read(stream, pipe.coming)
+                    read_news(out, given, client, pipe, reply)
+                }
+
+                when Sockets::write(stream, pipe.going) {
+                    true -> Bounded::clear(pipe.going)
+                    false -> none
+                }
+
+                when Sockets::has_ended(stream) {
+                    true -> give_up("the stream was cut off before the server had ended it")
+                    false -> none
+                }
+
+                when Sockets::measure_silence(stream) > longest_silence {
+                    true -> give_up("the server has said nothing for 15 seconds")
+                    false -> none
+                }
+            }
+        }
+
+        var list: Bounded<Handles::Watched, 32> = Bounded()
+        Sleep::add_stream(list, stream, true)
+        Handles::wait_for_any(list, 1000)
+    } $ {
+        overrun drop
+    }
+}
+
+give_up(cause: [u8; ..80]) = never {
+    Linux::log_text(cause)
+    Linux::log_line()
+
+    Linux::exit(1)
+}
+
+@function """
+Writes the first record for the server. Gives false when an argument is wrong.
+"""
+open(given: Arguments, change client: TLS::Client, change line: Bounded<u8, 800>) = bool {
+    var name: Bounded<u8, 255> = Bounded()
+    var digits: Bounded<u8, 130> = Bounded()
+    _ = Linux::argument(given, 2, name)
+    _ = Linux::argument(given, 4, digits)
+
+    key = when PublicKey::read(digits) {
+        Some(key) -> key
+        Nothing -> ret false
+    }
+
+    wish = Hello::Wish {
+        name = name,
+        protocol = map("http/1.1", (letter) -> letter),
+        secret_name = Bounded(),
+        most = 16_384,
+    }
+
+    var generator = when Keys::open() {
+        Some(generator) -> generator
+        Nothing -> ret false
+    }
+
+    var seeds: Secrets::Held<u8, 64> = Secrets::Held { items = map(0..63, (_) -> 0) }
+    Keys::fill(generator, seeds.items)
+
+    TLS::open_by_key(client, seeds, wish, key, line)
+}
+
+@doc """
+A record whose size was changed on its way lets both ends wait for each other.
+"""
+longest_silence: Time::Span = 15_000
+
+@function """
+Says what has to change, for somebody who can only see this one line.
+"""
+tell_trouble(client: TLS::Client) = never {
+    refusal = client.refusal
+
+    when client.trouble {
+        NotProven -> give_up("this server has another key")
+        NoAgreement -> give_up("the server has no TLS 1.3 with X25519 and ChaCha20-Poly1305")
+        TooLong -> give_up("the server sends a record that is too long")
+        Damaged -> give_up("a record was changed on its way")
+        Refused -> {
+            Log::info("the server refuses with alert {refusal} of RFC 8446, 6")
+            Linux::exit(1)
+        }
+        _ -> give_up("the server breaks the rules of TLS")
+    }
+}
+
+read_news(
+    change out: Stdout,
+    given: Arguments,
+    change client: TLS::Client,
+    change pipe: Pipe::Pipe<16_640, 800>,
+    change reply: Client::Reply<4096>,
+) = none {
+    for _ in 1..256 {
+        when Pipe::go_on(client, pipe) {
+            NoNews -> ret
+            Opened -> ask(given, client, pipe)
+            Arrived -> read_reply(out, reply, pipe.buffer.body)
+            Ended -> end_reply(out, reply)
+            Broken -> tell_trouble(client)
+        }
+    }
+}
+
+ask(given: Arguments, change client: TLS::Client, change pipe: Pipe::Pipe<16_640, 800>) = none {
+    var name: Bounded<u8, 255> = Bounded()
+    var path: Bounded<u8, 256> = Bounded()
+    var question: Bounded<u8, 700> = Bounded()
+    _ = Linux::argument(given, 2, name)
+    _ = Linux::argument(given, 3, path)
+    is_written = Client::ask(question, name, path)
+
+    when is_written and Pipe::send(client, pipe, question) {
+        true -> none
+        false -> give_up("this path or this name can't be asked for")
+    }
+}
+
+read_reply(change out: Stdout, change reply: Client::Reply<4096>, bytes: [u8; ..16_640]) = none {
+    for byte in bytes {
+        news = Client::receive(reply, byte)
+
+        when news != NoNews or length(reply.body) == 4096 {
+            true -> finish(out, reply, news)
+            false -> none
+        }
+    }
+}
+
+@function """
+The page is whole when the server ends the stream by itself, which nobody else can do in its name.
+"""
+end_reply(change out: Stdout, change reply: Client::Reply<4096>) = none {
+    news = Client::end(reply)
+
+    finish(out, reply, news)
+}
+
+@function """
+Writes what has come of the page, and ends the program when nothing more comes.
+"""
+finish(change out: Stdout, change reply: Client::Reply<4096>, news: Client::News) = none {
+    Linux::write_bytes(out, reply.body)
+    Bounded::clear(reply.body)
+
+    when news {
+        NoNews -> none
+        Whole -> when reply.status {
+            200 -> Linux::exit(0)
+            _ -> give_up("the server has no such page")
+        }
+        Broken -> give_up("the reply is damaged")
+    }
+}

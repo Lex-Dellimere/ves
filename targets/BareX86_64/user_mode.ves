@@ -1,0 +1,272 @@
+@module """
+Programs of users on a PC: code that the kernel does not trust and that reaches only the pages its
+map gives it. run enters a program and comes back with what the program needs, so a kernel with
+several programs is a loop that runs one, answers it and goes on to the next.
+
+The map of a program is a value of Pages::Tables. It holds the pages of the program with
+is_for_user = true, and with false what the kernel itself needs while the program runs: its code,
+its memory and the devices that its interrupt reactions use. Interrupts stay on in a program.
+"""
+module UserMode {
+    use CoreAccess
+    use Descriptors
+
+    @type """
+    The registers of a program that does not run right now, and the map it runs with.
+    """
+    type Program: record {
+        words: [u64; 84]
+    } $ {
+        public
+        align 16
+    }
+
+    @type """
+    What the core refused to a program: the number of the exception, such as 14 for a page it may
+    not use and 13 for an instruction it may not run, the error code, the address of the
+    instruction, and the address that it wanted when the number is 14.
+    """
+    type Fault: record {
+        number: u8
+        code: u64
+        place: u64
+        wanted: u64
+    } $ {
+        public
+    }
+
+    @type """
+    Why a program stands still. After Asks it waits for the answer to a system call. After Paused
+    it goes on where it was. After Broke it can't go on.
+    """
+    type Reason: choice -> u8 {
+        Asks
+        Paused
+        Broke: Fault
+    } $ {
+        public
+    }
+
+    @type """
+    A system call as the program made it, with the instruction syscall: the number in rax, and the
+    values in rdi, rsi, rdx, r10, r8 and r9. The program chose all of them, so check each one.
+    """
+    type Call: record {
+        number: untrusted u64
+        values: [untrusted u64; 6]
+    } $ {
+        public
+    }
+
+    fault_words: [usize; 4] $ {
+        zeroed
+    }
+
+    state: [usize; 2] $ {
+        zeroed
+    }
+
+    is_ready: usize = 0
+
+    is_inside: usize = 1
+
+    word_of_stack: usize = 4
+    word_of_place: usize = 16
+    word_of_flags: usize = 17
+    word_of_map: usize = 18
+
+    @doc """
+    A program may set the results of arithmetic, the direction and the trap flag, and no more.
+    """
+    free_flags: u64 = 0x24_0DD5
+
+    needed_flags: u64 = 0x202
+
+    @doc """
+    Behind the last address of the lower half.
+    """
+    end_of_half: u64 = 0x8000_0000_0000
+
+    note(word: usize, value: usize) = none {
+        Native::store_word(bits(ref state, usize) +% word *% 8, value)
+    }
+
+    noted(word: usize) = usize -> Native::load_word(bits(ref state, usize) +% word *% 8)
+
+    @function """
+    Makes a program that begins at an address with a stack, both of its own map, and with 0 in all
+    other registers. The map is the start of its tables.
+    """
+    start_at(change program: Program, map: u64, place: u64, stack: u64) = none {
+        for index in 0..83 {
+            program.words[index] = 0
+        }
+
+        program.words[word_of_stack] = stack
+        program.words[word_of_place] = place
+        program.words[word_of_flags] = needed_flags
+        program.words[word_of_map] = map
+        program.words[20] = 0x037F
+        program.words[23] = 0x1F80
+    } $ {
+        public
+    }
+
+    @doc """
+    The model registers of syscall: its segments, its entry and the flags that it clears.
+    """
+    segments_register: usize = 0xC000_0081
+
+    cleared_flags_register: usize = 0xC000_0084
+    kernel_base_register: usize = 0xC000_0102
+    features_register: usize = 0xC000_0080
+
+    @doc """
+    The bit of CR4 that would let a program write its base registers.
+    """
+    kept_apart: usize = 0x1_0000
+
+    @function """
+    Turns on syscall. A program may not set the base registers itself, and the core runs no page of
+    a program with the rights of the kernel, where the processor has the bit for it.
+    """
+    prepare() = none {
+        features = CoreAccess::read_model(features_register)
+        CoreAccess::write_model(features_register, features | 1)
+        CoreAccess::write_model(segments_register, 0x0010_0008_0000_0000)
+        CoreAccess::write_model(cleared_flags_register, 0x4_7700)
+        CoreAccess::write_model(kernel_base_register, Descriptors::task_place())
+
+        control: usize = Native::x86("0F 20 E0")
+        knows_guard = CoreAccess::fact(0, 0) >= 7 and ((CoreAccess::fact(7, 1) >> 7) & 1) == 1
+
+        guard: usize = when knows_guard {
+            true -> 0x10_0000
+            false -> 0
+        }
+
+        Native::x86("0F 22 E0", ((control | kept_apart) ^ kept_apart) | guard)
+        note(is_ready, 1)
+    }
+
+    read_fault() = Fault {
+        place = bits(ref fault_words, usize)
+
+        Fault {
+            number = wrap(Native::load_word(place), u8),
+            code = Native::load_word(place +% 8),
+            place = Native::load_word(place +% 16),
+            wanted = Native::load_word(place +% 24),
+        }
+    }
+
+    @function """
+    Runs a program until it makes a system call, does what it may not, or pause is called.
+    """
+    run(change core: Core, change program: Program) = Reason {
+        _ = core
+        place = program.words[word_of_place]
+
+        _ = (place < end_of_half or
+            ret Broke(Fault { number = 13, code = 0, place = place, wanted = 0 }))
+
+        when noted(is_ready) {
+            0 -> prepare()
+            _ -> none
+        }
+
+        flags = program.words[word_of_flags]
+        program.words[word_of_flags] = (flags & free_flags) | needed_flags
+        held = Native::hold_interrupts()
+        note(is_inside, 1)
+        reason = Native::enter_user(Descriptors::task_place(), bits(ref program.words, usize))
+        note(is_inside, 0)
+        _ = Native::let_interrupts(held)
+
+        when reason {
+            1 -> Asks
+            2 -> Paused
+            _ -> Broke(read_fault())
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The system call that a program waits in.
+    """
+    call_of(program: Program) = Call {
+        Call {
+            number = program.words[0],
+            values = [
+                program.words[7],
+                program.words[6],
+                program.words[2],
+                program.words[10],
+                program.words[8],
+                program.words[9],
+            ],
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a program the answer to its system call, in rax.
+    """
+    answer(change program: Program, value: u64) = none {
+        program.words[0] = value
+    } $ {
+        public
+    }
+
+    @function """
+    Lets run come back with Paused once the interrupt reactions have ended. Call it from the
+    reaction of a timer to keep a program from running for ever. It does nothing while the kernel
+    itself runs.
+    """
+    pause() = none {
+        _ = noted(is_inside) == 1 or ret
+        task = Descriptors::task_place()
+        stack = Native::load_word(task +% 4)
+        frame = (stack -% (stack % 16)) -% 40
+        _ = (Native::load_word(frame +% 8) & 3) == 3 or ret
+
+        program = Native::load_word(stack)
+        Native::store_word(program +% word_of_place *% 8, Native::load_word(frame))
+        Native::store_word(program +% word_of_flags *% 8, Native::load_word(frame +% 16))
+        Native::store_word(program +% word_of_stack *% 8, Native::load_word(frame +% 24))
+
+        Native::store_word(frame, Native::load_word(task +% 120))
+        Native::store_word(frame +% 8, 0x08)
+        Native::store_word(frame +% 16, 2)
+        Native::store_word(frame +% 24, stack)
+        Native::store_word(frame +% 32, 0x10)
+    } $ {
+        public
+    }
+
+    @function """
+    Runs first on every fault, with the words that its entry saved. A fault of a program ends run,
+    and this function does not come back.
+    """
+    take_fault(frame_start: usize) = none {
+        segment = Native::load_word(frame_start +% 32)
+
+        when segment & 3 {
+            3 -> none
+            _ -> {
+                note(is_inside, 0)
+
+                ret
+            }
+        }
+
+        place = bits(ref fault_words, usize)
+        Native::store_word(place, Native::load_word(frame_start +% 8))
+        Native::store_word(place +% 8, Native::load_word(frame_start +% 16))
+        Native::store_word(place +% 16, Native::load_word(frame_start +% 24))
+        Native::store_word(place +% 24, Native::load_word(frame_start))
+        Native::x86("48 8B 60 04 BA 03 00 00 00 FF A0 80 00 00 00", Descriptors::task_place())
+    }
+}

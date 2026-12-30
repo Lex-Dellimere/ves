@@ -1,0 +1,492 @@
+module Assembly::Reading::Values {
+    use Assembly::Reading::Output
+    use Assembly::Reading::State
+    use Check::Calling::Functions
+    use Check::Memory::Globals
+    use Check::Naming::Lookup
+    use Check::Naming::Names
+    use Check::Evaluation::Terms
+    use IR::Program
+    use Machine::Secrecy::SecretTypes
+    use Source::ItemParser
+    use Source::Tokens
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Reading: record {
+        at: u32
+        end: u32
+        is_good: bool
+        nested: u32
+    } $ {
+        public
+    }
+
+    token_at(work: Work::Tables, reading: Reading) = u32 {
+        when reading.at < reading.end {
+            true -> work.tokens.list[reading.at].word
+            false -> 0
+        }
+    }
+
+    is_mark(work: Work::Tables, reading: Reading, mark: u32) = bool {
+        (reading.at < reading.end and work.tokens.list[reading.at].kind == Mark and
+            token_at(work, reading) == mark)
+    } $ {
+        public
+    }
+
+    number(value: u64) = State::Value {
+        State::Value {
+            form = PlainNumber,
+            number = value,
+            target = 0,
+            is_settled = true,
+            is_code = false,
+        }
+    } $ {
+        public
+    }
+
+    fail(change reading: Reading) = State::Value {
+        reading.is_good = false
+
+        State::no_value
+    }
+
+    read(change work: Work::Tables, change reading: Reading) = State::Value {
+        read_level(work, reading, 0)
+    } $ {
+        public
+    }
+
+    read_part(change work: Work::Tables, change reading: Reading) = State::Value {
+        read_level(work, reading, 4)
+    } $ {
+        public
+    }
+
+    level_of(mark: u32) = u32 {
+        when mark {
+            ^Words::mark_bar -> 1
+            ^Words::mark_caret -> 1
+            ^Words::mark_ampersand -> 2
+            ^Words::mark_shift_left -> 3
+            ^Words::mark_shift_right -> 3
+            ^Words::mark_plus -> 4
+            ^Words::mark_minus -> 4
+            ^Words::mark_star -> 5
+            ^Words::mark_slash -> 5
+            _ -> 0
+        }
+    }
+
+    read_level(change work: Work::Tables, change reading: Reading, least: u32) = State::Value {
+        var left: State::Value = read_one(work, reading)
+
+        for _ in 1..64 {
+            is_operator = reading.at < reading.end and work.tokens.list[reading.at].kind == Mark
+
+            mark = token_at(work, reading)
+            level = level_of(mark)
+
+            when is_operator and level > least and reading.is_good {
+                true -> {
+                    reading.at = reading.at +% 1
+                    right = read_level(work, reading, level)
+                    left = combine(reading, mark, left, right)
+                }
+                false -> ret left
+            }
+        }
+
+        left
+    } $ {
+        depth 512
+    }
+
+    combine(
+        change reading: Reading,
+        mark: u32,
+        left: State::Value,
+        right: State::Value,
+    ) = State::Value {
+        both_plain = left.form == PlainNumber and right.form == PlainNumber
+
+        when both_plain {
+            true -> {
+                var made: State::Value = number(calculate(mark, left.number, right.number))
+                made.is_settled = left.is_settled and right.is_settled
+
+                ret made
+            }
+            false -> none
+        }
+
+        var moved: State::Value = left
+
+        when (mark, right.form, left.form) {
+            (^Words::mark_plus, PlainNumber, _) -> moved.number = left.number +% right.number
+            (^Words::mark_minus, PlainNumber, _) -> moved.number = left.number -% right.number
+            (^Words::mark_minus, LabelPlace, LabelPlace) -> {
+                is_settled = left.is_settled and right.is_settled
+
+                moved = number(
+                    when is_settled {
+                        true -> left.number -% right.number
+                        false -> 0
+                    },
+                )
+
+                moved.is_settled = is_settled
+            }
+            _ -> ret fail(reading)
+        }
+
+        moved
+    }
+
+    type Shift: u64 ? 0..63
+
+    calculate(mark: u32, left: u64, right: u64) = u64 {
+        when mark {
+            ^Words::mark_bar -> left | right
+            ^Words::mark_caret -> left ^ right
+            ^Words::mark_ampersand -> left & right
+            ^Words::mark_shift_left -> left << clamp(right, Shift)
+            ^Words::mark_shift_right -> left >> clamp(right, Shift)
+            ^Words::mark_plus -> left +% right
+            ^Words::mark_minus -> left -% right
+            ^Words::mark_star -> left *% right
+            _ -> when right {
+                0 -> 0
+                _ -> left / right
+            }
+        }
+    }
+
+    read_one(change work: Work::Tables, change reading: Reading) = State::Value {
+        when reading.at < reading.end and reading.is_good {
+            true -> none
+            false -> ret fail(reading)
+        }
+
+        when reading.nested >= most_nested {
+            true -> ret fail(reading)
+            false -> none
+        }
+
+        reading.nested = reading.nested +% 1
+        made = read_token(work, reading)
+        reading.nested = reading.nested -| 1
+
+        made
+    } $ {
+        depth 512
+    }
+
+    most_nested: u32 = 60
+
+    read_token(change work: Work::Tables, change reading: Reading) = State::Value {
+        token = work.tokens.list[reading.at]
+
+        when token.kind {
+            Number -> {
+                reading.at = reading.at +% 1
+                number(token.value)
+            }
+            Word -> read_name(work, reading)
+            Mark -> read_marked(work, reading, token)
+            _ -> fail(reading)
+        }
+    } $ {
+        depth 512
+    }
+
+    read_marked(
+        change work: Work::Tables,
+        change reading: Reading,
+        token: Tokens::Token,
+    ) = State::Value {
+        when token.word {
+            ^Words::mark_minus -> {
+                reading.at = reading.at +% 1
+                inner = read_one(work, reading)
+
+                when inner.form {
+                    PlainNumber -> number(0 -% inner.number)
+                    _ -> fail(reading)
+                }
+            }
+            ^Words::mark_tilde -> {
+                reading.at = reading.at +% 1
+                inner = read_one(work, reading)
+
+                when inner.form {
+                    PlainNumber -> number(inner.number ^ 0xFFFF_FFFF_FFFF_FFFF)
+                    _ -> fail(reading)
+                }
+            }
+            ^Words::mark_open_round -> {
+                reading.at = reading.at +% 1
+                inner = read_level(work, reading, 0)
+
+                when is_mark(work, reading, Words::mark_close_round) {
+                    true -> reading.at = reading.at +% 1
+                    false -> reading.is_good = false
+                }
+
+                inner
+            }
+            _ -> fail(reading)
+        }
+    } $ {
+        depth 512
+    }
+
+    name_node(work: Work::Tables, token: u32) = u32 {
+        block = work.tree.nodes[work.assembly.node]
+
+        for node in block.second..work.assembly.node {
+            item = work.tree.nodes[node]
+            is_name = item.kind == NameNode or item.kind == MemberNode
+
+            when is_name and item.token == token {
+                true -> ret node
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    end_of_name(work: Work::Tables, reading: Reading) = u32 {
+        for _ in 1..16, reduce at: u32 = reading.at {
+            next = work.tokens.list[at +% 1]
+            goes_on = next.kind == Mark and next.word == Words::mark_path
+
+            when goes_on and at +% 2 < reading.end {
+                true -> at +% 2
+                false -> ret at +% 1
+            }
+        }
+    }
+
+    read_name(change work: Work::Tables, change reading: Reading) = State::Value {
+        token = reading.at
+        word = work.tokens.list[token].word
+        end = end_of_name(work, reading)
+        reading.at = end
+
+        when end == token +% 1 {
+            true -> when label_value(work, word) {
+                Some(value) -> ret value
+                Nothing -> none
+            }
+            false -> none
+        }
+
+        node = name_node(work, token)
+
+        when names_secret(work, node) {
+            true -> {
+                Output::fail_at(
+                    work,
+                    1102,
+                    token,
+                    " is a secret, and nothing follows a secret through an asm block",
+                )
+
+                ret fail(reading)
+            }
+            false -> none
+        }
+
+        value = value_of(work, node)
+
+        when value.form {
+            NoValue -> fail(reading)
+            _ -> value
+        }
+    }
+
+    label_value(work: Work::Tables, word: u32) = Maybe<State::Value> {
+        for label in work.assembly.labels {
+            when label.word == word {
+                true -> ret Some(State::Value {
+                    form = LabelPlace,
+                    number = label.place,
+                    target = 0,
+                    is_settled = label.is_settled,
+                    is_code = label.is_code,
+                })
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    is_startup(work: Work::Tables, item: Tree::Node) = bool {
+        path = work.tree.nodes[item.first]
+
+        (item.kind == MemberNode and item.word == Words::word_startup and
+            path.word == Words::name_boot and path.count == 0)
+    }
+
+    declared_by(change work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NameNode -> Lookup::find(work, work.assembly.home, item.word)
+            _ -> Lookup::find_member(work, work.assembly.home, item.first, item.word)
+        }
+    }
+
+    is_known(change work: Work::Tables, token: u32) = bool {
+        node = name_node(work, token)
+        is_own = node != 0 and is_startup(work, work.tree.nodes[node])
+
+        when label_value(work, work.tokens.list[token].word) {
+            Some(_) -> true
+            Nothing -> is_own or (node != 0 and declared_by(work, node) != 0)
+        }
+    } $ {
+        public
+    }
+
+    names_secret(change work: Work::Tables, node: u32) = bool {
+        when node == 0 or is_startup(work, work.tree.nodes[node]) {
+            true -> ret false
+            false -> none
+        }
+
+        held = work.names.list[declared_by(work, node)]
+
+        held.kind == ValueName and SecretTypes::holds(work, held.kind_number)
+    }
+
+    value_of(change work: Work::Tables, node: u32) = State::Value {
+        item = work.tree.nodes[node]
+
+        when node == 0 {
+            true -> ret State::no_value
+            false -> none
+        }
+
+        when is_startup(work, item) {
+            true -> ret function_value(work, 0)
+            false -> none
+        }
+
+        declared = declared_by(work, node)
+        held = work.names.list[declared]
+
+        when (declared, held.kind, held.is_constant) {
+            (0, _, _) -> State::no_value
+            (1..0xFFFF_FFFF, FunctionName, _) -> declared_function(work, declared)
+            (1..0xFFFF_FFFF, ValueName, true) -> number(held.constant)
+            (1..0xFFFF_FFFF, PlacementName, _) -> number(held.constant)
+            (1..0xFFFF_FFFF, ValueName, false) -> static_value(work, declared)
+            _ -> State::no_value
+        }
+    }
+
+    note(change list: Bounded<u32, 1024>, number: u32) = none {
+        when any(list, (held) -> held == number) {
+            true -> none
+            false -> Bounded::append(list, number)
+        }
+    }
+
+    declared_function(change work: Work::Tables, declared: u32) = State::Value {
+        index = Functions::signature(work, declared)
+        held = work.signatures.list[index]
+        claims = work.program.functions[held.function].claims
+        only_built = ItemParser::has_claim(work, claims, Words::word_consteval, 0)
+        has_code = held.function != 0 and not held.is_copied and held.binding_count == 0
+
+        when only_built or not has_code {
+            true -> ret State::no_value
+            false -> none
+        }
+
+        Bounded::append(work.copies, index)
+        note(work.assembly.named_functions, held.function)
+
+        function_value(work, held.function)
+    }
+
+    begins_with_data(work: Work::Tables, function: u32) = bool {
+        when work.program.functions[function].is_naked {
+            true -> none
+            false -> ret false
+        }
+
+        item = work.tree.nodes[work.program.functions[function].node]
+        body = work.tree.nodes[Tree::child(work.tree, item, Tree::function_body)]
+        first = work.tree.nodes[Tree::child(work.tree, body, 0)].first
+
+        _ = for _ in 1..400, reduce at: u32 = first {
+            token = work.tokens.list[at]
+            next = work.tokens.list[at +% 1]
+            is_dot = token.word == Words::mark_dot
+
+            when (token.kind == EndOfLine, is_dot, next.word) {
+                (true, _, _) -> at +% 1
+                (false, true, _) -> when next.word == work.assembly.align_word {
+                    true -> end_of_line(work, at)
+                    false -> ret true
+                }
+                (false, false, ^Words::mark_colon) -> at +% 2
+                _ -> ret false
+            }
+        }
+
+        false
+    }
+
+    end_of_line(work: Work::Tables, from: u32) = u32 {
+        for index in 0..200 {
+            when work.tokens.list[from +% index].kind {
+                EndOfLine -> ret from +% index
+                _ -> none
+            }
+        }
+
+        from +% 200
+    }
+
+    function_value(work: Work::Tables, function: u32) = State::Value {
+        State::Value {
+            form = FunctionPlace,
+            number = 0,
+            target = function,
+            is_settled = true,
+            is_code = not begins_with_data(work, function),
+        }
+    }
+
+    static_value(change work: Work::Tables, declared: u32) = State::Value {
+        place = Globals::held_place(work, declared)
+        held = work.program.operations[place.value]
+        is_static = place.form == PlaceTerm and held.kind == StaticAddress
+
+        when is_static {
+            true -> note(work.assembly.named_statics, wrap(held.constant, u32))
+            false -> none
+        }
+
+        when is_static {
+            true -> State::Value {
+                form = StaticPlace,
+                number = place.offset,
+                target = wrap(held.constant, u32),
+                is_settled = true,
+                is_code = false,
+            }
+            false -> State::no_value
+        }
+    }
+}

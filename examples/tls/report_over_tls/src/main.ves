@@ -1,0 +1,138 @@
+use Cable
+use Crypto::Units::RP2350Noise
+use MQTT
+use Net::TCP
+use Random::Keys
+use Seeds
+use TLS
+use Talk
+use Text::NumberText
+
+noise: RP2350Noise::TRNG at 0x400F_0000
+
+var cable_memory: Cable::Cable $ {
+    zeroed
+}
+
+var talk_memory: Talk::Talk $ {
+    zeroed
+}
+
+@function """
+The temperature of the chip in tenths of a degree Celsius, from 64 samples. The sensor gives 706,000
+microvolts at 27 degrees and 1,721 fewer for each degree more.
+"""
+measure(change converter: ADC in On) = i16 {
+    total = for _ in 1..64, reduce total: u32 = 0 {
+        when ADC::read(converter, 4) {
+            Done(steps) -> total +| (validate(steps) & 0xFFF)
+            Late -> total
+        }
+    }
+
+    microvolts: u32 = clamp((total as u64) *| 3_300_000 / (64 * 4096), u32)
+    above = clamp(microvolts, i32) -| 706_000
+
+    clamp(270 - (above as i64) * 10 / 1721, i16)
+}
+
+@doc """
+A board that is a network card for the laptop, and tells an MQTT broker there every two seconds how
+warm its chip is. All of it is sealed by TLS 1.3, with a secret that both ends know.
+"""
+reactor Main {
+    owns converter: ADC = adc
+    owns device: RP2350Noise::TRNG = noise
+    owns cable: Cable::Cable = cable_memory
+    owns talk: Talk::Talk = talk_memory
+    var client: TLS::Client = TLS::make_closed()
+    var generator: Maybe<Keys::Generator> = Nothing
+
+    on start {
+        converter = ADC::start(converter)
+        Cable::begin(cable)
+        Talk::begin(talk)
+
+        when Seeds::open_generator(device) {
+            Some(opened) -> Seeds::keep(generator, opened)
+            Nothing -> Log::info("the noise of the chip fails its tests, and is asked again")
+        }
+    }
+
+    on every 2s {
+        report(talk, measure(converter))
+    }
+
+    on every 1s {
+        when exchange(generator, Nothing) {
+            Some(source) -> Seeds::keep(generator, source)
+            Nothing -> when Seeds::open_generator(device) {
+                Some(opened) -> {
+                    Log::info("the noise of the chip passes its tests")
+                    Seeds::keep(generator, opened)
+                }
+                Nothing -> none
+            }
+        }
+    }
+
+    on every 1ms {
+        now = wrap(Bare::time_now() / 1_000_000, u32)
+        Cable::take_frames(cable, talk.stream, now)
+
+        when exchange(generator, Nothing) {
+            Some(source) -> {
+                var held = source
+                Talk::keep_open(talk, client, held, now)
+                Seeds::keep(generator, held)
+            }
+            Nothing -> none
+        }
+
+        Talk::go_on(talk, client, now)
+
+        for _ in 1..4 {
+            var packet: Bounded<u8, 1500> = Bounded()
+
+            when Cable::can_send(cable) and TCP::transmit(talk.stream, cable.host, now, packet) {
+                true -> Cable::send(cable, packet, now)
+                false -> ret
+            }
+        }
+    } $ {
+        overrun drop
+    }
+}
+
+@function """
+Writes a temperature such as 27.1 and gives it to the broker. As long as an older one waits, the new
+one is left out, so after a cut of the line the newest comes at once.
+"""
+report(change talk: Talk::Talk, tenths: i16) = none {
+    when MQTT::count_waiting(talk.broker) {
+        0 -> none
+        _ -> ret
+    }
+
+    var words: Bounded<u8, 32> = Bounded()
+
+    when tenths < 0 {
+        true -> Bounded::append(words, 0x2D)
+        false -> none
+    }
+
+    signed: i32 = tenths
+    size: u32 = clamp(max([signed, 0 - signed]), u32)
+    put(words, NumberText::from_u64(size / 10))
+    put(words, ".")
+    put(words, NumberText::from_u64(size % 10))
+
+    _ = MQTT::publish(talk.broker, "board/temperature", words, AtLeastOnce, true)
+}
+
+put(change list: Bounded<u8, 32>, words: [u8; ..32]) = none {
+    when length(list) + length(words) <= 32 {
+        true -> Bounded::append_all(list, words)
+        false -> none
+    }
+}

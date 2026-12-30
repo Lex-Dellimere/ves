@@ -1,0 +1,248 @@
+module SmallThumb::Calls::Stack {
+    use Check::Typing::Types
+    use IR::Program
+    use Machine::Registers::Allocation
+    use SmallThumb::Selection::Branches
+    use SmallThumb::Selection::Codes
+    use SmallThumb::Selection::Constants
+    use SmallThumb::Selection::Islands
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Work
+
+    link_bit: u32 = 0x4000
+    low_registers: u32 = 0xF0
+    high_registers: u32 = 0xF00
+    most_in_steps: u32 = 1524
+
+    slot_end(change work: Work::Tables, held: Program::Function) = u32 {
+        Bounded::clear(work.thumb.slot_places)
+
+        for index in 1..held.slot_count, reduce at: u32 = work.thumb.slot_base {
+            slot = work.program.slots[(index +% held.first_slot) -% 1]
+            align = min([max([slot.align, 4]), 8])
+            place = wrap(Types::round_up(at, align), u32)
+            Bounded::append(work.thumb.slot_places, place)
+            place +% wrap(slot.size, u32)
+        }
+    }
+
+    count_in(registers: u32) = u32 {
+        count(0..15, (register) -> Allocation::has(registers, register)) as u32
+    }
+
+    lowest_in(registers: u32, wanted: u32) = u32 {
+        for register in 0..7, reduce chosen: u32 = 0 {
+            bit: u32 = 1 << register
+            fits = Allocation::has(registers, register) and count_in(chosen) < wanted
+
+            when fits {
+                true -> chosen | bit
+                false -> chosen
+            }
+        }
+    }
+
+    carriers(work: Work::Tables) = u32 {
+        lowest_in(work.thumb.saved & low_registers, count_in(work.thumb.saved & high_registers))
+    }
+
+    free_low(work: Work::Tables) = u32 {
+        low_registers & (work.settings.reserved ^ 0xFFFF_FFFF)
+    } $ {
+        public
+    }
+
+    with_carriers(work: Work::Tables, kept: u32, least: u32) = u32 {
+        wanted = max([count_in(kept & high_registers), least])
+        missing = wanted -| count_in(kept & low_registers)
+
+        kept | lowest_in(free_low(work) & (kept ^ low_registers), missing)
+    }
+
+    lay_out(change work: Work::Tables) = none {
+        held = work.program.functions[work.shape.function]
+        work.thumb.pushed = 0
+        work.thumb.spill_base = Frame::argument_room(work)
+        spills = work.registers.spill_count
+        work.thumb.slot_base = work.thumb.spill_base +% (spills *% 4)
+        end = slot_end(work, held)
+        size = wrap(Types::round_up(end, 4), u32)
+        used = work.registers.used & (low_registers | high_registers)
+
+        kept = when size > most_in_steps {
+            true -> with_carriers(work, used, 1)
+            false -> with_carriers(work, used, 0)
+        }
+
+        has_calls = Frame::calls_others(work)
+        needs_link = has_calls or work.thumb.uses_link or work.settings.keeps_values
+
+        saved = when needs_link or kept != 0 {
+            true -> kept | link_bit
+            false -> 0
+        }
+
+        saved_size = 4 *% count_in(saved)
+        is_even_place = has_calls or Frame::holds_eight(work, held)
+        is_uneven = is_even_place and (size +% saved_size) % 8 != 0
+        work.thumb.saved = saved
+        work.thumb.saved_size = saved_size
+
+        work.thumb.size = when is_uneven {
+            true -> size +% 4
+            false -> size
+        }
+    } $ {
+        public
+    }
+
+    move_by(change work: Work::Tables, code: u32, size: u32) = none {
+        _ = for _ in 1..3, reduce left: u32 = size {
+            _ = left != 0 or ret
+            step = min([left, 508])
+            Encoder::half(work, code | (step / 4))
+            left -% step
+        }
+    }
+
+    take_room(change work: Work::Tables) = none {
+        when work.thumb.size > most_in_steps {
+            true -> {
+                carrier: u8 = lowest_register(work.thumb.saved & low_registers) as u8
+                Constants::load_from_pool(work, carrier, 0 -% work.thumb.size)
+                Codes::add_any(work, Encoder::stack, carrier)
+            }
+            false -> move_by(work, 0xB080, work.thumb.size)
+        }
+    }
+
+    give_room(change work: Work::Tables) = none {
+        when work.thumb.size > most_in_steps {
+            true -> {
+                Constants::load_from_pool(work, 3, work.thumb.size)
+                Codes::add_any(work, Encoder::stack, 3)
+            }
+            false -> move_by(work, 0xB000, work.thumb.size)
+        }
+    }
+
+    type Way: choice -> u8 {
+        FromHigh
+        ToHigh
+    }
+
+    move_carried(change work: Work::Tables, way: Way) = none {
+        _ = for high in 8..11, reduce free: u32 = carriers(work) {
+            carrier: u8 = lowest_register(free) as u8
+            register: u8 = high as u8
+
+            when Allocation::has(work.thumb.saved, high) {
+                true -> {
+                    when way {
+                        FromHigh -> Codes::move(work, carrier, register)
+                        ToHigh -> Codes::move(work, register, carrier)
+                    }
+
+                    free & (free -% 1)
+                }
+                false -> free
+            }
+        }
+    }
+
+    lowest_register(registers: u32) = u32 {
+        for register in 0..15 {
+            when Allocation::has(registers, register) {
+                true -> ret register
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    open(change work: Work::Tables) = none {
+        when work.thumb.saved {
+            0 -> none
+            registers -> Codes::push(work, registers)
+        }
+
+        when carriers(work) {
+            0 -> none
+            registers -> {
+                move_carried(work, FromHigh)
+                Codes::push(work, registers)
+            }
+        }
+
+        take_room(work)
+    } $ {
+        public
+    }
+
+    close(change work: Work::Tables) = none {
+        give_room(work)
+
+        when carriers(work) {
+            0 -> none
+            registers -> {
+                Codes::pop(work, registers)
+                move_carried(work, ToHigh)
+            }
+        }
+
+        lower = work.thumb.saved & low_registers
+        returns = (work.thumb.saved & link_bit) != 0
+
+        when (returns, lower) {
+            (true, _) -> Codes::pop(work, lower | 0x8000)
+            (false, 0) -> Codes::return_to_link(work)
+            _ -> {
+                Codes::pop(work, lower)
+                Codes::return_to_link(work)
+            }
+        }
+
+        Islands::note_barrier(work)
+    } $ {
+        public
+    }
+
+    leave(change work: Work::Tables) = none {
+        here: u32 = length(work.image.code)
+        distance = here -% work.thumb.leave_place
+        has_place = work.thumb.leave_place != 0
+
+        when has_place and work.thumb.leave_size > 2 and distance < 2040 {
+            true -> {
+                Branches::go_back(work, work.thumb.leave_place)
+
+                ret
+            }
+            false -> none
+        }
+
+        when work.thumb.is_interrupt {
+            true -> finish_interrupt(work)
+            false -> none
+        }
+
+        close(work)
+        work.thumb.leave_place = here
+        work.thumb.leave_size = wrap(length(work.image.code) -% here, u32)
+    } $ {
+        public
+    }
+
+    finish_interrupt(change work: Work::Tables) = none {
+        size = length(work.image.code) -% work.thumb.start
+
+        when size {
+            0..5 -> each(1..((6 -% size) / 2), (_) -> Encoder::half(work, 0xBF00))
+            _ -> none
+        }
+
+        Encoder::finish_stores(work)
+    }
+}

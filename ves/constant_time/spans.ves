@@ -1,0 +1,338 @@
+module ConstantTime::Spans {
+    use ConstantTime::Effects
+    use ConstantTime::Places
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Allocation
+    use Machine::Secrecy::SecretCalls
+    use Machine::Secrecy::SecretMarks
+    use Machine::Secrecy::Secrets
+    use Machine::Registers::Shape
+    use Work
+
+    type Span: record {
+        at: u32
+        operation: u32
+    } $ {
+        public
+    }
+
+    no_code: u32 = 0xFFFF_FFFF $ {
+        public
+    }
+
+    clear(change work: Work::Tables) = none {
+        Bounded::clear(work.constant_time.spans)
+        Bounded::clear(work.constant_time.openings)
+        holds = SecretCalls::holds(work, work.shape.function)
+        work.constant_time.is_watched = holds
+
+        when holds {
+            true -> note_copies(work)
+            false -> none
+        }
+
+        begin(work, 0)
+    } $ {
+        public
+    }
+
+    note_copies(change work: Work::Tables) = none {
+        for index in 1..work.shape.count {
+            number = (work.shape.first +% index) -% 1
+            operation = work.program.operations[number]
+
+            when operation.kind == Known and operation.is_secret {
+                true -> {
+                    source = Shape::index_of(work, Shape::source(work, number))
+                    work.shape.values[source].has_secret_copy = true
+                }
+                false -> none
+            }
+        }
+    }
+
+    begin(change work: Work::Tables, operation: u32) = none {
+        when work.constant_time.is_watched {
+            true -> none
+            false -> ret
+        }
+
+        at: u32 = length(work.image.code)
+        note_opening(work, at, operation)
+
+        for _ in 1..length(work.constant_time.spans) {
+            count = length(work.constant_time.spans)
+            is_dropped = count > 0 and work.constant_time.spans[count -| 1].at >= at
+
+            when is_dropped {
+                true -> Bounded::shorten(work.constant_time.spans, count -| 1)
+                false -> none
+            }
+        }
+
+        Bounded::append(work.constant_time.spans, Span { at = at, operation = operation })
+    } $ {
+        public
+    }
+
+    note_opening(change work: Work::Tables, at: u32, number: u32) = none {
+        for _ in 1..length(work.constant_time.openings) {
+            count = length(work.constant_time.openings)
+            is_dropped = count > 0 and work.constant_time.openings[count -| 1].at > at
+
+            when is_dropped {
+                true -> Bounded::shorten(work.constant_time.openings, count -| 1)
+                false -> none
+            }
+        }
+
+        when number {
+            0 -> ret
+            ^no_code -> ret
+            _ -> none
+        }
+
+        operation = work.program.operations[number]
+
+        when operation.kind == Merge and not operation.is_secret {
+            true -> Bounded::append(
+                work.constant_time.openings,
+                Span { at = at, operation = number },
+            )
+            false -> none
+        }
+    }
+
+    first_opening(work: Work::Tables, place: u32) = u32 {
+        var low: u32 = 0
+        var high: u32 = length(work.constant_time.openings)
+
+        for _ in 1..32 {
+            when low < high {
+                true -> none
+                false -> ret low
+            }
+
+            middle: u32 = (low +% high) / 2
+
+            when work.constant_time.openings[middle].at < place {
+                true -> low = middle +% 1
+                false -> high = middle
+            }
+        }
+
+        low
+    }
+
+    enter_merges(change work: Work::Tables, place: u32) = none {
+        first = first_opening(work, place)
+
+        for index in (first +% 1)..length(work.constant_time.openings) {
+            opening = work.constant_time.openings[index -% 1]
+
+            when opening.at == place {
+                true -> Places::set_public(work, opening.operation)
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    operation_at(work: Work::Tables, place: u32) = u32 {
+        var low: u32 = 0
+        var high: u32 = length(work.constant_time.spans)
+
+        for _ in 1..32 {
+            when low +% 1 < high {
+                true -> none
+                false -> ret work.constant_time.spans[low].operation
+            }
+
+            middle: u32 = (low +% high) / 2
+
+            when work.constant_time.spans[middle].at <= place {
+                true -> low = middle
+                false -> high = middle
+            }
+        }
+
+        work.constant_time.spans[low].operation
+    } $ {
+        public
+    }
+
+    open_for(change work: Work::Tables, number: u32) = none {
+        work.constant_time.opened_for = number
+        work.constant_time.opened = 0
+        work.constant_time.closed = 0
+        Bounded::clear(work.constant_time.opened_spills)
+        Bounded::clear(work.constant_time.closed_spills)
+
+        when number {
+            0 -> ret
+            _ -> none
+        }
+
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Jump -> open_merges(work, number, operation.first)
+            _ -> open_operands(work, operation)
+        }
+    } $ {
+        public
+    }
+
+    open_operands(change work: Work::Tables, operation: Program::Operation) = none {
+        SecretMarks::list_operands(work, operation)
+
+        for index in 1..length(work.secrets.operands) {
+            operand = work.secrets.operands[index -% 1]
+            open_operand(work, operand, no_flow)
+        }
+    }
+
+    type Flow: record {
+        opens: bool
+        closes: bool
+    }
+
+    no_flow: Flow = Flow { opens = false, closes = false }
+
+    open_operand(change work: Work::Tables, operand: u32, result: Flow) = none {
+        value = Shape::source(work, operand)
+        holds_secret = Builder::is_secret(work, value)
+        gives_secret = Builder::is_secret(work, operand)
+        has_copy = work.shape.values[Shape::index_of(work, value)].has_secret_copy
+        may_open = holds_secret or (has_copy and not result.closes)
+        is_open = result.opens or (may_open and not gives_secret)
+        is_closed = not is_open and (result.closes or gives_secret)
+
+        when (Shape::role_of(work, value), is_open, is_closed) {
+            (Joined, _, _) -> open_joined(work, value, Flow { opens = is_open, closes = is_closed })
+            (Dropped, _, _) -> open_joined(
+                work,
+                value,
+                Flow { opens = is_open, closes = is_closed },
+            )
+            (Plain, true, _) -> open_value(work, value)
+            (Plain, false, true) -> close_value(work, value)
+            _ -> none
+        }
+    } $ {
+        depth 200
+    }
+
+    open_joined(change work: Work::Tables, value: u32, result: Flow) = none {
+        held = work.program.operations[value]
+        reads = Reading::reads(held.kind)
+
+        when (held.kind, reads.first) {
+            (_, false) -> none
+            (Load, true) -> {
+                open_operand(work, held.first, Flow { opens = result.opens, closes = false })
+            }
+            _ -> {
+                open_operand(work, held.first, result)
+
+                when reads.third {
+                    true -> open_operand(work, held.third, result)
+                    false -> none
+                }
+
+                when reads.second {
+                    true -> open_operand(work, held.second, result)
+                    false -> none
+                }
+            }
+        }
+    } $ {
+        depth 200
+    }
+
+    open_value(change work: Work::Tables, value: u32) = none {
+        location = work.shape.values[Shape::index_of(work, value)].location
+
+        when location {
+            0 -> none
+            1..32 -> {
+                register = Places::whole(work, Effects::bit(location -% 1))
+                work.constant_time.opened = work.constant_time.opened | register
+            }
+            _ -> {
+                spill = location -% Allocation::first_spill
+                Bounded::append(work.constant_time.opened_spills, spill)
+            }
+        }
+    }
+
+    close_value(change work: Work::Tables, value: u32) = none {
+        location = work.shape.values[Shape::index_of(work, value)].location
+
+        when location {
+            0 -> none
+            1..32 -> {
+                register = Places::whole(work, Effects::bit(location -% 1))
+                work.constant_time.closed = work.constant_time.closed | register
+            }
+            _ -> {
+                spill = location -% Allocation::first_spill
+                Bounded::append(work.constant_time.closed_spills, spill)
+            }
+        }
+    }
+
+    open_merges(change work: Work::Tables, jump: u32, target: u32) = none {
+        from = work.shape.values[Shape::index_of(work, jump)].home
+        first = work.program.blocks[target].first
+
+        _ = for _ in 0..1_000_000, reduce at: u32 = first {
+            operation = work.program.operations[at]
+
+            when at != 0 and (operation.kind == Merge or operation.kind == Known) {
+                true -> none
+                false -> ret
+            }
+
+            when operation.kind == Merge {
+                true -> open_way(work, operation, from)
+                false -> none
+            }
+
+            operation.next
+        }
+    }
+
+    open_way(change work: Work::Tables, merge_operation: Program::Operation, from: u32) = none {
+        for index in 1..merge_operation.second {
+            place = merge_operation.first +% ((index -% 1) *% 2)
+
+            when work.program.operands[place] == from {
+                true -> {
+                    operand = work.program.operands[place +% 1]
+                    open_operand(work, operand, no_flow)
+                }
+                false -> none
+            }
+        }
+    }
+
+    gives_secret(change work: Work::Tables, number: u32) = bool {
+        when number {
+            0 -> ret true
+            _ -> none
+        }
+
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Load -> operation.is_secret
+            _ -> operation.is_secret or SecretMarks::reads_any(work, operation)
+        }
+    } $ {
+        public
+    }
+}

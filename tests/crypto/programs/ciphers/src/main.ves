@@ -1,0 +1,382 @@
+use Crypto::CCM
+use Crypto::CMAC
+use Crypto::GCM
+use Crypto::Nonces
+use Crypto::Parts::AES
+use Crypto::Parts::Words
+use Crypto::Secrets
+use Questions
+
+read_part(field: Bounded<u8, 65536>, place: usize) = u8 {
+    when place < length(field) {
+        true -> field[place]
+        false -> 0
+    }
+}
+
+put_all(change field: Bounded<u8, 65536>, bytes: [u8; ..16]) = none {
+    each(bytes, (byte) -> Bounded::append(field, byte))
+}
+
+add_seal(change question: Questions::Question, nonce: [u8; ..16], tag: [u8; ..16]) = none {
+    when Secrets::is_equal(nonce, question.second) {
+        true -> put_all(question.fourth, tag)
+        false -> put_all(question.fourth, "another nonce")
+    }
+}
+
+type Schedule<key_size: usize>: record {
+    words: secret [u32; key_size + 28]
+} $ {
+    linear
+    release erase
+}
+
+erase(take schedule: Schedule<key_size>) = none {
+    schedule.words = map(0..(key_size + 27), (_) -> 0)
+}
+
+encrypt_blocks(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+) = none {
+    bytes: Secrets::Held<u8, key_size> = Secrets::Held {
+        items = map(0..(key_size - 1), (at) -> read_part(question.first, at)),
+    }
+
+    pair: Secrets::Held<u8, 32> = Secrets::Held {
+        items = map(0..31, (at) -> read_part(question.second, at)),
+    }
+
+    var schedule: Schedule<key_size> = Schedule { words = map(0..(key_size + 27), (_) -> 0) }
+    AES::expand(schedule.words, bytes.items)
+
+    var blocks: Secrets::Held<u32, 8> = Secrets::Held {
+        items = map(0..7, (index) -> Words::read_big_word(pair.items, index * 4)),
+    }
+
+    AES::encrypt_two(schedule.words, blocks.items)
+    var given: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+
+    for (index, word) in enumerate(blocks.items) {
+        Words::put_big_word(given.items, index * 4, word)
+    }
+
+    Questions::answer(out, declassify(given.items))
+}
+
+make_gcm_key(
+    field: Bounded<u8, 65536>,
+    blank: [u8; key_size],
+    tag_size: usize,
+) = GCM::Key<key_size> {
+    bytes: Secrets::Held<u8, key_size> = Secrets::Held {
+        items = map(0..(key_size - 1), (at) -> read_part(field, at)),
+    }
+
+    when tag_size {
+        12 -> GCM::make_key(bytes.items, 12)
+        _ -> GCM::make_key(bytes.items, 16)
+    }
+}
+
+seal_gcm(change question: Questions::Question, change out: Stdout, blank: [u8; key_size]) = none {
+    size = read_part(question.fifth, 0)
+    key = make_gcm_key(question.first, blank, size)
+    number: [u8; 12] = map(0..11, (index) -> read_part(question.second, index))
+    nonce = Nonces::make_from_protocol(number)
+
+    when read_part(question.fifth, 0) {
+        16 -> {
+            seal = GCM::seal(key, nonce, question.third, question.fourth)
+            add_seal(question, seal.nonce, seal.tag)
+        }
+        _ -> {
+            seal = GCM::seal_with_12_byte_tag(key, nonce, question.third, question.fourth)
+            add_seal(question, seal.nonce, seal.tag)
+        }
+    }
+
+    Questions::answer(out, question.fourth)
+}
+
+find_agreed_size(question: Questions::Question) = usize {
+    when length(question.sixth) {
+        0 -> length(question.fifth)
+        _ -> read_part(question.sixth, 0)
+    }
+}
+
+open_gcm_tag(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+    blank_tag: [u8; tag_size],
+) = none {
+    size = find_agreed_size(question)
+    key = make_gcm_key(question.first, blank, size)
+
+    seal: GCM::Seal<tag_size> = GCM::Seal {
+        nonce = map(0..11, (index) -> read_part(question.second, index)),
+        tag = map(0..(tag_size - 1), (index) -> read_part(question.fifth, index)),
+    }
+
+    good = GCM::open(key, seal, question.third, question.fourth)
+    Bounded::append(question.fourth, bits(good, u8))
+
+    Questions::answer(out, question.fourth)
+}
+
+open_gcm(change question: Questions::Question, change out: Stdout, blank: [u8; key_size]) = none {
+    long: [u8; 16] = map(0..15, (_) -> 0)
+    short: [u8; 12] = map(0..11, (_) -> 0)
+
+    when length(question.fifth) {
+        16 -> open_gcm_tag(question, out, blank, long)
+        12 -> open_gcm_tag(question, out, blank, short)
+        _ -> Linux::exit(3)
+    }
+}
+
+make_cmac_key(
+    field: Bounded<u8, 65536>,
+    blank: [u8; key_size],
+    tag_size: usize,
+) = CMAC::Key<key_size> {
+    bytes: Secrets::Held<u8, key_size> = Secrets::Held {
+        items = map(0..(key_size - 1), (at) -> read_part(field, at)),
+    }
+
+    CMAC::make_key(bytes.items, clamp(tag_size, CMAC::TagSize))
+}
+
+make_whole_code(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+) = none {
+    key = make_cmac_key(question.first, blank, 16)
+
+    Questions::answer(out, declassify(CMAC::make_code(key, question.second)))
+}
+
+make_code_in_parts(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+) = none {
+    key = make_cmac_key(question.first, blank, 16)
+    var mac = CMAC::start()
+
+    _ = for size in question.third, reduce first: usize = 0 {
+        when size {
+            0 -> CMAC::add(mac, key, question.sixth)
+            _ -> CMAC::add(mac, key, question.second[first..((first +% size) -| 1)])
+        }
+
+        first +% size
+    }
+
+    Questions::answer(out, declassify(CMAC::finish(mac, key)))
+}
+
+find_agreed_code_size(question: Questions::Question) = usize {
+    when length(question.fourth) {
+        0 -> length(question.third)
+        _ -> read_part(question.fourth, 0)
+    }
+}
+
+check_code(change question: Questions::Question, change out: Stdout, blank: [u8; key_size]) = none {
+    agreed = find_agreed_code_size(question)
+    key = make_cmac_key(question.first, blank, agreed)
+    tag: [u8; 16] = map(0..15, (index) -> read_part(question.third, index))
+    size = clamp(length(question.third), usize)
+
+    Questions::answer_truth(out, CMAC::check_tag(key, question.second, tag[0..(size - 1)]))
+}
+
+make_ccm_key(field: Bounded<u8, 65536>, blank: [u8; key_size]) = CCM::Key<key_size> {
+    bytes: Secrets::Held<u8, key_size> = Secrets::Held {
+        items = map(0..(key_size - 1), (at) -> read_part(field, at)),
+    }
+
+    CCM::make_key(bytes.items)
+}
+
+seal_ccm(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+    blank_nonce: [u8; nonce_size],
+) = none {
+    key = make_ccm_key(question.first, blank)
+
+    number: [u8; nonce_size] = for index in 0..(nonce_size - 1), collect {
+        read_part(question.second, index)
+    }
+
+    nonce = Nonces::make_from_protocol(number)
+    size = read_part(question.fifth, 0)
+
+    when length(question.fourth) <= 65_535 {
+        true -> none
+        false -> Linux::exit(6)
+    }
+
+    when size {
+        16 -> {
+            seal = CCM::seal(key, nonce, question.third, question.fourth)
+            add_seal(question, seal.nonce, seal.tag)
+        }
+        8 -> {
+            seal = CCM::seal_with_8_byte_tag(key, nonce, question.third, question.fourth)
+            add_seal(question, seal.nonce, seal.tag)
+        }
+        _ -> {
+            seal = CCM::seal_with_4_byte_tag(key, nonce, question.third, question.fourth)
+            add_seal(question, seal.nonce, seal.tag)
+        }
+    }
+
+    Questions::answer(out, question.fourth)
+}
+
+open_ccm_tag(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+    blank_nonce: [u8; nonce_size],
+    blank_tag: [u8; tag_size],
+) = none {
+    key = make_ccm_key(question.first, blank)
+
+    seal: CCM::Seal<nonce_size, tag_size> = CCM::Seal {
+        nonce = map(0..(nonce_size - 1), (index) -> read_part(question.second, index)),
+        tag = map(0..(tag_size - 1), (index) -> read_part(question.fifth, index)),
+    }
+
+    good = CCM::open(key, seal, question.third, question.fourth)
+    Bounded::append(question.fourth, bits(good, u8))
+
+    Questions::answer(out, question.fourth)
+}
+
+open_ccm(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+    blank_nonce: [u8; nonce_size],
+) = none {
+    long: [u8; 16] = map(0..15, (_) -> 0)
+    middle: [u8; 8] = map(0..7, (_) -> 0)
+    short: [u8; 4] = map(0..3, (_) -> 0)
+
+    when length(question.fifth) {
+        16 -> open_ccm_tag(question, out, blank, blank_nonce, long)
+        8 -> open_ccm_tag(question, out, blank, blank_nonce, middle)
+        4 -> open_ccm_tag(question, out, blank, blank_nonce, short)
+        _ -> Linux::exit(3)
+    }
+}
+
+run_with_nonce(
+    change question: Questions::Question,
+    change out: Stdout,
+    blank: [u8; key_size],
+    blank_nonce: [u8; nonce_size],
+) = none {
+    when question.work {
+        8 -> seal_ccm(question, out, blank, blank_nonce)
+        _ -> open_ccm(question, out, blank, blank_nonce)
+    }
+}
+
+work_ccm(change question: Questions::Question, change out: Stdout, blank: [u8; key_size]) = none {
+    of_7: [u8; 7] = map(0..6, (_) -> 0)
+    of_8: [u8; 8] = map(0..7, (_) -> 0)
+    of_9: [u8; 9] = map(0..8, (_) -> 0)
+    of_10: [u8; 10] = map(0..9, (_) -> 0)
+    of_11: [u8; 11] = map(0..10, (_) -> 0)
+    of_12: [u8; 12] = map(0..11, (_) -> 0)
+    of_13: [u8; 13] = map(0..12, (_) -> 0)
+
+    when length(question.second) {
+        7 -> run_with_nonce(question, out, blank, of_7)
+        8 -> run_with_nonce(question, out, blank, of_8)
+        9 -> run_with_nonce(question, out, blank, of_9)
+        10 -> run_with_nonce(question, out, blank, of_10)
+        11 -> run_with_nonce(question, out, blank, of_11)
+        12 -> run_with_nonce(question, out, blank, of_12)
+        13 -> run_with_nonce(question, out, blank, of_13)
+        _ -> Linux::exit(4)
+    }
+}
+
+drop_code(question: Questions::Question, blank: [u8; key_size]) = none {
+    key = make_cmac_key(question.first, blank, 16)
+    var mac = CMAC::start()
+    CMAC::add(mac, key, question.third)
+
+    CMAC::drop(mac)
+}
+
+make_key(change question: Questions::Question, change out: Stdout, blank: [u8; key_size]) = none {
+    when read_part(question.second, 0) {
+        1 -> GCM::forget(make_gcm_key(question.first, blank, 16))
+        2 -> CCM::forget(make_ccm_key(question.first, blank))
+        4 -> drop_code(question, blank)
+        _ -> CMAC::forget(make_cmac_key(question.first, blank, 16))
+    }
+
+    Questions::answer_truth(out, true)
+}
+
+solve(change question: Questions::Question, change out: Stdout, blank: [u8; key_size]) = none {
+    when question.work {
+        1 -> encrypt_blocks(question, out, blank)
+        2 -> seal_gcm(question, out, blank)
+        3 -> open_gcm(question, out, blank)
+        4 -> make_whole_code(question, out, blank)
+        5 -> make_code_in_parts(question, out, blank)
+        6 -> check_code(question, out, blank)
+        8..9 -> work_ccm(question, out, blank)
+        10 -> make_key(question, out, blank)
+        _ -> Linux::exit(2)
+    }
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        short: [u8; 16] = map(0..15, (_) -> 0)
+        long: [u8; 32] = map(0..31, (_) -> 0)
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> when length(question.first) {
+                    16 -> solve(question, out, short)
+                    32 -> solve(question, out, long)
+                    _ -> Linux::exit(5)
+                }
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

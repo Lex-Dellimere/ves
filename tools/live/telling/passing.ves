@@ -1,0 +1,275 @@
+module Live::Telling::Passing {
+    use Base::Text
+    use Linux::Handles
+    use Live::Session
+    use Live::Telling::Explaining
+    use Live::Telling::Places
+    use Live::Telling::ProgramLines
+    use Live::Telling::Signs
+    use LSP::Looking::Index
+    use Work
+
+    most_held: usize = 65_536 $ {
+        public
+    }
+
+    type Table: record {
+        letters: Bounded<u8, most_held>
+        signs: Signs::State
+        is_inside: bool
+    } $ {
+        public
+    }
+
+    none_held: Table = Table { letters = Bounded(), signs = Outside, is_inside = false } $ {
+        public
+    }
+
+    add_letters(change work: Work::Tables, change passing: Table, first: usize, end: usize) = none {
+        for turn in 1..(end -| first) {
+            letter = passing.letters[first +| (turn -| 1)]
+            Text::write_byte(work.errors, letter)
+            passing.is_inside = letter != 0x0A
+        }
+    }
+
+    drop_front(change passing: Table, count: usize) = none {
+        rest = length(passing.letters) -| count
+
+        for turn in 1..rest {
+            letter = passing.letters[(count +| turn) -| 1]
+            passing.letters[turn - 1] = letter
+        }
+
+        Bounded::shorten(passing.letters, rest)
+    }
+
+    explain_line(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change passing: Table,
+        build: Session::Build,
+        index: Index::Table,
+        first: usize,
+        end: usize,
+    ) = none {
+        var line: Bounded<u8, 4096> = Bounded()
+
+        for turn in 1..min([end -| first, 4096]) {
+            Bounded::append(line, passing.letters[first +| (turn -| 1)])
+        }
+
+        root = session.built_root
+        is_fault = Explaining::read_line(line, build, index, root, session.fault)
+        session.fault.is_last = is_fault
+
+        when is_fault {
+            true -> none
+            false -> ret add_letters(work, passing, first, end +| 1)
+        }
+
+        when passing.is_inside {
+            true -> Text::write_byte(work.errors, 0x0A)
+            false -> none
+        }
+
+        passing.is_inside = false
+        session.fault.happened = true
+        caller = ProgramLines::place_of(work, take_caller(session), index, root)
+
+        when (session.fault.address, caller.is_known) {
+            (Some(_), _) -> session.fault.place = caller
+            (Nothing, true) -> session.fault.caller = caller
+            (Nothing, false) -> none
+        }
+
+        explain(work, index, session.fault)
+    }
+
+    take_caller(change session: Session::Table) = u32 {
+        count = length(session.callers)
+
+        first = when count {
+            0 -> ret 0
+            _ -> session.callers[0]
+        }
+
+        for index in 1..(count - 1) {
+            later = session.callers[index]
+            session.callers[index - 1] = later
+        }
+
+        Bounded::shorten(session.callers, count - 1)
+
+        first
+    }
+
+    pass_on(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change passing: Table,
+        build: Session::Build,
+        index: Index::Table,
+    ) = none {
+        size = length(passing.letters)
+
+        shown = for _ in 0..size, reduce shown: usize = 0 {
+            first = Explaining::find_fault(passing.letters, shown, size, build.is_bare)
+            add_letters(work, passing, shown, first)
+            end = Explaining::line_end(passing.letters, first, size)
+
+            when end < size {
+                true -> {
+                    explain_line(work, session, passing, build, index, first, end)
+                    end + 1
+                }
+                false -> {
+                    drop_front(passing, first)
+
+                    ret
+                }
+            }
+        }
+
+        drop_front(passing, shown)
+    } $ {
+        public
+    }
+
+    show_rest(change work: Work::Tables, change passing: Table) = none {
+        size = length(passing.letters)
+        add_letters(work, passing, 0, size)
+        Bounded::clear(passing.letters)
+    } $ {
+        public
+    }
+
+    has_fault(passing: Table) = bool {
+        size = length(passing.letters)
+
+        size > 0 and Explaining::holds_fault(passing.letters, 0, size, false)
+    } $ {
+        public
+    }
+
+    write_all(bytes: [u8; ..1_073_741_824], handle: usize) = bool {
+        size = length(bytes)
+
+        _ = for _ in 1..size, reduce done: usize = 0 {
+            when done >= size {
+                true -> done
+                false -> when Handles::write(handle, bytes, done, size) {
+                    Bytes(count) -> done +| count
+                    NotNow -> {
+                        wait_for_room(handle)
+                        done
+                    }
+                    Ended -> ret false
+                }
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, errors: usize) = bool {
+        is_heard = write_all(work.errors.bytes, errors)
+        Bounded::clear(work.errors.bytes)
+
+        is_heard
+    } $ {
+        public
+    }
+
+    wait_for_room(errors: usize) = none {
+        var watched: Bounded<Handles::Watched, 32> = Bounded()
+        Handles::watch(watched, errors, Handles::can_write)
+        Handles::wait_for_any(watched, 1000)
+    }
+
+    is_in_library(place: Session::Place) = bool -> length(place.path) > 0 and place.path[0] == 0x2F
+
+    explain_caller(change work: Work::Tables, index: Index::Table, caller: Session::Place) = none {
+        when caller.is_known {
+            true -> none
+            false -> {
+                sentence = "help: ves debug names the line of the program that led to this one"
+                Text::write_line(work.errors, sentence)
+
+                ret
+            }
+        }
+
+        Text::write(work.errors, "called at ")
+        Text::write(work.errors, caller.path)
+        Text::write(work.errors, ":")
+        Text::write_number(work.errors, caller.start_line +| 1)
+        Text::write_line(work.errors, "")
+        show_source(work, index, caller)
+    }
+
+    explain(change work: Work::Tables, index: Index::Table, fault: Session::Fault) = none {
+        var words: Bounded<u8, 8192> = Bounded()
+        Explaining::write_line(fault, words)
+        Text::write_line(work.errors, words)
+
+        when fault.place.is_known {
+            true -> none
+            false -> ret
+        }
+
+        show_source(work, index, fault.place)
+
+        when is_in_library(fault.place) {
+            true -> explain_caller(work, index, fault.caller)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    show_source(change work: Work::Tables, index: Index::Table, place: Session::Place) = none {
+        file = when Places::find_shown(index, place.path, 0, length(place.path)) {
+            Some(number) -> number
+            Nothing -> ret
+        }
+
+        source = index.files[file]
+        wanted = place.start_line
+        Text::write(work.errors, "    ")
+
+        _ = for at in source.start..((source.start +| source.count) - 1), reduce line: u32 = 0 {
+            when index.bytes[at] {
+                0x0A -> when line {
+                    ^wanted -> ret write_marks(work, place)
+                    _ -> line +| 1
+                }
+                letter -> {
+                    when line == wanted {
+                        true -> Text::write_byte(work.errors, letter)
+                        false -> none
+                    }
+
+                    line
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_marks(change work: Work::Tables, place: Session::Place) = none {
+        Text::write(work.errors, "\n    ")
+        Text::write_spaces(work.errors, place.start_column)
+
+        width: u32 = when place.end_line == place.start_line {
+            true -> place.end_column -| place.start_column
+            false -> 1
+        }
+
+        each(1..max([width, 1]), (_) -> Text::write_byte(work.errors, 0x5E))
+        Text::write_byte(work.errors, 0x0A)
+    }
+}

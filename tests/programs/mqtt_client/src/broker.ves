@@ -1,0 +1,189 @@
+@module """
+A small broker that takes numbers from the topic up and sends numbers to the topic down.
+"""
+module Broker {
+    use Numbers
+
+    @type """
+    packet holds the bytes since the last whole one. oldest is the first number that the client has
+    not confirmed, and sent the next one. A broker that forgets goes on with the number restart.
+    """
+    type Broker: record {
+        packet: Bounded<u8, 256>
+        is_met: bool
+        is_known: bool
+        is_wished: bool
+        restart: u32
+        forgot: u32
+        taken: u32
+        again: u32
+        wrong: u32
+        oldest: u32
+        sent: u32
+    } $ {
+        public
+    }
+
+    end_line(change broker: Broker) = none {
+        Bounded::clear(broker.packet)
+        broker.is_met = false
+    } $ {
+        public
+    }
+
+    @function """
+    Loses everything about the client, as a broker does that starts again without its memory.
+    """
+    forget(change broker: Broker) = none {
+        broker.is_known = false
+        broker.is_wished = false
+        broker.oldest = broker.sent
+        broker.restart = broker.sent
+        broker.forgot = broker.forgot +% 1
+    } $ {
+        public
+    }
+
+    note_wrong(change broker: Broker) = none {
+        broker.wrong = broker.wrong +% 1
+    }
+
+    put(change line: Bounded<u8, 512>, byte: u8) = none {
+        when length(line) < 512 {
+            true -> Bounded::append(line, byte)
+            false -> none
+        }
+    }
+
+    put_all(change line: Bounded<u8, 512>, bytes: [u8; ..16]) = none {
+        each(bytes, (byte) -> put(line, byte))
+    }
+
+    receive(change broker: Broker, byte: u8, change back: Bounded<u8, 512>) = none {
+        when length(broker.packet) < 256 {
+            true -> Bounded::append(broker.packet, byte)
+            false -> note_wrong(broker)
+        }
+
+        size: usize = when broker.packet {
+            [_, rest, ..] -> (rest as usize) + 2
+            _ -> ret
+        }
+
+        when length(broker.packet) == size {
+            true -> none
+            false -> ret
+        }
+
+        packet = broker.packet
+        Bounded::clear(broker.packet)
+
+        take_packet(broker, packet, back)
+    } $ {
+        public
+    }
+
+    take_packet(
+        change broker: Broker,
+        packet: Bounded<u8, 256>,
+        change back: Bounded<u8, 512>,
+    ) = none {
+        when packet {
+            [0x10, ..] -> meet(broker, back)
+            [0x32, 10, 0, 2, 0x75, 0x70, high, low, ..bytes] -> {
+                take_number(broker, Numbers::read_number(bytes), false)
+                put_all(back, [0x40, 2, high, low])
+            }
+            [0x3A, 10, 0, 2, 0x75, 0x70, high, low, ..bytes] -> {
+                take_number(broker, Numbers::read_number(bytes), true)
+                put_all(back, [0x40, 2, high, low])
+            }
+            [0x82, 9, high, low, 0, 4, 0x64, 0x6F, 0x77, 0x6E, 1] -> {
+                broker.is_wished = true
+                put_all(back, [0x90, 3, high, low, 1])
+            }
+            [0x40, 2, high, low] -> confirm(broker, ((high as u16) << 8) | low)
+            [0xC0, 0] -> put_all(back, [0xD0, 0])
+            _ -> note_wrong(broker)
+        }
+    }
+
+    meet(change broker: Broker, change back: Bounded<u8, 512>) = none {
+        when broker.is_met {
+            true -> note_wrong(broker)
+            false -> none
+        }
+
+        flag: u8 = when broker.is_known {
+            true -> 1
+            false -> 0
+        }
+
+        put_all(back, [0x20, 2, flag, 0])
+        broker.is_met = true
+        broker.is_known = true
+
+        for number in 0..7 {
+            when number < broker.sent -% broker.oldest {
+                true -> send_number(back, broker.oldest +% number, true)
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Notes a number. One that was there already may only come with the bit that says so.
+    """
+    take_number(change broker: Broker, number: u32, is_again: bool) = none {
+        when number == broker.taken {
+            true -> broker.taken = broker.taken +% 1
+            false -> when number < broker.taken and is_again {
+                true -> broker.again = broker.again +% 1
+                false -> note_wrong(broker)
+            }
+        }
+
+        when broker.is_met {
+            true -> none
+            false -> note_wrong(broker)
+        }
+    }
+
+    confirm(change broker: Broker, label: u16) = none {
+        when broker.oldest != broker.sent and label == Numbers::make_label(broker.oldest) {
+            true -> broker.oldest = broker.oldest +% 1
+            false -> note_wrong(broker)
+        }
+    }
+
+    send_number(change back: Bounded<u8, 512>, number: u32, is_again: bool) = none {
+        label = Numbers::make_label(number)
+
+        first: u8 = when is_again {
+            true -> 0x3A
+            false -> 0x32
+        }
+
+        put_all(back, [first, 12, 0, 4, 0x64, 0x6F, 0x77, 0x6E])
+        put_all(back, [wrap(label >> 8, u8), wrap(label, u8)])
+
+        put_all(back, Numbers::make_bytes(number))
+    }
+
+    @function """
+    Sends a new number when there is something to say, with up to 8 on their way.
+    """
+    send(change broker: Broker, change back: Bounded<u8, 512>, is_wanted: bool) = none {
+        is_ready = broker.is_met and broker.sent -% broker.oldest < 8 and length(back) < 300
+
+        when is_ready and is_wanted and broker.is_wished {
+            true -> {
+                send_number(back, broker.sent, false)
+                broker.sent = broker.sent +% 1
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,453 @@
+module Translate::Writing::WorkWriter {
+    use Translate::Reading::BasicTypes
+    use Translate::Reading::BitFields
+    use Translate::Writing::CallWriter
+    use Translate::Writing::ConditionWriter
+    use Translate::Reading::CTypes
+    use Translate::Writing::ExpressionWriter
+    use Translate::Failing
+    use Translate::Study::KnownCalls
+    use Translate::Writing::Lines
+    use Translate::Writing::Naming
+    use Translate::Reading::Nodes
+    use Translate::Writing::Output
+    use Translate::Writing::PlaceWriter
+    use Translate::Writing::PointerWriter
+    use Translate::Store
+    use Translate::Writing::TypeWriter
+    use Translate::Study::Walking
+
+    keep_replaced(change store: Store::Table, held: Store::Replaced) = none {
+        when length(store.replaced) < 256 {
+            true -> Bounded::append(store.replaced, held)
+            false -> Failing::fail(
+                store,
+                store.nodes[held.node].token,
+                "this line changes too many things at once",
+            )
+        }
+    }
+
+    hoist_children(
+        change store: Store::Table,
+        number: u32,
+        is_question: bool,
+        is_guarded: bool,
+    ) = none {
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = store.nodes[number].first {
+            when held {
+                0 -> ret
+                _ -> none
+            }
+
+            hoist(store, held, is_question, is_guarded)
+            store.nodes[held].next
+        }
+    } $ {
+        depth 1024
+    }
+
+    hoist(change store: Store::Table, number: u32, is_question: bool, is_guarded: bool) = none {
+        node = store.nodes[number]
+
+        is_change = when node.kind {
+            StepNode -> true
+            AssignNode -> true
+            CommaNode -> true
+            _ -> false
+        }
+
+        when is_change and is_guarded {
+            true -> {
+                Failing::fail(
+                    store,
+                    node.token,
+                    "this line changes something only when another part of it holds",
+                )
+
+                ret
+            }
+            false -> none
+        }
+
+        when node.kind {
+            StepNode -> hoist_step(store, number, node, is_question)
+            AssignNode -> {
+                write_work(store, number)
+
+                keep_replaced(
+                    store,
+                    Store::Replaced { node = number, word = 0, inner = node.first },
+                )
+            }
+            CommaNode -> {
+                second = store.nodes[node.first].next
+                write_work(store, node.first)
+                hoist(store, second, is_question, is_guarded)
+                keep_replaced(store, Store::Replaced { node = number, word = 0, inner = second })
+            }
+            LogicNode -> {
+                hoist(store, node.first, is_question, is_guarded)
+                hoist(store, store.nodes[node.first].next, is_question, true)
+            }
+            ChooseNode -> {
+                yes = store.nodes[node.first].next
+                hoist(store, node.first, is_question, is_guarded)
+                hoist(store, yes, is_question, true)
+                hoist(store, store.nodes[yes].next, is_question, true)
+            }
+            _ -> hoist_children(store, number, is_question, is_guarded)
+        }
+    } $ {
+        public
+        depth 1024
+    }
+
+    hoist_step(
+        change store: Store::Table,
+        number: u32,
+        node: Store::Node,
+        is_question: bool,
+    ) = none {
+        hoist(store, node.first, is_question, false)
+
+        when (node.is_behind, is_question) {
+            (true, true) -> {
+                word = keep_before(store, number, node)
+                write_step(store, number)
+
+                keep_replaced(
+                    store,
+                    Store::Replaced { node = number, word = word, inner = node.first },
+                )
+            }
+            (true, false) -> {
+                Bounded::append(store.following, number)
+
+                keep_replaced(
+                    store,
+                    Store::Replaced { node = number, word = 0, inner = node.first },
+                )
+            }
+            (false, _) -> {
+                write_step(store, number)
+
+                keep_replaced(
+                    store,
+                    Store::Replaced { node = number, word = 0, inner = node.first },
+                )
+            }
+        }
+    }
+
+    keep_before(change store: Store::Table, number: u32, node: Store::Node) = u32 {
+        target = store.nodes[node.first]
+        root = store.symbols[Walking::root_symbol(store, node.first)]
+
+        front = when target.kind {
+            FieldNode -> store.fields[target.symbol].name
+            _ -> root.name
+        }
+
+        word = Naming::name_for(store, number, front, "_before", false)
+        Output::write_word(store, word)
+        Output::write(store, " = ")
+
+        when Walking::is_pointer(store, target.c_type) {
+            true -> {
+                terms = PointerWriter::find_terms(store, node.first)
+                PointerWriter::write_offset(store, terms)
+            }
+            false -> PlaceWriter::write_place(store, node.first)
+        }
+
+        Lines::end_line(store, false)
+
+        word
+    }
+
+    write_following(change store: Store::Table) = none {
+        for at in 0..(length(store.following) - 1) {
+            number = store.following[at]
+            write_step(store, number)
+        }
+
+        Lines::clear_changes(store)
+    } $ {
+        public
+    }
+
+    write_step(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+        target = store.nodes[node.first]
+
+        when target.next {
+            0 -> {
+                one = Nodes::add_number(store, node.token, 1, BasicTypes::i32_type)
+                Nodes::link(store, node.first, one)
+            }
+            _ -> none
+        }
+
+        when BitFields::mask_inner_step(store, number) {
+            true -> write_assignment(store, number)
+            false -> write_changed(store, number)
+        }
+    }
+
+    write_changed(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+        target = store.nodes[node.first]
+
+        when Walking::is_pointer(store, target.c_type) {
+            true -> {
+                write_moved(store, node)
+
+                ret
+            }
+            false -> none
+        }
+
+        is_shift = node.mark == ShiftLeft or node.mark == ShiftRight
+
+        joined = when is_shift {
+            true -> CTypes::joined(store, target.c_type, BasicTypes::i32_type)
+            false -> CTypes::joined(store, target.c_type, store.nodes[target.next].c_type)
+        }
+
+        when CTypes::joined(store, target.c_type, target.c_type) {
+            0 -> Failing::fail(store, node.token, "this line changes something that is no number")
+            _ -> none
+        }
+
+        pair = Nodes::add_over(store, BinaryNode, node.token, node.first, 0)
+        store.nodes[pair].mark = node.mark
+
+        store.nodes[pair].c_type = when is_shift {
+            true -> BasicTypes::join(CTypes::basic_of(store, target.c_type), BasicTypes::i32_type)
+            false -> joined
+        }
+
+        PlaceWriter::write_place(store, node.first)
+        Output::write(store, " = ")
+        ExpressionWriter::write_for(store, pair, target.c_type)
+        Lines::end_line(store, true)
+    }
+
+    find_offset(change store: Store::Table, number: u32, node: Store::Node) = u32 {
+        symbol = store.symbols[node.symbol]
+
+        when node.kind == NameNode and symbol.offset_name != 0 {
+            true -> none
+            false -> {
+                item = CTypes::item_of(store, node.c_type)
+                reason = TypeWriter::reason_of_pointer(store, item)
+                Failing::fail(store, store.nodes[number].token, reason)
+
+                ret 0
+            }
+        }
+
+        when symbol.reason {
+            0 -> none
+            _ -> Failing::fail_as(store, node.token, symbol.reason)
+        }
+
+        symbol.offset_name
+    }
+
+    write_moved(change store: Store::Table, node: Store::Node) = none {
+        target = store.nodes[node.first]
+        word = find_offset(store, node.first, target)
+        Output::write_word(store, word)
+        Output::write(store, " = ")
+        Output::write_word(store, word)
+
+        when node.mark {
+            Minus -> Output::write(store, " -% ")
+            _ -> Output::write(store, " +% ")
+        }
+
+        _ = ExpressionWriter::write_fitting(store, target.next, BasicTypes::u32_type, 7)
+        Lines::end_line(store, true)
+    }
+
+    write_pointer(change store: Store::Table, node: Store::Node) = none {
+        target = store.nodes[node.first]
+        symbol = store.symbols[target.symbol]
+
+        is_other_name = (target.kind == NameNode and symbol.kind == LocalSymbol and
+            symbol.offset_name == 0 and symbol.reason == 0)
+
+        when is_other_name {
+            true -> ret
+            false -> none
+        }
+
+        word = find_offset(store, node.first, target)
+        Output::write_word(store, word)
+        Output::write(store, " = ")
+        terms = PointerWriter::find_terms(store, target.next)
+        PointerWriter::write_offset(store, terms)
+        Lines::end_line(store, true)
+    }
+
+    is_forgotten(store: Store::Table, target: u32) = bool {
+        symbol = store.symbols[Walking::root_symbol(store, target)]
+
+        (symbol.kind == LocalSymbol and symbol.reads == 0 and
+            not Walking::is_address(store, symbol.c_type))
+    }
+
+    write_assignment(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+        target = store.nodes[node.first]
+        value = target.next
+        hoist(store, value, false, false)
+        hoist(store, node.first, false, false)
+
+        when Walking::is_pointer(store, target.c_type) and node.mark == NoMark {
+            true -> {
+                write_pointer(store, node)
+
+                ret
+            }
+            false -> none
+        }
+
+        when is_forgotten(store, node.first) {
+            true -> {
+                write_dropped(store, value)
+
+                ret
+            }
+            false -> none
+        }
+
+        when node.mark {
+            NoMark -> none
+            _ -> {
+                write_changed(store, number)
+
+                ret
+            }
+        }
+
+        PlaceWriter::write_place(store, node.first)
+        Output::write(store, " = ")
+        ExpressionWriter::write_for(store, value, target.c_type)
+        Lines::end_line(store, true)
+    }
+
+    write_dropped(change store: Store::Table, number: u32) = none {
+        when Walking::has_call(store, number) {
+            true -> none
+            false -> ret
+        }
+
+        c_type = store.nodes[number].c_type
+        Output::write(store, "_ = ")
+        ExpressionWriter::write_for(store, number, c_type)
+        Lines::end_line(store, false)
+    } $ {
+        public
+    }
+
+    write_call_line(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+        hoist_children(store, number, false, false)
+
+        when KnownCalls::write_known(store, number) {
+            true -> ret
+            false -> none
+        }
+
+        is_silent = CTypes::kind_of(store, node.c_type) == VoidType
+
+        when is_silent {
+            true -> none
+            false -> Output::write(store, "_ = ")
+        }
+
+        CallWriter::write_call(store, number)
+        Lines::end_line(store, is_silent)
+    }
+
+    write_guarded(change store: Store::Table, number: u32, runs_when: bool) = none {
+        node = store.nodes[number]
+        second = store.nodes[node.first].next
+        hoist(store, node.first, true, false)
+        Output::write(store, "when ")
+        _ = ConditionWriter::write_condition(store, node.first)
+        Output::write(store, " \{\ntrue -> ")
+        Lines::clear_changes(store)
+        write_work_row(store, second, runs_when)
+        Output::write(store, "false -> ")
+
+        no = when node.kind {
+            ChooseNode -> store.nodes[second].next
+            _ -> second
+        }
+
+        write_work_row(store, no, node.kind == ChooseNode or not runs_when)
+        Output::write(store, "\}")
+        Lines::end_line(store, true)
+    }
+
+    write_work_row(change store: Store::Table, number: u32, is_wanted: bool) = none {
+        (start, lines) = Lines::begin_row(store)
+
+        when is_wanted {
+            true -> {
+                write_work(store, number)
+                write_following(store)
+            }
+            false -> none
+        }
+
+        Lines::end_row(store, start, lines)
+    }
+
+    write_work(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+
+        when node.kind {
+            AssignNode -> write_assignment(store, number)
+            StepNode -> {
+                hoist(store, node.first, false, false)
+
+                when is_forgotten(store, node.first) {
+                    true -> none
+                    false -> write_step(store, number)
+                }
+            }
+            CommaNode -> {
+                write_work(store, node.first)
+                write_work(store, store.nodes[node.first].next)
+            }
+            CallNode -> write_call_line(store, number)
+            CastNode -> write_work(store, node.first)
+            GapNode -> Failing::fail_as(store, node.token, node.word)
+            LogicNode -> when Walking::has_call(store, number) or Walking::has_side(store, number) {
+                true -> write_guarded(store, number, node.mark == BothHold)
+                false -> none
+            }
+            ChooseNode -> when (Walking::has_call(store, number) or
+                Walking::has_side(store, number)) {
+                true -> write_guarded(store, number, true)
+                false -> none
+            }
+            _ -> {
+                hoist(store, number, false, false)
+
+                when Walking::has_call(store, number) {
+                    true -> write_dropped(store, number)
+                    false -> none
+                }
+            }
+        }
+    } $ {
+        public
+        depth 1024
+    }
+}

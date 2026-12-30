@@ -1,0 +1,224 @@
+@module """
+The BMP280, a sensor for air pressure and temperature on an I2C bus. Its address is 0x76, or 0x77 when its
+pin SDO is high.
+"""
+module Sensor::BMP280 {
+    @type """
+    The 12 numbers each sensor got at the factory. A reading means nothing without them.
+    """
+    type Calibration: record {
+        warmth: [i64; 3]
+        pressure: [i64; 9]
+    } $ {
+        public
+    }
+
+    @type """
+    A reading: hundredths of a degree Celsius and pascals.
+    """
+    type Reading: record {
+        warmth: i32
+        pressure: u32
+    } $ {
+        public
+    }
+
+    first_calibration: u8 = 0x88
+
+    identity: u8 = 0xD0
+
+    our_identity: u8 = 0x58
+
+    status: u8 = 0xF3
+
+    measuring: u8 = 0xF4
+
+    settings: u8 = 0xF5
+
+    first_reading: u8 = 0xF7
+
+    @doc """
+    What the sensor gives for a value that it has not measured.
+    """
+    not_measured: i64 = 0x8_0000
+
+    unsigned_at(bytes: [u8; 24], number: usize) = i64 ? number < 12 {
+        (bytes[number * 2] as i64) + (bytes[number * 2 + 1] as i64) * 256
+    }
+
+    signed_at(bytes: [u8; 24], number: usize) = i64 ? number < 12 {
+        held = unsigned_at(bytes, number)
+
+        when held >= 32_768 {
+            true -> held - 65_536
+            false -> held
+        }
+    }
+
+    @function """
+    Takes the calibration from the 24 bytes that begin at register 0x88.
+    """
+    calibration_of(bytes: [u8; 24]) = Calibration {
+        Calibration {
+            warmth = [unsigned_at(bytes, 0), signed_at(bytes, 1), signed_at(bytes, 2)],
+            pressure = [
+                unsigned_at(bytes, 3),
+                signed_at(bytes, 4),
+                signed_at(bytes, 5),
+                signed_at(bytes, 6),
+                signed_at(bytes, 7),
+                signed_at(bytes, 8),
+                signed_at(bytes, 9),
+                signed_at(bytes, 10),
+                signed_at(bytes, 11),
+            ],
+        }
+    } $ {
+        public
+    }
+
+    raw_at(bytes: [u8; 6], first: usize) = i64 ? first <= 3 {
+        high: i64 = (bytes[first] as i64) * 4096
+        middle: i64 = (bytes[first + 1] as i64) * 16
+
+        high + middle + ((bytes[first + 2] >> 4) as i64)
+    }
+
+    @function """
+    Gives the temperature in units of 1/5120 of a degree, which the pressure needs too.
+    """
+    fine_warmth(calibration: Calibration, raw: i64) = i64 {
+        one = calibration.warmth[0]
+        coarse = (((raw >> 3) -| (one *| 2)) *| calibration.warmth[1]) >> 11
+        off = (raw >> 4) -| one
+
+        coarse +| ((((off *| off) >> 12) *| calibration.warmth[2]) >> 14)
+    }
+
+    @function """
+    Gives the pressure in units of 1/256 of a pascal, or 0 when the calibration is broken.
+    """
+    fine_pressure(calibration: Calibration, fine: i64, raw: i64) = i64 {
+        factors = calibration.pressure
+        off = fine -| 128_000
+        square = off *| off
+
+        shift = ((square *| factors[5]) +| ((off *| factors[4]) *| 131_072) +|
+            (factors[3] *| 34_359_738_368))
+
+        slope = ((square *| factors[2]) >> 8) +| ((off *| factors[1]) *| 4096)
+        scale = ((140_737_488_355_328 +| slope) *| factors[0]) >> 33
+
+        when scale > 0 {
+            true -> none
+            false -> ret 0
+        }
+
+        near: i64 = ((((1_048_576 -| raw) *| 2_147_483_648) -| shift) *| 3125) / scale
+        part = near >> 13
+        bend = ((factors[8] *| part) *| part) >> 25
+        tilt = (factors[7] *| near) >> 19
+
+        ((near +| bend +| tilt) >> 8) +| (factors[6] *| 16)
+    }
+
+    @function """
+    Turns the 6 bytes that begin at register 0xF7 into a reading. It gives Nothing for a value that the
+    sensor has not measured, and for one outside its range: 300 to 1100 hectopascals, and -40 to 85
+    degrees.
+    """
+    convert(calibration: Calibration, bytes: [u8; 6]) = Maybe<Reading> {
+        raw_pressure = raw_at(bytes, 0)
+        raw_warmth = raw_at(bytes, 3)
+        _ = (raw_pressure != not_measured and raw_warmth != not_measured) or ret Nothing
+        fine = fine_warmth(calibration, raw_warmth)
+        warmth = ((fine *| 5) +| 128) >> 8
+        pressure = fine_pressure(calibration, fine, raw_pressure) >> 8
+
+        when (warmth, pressure) {
+            (-4000..8500, 30_000..110_000) -> {
+                Some(Reading { warmth = wrap(warmth, i32), pressure = wrap(pressure, u32) })
+            }
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Waits until the sensor has loaded its calibration, which takes up to 2 ms after its power comes on.
+    """
+    is_ready(change bus: I2C in On, address: I2C::Address) = bool {
+        var held: untrusted [u8; 1] = [1]
+
+        for _ in 1..20 {
+            when I2C::write_read(bus, address, [status], held) {
+                true -> none
+                false -> ret false
+            }
+
+            when validate(held[0]) & 1 {
+                0 -> ret true
+                _ -> none
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Says whether calibration bytes are all the same. A bus that drops out gives such bytes, and a pressure
+    made from them can look right.
+    """
+    is_blank(bytes: [u8; 24]) = bool -> all(bytes, (byte) -> byte == bytes[0])
+
+    @function """
+    Finds the sensor, reads its calibration and lets it measure all the time, about 20 times a second. The
+    pressure is measured 16 times and the temperature twice for each reading. It gives Nothing when no
+    BMP280 answers or its calibration can't be read.
+    """
+    start(change bus: I2C in On, address: I2C::Address) = Maybe<Calibration> {
+        var found: untrusted [u8; 1] = [0]
+
+        when I2C::write_read(bus, address, [identity], found) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when validate(found[0]) == our_identity and is_ready(bus, address) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        var bytes: untrusted [u8; 24] = map(0..23, (_) -> 0)
+
+        is_good = (I2C::write_read(bus, address, [first_calibration], bytes) and
+            I2C::write(bus, address, [settings, 0x08]) and
+            I2C::write(bus, address, [measuring, 0x57]))
+
+        kept = validate(bytes)
+
+        when is_good and not is_blank(kept) {
+            true -> Some(calibration_of(kept))
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the newest measurement. The first one is there 44 ms after the start. It gives Nothing when the
+    sensor does not answer, has not measured or gives a value outside its range. A sensor that lost its
+    power for a moment measures again only after another start.
+    """
+    read(change bus: I2C in On, address: I2C::Address, calibration: Calibration) = Maybe<Reading> {
+        var bytes: untrusted [u8; 6] = map(0..5, (_) -> 0)
+
+        when I2C::write_read(bus, address, [first_reading], bytes) {
+            true -> convert(calibration, validate(bytes))
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+}

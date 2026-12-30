@@ -1,0 +1,240 @@
+@module """
+How far the board and the ESP32 are on their way to a network, and what has to be asked next.
+"""
+module Net::Card::ESPHosted::Talk {
+    use Net::Card::ESPHosted
+    use Net::Card::ESPHosted::Reply
+    use Net::Card::ESPHosted::Request
+    use Time
+
+    type Stage: choice -> u8 {
+        Silent
+        Greeted
+        Asking
+        Waiting
+        Joining
+        Resting
+        Open
+    }
+
+    @type """
+    tries counts how often the present request has gone out, and since says when. is_looking stands
+    beside Joining and Open while the question for the network waits for its answer.
+    """
+    type Talk: record {
+        stage: Stage
+        step: Request::Step
+        number: u32
+        tries: u8
+        is_looking: bool
+        since: Time::Moment
+        heard_at: Time::Moment
+        pause: Time::Span
+    }
+
+    type Due: choice -> u8 {
+        NothingDue
+        GreetingDue
+        RequestDue: Request::Step
+    }
+
+    @doc """
+    How long a request waits for its answer before it is asked again.
+    """
+    answer_patience: Time::Span = 2000
+
+    @doc """
+    Three requests without an answer mean that the ESP32 hangs.
+    """
+    most_tries: u8 = 3
+
+    @doc """
+    How long the ESP32 may take to start.
+    """
+    start_patience: Time::Span = 5000
+
+    @doc """
+    A message about the network may get lost on the line. So the board asks after this time whether
+    it is in the network, first while it joins and then while it is open.
+    """
+    join_patience: Time::Span = 5000
+
+    look_pause: Time::Span = 10_000
+
+    first_pause: Time::Span = 1000
+
+    longest_pause: Time::Span = 32_000
+
+    open(change talk: Talk, now: Time::Moment) = none {
+        begin(talk, Silent, Init, now)
+        talk.pause = first_pause
+        talk.heard_at = now
+    }
+
+    @function """
+    Goes to a stage where no request waits for its answer.
+    """
+    begin(change talk: Talk, stage: Stage, step: Request::Step, now: Time::Moment) = none {
+        talk.stage = stage
+        talk.step = step
+        talk.tries = 0
+        talk.is_looking = false
+        talk.since = now
+    }
+
+    is_open(talk: Talk) = bool -> talk.stage == Open
+
+    is_hanging(talk: Talk, now: Time::Moment) = bool {
+        talk.stage == Silent and Time::is_over(talk.heard_at, now, start_patience)
+    }
+
+    @function """
+    An answer counts only for the request that waits for it.
+    """
+    is_awaited(talk: Talk, reply: Reply::Reply) = bool {
+        is_look = talk.is_looking and Reply::is_for(reply, Look, talk.number)
+
+        is_look or (talk.stage == Waiting and Reply::is_for(reply, talk.step, talk.number))
+    }
+
+    @function """
+    Goes on after an answer that is awaited.
+    """
+    take_answer(change talk: Talk, code: i32, now: Time::Moment) = ESPHosted::News {
+        when talk.is_looking {
+            true -> ret take_look(talk, code, now)
+            false -> none
+        }
+
+        when code {
+            0 -> none
+            _ -> {
+                begin(talk, Resting, Init, now)
+
+                ret Refused(code)
+            }
+        }
+
+        when talk.step {
+            Connect -> begin(talk, Joining, Connect, now)
+            _ -> begin(talk, Asking, Request::find_next(talk.step), now)
+        }
+
+        NoNews
+    }
+
+    @function """
+    Compares what the ESP32 says about its network with what the board has thought.
+    """
+    take_look(change talk: Talk, code: i32, now: Time::Moment) = ESPHosted::News {
+        was_open = is_open(talk)
+        talk.is_looking = false
+        talk.tries = 0
+        talk.since = now
+
+        when (code == 0, was_open) {
+            (true, _) -> join(talk, now)
+            (false, true) -> leave(talk, 0, now)
+            (false, false) -> {
+                talk.stage = Asking
+
+                NoNews
+            }
+        }
+    }
+
+    join(change talk: Talk, now: Time::Moment) = ESPHosted::News {
+        when talk.stage == Open or talk.step != Connect {
+            true -> ret NoNews
+            false -> none
+        }
+
+        begin(talk, Open, Connect, now)
+        talk.pause = first_pause
+
+        Joined
+    }
+
+    leave(change talk: Talk, reason: u8, now: Time::Moment) = ESPHosted::News {
+        when talk.step == Connect and talk.stage != Resting {
+            true -> {
+                begin(talk, Resting, Connect, now)
+
+                Left(reason)
+            }
+            false -> NoNews
+        }
+    }
+
+    @function """
+    Says what has to go out. It counts only once note_sent has told that it did.
+    """
+    find_due(change talk: Talk, now: Time::Moment) = Due {
+        when talk.stage {
+            Silent -> NothingDue
+            Greeted -> GreetingDue
+            Asking -> RequestDue(talk.step)
+            Waiting -> ask_again(talk, talk.step, now, answer_patience)
+            Joining -> find_look(talk, now, join_patience)
+            Open -> find_look(talk, now, look_pause)
+            Resting -> end_rest(talk, now)
+        }
+    }
+
+    ask_again(
+        change talk: Talk,
+        step: Request::Step,
+        now: Time::Moment,
+        patience: Time::Span,
+    ) = Due {
+        when (Time::is_over(talk.since, now, patience), talk.tries < most_tries) {
+            (false, _) -> NothingDue
+            (true, true) -> RequestDue(step)
+            (true, false) -> {
+                talk.stage = Silent
+
+                NothingDue
+            }
+        }
+    }
+
+    find_look(change talk: Talk, now: Time::Moment, pause: Time::Span) = Due {
+        patience = when talk.is_looking {
+            true -> answer_patience
+            false -> pause
+        }
+
+        ask_again(talk, Look, now, patience)
+    }
+
+    @function """
+    Each pause is twice as long as the one before.
+    """
+    end_rest(change talk: Talk, now: Time::Moment) = Due {
+        when Time::is_over(talk.since, now, talk.pause) {
+            true -> {
+                talk.pause = min([talk.pause *| 2, longest_pause])
+                talk.stage = Asking
+
+                RequestDue(talk.step)
+            }
+            false -> NothingDue
+        }
+    }
+
+    note_sent(change talk: Talk, due: Due, now: Time::Moment) = none {
+        when due {
+            NothingDue -> ret
+            GreetingDue -> talk.stage = Asking
+            RequestDue(step) -> {
+                talk.tries = talk.tries +| 1
+                talk.since = now
+
+                when step {
+                    Look -> talk.is_looking = true
+                    _ -> talk.stage = Waiting
+                }
+            }
+        }
+    }
+}

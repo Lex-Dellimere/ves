@@ -1,0 +1,26 @@
+(defsystem "ves-base"
+  :description "Programs, jobs, files, options, counts and random numbers for test drivers."
+  :depends-on (:sb-posix)
+  :pathname "base"
+  :serial t
+  :components ((:file "system-calls")
+               (:file "buckets")
+               (:file "texts")
+               (:file "files")
+               (:file "folders")
+               (:file "places")
+               (:file "process-groups")
+               (:file "channels")
+               (:file "timing")
+               (:file "processes")
+               (:file "programs")
+               (:file "faults")
+               (:file "jobs")
+               (:file "counting")
+               (:file "options")
+               (:file "compiler")
+               (:file "driver")
+               (:file "sha-512")
+               (:file "mersenne-twister")
+               (:file "seeded-random")
+               (:file "all")))

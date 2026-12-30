@@ -1,0 +1,115 @@
+use Crypto::BootManifest
+use Slots
+
+type Floor: journal in versions version 1 {
+    security_version: u32 = 0
+}
+
+slots: [Slots::Slot; 2] = [0x0804_0000, 0x0808_0000]
+
+keep_version(change storage: Region, change floor: Floor, version: u32) = none {
+    when version > floor.security_version {
+        true -> none
+        false -> ret
+    }
+
+    floor.security_version = version
+
+    when Floor::commit(floor, storage) {
+        Kept -> none
+        _ -> Log::warn("the security version is not stored")
+    }
+}
+
+@function """
+Checks an image a second time from flash on, and starts it when this check gives the same start as
+the first. The caller makes the first check, so the two share no value that one fault can spoil.
+"""
+launch(
+    change core: Core,
+    change images: Region,
+    change storage: Region,
+    change floor: Floor,
+    slot: Slots::Slot,
+    first: Maybe<BootManifest::Start>,
+) = none {
+    start = when Slots::check_image(images, slot, floor.security_version) {
+        Some(start) -> start
+        Nothing -> ret
+    }
+
+    is_same = when first {
+        Some(one) -> one == start
+        Nothing -> false
+    }
+
+    _ = is_same or ret
+
+    entry = when Boot::entry(images, bits(wrap(start.entry, u32), addr)) {
+        Some(entry) -> entry
+        Nothing -> {
+            Log::error("release {start.release} has no vector table")
+
+            ret
+        }
+    }
+
+    when Slots::read_history(images, slot) {
+        Proven -> keep_version(storage, floor, start.security_version)
+        Lost -> Log::warn("release {start.release} gets another try")
+        Fresh -> when Slots::note_try(images, slot) {
+            true -> none
+            false -> {
+                Log::error("release {start.release} can't be tried")
+
+                ret
+            }
+        }
+    }
+
+    Log::info("start release {start.release}")
+
+    Boot::jump(core, entry)
+}
+
+reactor Loader {
+    owns core: Core = main_core
+    owns storage: Region = versions
+    owns images: Region = images
+    var floor: Floor
+
+    on start {
+        floor = Floor::recover(storage)
+        one = Slots::read_claimed_release(images, slots[0])
+        two = Slots::read_claimed_release(images, slots[1])
+
+        order: [Slots::Slot; 2] = when two > one {
+            true -> [slots[1], slots[0]]
+            false -> slots
+        }
+
+        for slot in order {
+            when Slots::read_history(images, slot) {
+                Lost -> none
+                _ -> {
+                    first = Slots::check_image(images, slot, floor.security_version)
+                    launch(core, images, storage, floor, slot, first)
+                }
+            }
+        }
+
+        for slot in order {
+            when Slots::read_history(images, slot) {
+                Lost -> {
+                    first = Slots::check_image(images, slot, floor.security_version)
+                    launch(core, images, storage, floor, slot, first)
+                }
+                _ -> none
+            }
+        }
+
+        Log::error("no image")
+
+        Boot::halt(core)
+    }
+}

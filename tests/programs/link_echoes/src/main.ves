@@ -1,0 +1,360 @@
+use Link
+use Random
+use Show
+use Time
+
+type Slot: record {
+    bytes: Bounded<u8, 32>
+    at: u32
+}
+
+@type """
+The frames on their way from one board to the other, or back to itself.
+"""
+type Way: record {
+    slots: [Slot; 64]
+    first: u32
+    count: u32
+    delay: u32
+}
+
+@type """
+What is known of the messages that one board gave out. Their numbers go on through its restarts.
+"""
+type Record: record {
+    arrived: [u8; 600]
+    covered: [bool; 600]
+    given: u32
+    first_of_start: u32
+    newest: u32
+}
+
+type World: record {
+    ends: [Link::End<32, 2>; 2]
+    ways: [Way; 4]
+    records: [Record; 2]
+    runs: [u16; 2]
+    patience: Time::Span
+    longest: Time::Span
+    idle: Time::Span
+    now: u32
+    lose: u32
+    repeats: u32
+    damages: u32
+    echoes: u32
+    restarts: u32
+    is_calm: bool
+    source: Random::Source
+}
+
+type Tally: record {
+    given: u32
+    arrived: u32
+    covered: u32
+    missing: u32
+    twice: u32
+    disorder: u32
+    strange: u32
+    stuck: u32
+    restarts: u32
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+var tally_store: Tally $ {
+    zeroed
+}
+
+happens(change world: World, chance: u32) = bool {
+    not world.is_calm and Random::take_below(world.source, 1000) < chance
+}
+
+open(change world: World, side: usize) = none ? side <= 1 {
+    now = world.now
+
+    pace: Link::Pace = Link::Pace {
+        patience = world.patience,
+        longest = max([world.longest, world.patience]),
+        idle = max([world.idle, 1]),
+    }
+
+    run: Link::Run = clamp(world.runs[side], Link::Run)
+    board: u8 = wrap(side, u8) * 255
+    Link::open(world.ends[side], board, run, pace, now)
+    world.records[side].first_of_start = world.records[side].given
+    world.records[1 - side].newest = 0
+}
+
+begin(change world: World) = none {
+    world.now = 0xFFFF_FFFF -% Random::take_below(world.source, 4000)
+    world.patience = Random::take_below(world.source, 40) % 40 + 1
+    world.longest = world.patience +| Random::take_below(world.source, 200) % 200
+    world.idle = Random::take_below(world.source, 200) % 200 + 1
+    world.lose = Random::take_below(world.source, 300)
+    world.repeats = Random::take_below(world.source, 200)
+    world.damages = Random::take_below(world.source, 200)
+    world.restarts = Random::take_below(world.source, 8)
+
+    world.echoes = when Random::take_below(world.source, 3) {
+        0 -> 0
+        1 -> 1000
+        _ -> 500
+    }
+
+    world.is_calm = false
+
+    for way in 0..3 {
+        world.ways[way].first = 0
+        world.ways[way].count = 0
+        world.ways[way].delay = Random::take_below(world.source, 60)
+    }
+
+    for side in 0..1 {
+        world.records[side].given = 0
+
+        for number in 0..599 {
+            world.records[side].arrived[number] = 0
+            world.records[side].covered[number] = false
+        }
+
+        world.runs[side] = wrap(Random::take_below(world.source, 65_535), u16)
+
+        open(world, side)
+    }
+}
+
+put(change world: World, way: usize, line: Bounded<u8, 32>) = none ? way <= 3 {
+    when world.ways[way].count < 64 {
+        true -> none
+        false -> ret
+    }
+
+    place: usize = (world.ways[way].first +% world.ways[way].count) & 63
+    at = world.now +% world.ways[way].delay
+    world.ways[way].slots[place] = Slot { bytes = line, at = at }
+    world.ways[way].count = world.ways[way].count +| 1
+}
+
+speak(change world: World, side: usize) = none ? side <= 1 {
+    var line: Bounded<u8, 32> = Bounded()
+    now = world.now
+
+    when Link::transmit(world.ends[side], now, line) {
+        true -> none
+        false -> ret
+    }
+
+    when happens(world, world.echoes) {
+        true -> put(world, side * 2 + side, line)
+        false -> none
+    }
+
+    when happens(world, world.damages) {
+        true -> {
+            place = wrap(Random::take_below(world.source, 32), usize)
+
+            when place < length(line) {
+                true -> line[place] = (line[place] ^
+                    (wrap(Random::take_below(world.source, 255), u8) +| 1))
+                false -> none
+            }
+        }
+        false -> none
+    }
+
+    when happens(world, world.lose) {
+        true -> none
+        false -> put(world, side * 2 + (1 - side), line)
+    }
+
+    when happens(world, world.repeats) {
+        true -> put(world, side * 2 + (1 - side), line)
+        false -> none
+    }
+}
+
+listen(change world: World, change tally: Tally, way: usize) = none ? way <= 3 {
+    side: usize = way % 2
+
+    for _ in 1..8 {
+        place: usize = world.ways[way].first & 63
+        is_due = world.now -% world.ways[way].slots[place].at < 0x8000_0000
+
+        when world.ways[way].count > 0 and is_due {
+            true -> none
+            false -> ret
+        }
+
+        line = world.ways[way].slots[place].bytes
+        world.ways[way].first = world.ways[way].first +% 1
+        world.ways[way].count = world.ways[way].count -| 1
+        now = world.now
+
+        for byte in line {
+            when Link::receive(world.ends[side], byte, now) {
+                Message -> note(world, tally, side)
+                Opened(in_doubt) -> cover(world, side, in_doubt)
+                _ -> none
+            }
+        }
+    }
+}
+
+@function """
+The messages in doubt are the last ones before those that still wait.
+"""
+cover(change world: World, side: usize, in_doubt: u8) = none ? side <= 1 {
+    waiting: u32 = wrap(Link::count_waiting(world.ends[side]), u32)
+    gone = world.records[side].given -| waiting
+
+    for number in 0..599 {
+        index: u32 = number as u32
+
+        when index < gone and index +| in_doubt >= gone {
+            true -> world.records[side].covered[number] = true
+            false -> none
+        }
+    }
+}
+
+note(change world: World, change tally: Tally, side: usize) = none ? side <= 1 {
+    from: usize = 1 - side
+    var number: u32 = 0
+
+    is_true = when world.ends[side].arrived.message {
+        [low, high, board, 77] -> {
+            number = (low as u32) + (high as u32) * 256
+            board == wrap(from, u8)
+        }
+        _ -> false
+    }
+
+    when is_true and number < 600 and number < world.records[from].given {
+        true -> none
+        false -> {
+            tally.strange = tally.strange +% 1
+
+            ret
+        }
+    }
+
+    when number + 1 > world.records[from].newest {
+        true -> world.records[from].newest = number + 1
+        false -> tally.disorder = tally.disorder +% 1
+    }
+
+    world.records[from].arrived[number] = world.records[from].arrived[number] +| 1
+}
+
+give(change world: World, side: usize) = none ? side <= 1 {
+    given = world.records[side].given
+
+    when given < 600 and Random::take_below(world.source, 12) == 0 {
+        true -> none
+        false -> ret
+    }
+
+    message: [u8; 4] = [wrap(given, u8), wrap(given >> 8, u8), side as u8, 77]
+
+    when Link::send(world.ends[side], message) {
+        Kept -> world.records[side].given = given +% 1
+        _ -> none
+    }
+}
+
+judge(change world: World, change tally: Tally) = none {
+    for side in 0..1 {
+        given = world.records[side].given
+        tally.given = tally.given +% given
+
+        when Link::count_waiting(world.ends[side]) == 0 and Link::is_open(world.ends[side]) {
+            true -> none
+            false -> tally.stuck = tally.stuck +% 1
+        }
+
+        for number in 0..599 {
+            times = world.records[side].arrived[number]
+            is_covered = world.records[side].covered[number]
+            index = number as u32
+            is_own = index >= world.records[side].first_of_start and index < given
+            tally.arrived = tally.arrived +% (min([times, 1]) as u32)
+
+            when (times, is_covered, is_own) {
+                (0, false, true) -> tally.missing = tally.missing +% 1
+                (0, false, false) -> none
+                (0, true, _) -> tally.covered = tally.covered +% 1
+                (1, _, _) -> none
+                (2..255, _, _) -> tally.twice = tally.twice +% 1
+            }
+        }
+    }
+}
+
+@function """
+Three seconds with restarts, frames that are lost, late, repeated, damaged or brought back to their
+sender, and three quiet ones. Each start has another run, and the time wraps in between.
+"""
+run(change world: World, change tally: Tally) = none {
+    begin(world)
+
+    for turn in 1..6000 {
+        world.now = world.now +% 1
+        world.is_calm = turn > 3000
+
+        for side in 0..1 {
+            when happens(world, world.restarts) {
+                true -> {
+                    tally.restarts = tally.restarts +% 1
+
+                    world.runs[side] = when Random::take_below(world.source, 3) {
+                        0 -> world.runs[side] +% 2
+                        1 -> wrap(Random::take_below(world.source, 65_535), u16)
+                        _ -> world.runs[side] +% 1
+                    }
+
+                    open(world, side)
+                }
+                false -> none
+            }
+
+            when turn < 3500 {
+                true -> give(world, side)
+                false -> none
+            }
+
+            speak(world, side)
+        }
+
+        each(0..3, (way) -> listen(world, tally, way))
+    }
+
+    judge(world, tally)
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+    owns tally: Tally = tally_store
+
+    on start {
+        world.source.state = 1
+        each(1..200, (_) -> run(world, tally))
+        is_tried = tally.given > 30_000 and tally.restarts > 3000 and tally.covered > 1000
+        say(out, "all tried ", is_tried and tally.arrived > 20_000)
+        say(out, "no message is lost without a word ", tally.missing == 0)
+        say(out, "none comes twice or out of order ", tally.twice +% tally.disorder == 0)
+        say(out, "none is made up ", tally.strange == 0)
+        say(out, "both boards are open in the end and nothing waits ", tally.stuck == 0)
+
+        Linux::exit(0)
+    }
+}

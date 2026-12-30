@@ -1,0 +1,1128 @@
+module Check::Choices::Coverage {
+    use Base::Wide
+    use Check::Choices::Matching
+    use Check::Choices::Patterns
+    use Check::Evaluation::PlainValues
+    use Check::Helps::Rewrites
+    use Check::Helps::RowHelps
+    use Check::Choices::Rows
+    use Check::Looping::SameLoads
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeNames
+    use Check::Typing::Types
+    use Diagnostics::Fixes
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use Prove::Facts
+    use Prove::Forms
+    use Prove::Solver
+    use Source::Tree
+    use Work
+
+    most_counted_back: u64 = 64
+
+    type Notes: record {
+        node: u32
+        is_statement: bool
+        columns: u32
+        column_count: u32
+        boxes: u32
+        tests: u32
+        seen: u32
+        box_end: u32
+        test_end: u32
+        seen_end: u32
+    }
+
+    type Place: record {
+        region: u32
+        row: u32
+        fuel: u32
+    }
+
+    check_rows(
+        change work: Work::Tables,
+        node: u32,
+        is_statement: bool,
+        columns: u32,
+        column_count: u32,
+        boxes: u32,
+        tests: u32,
+        seen: u32,
+    ) = none {
+        notes = Notes {
+            node = node,
+            is_statement = is_statement,
+            columns = columns,
+            column_count = column_count,
+            boxes = boxes,
+            tests = tests,
+            seen = seen,
+            box_end = length(work.matching.boxes),
+            test_end = length(work.matching.tests),
+            seen_end = length(work.matching.seen),
+        }
+
+        when work.messages.quiet or work.messages.in_dead_code {
+            true -> ret
+            false -> none
+        }
+
+        item = work.tree.nodes[node]
+        check_apart(work, notes, item)
+
+        has_rest = any(
+            0..(item.count - 1),
+            (index) -> Rows::takes_rest(work, Tree::child(work.tree, item, index as u32)),
+        )
+
+        when has_rest or work.messages.quiet {
+            true -> none
+            false -> {
+                region: u32 = length(work.matching.region)
+                facts: u32 = length(work.forms.facts)
+                _ = covered(work, notes, item, region, 0, most_followed)
+                Bounded::shorten(work.matching.region, region)
+                Bounded::shorten(work.forms.facts, facts)
+            }
+        }
+    } $ {
+        public
+    }
+
+    check_apart(change work: Work::Tables, notes: Notes, item: Tree::Node) = none {
+        for second in 1..(item.count - 1) {
+            row = Tree::child(work.tree, item, second)
+
+            when Rows::takes_rest(work, row) {
+                true -> check_one_rest(work, notes, item, second)
+                false -> for first in 0..(second - 1) {
+                    other = Tree::child(work.tree, item, first)
+
+                    skip = (Rows::takes_rest(work, other) or work.messages.quiet or
+                        never_matches(work, notes, first) or never_matches(work, notes, second))
+
+                    when skip or are_apart(work, notes, first, second) {
+                        true -> none
+                        false -> overlap_error(work, notes, second, first)
+                    }
+                }
+            }
+        }
+    }
+
+    never_matches(work: Work::Tables, notes: Notes, row: u32) = bool {
+        for index in notes.tests..(notes.test_end - 1) {
+            test = work.matching.tests[index]
+            held = work.program.operations[test.value]
+
+            when test.row == row and held.kind == Constant and held.constant == 0 {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    check_one_rest(change work: Work::Tables, notes: Notes, item: Tree::Node, second: u32) = none {
+        for first in 0..(second - 1) {
+            other = Tree::child(work.tree, item, first)
+
+            when Rows::takes_rest(work, other) {
+                true -> overlap_error(work, notes, second, first)
+                false -> none
+            }
+        }
+    }
+
+    shared_value(work: Work::Tables, notes: Notes, rows: (u32, u32), column: u32) = Matching::Box {
+        (one, two) = rows
+        var found: Matching::Box = Matching::empty_box
+
+        for index in notes.boxes..(notes.box_end - 1) {
+            box = work.matching.boxes[index]
+            is_here = box.column == column and (box.row == one or box.row == two)
+            is_later = found.kind == 0 or Wide::is_less(found.low, box.low)
+
+            when is_here and is_later {
+                true -> found = box
+                false -> none
+            }
+        }
+
+        found
+    }
+
+    add_shared(change work: Work::Tables, notes: Notes, rows: (u32, u32)) = none {
+        subject = work.tree.nodes[work.tree.nodes[notes.node].first]
+        first = shared_value(work, notes, rows, notes.columns)
+        is_number = Types::is_number(work.types, first.kind)
+
+        when notes.column_count == 1 and subject.kind == NameNode and is_number {
+            true -> {
+                Report::add(work, "a ")
+                Report::word(work, subject.word)
+                Report::add(work, " of ")
+            }
+            false -> none
+        }
+
+        when notes.column_count {
+            1 -> none
+            _ -> Report::add(work, "(")
+        }
+
+        for index in 0..(notes.column_count - 1) {
+            when index {
+                0 -> none
+                _ -> Report::add(work, ", ")
+            }
+
+            box = shared_value(work, notes, rows, notes.columns +% index)
+
+            when box.kind {
+                0 -> Report::add(work, "_")
+                _ -> name_number(work, box.kind, box.low)
+            }
+        }
+
+        when notes.column_count {
+            1 -> none
+            _ -> Report::add(work, ")")
+        }
+    }
+
+    holds_list(work: Work::Tables, notes: Notes, row: u32) = bool {
+        item = work.tree.nodes[notes.node]
+        pattern = work.tree.nodes[Tree::child(work.tree, item, row)].first
+
+        is_list_pattern(work, pattern)
+    }
+
+    is_list_pattern(work: Work::Tables, pattern: u32) = bool {
+        item = work.tree.nodes[pattern]
+
+        when item.kind {
+            ArrayPattern -> true
+            TuplePattern -> any(
+                0..(item.count - 1),
+                (at) -> (work.tree.nodes[Tree::child(work.tree, item, at as u32)].kind ==
+                    ArrayPattern),
+            )
+            _ -> false
+        }
+    }
+
+    help_names(change work: Work::Tables, row: u32, other: u32) = none {
+        when names_inside(work, row) {
+            true -> RowHelps::help_named(work, row, other)
+            false -> RowHelps::help_named(work, other, row)
+        }
+    }
+
+    ends_of(work: Work::Tables, notes: Notes, row: u32) = Maybe<RowHelps::Ends> {
+        for index in notes.boxes..(notes.box_end - 1) {
+            box = work.matching.boxes[index]
+            scale = work.types.list[box.kind].scale
+
+            when box.row == row and Types::is_number(work.types, box.kind) {
+                true -> ret Some(RowHelps::Ends { low = box.low, high = box.high, scale = scale })
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    help_ranges(change work: Work::Tables, notes: Notes, rows: (u32, u32)) = none {
+        (one, two) = rows
+        has_tests = has_test(work, notes, one) or has_test(work, notes, two)
+        is_single = notes.column_count == 1 and not has_tests
+        row = Tree::child(work.tree, work.tree.nodes[notes.node], one)
+
+        when (ends_of(work, notes, one), ends_of(work, notes, two)) {
+            (Some(first), Some(second)) -> when is_single and first.scale == 0 {
+                true -> RowHelps::help_ranges(work, row, first, second)
+                false -> none
+            }
+            _ -> none
+        }
+    }
+
+    overlap_error(change work: Work::Tables, notes: Notes, one: u32, two: u32) = none {
+        item = work.tree.nodes[notes.node]
+        row = Tree::child(work.tree, item, one)
+        other = Tree::child(work.tree, item, two)
+        Report::start(work, 301, row)
+        Report::add(work, "rows overlap, ")
+        is_unlike = holds_list(work, notes, one) or holds_list(work, notes, two)
+
+        when is_unlike or has_test(work, notes, one) or has_test(work, notes, two) {
+            true -> {
+                Report::add(work, "a value can match ")
+                Report::source(work, work.tree.nodes[row].first)
+                Report::add(work, " and ")
+                Report::source(work, work.tree.nodes[other].first)
+            }
+            false -> {
+                Report::add(work, "both match ")
+                add_shared(work, notes, (one, two))
+            }
+        }
+
+        Report::end_title(work)
+        Report::add(work, "The other row is ")
+        Report::source(work, work.tree.nodes[other].first)
+        Report::add(work, " on line ")
+        Report::line_of(work, other)
+        Report::add(work, ".\n")
+        row_rest = leaves_open(work, work.tree.nodes[row].first) and not has_test(work, notes, one)
+
+        other_rest = (leaves_open(work, work.tree.nodes[other].first) and
+            not has_test(work, notes, two))
+
+        has_rest = row_rest or other_rest
+
+        has_names = names_inside(work, row) or names_inside(work, other)
+
+        when (Rows::takes_rest(work, row) and Rows::takes_rest(work, other), has_rest, has_names) {
+            (true, _, _) -> Helps::say(work, "both rows take every value, so one of them can go")
+            (false, true, _) -> when row_rest {
+                true -> RowHelps::help_open(work, row)
+                false -> RowHelps::help_open(work, other)
+            }
+            (false, false, true) -> help_names(work, row, other)
+            (false, false, false) -> help_ranges(work, notes, (one, two))
+        }
+
+        Report::finish(work)
+    }
+
+    names_inside(work: Work::Tables, row: u32) = bool {
+        pattern = work.tree.nodes[work.tree.nodes[row].first]
+        has_inner = pattern.kind == CasePattern and pattern.second != 0
+
+        has_inner and leaves_open(work, pattern.second)
+    }
+
+    leaves_open(work: Work::Tables, pattern: u32) = bool {
+        item = work.tree.nodes[pattern]
+
+        when item.kind {
+            AnyPattern -> true
+            NamePattern -> true
+            _ -> for index in 0..(item.count - 1), reduce found: bool = false {
+                found or leaves_open(work, Tree::child(work.tree, item, index))
+            }
+        }
+    } $ {
+        depth 512
+    }
+
+    first_box(work: Work::Tables, notes: Notes, row: u32) = u32 {
+        _ = for _ in 1..40, reduce state: (u32, u32) = (notes.boxes, notes.box_end) {
+            (low, high) = state
+
+            when low < high {
+                true -> none
+                false -> ret low
+            }
+
+            middle: u32 = low +% ((high - low) / 2)
+
+            when work.matching.boxes[middle].row < row {
+                true -> (middle +% 1, high)
+                false -> (low, middle)
+            }
+        }
+
+        notes.box_end
+    }
+
+    are_apart(change work: Work::Tables, notes: Notes, first: u32, second: u32) = bool {
+        left_start = first_box(work, notes, first)
+        left_end = first_box(work, notes, first +% 1)
+        right_start = first_box(work, notes, second)
+        right_end = first_box(work, notes, second +% 1)
+
+        for one in left_start..(left_end - 1) {
+            left = work.matching.boxes[one]
+
+            for two in right_start..(right_end - 1) {
+                right = work.matching.boxes[two]
+                apart = Wide::is_less(left.high, right.low) or Wide::is_less(right.high, left.low)
+
+                when apart and right.column == left.column {
+                    true -> ret true
+                    false -> none
+                }
+            }
+        }
+
+        when apart_from_the_ends(work, notes, first, second) {
+            true -> ret true
+            false -> none
+        }
+
+        has_tests = has_test(work, notes, first) or has_test(work, notes, second)
+
+        when has_tests {
+            true -> proves_apart(work, notes, first, second)
+            false -> false
+        }
+    }
+
+    apart_from_the_ends(change work: Work::Tables, notes: Notes, first: u32, second: u32) = bool {
+        for row in [first, second] {
+            start = first_box(work, notes, row)
+            end = first_box(work, notes, row +% 1)
+
+            for index in start..(end - 1) {
+                size = work.matching.boxes[index]
+
+                when apart_at_length(work, notes, (first, second), size) {
+                    true -> ret true
+                    false -> none
+                }
+            }
+        }
+
+        false
+    }
+
+    apart_at_length(
+        change work: Work::Tables,
+        notes: Notes,
+        rows: (u32, u32),
+        size: Matching::Box,
+    ) = bool {
+        (first, second) = rows
+        has_one_length = size.list != 0 and Wide::is_equal(size.low, size.high)
+        _ = (has_one_length and size.low.low <= most_counted_back) or ret false
+        count: u32 = clamp(size.low.low, u32)
+
+        (ends_apart(work, notes, (first, second), size.list, count) or
+            ends_apart(work, notes, (second, first), size.list, count))
+    }
+
+    column_box(work: Work::Tables, notes: Notes, row: u32, column: u32) = Matching::Box {
+        start = first_box(work, notes, row)
+        end = first_box(work, notes, row +% 1)
+
+        for index in start..(end - 1) {
+            box = work.matching.boxes[index]
+
+            when box.column == column {
+                true -> ret box
+                false -> none
+            }
+        }
+
+        Matching::empty_box
+    }
+
+    ends_apart(
+        change work: Work::Tables,
+        notes: Notes,
+        rows: (u32, u32),
+        list: u32,
+        count: u32,
+    ) = bool {
+        (one, two) = rows
+
+        for back in 1..count {
+            behind = Types::pair_number(work.types, list, Patterns::from_end +% back)
+            ahead = Types::pair_number(work.types, list, count -% back +% 10)
+            left = column_box(work, notes, one, behind)
+            right = column_box(work, notes, two, ahead)
+            both = left.kind != 0 and right.kind != 0
+
+            when (both and
+                (Wide::is_less(left.high, right.low) or Wide::is_less(right.high, left.low))) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    has_test(work: Work::Tables, notes: Notes, row: u32) = bool {
+        for index in notes.tests..(notes.test_end - 1) {
+            when work.matching.tests[index].row == row {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    assume_same_parts(change work: Work::Tables, notes: Notes) = none {
+        for index in notes.seen..(notes.seen_end - 1) {
+            seen = work.matching.seen[index]
+            tie_to_first(work, notes, seen)
+        }
+    }
+
+    assume_parts_of(change work: Work::Tables, notes: Notes, rows: (u32, u32)) = none {
+        (one, two) = rows
+
+        for index in notes.seen..(notes.seen_end - 1) {
+            seen = work.matching.seen[index]
+
+            when seen.row == one or seen.row == two {
+                true -> tie_to_first(work, notes, seen)
+                false -> none
+            }
+        }
+    }
+
+    tie_to_first(change work: Work::Tables, notes: Notes, seen: Matching::Seen) = none {
+        for index in notes.seen..(notes.seen_end - 1) {
+            head = work.matching.seen[index]
+
+            when head.column == seen.column {
+                true -> {
+                    when head.value == seen.value {
+                        true -> none
+                        false -> {
+                            keep_order(work, head.value, seen.value)
+                            keep_order(work, seen.value, head.value)
+                        }
+                    }
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    keep_order(change work: Work::Tables, left: u32, right: u32) = none {
+        form = Forms::difference(work, left, right, 0)
+        Bounded::append(work.forms.facts, form)
+    }
+
+    assume_row(change work: Work::Tables, notes: Notes, row: u32) = none {
+        for index in notes.boxes..(notes.box_end - 1) {
+            box = work.matching.boxes[index]
+
+            when box.row == row and work.types.list[box.kind].form != ChoiceForm {
+                true -> assume_box(work, notes, box)
+                false -> none
+            }
+        }
+
+        for index in notes.tests..(notes.test_end - 1) {
+            test = work.matching.tests[index]
+
+            when test.row == row {
+                true -> Facts::assume(work, test.value, true)
+                false -> none
+            }
+        }
+    }
+
+    assume_box(change work: Work::Tables, notes: Notes, box: Matching::Box) = none {
+        for index in notes.seen..(notes.seen_end - 1) {
+            seen = work.matching.seen[index]
+
+            when seen.column == box.column {
+                true -> {
+                    above = Forms::bound(work, seen.value, box.low, true)
+                    Bounded::append(work.forms.facts, above)
+                    below = Forms::bound(work, seen.value, box.high, false)
+                    Bounded::append(work.forms.facts, below)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    proves_apart(change work: Work::Tables, notes: Notes, first: u32, second: u32) = bool {
+        facts: u32 = length(work.forms.facts)
+        assume_parts_of(work, notes, (first, second))
+        assume_row(work, notes, first)
+        assume_row(work, notes, second)
+        tests = (notes.tests, notes.test_end)
+
+        answer = (Solver::is_impossible(work) or
+            (SameLoads::link_two_rows(work, tests, (first, second)) and
+                Solver::is_impossible(work)))
+
+        Bounded::shorten(work.forms.facts, facts)
+
+        answer
+    }
+
+    range_in(work: Work::Tables, region: u32, box: Matching::Box) = Matching::Box {
+        count: u32 = length(work.matching.region)
+
+        for back in 1..((count - region) as u32) {
+            held = work.matching.region[count - back]
+
+            when held.column == box.column {
+                true -> ret held
+                false -> none
+            }
+        }
+
+        var whole: Matching::Box = box
+        whole.low = box.low_end
+        whole.high = box.high_end
+
+        whole
+    }
+
+    most_followed: u32 = 1000
+
+    covered(
+        change work: Work::Tables,
+        notes: Notes,
+        item: Tree::Node,
+        region: u32,
+        from: u32,
+        fuel: u32,
+    ) = bool {
+        when work.messages.quiet or work.messages.in_dead_code {
+            true -> ret false
+            false -> none
+        }
+
+        when fuel {
+            0 -> {
+                Report::simple(
+                    work,
+                    302,
+                    notes.node,
+                    "these rows are too many to prove that they cover every value, so add a last row _",
+                )
+
+                ret false
+            }
+            _ -> none
+        }
+
+        for row in from..(item.count - 1) {
+            when touches(work, notes, region, row) {
+                true -> ret covered_by(work, notes, item, region, row, fuel -| 1)
+                false -> none
+            }
+        }
+
+        when region_is_empty(work, notes, region) {
+            true -> true
+            false -> {
+                missing_error(work, notes, region)
+                false
+            }
+        }
+    } $ {
+        depth 4096
+    }
+
+    touches(work: Work::Tables, notes: Notes, region: u32, row: u32) = bool {
+        start = first_box(work, notes, row)
+        end = first_box(work, notes, row +% 1)
+
+        for index in start..(end - 1) {
+            box = work.matching.boxes[index]
+
+            when box.row == row {
+                true -> {
+                    held = range_in(work, region, box)
+                    apart = Wide::is_less(held.high, box.low) or Wide::is_less(box.high, held.low)
+
+                    when apart {
+                        true -> ret false
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    covered_by(
+        change work: Work::Tables,
+        notes: Notes,
+        item: Tree::Node,
+        region: u32,
+        row: u32,
+        fuel: u32,
+    ) = bool {
+        start = first_box(work, notes, row)
+        end = first_box(work, notes, row +% 1)
+
+        for index in start..(end - 1) {
+            box = work.matching.boxes[index]
+
+            when box.row == row {
+                true -> {
+                    held = range_in(work, region, box)
+
+                    inside = (Wide::is_at_most(box.low, held.low) and
+                        Wide::is_at_most(held.high, box.high))
+
+                    when inside {
+                        true -> none
+                        false -> ret split(work, notes, item, region, box, fuel)
+                    }
+                }
+                false -> none
+            }
+        }
+
+        rest_after_tests(work, notes, item, region, row, fuel)
+    }
+
+    split(
+        change work: Work::Tables,
+        notes: Notes,
+        item: Tree::Node,
+        region: u32,
+        box: Matching::Box,
+        fuel: u32,
+    ) = bool {
+        held = range_in(work, region, box)
+        below = Wide::subtract(box.low, Wide::one)
+        above = Wide::add(box.high, Wide::one)
+        low_part = (held.low, Wide::smaller(held.high, below))
+        middle = (Wide::larger(held.low, box.low), Wide::smaller(held.high, box.high))
+        high_part = (Wide::larger(held.low, above), held.high)
+        first = covered_part(work, notes, item, region, box, low_part, fuel)
+        second = first and covered_part(work, notes, item, region, box, middle, fuel)
+
+        second and covered_part(work, notes, item, region, box, high_part, fuel)
+    }
+
+    covered_part(
+        change work: Work::Tables,
+        notes: Notes,
+        item: Tree::Node,
+        region: u32,
+        box: Matching::Box,
+        range: (Wide::Wide, Wide::Wide),
+        fuel: u32,
+    ) = bool {
+        (low, high) = range
+
+        when Wide::is_less(high, low) {
+            true -> ret true
+            false -> none
+        }
+
+        mark: u32 = length(work.matching.region)
+        var part: Matching::Box = box
+        part.low = low
+        part.high = high
+        Bounded::append(work.matching.region, part)
+        answer = covered(work, notes, item, region, 0, fuel)
+        Bounded::shorten(work.matching.region, mark)
+
+        answer
+    }
+
+    rest_after_tests(
+        change work: Work::Tables,
+        notes: Notes,
+        item: Tree::Node,
+        region: u32,
+        row: u32,
+        fuel: u32,
+    ) = bool {
+        for index in notes.tests..(notes.test_end - 1) {
+            test = work.matching.tests[index]
+
+            is_sure = (Builder::is_constant(work, test.value) and
+                Builder::low(work, test.value).low == 1)
+
+            when test.row == row and not is_sure {
+                true -> {
+                    place = Place { region = region, row = row, fuel = fuel }
+
+                    when covered_without(work, notes, item, place, test.value) {
+                        true -> none
+                        false -> ret false
+                    }
+                }
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    covered_without(
+        change work: Work::Tables,
+        notes: Notes,
+        item: Tree::Node,
+        place: Place,
+        value: u32,
+    ) = bool {
+        held = work.program.operations[Builder::source_of(work, value)]
+        facts: u32 = length(work.forms.facts)
+
+        when held.kind == Merge and held.constant == Facts::joined_and {
+            true -> {
+                (left, right) = Facts::sides(work, held)
+                first = covered_without(work, notes, item, place, left)
+                Facts::assume(work, left, true)
+                second = first and covered_without(work, notes, item, place, right)
+                Bounded::shorten(work.forms.facts, facts)
+                second
+            }
+            false -> {
+                Facts::assume(work, value, false)
+                answer = covered(work, notes, item, place.region, place.row +% 1, place.fuel)
+                Bounded::shorten(work.forms.facts, facts)
+                answer
+            }
+        }
+    } $ {
+        depth 4096
+    }
+
+    region_is_empty(change work: Work::Tables, notes: Notes, region: u32) = bool {
+        when notes.tests == notes.test_end {
+            true -> ret false
+            false -> none
+        }
+
+        facts: u32 = length(work.forms.facts)
+        assume_same_parts(work, notes)
+
+        for index in region..(length(work.matching.region) - 1) {
+            box = work.matching.region[index]
+
+            when work.types.list[box.kind].form != ChoiceForm {
+                true -> assume_box(work, notes, box)
+                false -> none
+            }
+        }
+
+        answer = (Solver::is_impossible(work) or
+            (SameLoads::link_all_rows(work, notes.tests, notes.test_end) and
+                Solver::is_impossible(work)))
+
+        Bounded::shorten(work.forms.facts, facts)
+
+        answer
+    }
+
+    size_of(work: Work::Tables, notes: Notes, column: u32) = u64 {
+        for index in notes.boxes..(notes.box_end - 1) {
+            box = work.matching.boxes[index]
+
+            when box.column == column {
+                true -> {
+                    entry = work.types.list[box.kind]
+
+                    ret when entry.form {
+                        ChoiceForm -> entry.member_count
+                        BoolForm -> 2
+                        _ -> 0
+                    }
+                }
+                false -> none
+            }
+        }
+
+        1
+    }
+
+    is_countable(work: Work::Tables, notes: Notes) = bool {
+        last = notes.columns +% notes.column_count
+
+        flat = all(
+            notes.boxes..(notes.box_end - 1),
+            (index) -> (work.matching.boxes[index].column >= notes.columns and
+                work.matching.boxes[index].column < last),
+        )
+
+        flat and notes.tests == notes.test_end
+    }
+
+    row_holds(work: Work::Tables, notes: Notes, row: u32, picked: u64) = bool {
+        for index in notes.boxes..(notes.box_end - 1) {
+            box = work.matching.boxes[index]
+
+            when box.row == row {
+                true -> {
+                    number = Wide::from_unsigned(part_of(work, notes, picked, box.column))
+                    is_low = Wide::is_less(number, box.low)
+
+                    when is_low or Wide::is_less(box.high, number) {
+                        true -> ret false
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    part_of(work: Work::Tables, notes: Notes, picked: u64, column: u32) = u64 {
+        rest = for at in notes.columns..(column - 1), reduce left: u64 = picked {
+            left / max([size_of(work, notes, at as u32), 1])
+        }
+
+        rest % max([size_of(work, notes, column), 1])
+    }
+
+    most_counted: u64 = 4096
+
+    missing_count(work: Work::Tables, notes: Notes) = u64 {
+        last = notes.columns +% notes.column_count
+
+        whole = for column in notes.columns..(last - 1), reduce product: u64 = 1 {
+            product *| size_of(work, notes, column as u32)
+        }
+
+        when whole == 0 or whole > most_counted or not is_countable(work, notes) {
+            true -> ret 0
+            false -> none
+        }
+
+        rows = work.tree.nodes[notes.node].count
+
+        for picked in 0..(whole - 1), reduce missing: u64 = 0 {
+            when any(0..(rows - 1), (row) -> row_holds(work, notes, row as u32, picked)) {
+                true -> missing
+                false -> missing +| 1
+            }
+        }
+    }
+
+    has_list_row(work: Work::Tables, notes: Notes) = bool {
+        rows = work.tree.nodes[notes.node].count
+
+        any(0..(rows - 1), (row) -> holds_list(work, notes, row as u32))
+    }
+
+    list_part(change work: Work::Tables, region: u32, column: u32) = none {
+        size_column = Types::pair_number(work.types, column, 1)
+        count: u32 = length(work.matching.region)
+
+        for back in 1..((count - region) as u32) {
+            held = work.matching.region[count - back]
+
+            when held.column == size_column {
+                true -> {
+                    Report::add(work, "a list of ")
+                    TypeNames::add_range(work, held.low, held.high, 0)
+                    Report::add(work, " items")
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        Report::add(work, "some of the lists")
+    }
+
+    missing_error(change work: Work::Tables, notes: Notes, region: u32) = none {
+        Report::start(work, 302, notes.node)
+        Report::add(work, "no row matches ")
+
+        when notes.column_count {
+            1 -> none
+            _ -> Report::add(work, "(")
+        }
+
+        for index in 0..(notes.column_count - 1) {
+            when index {
+                0 -> none
+                _ -> Report::add(work, ", ")
+            }
+
+            when notes.column_count {
+                1 -> when has_list_row(work, notes) {
+                    true -> list_part(work, region, notes.columns)
+                    false -> row_part(work, region, notes.columns)
+                }
+                _ -> name_part(work, notes, region, notes.columns +% index)
+            }
+        }
+
+        when notes.column_count {
+            1 -> none
+            _ -> Report::add(work, ")")
+        }
+
+        more = missing_count(work, notes)
+
+        when more > 1 {
+            true -> {
+                Report::add(work, " and ")
+                Report::number(work, more - 1)
+                Report::add(work, " more")
+            }
+            false -> none
+        }
+
+        Report::end_title(work)
+        help_row(work, notes, region)
+        Report::finish(work)
+    }
+
+    has_guard(work: Work::Tables, node: u32) = bool {
+        item = work.tree.nodes[node]
+
+        for index in 0..(item.count - 1), reduce found: bool = false {
+            found or work.tree.nodes[Tree::child(work.tree, item, index)].second != 0
+        }
+    }
+
+    help_row(change work: Work::Tables, notes: Notes, region: u32) = none {
+        Report::add(work, "help: one more row takes what is left")
+        Helps::next_line(work, 0)
+        Fixes::start(work, NewRow, notes.node)
+
+        when has_guard(work, notes.node) {
+            true -> {
+                Report::add(work, "_ ->")
+                end_row_help(work, notes)
+
+                ret
+            }
+            false -> none
+        }
+
+        when notes.column_count {
+            1 -> none
+            _ -> Report::add(work, "(")
+        }
+
+        for index in 0..(notes.column_count - 1) {
+            when index {
+                0 -> none
+                _ -> Report::add(work, ", ")
+            }
+
+            row_part(work, region, notes.columns +% index)
+        }
+
+        when notes.column_count {
+            1 -> none
+            _ -> Report::add(work, ")")
+        }
+
+        Report::add(work, " ->")
+        end_row_help(work, notes)
+    }
+
+    end_row_help(change work: Work::Tables, notes: Notes) = none {
+        when notes.is_statement {
+            true -> Report::add(work, " none")
+            false -> add_plain_value(work, notes.node)
+        }
+
+        Fixes::finish(work)
+        Helps::close(work)
+    }
+
+    add_plain_value(change work: Work::Tables, node: u32) = none {
+        kind = Rewrites::kind_at(work, node)
+
+        when kind != 0 and PlainValues::exists(work, kind) {
+            true -> {
+                Report::add(work, " ")
+                PlainValues::add(work, kind)
+
+                ret
+            }
+            false -> none
+        }
+
+        item = work.tree.nodes[node]
+        body = work.tree.nodes[work.tree.nodes[Tree::child(work.tree, item, 0)].third]
+
+        when body.kind {
+            NumberNode -> Report::add(work, " 0")
+            BoolNode -> Report::add(work, " false")
+            _ -> none
+        }
+    }
+
+    row_part(change work: Work::Tables, region: u32, column: u32) = none {
+        count: u32 = length(work.matching.region)
+
+        for back in 1..((count - region) as u32) {
+            held = work.matching.region[count - back]
+
+            when held.column == column {
+                true -> {
+                    row_range(work, held.kind, held.low, held.high)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        Report::add(work, "_")
+    }
+
+    row_range(change work: Work::Tables, kind: u32, low: Wide::Wide, high: Wide::Wide) = none {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            ChoiceForm -> {
+                name_number(work, kind, low)
+
+                when Types::member(work.types, kind, clamp(low.low, u32)).kind {
+                    0 -> none
+                    _ -> Report::add(work, "(_)")
+                }
+            }
+            BoolForm -> name_number(work, kind, low)
+            _ -> TypeNames::add_range(work, low, high, entry.scale)
+        }
+    }
+
+    name_part(change work: Work::Tables, notes: Notes, region: u32, column: u32) = none {
+        count: u32 = length(work.matching.region)
+
+        for back in 1..((count - region) as u32) {
+            held = work.matching.region[count - back]
+
+            when held.column == column {
+                true -> {
+                    name_number(work, held.kind, held.low)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        Report::add(work, "_")
+    }
+
+    name_number(change work: Work::Tables, kind: u32, number: Wide::Wide) = none {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            ChoiceForm -> {
+                member = Types::member(work.types, kind, clamp(number.low, u32))
+                Report::word(work, member.word)
+            }
+            BoolForm -> when Wide::is_zero(number) {
+                true -> Report::add(work, "false")
+                false -> Report::add(work, "true")
+            }
+            _ -> TypeNames::add_range(work, number, number, entry.scale)
+        }
+    }
+}

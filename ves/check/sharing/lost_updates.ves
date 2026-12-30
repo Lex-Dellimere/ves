@@ -1,0 +1,601 @@
+module Check::Sharing::LostUpdates {
+    use Check::Helps::AtomicHelps
+    use Check::Ownership::DroppedSteps
+    use Check::Ownership::HeldLocks
+    use Check::Sharing::KeptReads
+    use Check::Ownership::LastingEnds
+    use Check::Sharing::SeenBits
+    use Check::Typing::Types
+    use Check::Reactions::Urgency
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Work
+
+    type Access: record {
+        reads: bool
+        writes: bool
+        changes: bool
+        replaces: bool
+        counts: bool
+        hands_back: bool
+        mask: DroppedSteps::Mask
+    } $ {
+        public
+    }
+
+    type Change: choice -> u8 {
+        AnyChange
+        MoreThanBits
+    }
+
+    no_access: Access = Access {
+        reads = false,
+        writes = false,
+        changes = false,
+        replaces = false,
+        counts = false,
+        hands_back = false,
+        mask = DroppedSteps::no_mask,
+    }
+
+    unknown_access: Access = Access {
+        reads = true,
+        writes = true,
+        changes = true,
+        replaces = true,
+        counts = true,
+        hands_back = false,
+        mask = DroppedSteps::no_mask,
+    }
+
+    joined(one: Access, two: Access) = Access {
+        mask = when one.mask.parameter {
+            0 -> two.mask
+            _ -> one.mask
+        }
+
+        Access {
+            reads = one.reads or two.reads,
+            writes = one.writes or two.writes,
+            changes = one.changes or two.changes,
+            replaces = one.replaces or two.replaces,
+            counts = one.counts or two.counts,
+            hands_back = one.hands_back or two.hands_back,
+            mask = mask,
+        }
+    }
+
+    inspect(change work: Work::Tables) = none {
+        work.kept_reads.has_choices = false
+
+        for number in 1..(length(work.program.statics) - 1) {
+            kind = work.program.statics[number].shown_type
+            is_shared = (work.types.list[kind].marks & Types::mark_atomic) != 0
+
+            when is_shared {
+                true -> inspect_value(work, number as u32)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    inspect_value(change work: Work::Tables, number: u32) = none {
+        writers = for index in 0..(length(work.reactions) - 1), reduce total: u32 = 0 {
+            reaction = work.reactions[index]
+            is_first = is_first_writer(work, number, index)
+
+            when is_first and changes_value(work, reaction.function, number) {
+                true -> total +% 1
+                false -> total
+            }
+        }
+
+        raws: u32 = for vector in work.image.vectors, reduce total: u32 = 0 {
+            when changes_value(work, vector.function, number) {
+                true -> total +% 1
+                false -> total
+            }
+        }
+
+        has_many = writers +% raws > 1
+        errors = work.messages.errors
+        note_changers(work, number)
+
+        when has_many or length(work.kept_reads.changers) > 1 {
+            true -> find_accesses(work, number)
+            false -> ret
+        }
+
+        work.kept_reads.has_many_writers = has_many
+
+        when has_many {
+            true -> inspect_functions(work, number)
+            false -> none
+        }
+
+        when has_many and work.messages.errors == errors {
+            true -> inspect_locks(work, number)
+            false -> none
+        }
+
+        when work.messages.errors == errors {
+            true -> inspect_kept_reads(work, number)
+            false -> none
+        }
+    }
+
+    inspect_locks(change work: Work::Tables, number: u32) = none {
+        for index in 1..(length(work.program.functions) - 1) {
+            function: u32 = wrap(index, u32)
+            is_done = work.program.functions[function].is_done
+
+            when is_done and Urgency::is_pressed(work, function) {
+                true -> HeldLocks::inspect(work, function, number)
+                false -> none
+            }
+        }
+    }
+
+    inspect_functions(change work: Work::Tables, number: u32) = none {
+        for function in 1..(length(work.program.functions) - 1) {
+            when work.program.functions[function].is_done {
+                true -> inspect_function(work, function as u32, number)
+                false -> none
+            }
+        }
+    }
+
+    writes_at(change work: Work::Tables, at: u32, number: u32) = bool {
+        access = joined(access_of(work, at, (number, 0), 0), through_call(work, at))
+
+        access.writes or access.replaces
+    } $ {
+        public
+    }
+
+    changes_at(change work: Work::Tables, at: u32, number: u32) = bool {
+        access = joined(access_of(work, at, (number, 0), 0), through_call(work, at))
+
+        access.changes and access.counts
+    } $ {
+        public
+    }
+
+    note_changers(change work: Work::Tables, number: u32) = none {
+        Bounded::clear(work.kept_reads.changers)
+        Bounded::clear(work.kept_reads.pressed)
+        each(work.program.functions, (_) -> Bounded::append(work.kept_reads.pressed, 0))
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+            level = Urgency::level_of(reaction)
+
+            changer = Urgency::Changer {
+                owner = reaction.owner,
+                level = level,
+                reaction = wrap(index +% 1, u32),
+                function = reaction.function,
+                is_only_bits = not counts_value(work, reaction.function, number),
+            }
+
+            when reaction.trigger != Tree::on_start {
+                true -> note_changer(work, reaction.function, changer, number)
+                false -> none
+            }
+        }
+
+        for index in 0..(length(work.image.vectors) - 1) {
+            vector = work.image.vectors[index]
+            owner = Urgency::owner_of_vector(vector)
+            level = Urgency::level_of_vector(vector)
+
+            changer = Urgency::Changer {
+                owner = owner,
+                level = level,
+                reaction = owner,
+                function = vector.function,
+                is_only_bits = not counts_value(work, vector.function, number),
+            }
+
+            note_changer(work, vector.function, changer, number)
+        }
+    } $ {
+        public
+    }
+
+    note_changer(
+        change work: Work::Tables,
+        function: u32,
+        changer: Urgency::Changer,
+        number: u32,
+    ) = none {
+        when changes_value(work, function, number) {
+            true -> Bounded::append(work.kept_reads.changers, changer)
+            false -> none
+        }
+    }
+
+    inspect_kept_reads(change work: Work::Tables, number: u32) = none {
+        found = KeptReads::find(work, number)
+
+        when found.write {
+            0 -> none
+            write -> refuse(work, number, found.read, write)
+        }
+    }
+
+    is_first_writer(change work: Work::Tables, number: u32, index: usize) = bool {
+        owner = work.reactions[index].owner
+
+        for earlier in 0..(index - 1) {
+            reaction = work.reactions[earlier]
+
+            when reaction.owner == owner and changes_value(work, reaction.function, number) {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    changes_value(change work: Work::Tables, function: u32, number: u32) = bool {
+        Bounded::clear(work.colours)
+        each(work.program.functions, (_) -> Bounded::append(work.colours, 0))
+        answer = reaches_change(work, function, number, AnyChange)
+        Bounded::clear(work.colours)
+
+        answer
+    } $ {
+        public
+    }
+
+    counts_value(change work: Work::Tables, function: u32, number: u32) = bool {
+        LastingEnds::clear_colours(work)
+
+        reaches_change(work, function, number, MoreThanBits)
+    }
+
+    reaches_change(change work: Work::Tables, function: u32, number: u32, wanted: Change) = bool {
+        work.colours[function] = 1
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            at: u32 = held.first_operation +% index -% 1
+            access = access_of(work, at, (number, 0), 0)
+
+            is_found = when wanted {
+                AnyChange -> access.writes or access.changes
+                MoreThanBits -> access.writes or access.counts
+            }
+
+            when is_found {
+                true -> ret true
+                false -> none
+            }
+
+            called = Program::called_by(work.program.operations[at])
+
+            when called != 0 and work.colours[called] == 0 {
+                true -> when reaches_change(work, called, number, wanted) {
+                    true -> ret true
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 4000
+    }
+
+    find_accesses(change work: Work::Tables, number: u32) = none {
+        Bounded::clear(work.accesses)
+
+        for function in 0..(length(work.program.functions) - 1) {
+            is_known = work.program.functions[function].is_done
+
+            access = when is_known {
+                true -> access_inside(work, function as u32, number)
+                false -> no_access
+            }
+
+            Bounded::append(work.accesses, access)
+        }
+
+        for _ in 1..1000 {
+            when join_calls(work) {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    access_inside(change work: Work::Tables, function: u32, number: u32) = Access {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count, reduce total: Access = no_access {
+            at: u32 = held.first_operation +% index -% 1
+            joined(total, access_of(work, at, (number, 0), 0))
+        }
+    }
+
+    join_calls(change work: Work::Tables) = bool {
+        for function in 1..(length(work.accesses) - 1), reduce changed: bool = false {
+            held = work.program.functions[function]
+            before = work.accesses[function]
+
+            after = for index in 1..held.operation_count, reduce total: Access = before {
+                at = held.first_operation +% index -% 1
+
+                when Program::called_by(work.program.operations[at]) {
+                    0 -> total
+                    _ -> joined(total, through_call(work, at))
+                }
+            }
+
+            work.accesses[function] = after
+            changed or after != before
+        }
+    }
+
+    through_call(work: Work::Tables, at: u32) = Access {
+        behind_call(work, at, work.accesses[Program::called_by(work.program.operations[at])])
+    }
+
+    behind_call(work: Work::Tables, at: u32, inside: Access) = Access {
+        access = when inside.mask.parameter {
+            0 -> inside
+            _ -> behind_mask(work, at, inside)
+        }
+
+        when access.hands_back {
+            true -> after_step(work, at, access)
+            false -> access
+        }
+    }
+
+    behind_mask(work: Work::Tables, at: u32, inside: Access) = Access {
+        operation = work.program.operations[at]
+        index: u32 = inside.mask.parameter -| 1
+        var access: Access = inside
+        access.mask = DroppedSteps::no_mask
+
+        when index < operation.second {
+            true -> {
+                value = work.program.operands[operation.first +% index]
+                with_mask(work, access, inside.mask, value)
+            }
+            false -> access
+        }
+    }
+
+    with_mask(work: Work::Tables, given: Access, mask: DroppedSteps::Mask, value: u32) = Access {
+        var access: Access = given
+        access.replaces = given.replaces or DroppedSteps::takes_all(work, mask, value)
+        access.mask = DroppedSteps::behind(work, mask, value)
+
+        access
+    }
+
+    after_step(work: Work::Tables, at: u32, given: Access) = Access {
+        var access: Access = given
+        used = DroppedSteps::use_of(work, at)
+        access.hands_back = used == HandedBack
+        access.replaces = given.replaces or used == Dropped
+
+        access
+    }
+
+    step(work: Work::Tables, at: u32, named: (u32, u32)) = Access {
+        operation = work.program.operations[at]
+        var access: Access = no_access
+        access.changes = names(work, operation.first, named)
+
+        when access.changes {
+            true -> none
+            false -> ret access
+        }
+
+        is_only_bits = DroppedSteps::turns_bits(operation) or DroppedSteps::sets_bits(operation)
+        access.counts = not is_only_bits
+
+        when DroppedSteps::is_swap(work, operation) {
+            true -> ret after_step(work, at, access)
+            false -> none
+        }
+
+        mask = DroppedSteps::mask_of(operation)
+
+        when mask.parameter != 0 and DroppedSteps::use_of(work, at) == Dropped {
+            true -> with_mask(work, access, mask, operation.second)
+            false -> access
+        }
+    }
+
+    names(work: Work::Tables, value: u32, named: (u32, u32)) = bool {
+        (number, parameter) = named
+        held = work.program.operations[Builder::source_of(work, value)]
+
+        when parameter {
+            0 -> held.kind == StaticAddress and held.constant == number
+            _ -> held.kind == Parameter and held.constant == parameter -% 1
+        }
+    } $ {
+        public
+    }
+
+    access_of(change work: Work::Tables, at: u32, named: (u32, u32), level: u32) = Access {
+        operation = work.program.operations[at]
+        var access: Access = no_access
+
+        when operation.kind {
+            Load -> access.reads = names(work, operation.first, named)
+            Store -> access.writes = names(work, operation.first, named)
+            AtomicAdd -> access = step(work, at, named)
+            AtomicSwap -> access = step(work, at, named)
+            Call -> {
+                inside = access_by_call(work, operation, named, level)
+                access = behind_call(work, at, inside)
+            }
+            _ -> none
+        }
+
+        access
+    } $ {
+        public
+        depth 64
+    }
+
+    access_by_call(
+        change work: Work::Tables,
+        operation: Program::Operation,
+        named: (u32, u32),
+        level: u32,
+    ) = Access {
+        called = Program::called_by(operation)
+
+        for index in 1..operation.second, reduce total: Access = no_access {
+            given = work.program.operands[operation.first +% index -% 1]
+
+            when names(work, given, named) {
+                true -> joined(total, access_in(work, called, index, level +% 1))
+                false -> total
+            }
+        }
+    } $ {
+        depth 64
+    }
+
+    access_in(change work: Work::Tables, function: u32, parameter: u32, level: u32) = Access {
+        held = work.program.functions[function]
+
+        when held.is_done and level < 12 {
+            true -> none
+            false -> ret unknown_access
+        }
+
+        for index in 1..held.operation_count, reduce total: Access = no_access {
+            at: u32 = held.first_operation +% index -% 1
+            joined(total, access_of(work, at, (0, parameter), level))
+        }
+    } $ {
+        depth 64
+    }
+
+    inspect_function(change work: Work::Tables, function: u32, number: u32) = none {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            at: u32 = held.first_operation +% index -% 1
+            is_read = access_of(work, at, (number, 0), 0).reads
+
+            when is_read or through_call(work, at).reads {
+                true -> {
+                    write = next_write(work, function, at, number)
+
+                    when write {
+                        0 -> none
+                        _ -> {
+                            refuse(work, number, at, write)
+
+                            ret
+                        }
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    next_write(change work: Work::Tables, function: u32, start: u32, number: u32) = u32 {
+        is_pressed = Urgency::is_pressed(work, function)
+        held = work.program.functions[function]
+        Bounded::clear(work.colours)
+        each(1..held.block_count, (_) -> Bounded::append(work.colours, 0))
+        first: u32 = length(work.pending)
+        Bounded::append(work.pending, start)
+
+        for _ in 1..100_000_000 {
+            count: u32 = length(work.pending)
+
+            when count == first {
+                true -> when is_pressed {
+                    true -> ret SeenBits::replaced_on_a_way(work, function, start, number)
+                    false -> ret 0
+                }
+                false -> none
+            }
+
+            at = work.pending[count - 1]
+            Bounded::shorten(work.pending, count -| 1)
+            here = access_of(work, at, (number, 0), 0)
+
+            inside = when at {
+                ^start -> no_access
+                _ -> through_call(work, at)
+            }
+
+            replaces = is_pressed and (here.replaces or inside.replaces)
+
+            when here.writes or inside.writes or replaces {
+                true -> {
+                    Bounded::shorten(work.pending, first)
+
+                    ret at
+                }
+                false -> go_on(work, held.block_start, at)
+            }
+        }
+
+        0
+    }
+
+    go_on(change work: Work::Tables, base: u32, at: u32) = none {
+        operation = work.program.operations[at]
+
+        when operation.kind {
+            Jump -> open_block(work, base, operation.first)
+            Branch -> {
+                open_block(work, base, operation.second)
+                open_block(work, base, operation.third)
+            }
+            _ -> when operation.next {
+                0 -> none
+                next -> Bounded::append(work.pending, next)
+            }
+        }
+    }
+
+    open_block(change work: Work::Tables, base: u32, block: u32) = none {
+        first = work.program.blocks[block].first
+
+        when first != 0 and work.colours[block -% base] == 0 {
+            true -> {
+                work.colours[block -% base] = 1
+                Bounded::append(work.pending, first)
+            }
+            false -> none
+        }
+    }
+
+    refuse(change work: Work::Tables, number: u32, read: u32, write: u32) = none {
+        word = work.program.statics[number].word
+        work.messages.quiet = false
+        Report::start(work, 1513, work.program.operations[write].node)
+        Report::word(work, word)
+        Report::add(work, " is read on line ")
+        Report::line_of(work, work.program.operations[read].node)
+        Report::add(work, " and written here, and a change by another reaction between is lost")
+        Report::end_title(work)
+        reading = work.program.operations[read].node
+        writing = work.program.operations[write].node
+        AtomicHelps::help_lost(work, word, reading, writing)
+        Report::finish(work)
+    }
+}

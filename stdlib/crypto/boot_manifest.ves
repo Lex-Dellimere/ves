@@ -1,0 +1,290 @@
+@module """
+The signed description of a firmware image, and the checks before the image may run.
+"""
+module Crypto::BootManifest {
+    use Crypto::Secrets
+    use Crypto::SHA256
+
+    @doc """
+    The first four bytes of every manifest, VESB.
+    """
+    mark: [u8; 4] = [0x56, 0x45, 0x53, 0x42] $ {
+        public
+    }
+
+    @type """
+    A manifest of 128 bytes, all signed. release goes up with every build, and security_version when
+    older images must never start again.
+    """
+    type Manifest: layout {
+        mark: [u8; 4] at byte 0
+        format: u16 little at byte 4
+        algorithm: u16 little at byte 6
+        vendor: [u8; 16] at byte 8
+        class: [u8; 16] at byte 24
+        security_version: u32 little at byte 40
+        size: u32 little at byte 44
+        load_address: u64 little at byte 48
+        entry_offset: u32 little at byte 56
+        release: u32 little at byte 60
+        digest: [u8; 32] at byte 64
+        reserved: [u8; 32] at byte 96
+    } $ {
+        public
+    }
+
+    @type """
+    What this device accepts. least_version comes from the counter that guards against old images.
+    """
+    type Policy: record {
+        algorithm: u16
+        vendor: [u8; 16]
+        class: [u8; 16]
+        least_version: u32
+        load_address: u64
+        room: u32
+    } $ {
+        public
+    }
+
+    @type """
+    A manifest whose signature is right.
+    """
+    type Signed: record {
+        manifest: Manifest
+        doubt: u64
+    } $ {
+        public
+        sealed
+        linear
+    }
+
+    @type """
+    A signed manifest that is meant for this device and not too old.
+    """
+    type Current: record {
+        manifest: Manifest
+        doubt: u64
+    } $ {
+        public
+        sealed
+        linear
+    }
+
+    @type """
+    An image that is still being hashed, by two hashers with the same bytes. finish ends it.
+    """
+    type Reading: record {
+        manifest: Manifest
+        doubt: u64
+        hasher: SHA256::Hasher
+        second_hasher: SHA256::Hasher
+        taken: u64
+    } $ {
+        public
+        sealed
+        linear
+        release stop
+    }
+
+    @type """
+    An image that passed every check.
+    """
+    type Verified: record {
+        load_address: u64
+        size: u32
+        entry: u64
+        security_version: u32
+        release: u32
+    } $ {
+        public
+        sealed
+        linear
+    }
+
+    @type """
+    Where to jump, and the security version to store once Boot::entry has accepted the entry and the
+    image has shown that it runs.
+    """
+    type Start: record {
+        entry: u64
+        security_version: u32
+        release: u32
+    } $ {
+        public
+    }
+
+    spread_bit(is_wrong: bool) = u64 {
+        one: u64 = bits(is_wrong, u8)
+
+        0 -% one
+    }
+
+    @function """
+    Checks the signature over bytes that only the boot code can write. is_signed runs twice, and the
+    second answer goes into the entry address.
+    """
+    check_signature(bytes: [u8; 128], is_signed: ([u8; 128]) -> bool) = Maybe<Signed> {
+        when is_signed(bytes) {
+            true -> when Manifest::view(bytes) {
+                Ok(manifest) -> Some(Signed {
+                    manifest = manifest,
+                    doubt = spread_bit(not is_signed(bytes)),
+                })
+                Bad(_) -> Nothing
+            }
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    has_form(manifest: Manifest) = bool {
+        is_marked = manifest.mark == mark and manifest.format == 1
+
+        is_marked and all(manifest.reserved, (byte) -> byte == 0)
+    }
+
+    is_for(manifest: Manifest, policy: Policy) = bool {
+        same_maker = manifest.vendor == policy.vendor and manifest.class == policy.class
+        same_way = manifest.algorithm == policy.algorithm
+
+        same_maker and same_way and manifest.load_address == policy.load_address
+    }
+
+    fits(manifest: Manifest, policy: Policy) = bool {
+        manifest.size <= policy.room and manifest.entry_offset < manifest.size
+    }
+
+    @function """
+    Checks the rules of check_policy again and gives a word of ones when one is broken. The values
+    are secret here, so the build keeps this apart from the first check and shares no result with it.
+    """
+    find_broken_rule(manifest: Manifest, policy: Policy) = u64 {
+        head: secret [u8; 4] = manifest.mark
+        vendor: secret [u8; 16] = manifest.vendor
+        class: secret [u8; 16] = manifest.class
+        reserved: secret [u8; 32] = manifest.reserved
+        format: secret u16 = manifest.format
+        algorithm: secret u16 = manifest.algorithm
+        load_address: secret u64 = manifest.load_address
+        version: secret u32 = manifest.security_version
+        size: secret u32 = manifest.size
+        entry_offset: secret u32 = manifest.entry_offset
+        blank: [u8; 32] = map(0..31, (_) -> 0)
+        has_right_form = (head == mark) & (format == 1) & (reserved == blank)
+        same_maker = (vendor == policy.vendor) & (class == policy.class)
+        same_way = (algorithm == policy.algorithm) & (load_address == policy.load_address)
+        fits_slot = (size <= policy.room) & (entry_offset < size)
+        is_new = version >= policy.least_version
+        is_right = has_right_form & same_maker & same_way & fits_slot & is_new
+
+        spread_bit(not declassify(is_right))
+    }
+
+    @function """
+    Checks that a signed manifest is meant for this device, fits its slot and is not too old. It
+    checks twice, and the second answer goes into the entry address.
+    """
+    check_policy(take signed: Signed, policy: Policy) = Maybe<Current> {
+        Signed { manifest, doubt } = signed
+        is_new = manifest.security_version >= policy.least_version
+
+        when has_form(manifest) and is_for(manifest, policy) and fits(manifest, policy) and is_new {
+            true -> Some(Current {
+                manifest = manifest,
+                doubt = doubt | find_broken_rule(manifest, policy),
+            })
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Starts to read the image of a manifest.
+    """
+    read(take current: Current) = Reading {
+        Current { manifest, doubt } = current
+
+        Reading {
+            manifest = manifest,
+            doubt = doubt,
+            hasher = SHA256::start(),
+            second_hasher = SHA256::start(),
+            taken = 0,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives up an image.
+    """
+    stop(take reading: Reading) = none {
+        SHA256::forget(reading.hasher)
+        SHA256::forget(reading.second_hasher)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the next bytes of the image. Copy them out of flash first and pass the copy that will run,
+    since flash outside the chip can change between two reads.
+    """
+    add(change reading: Reading, bytes: [u8; ..1_073_741_824]) = none {
+        SHA256::add(reading.hasher, bytes)
+        SHA256::add(reading.second_hasher, bytes)
+        reading.taken = reading.taken +| length(bytes)
+    } $ {
+        public
+    }
+
+    differs(digest: secret SHA256::Digest, wanted: [u8; 32]) = u64 {
+        difference = for (one, two) in zip(digest, wanted), reduce found: secret u8 = 0 {
+            found | (one ^ two)
+        }
+
+        spread_bit(declassify(difference != 0))
+    }
+
+    @function """
+    Checks the digest and the size of the image. A difference in the digest of the second hasher
+    turns every bit of the entry address on and gives version and release 0, so a processor that
+    skips one step by a fault can't start the image and stores nothing from it.
+    """
+    finish(take reading: Reading) = Maybe<Verified> {
+        digest = SHA256::renew(reading.hasher)
+        second_digest = SHA256::renew(reading.second_hasher)
+        manifest = reading.manifest
+        doubt = reading.doubt | differs(second_digest, manifest.digest)
+        kept: u32 = wrap(doubt, u32) ^ 0xFFFF_FFFF
+        same_size = reading.taken == manifest.size
+
+        when Secrets::is_equal(digest, manifest.digest) and same_size {
+            true -> Some(Verified {
+                load_address = manifest.load_address,
+                size = manifest.size,
+                entry = (manifest.load_address +% manifest.entry_offset) | doubt,
+                security_version = manifest.security_version & kept,
+                release = manifest.release & kept,
+            })
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the checks and says where to jump.
+    """
+    make_start(take verified: Verified) = Start {
+        Verified { load_address, size, entry, security_version, release } = verified
+        _ = load_address
+        _ = size
+
+        Start { entry = entry, security_version = security_version, release = release }
+    } $ {
+        public
+    }
+}

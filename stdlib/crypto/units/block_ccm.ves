@@ -1,0 +1,212 @@
+@module """
+AES-CCM of NIST SP 800-38C over a unit that encrypts one block at a time.
+"""
+module Crypto::Units::BlockCCM {
+    use Crypto::Secrets
+
+    @type """
+    How many bytes a tag has.
+    """
+    type TagSize: usize ? 4..16 $ {
+        public
+    }
+
+    @type """
+    Sealing changes the message in place. Checking reads it and changes nothing.
+    """
+    type Work: choice -> u8 {
+        Sealing
+        Checking
+    } $ {
+        public
+    }
+
+    type Place: usize ? 0..15
+
+    @function """
+    Tells whether a message is short enough for the size of its nonce.
+    """
+    is_short_enough(message: usize, nonce: usize) = bool {
+        when nonce {
+            13 -> message <= 65_535
+            12 -> message <= 16_777_215
+            _ -> message <= 1_073_741_824
+        }
+    } $ {
+        public
+    }
+
+    add_byte(change block: secret [u32; 4], place: Place, byte: secret u8) = none {
+        word: secret u32 = byte
+        block[place >> 2] = block[place >> 2] ^ (word << ((place & 3) * 8))
+    }
+
+    @function """
+    Gives the byte at a place of a block.
+    """
+    read_byte(block: secret [u32; 4], place: Place) = secret u8 {
+        wrap(block[place >> 2] >> ((place & 3) * 8), u8)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives counter block 0 of a nonce.
+    """
+    make_first_block(nonce: [u8; ..13]) = secret [u32; 4] {
+        var block: secret [u32; 4] = map(0..3, (_) -> 0)
+        add_byte(block, 0, wrap(14 - length(nonce), u8))
+        each(enumerate(nonce), ((index, byte)) -> add_byte(block, index + 1, byte))
+
+        block
+    } $ {
+        public
+    }
+
+    set_number(first: secret [u32; 4], number: usize) = secret [u32; 4] {
+        var block: secret [u32; 4] = first
+        each(0..3, (index) -> add_byte(block, 15 - index, wrap(number >> (index * 8), u8)))
+
+        block
+    }
+
+    start(first: secret [u32; 4], extra: usize, message: usize, tag: TagSize) = secret [u32; 4] {
+        flags: u8 = when extra {
+            0 -> 0
+            _ -> 64
+        }
+
+        var total: secret [u32; 4] = set_number(first, message)
+        add_byte(total, 0, flags | wrap((tag - 2) * 4, u8))
+
+        total
+    }
+
+    count_prefix_bytes(extra: usize) = usize {
+        when extra {
+            0 -> 0
+            1..0xFEFF -> 2
+            _ -> 6
+        }
+    }
+
+    read_prefix_byte(extra: usize, prefix: usize, place: usize) = u8 {
+        when (prefix, place) {
+            (6, 0) -> 0xFF
+            (6, 1) -> 0xFE
+            _ -> wrap(extra >> ((((prefix -| 1) -| place) & 3) * 8), u8)
+        }
+    }
+
+    read_extra_byte(extra: [u8; ..1_073_741_824], prefix: usize, place: usize) = u8 {
+        when place < prefix {
+            true -> ret read_prefix_byte(length(extra), prefix, place)
+            false -> none
+        }
+
+        item: usize = place - prefix
+
+        when item < length(extra) {
+            true -> extra[item]
+            false -> 0
+        }
+    }
+
+    @function """
+    Gives the tag of a message, and seals it on the way when the work is Sealing. encrypt runs the
+    block cipher under the key.
+    """
+    make_tag(
+        first: secret [u32; 4],
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+        work: Work,
+        tag_size: TagSize,
+        encrypt: (secret [u32; 4]) -> secret [u32; 4],
+    ) = secret [u8; 16] {
+        var total: Secrets::Held<u32, 4> = Secrets::Held {
+            items = start(first, length(extra), length(message), tag_size),
+        }
+
+        total.items = encrypt(total.items)
+        prefix = count_prefix_bytes(length(extra))
+        blocks: usize = (length(extra) + prefix + 15) / 16
+
+        for place in 0..((blocks * 16) - 1) {
+            add_byte(total.items, place & 15, read_extra_byte(extra, prefix, place))
+
+            when place & 15 {
+                15 -> total.items = encrypt(total.items)
+                _ -> none
+            }
+        }
+
+        var stream: Secrets::Held<u32, 4> = Secrets::Held { items = map(0..3, (_) -> 0) }
+
+        for index in 0..(length(message) - 1) {
+            place = index & 15
+
+            when place {
+                0 -> stream.items = encrypt(set_number(first, (index >> 4) + 1))
+                _ -> none
+            }
+
+            given = message[index]
+            turned = given ^ read_byte(stream.items, place)
+
+            plain = when work {
+                Sealing -> {
+                    message[index] = turned
+                    given
+                }
+                Checking -> turned
+            }
+
+            add_byte(total.items, place, plain)
+
+            when place == 15 or index + 1 == length(message) {
+                true -> total.items = encrypt(total.items)
+                false -> none
+            }
+        }
+
+        stream.items = encrypt(first)
+
+        map(0..15, (place) -> read_byte(total.items, place) ^ read_byte(stream.items, place))
+    } $ {
+        public
+    }
+
+    @function """
+    Turns a cipher text into its message, once its tag is known to be right.
+    """
+    apply(
+        first: secret [u32; 4],
+        change message: secret [u8; ..1_073_741_824],
+        encrypt: (secret [u32; 4]) -> secret [u32; 4],
+    ) = none {
+        var stream: Secrets::Held<u32, 4> = Secrets::Held { items = map(0..3, (_) -> 0) }
+
+        for index in 0..(length(message) - 1) {
+            when index & 15 {
+                0 -> stream.items = encrypt(set_number(first, (index >> 4) + 1))
+                _ -> none
+            }
+
+            message[index] = message[index] ^ read_byte(stream.items, index & 15)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes zeros over a message that a unit left half done.
+    """
+    erase(change message: secret [u8; ..1_073_741_824]) = none {
+        for index in 0..(length(message) - 1) {
+            message[index] = 0
+        }
+    } $ {
+        public
+    }
+}

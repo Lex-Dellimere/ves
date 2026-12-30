@@ -1,0 +1,435 @@
+module Check::Evaluation::Generators {
+    use Check::Naming::Declaring
+    use Check::Naming::Lookup
+    use Check::Naming::MadeNames
+    use Diagnostics::Report
+    use Project::Loading
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Binding: record {
+        word: u32
+        start: u32
+        count: u32
+    } $ {
+        public
+    }
+
+    type Table: record {
+        bindings: Bounded<Binding, 256>
+        texts: Bounded<u8, 65_536>
+        made_text: Bounded<u8, 4_194_304>
+        given: Bounded<MadeNames::Given, 16_384>
+        module_number: u32
+        made: u32
+    } $ {
+        public
+    }
+
+    run_all(change work: Work::Tables) = none {
+        count = length(work.names.modules)
+
+        for number in 1..(count - 1) {
+            file = work.names.modules[number].file
+            root = work.tree.nodes[work.files.list[file].tree]
+
+            for index in 0..(root.count - 1) {
+                node = Tree::child(work.tree, root, index)
+
+                when work.tree.nodes[node].kind == GeneratorCall {
+                    true -> {
+                        work.messages.quiet = false
+                        expand(work, number as u32, node)
+                    }
+                    false -> none
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    expand(change work: Work::Tables, module_number: u32, node: u32) = none {
+        call_node = work.tree.nodes[node].first
+        call = work.tree.nodes[call_node]
+
+        number = when call.first {
+            0 -> Lookup::find(work, module_number, call.word)
+            _ -> Lookup::find_member(work, module_number, call.first, call.word)
+        }
+
+        when call.kind == CallNode and work.names.list[number].kind == GeneratorName {
+            true -> none
+            false -> {
+                Report::named(work, 201, node, call.word, " is no generator")
+
+                ret
+            }
+        }
+
+        item = work.tree.nodes[work.names.list[number].node]
+
+        when item.count -| Tree::function_parameters == call.count {
+            true -> none
+            false -> {
+                Report::simple(work, 511, node, "this generator takes another number of arguments")
+
+                ret
+            }
+        }
+
+        Bounded::clear(work.generators.bindings)
+        Bounded::clear(work.generators.texts)
+        Bounded::clear(work.generators.made_text)
+        work.generators.module_number = module_number
+
+        for index in 0..(call.count - 1) {
+            place = Tree::function_parameters +% index
+            parameter = work.tree.nodes[Tree::child(work.tree, item, place)]
+            bind_source(work, parameter.word, Tree::child(work.tree, call, index))
+        }
+
+        errors = work.messages.errors
+        give(work, Tree::child(work.tree, item, Tree::function_body), true)
+
+        when work.messages.errors == errors {
+            true -> {
+                file = declare_output(work, module_number)
+                MadeNames::note(work, call, file)
+            }
+            false -> none
+        }
+    }
+
+    bind_source(change work: Work::Tables, word: u32, node: u32) = none {
+        item = work.tree.nodes[node]
+        first = work.tokens.list[item.token]
+        last = work.tokens.list[item.last]
+        start: u32 = length(work.generators.texts)
+
+        for at in first.start..((last.start + last.count) - 1) {
+            byte = work.files.bytes[at]
+            Bounded::append(work.generators.texts, byte)
+        }
+
+        Bounded::append(
+            work.generators.bindings,
+            Binding {
+                word = word,
+                start = start,
+                count = (length(work.generators.texts) - start) as u32,
+            },
+        )
+    }
+
+    bind_word(change work: Work::Tables, word: u32, given: u32) = none {
+        start: u32 = length(work.generators.texts)
+        count = Words::size_of(work.words, given)
+
+        for index in 0..(count - 1) {
+            letter = Words::letter(work.words, given, index)
+            Bounded::append(work.generators.texts, letter)
+        }
+
+        Bounded::append(
+            work.generators.bindings,
+            Binding { word = word, start = start, count = count },
+        )
+    }
+
+    find(work: Work::Tables, word: u32) = Maybe<Binding> {
+        count = length(work.generators.bindings)
+
+        for back in 1..count {
+            held = work.generators.bindings[count - back]
+
+            when held.word == word {
+                true -> ret Some(held)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    put(change work: Work::Tables, binding: Binding) = none {
+        for at in binding.start..((binding.start + binding.count) - 1) {
+            byte = work.generators.texts[at]
+            Bounded::append(work.generators.made_text, byte)
+        }
+    }
+
+    put_source(change work: Work::Tables, first: u32, last: u32) = none {
+        for at in first..(last - 1) {
+            byte = work.files.bytes[at]
+            Bounded::append(work.generators.made_text, byte)
+        }
+    }
+
+    give(change work: Work::Tables, node: u32, is_outer: bool) = none {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            QuoteNode -> give_quote(work, item, is_outer)
+            GroupNode -> give(work, item.first, is_outer)
+            BlockNode -> when item.count {
+                1 -> give(work, Tree::child(work.tree, item, 0), is_outer)
+                _ -> Report::simple(work, 110, node, "a generator gives one quote")
+            }
+            NameNode -> when find(work, item.word) {
+                Some(binding) -> put(work, binding)
+                Nothing -> Lookup::unknown(work, node, item.word)
+            }
+            CallNode -> when item.word == Words::word_map and item.count == 2 {
+                true -> give_map(work, item)
+                false -> Report::simple(work, 110, node, "a splice takes a name, a quote or map")
+            }
+            _ -> Report::simple(work, 110, node, "a splice takes a name, a quote or map")
+        }
+    } $ {
+        depth 256
+    }
+
+    give_map(change work: Work::Tables, item: Tree::Node) = none {
+        list_node = Tree::child(work.tree, item, 0)
+        list = work.tree.nodes[list_node]
+        lambda = work.tree.nodes[Tree::child(work.tree, item, 1)]
+        is_fields = list.kind == CallNode and list.word == Words::word_fields and list.count == 1
+
+        when is_fields and lambda.kind == LambdaNode and lambda.count == 1 {
+            true -> none
+            false -> {
+                Report::simple(work, 110, list_node, "a generator maps over fields(shape)")
+
+                ret
+            }
+        }
+
+        shape = shape_of(work, Tree::child(work.tree, list, 0))
+
+        when shape {
+            0 -> ret
+            _ -> none
+        }
+
+        base = work.tree.nodes[work.tree.nodes[shape].first]
+        parameter = work.tree.nodes[Tree::child(work.tree, lambda, 0)].word
+        mark: u32 = length(work.generators.bindings)
+
+        for index in 0..(base.count - 1) {
+            field = work.tree.nodes[Tree::child(work.tree, base, index)]
+            bind_word(work, parameter, field.word)
+            give(work, lambda.first, false)
+            Bounded::append(work.generators.made_text, 0x0A)
+            Bounded::shorten(work.generators.bindings, mark)
+        }
+    } $ {
+        depth 256
+    }
+
+    shape_of(change work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        binding = when find(work, item.word) {
+            Some(found) -> found
+            Nothing -> {
+                Lookup::unknown(work, node, item.word)
+
+                ret 0
+            }
+        }
+
+        word = Words::add(work.words, work.generators.texts, binding.start, binding.count)
+        number = Lookup::find(work, work.generators.module_number, word)
+
+        when number {
+            0 -> {
+                Lookup::unknown(work, node, word)
+
+                ret 0
+            }
+            _ -> none
+        }
+
+        declaration = work.names.list[number]
+        base = work.tree.nodes[work.tree.nodes[declaration.node].first]
+        has_fields = base.kind == RecordBase or base.kind == LayoutBase
+
+        when declaration.kind == TypeName and has_fields {
+            true -> declaration.node
+            false -> {
+                Report::named(work, 510, node, word, " is no record or layout, so it has no fields")
+                0
+            }
+        }
+    }
+
+    give_quote(change work: Work::Tables, quoted: Tree::Node, is_outer: bool) = none {
+        opened: u32 = quoted.token +% 1
+        closed: u32 = wrap(work.tokens.list[opened].value, u32)
+        var place: u32 = work.tokens.list[opened].start +% 1
+        var child: u32 = 0
+        var depth: u32 = 0
+        var starts_line: bool = true
+
+        _ = for _ in opened..closed, reduce at: u32 = opened +% 1 {
+            when at >= closed {
+                true -> {
+                    put_source(work, place, work.tokens.list[closed].start)
+
+                    ret
+                }
+                false -> none
+            }
+
+            token = work.tokens.list[at]
+            put_source(work, place, token.start)
+
+            splice = when child < quoted.count {
+                true -> Tree::child(work.tree, quoted, child)
+                false -> 0
+            }
+
+            is_splice = splice != 0 and work.tree.nodes[splice].token == at
+
+            when is_outer and depth == 0 and starts_line and not is_splice {
+                true -> check_name(work, at)
+                false -> none
+            }
+
+            starts_line = token.kind == EndOfLine
+
+            when token.word {
+                ^Words::mark_open_brace -> depth = depth +% 1
+                ^Words::mark_open_round -> depth = depth +% 1
+                ^Words::mark_close_brace -> depth = depth -| 1
+                ^Words::mark_close_round -> depth = depth -| 1
+                _ -> none
+            }
+
+            when is_splice {
+                true -> {
+                    held = work.tree.nodes[splice]
+                    give(work, held.first, false)
+                    child = child +% 1
+                    last = work.tokens.list[held.last]
+                    place = last.start +% last.count
+                    held.last +% 1
+                }
+                false -> {
+                    when token.kind {
+                        Quoted -> put_text(work, token.start, token.start +% token.count)
+                        _ -> put_source(work, token.start, token.start +% token.count)
+                    }
+
+                    place = token.start +% token.count
+                    at +% 1
+                }
+            }
+        }
+    } $ {
+        depth 256
+    }
+
+    check_name(change work: Work::Tables, at: u32) = none {
+        token = work.tokens.list[at]
+        is_word = token.kind == Word
+
+        names_type = (is_word and
+            (token.word == Words::word_type or token.word == Words::word_reactor or
+                token.word == Words::word_unit or token.word == Words::word_frame))
+
+        place: u32 = when names_type {
+            true -> at +% 1
+            false -> at
+        }
+
+        named = work.tokens.list[place]
+
+        when is_word and named.kind == Word {
+            true -> {
+                Report::at_token(work, 1701, place)
+                Report::word(work, named.word)
+
+                Report::add(
+                    work,
+                    " is a name of the generator's own, and each name comes from its caller",
+                )
+
+                Report::finish(work)
+            }
+            false -> none
+        }
+    }
+
+    is_name_letter(byte: u8) = bool {
+        when byte {
+            0x30..0x39 -> true
+            0x41..0x5A -> true
+            0x5F -> true
+            0x61..0x7A -> true
+            _ -> false
+        }
+    }
+
+    put_text(change work: Work::Tables, first: u32, last: u32) = none {
+        _ = for _ in first..last, reduce at: u32 = first {
+            when at >= last {
+                true -> ret
+                false -> none
+            }
+
+            byte = work.files.bytes[at]
+
+            when byte {
+                0x7E -> put_named(work, at +% 1, last)
+                _ -> {
+                    Bounded::append(work.generators.made_text, byte)
+                    at +% 1
+                }
+            }
+        }
+    }
+
+    put_named(change work: Work::Tables, first: u32, last: u32) = u32 {
+        end = for _ in first..last, reduce at: u32 = first {
+            when at < last and is_name_letter(work.files.bytes[at]) {
+                true -> at +% 1
+                false -> at
+            }
+        }
+
+        word = Words::add(work.words, work.files.bytes, first, end -% first)
+
+        when find(work, word) {
+            Some(binding) -> put(work, binding)
+            Nothing -> {
+                Bounded::append(work.generators.made_text, 0x7E)
+                put_source(work, first, end)
+            }
+        }
+
+        end
+    }
+
+    declare_output(change work: Work::Tables, module_number: u32) = u16 {
+        work.generators.made = work.generators.made +% 1
+        file = Loading::keep_made(work, work.generators.made)
+        root = work.tree.nodes[work.files.list[file].tree]
+        entry = work.files.list[file]
+
+        for index in 0..(root.count - 1) {
+            first: u32 = when index {
+                0 -> entry.first_node
+                _ -> Tree::child(work.tree, root, index -| 1) +% 1
+            }
+
+            Declaring::declare_item(work, module_number, Tree::child(work.tree, root, index), first)
+        }
+
+        file
+    } $ {
+        public
+    }
+}

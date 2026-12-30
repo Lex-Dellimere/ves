@@ -1,0 +1,126 @@
+@module """
+Wishes to open a stream that came while all streams of their port were busy.
+"""
+module Net::TCP::Wishes {
+    use Net::IP
+    use Net::IP::Header
+    use Net::TCP
+    use Net::TCP::Hearing
+    use Net::TCP::Segment
+    use Time
+
+    @type """
+    Who wants to open a stream, the segment that asked for it and when it came.
+    """
+    type Wish: record {
+        from: IP::Address
+        segment: Segment::Segment
+        came_at: Time::Moment
+    } $ {
+        public
+    }
+
+    @doc """
+    How long a wish is kept. Its sender has given up or asked again after that.
+    """
+    longest_wait: Time::Span = 10_000
+
+    @function """
+    Keeps a segment when it is a wish for this port. Gives false for any other one.
+    """
+    keep_wish(
+        change backlog: TCP::Backlog<count>,
+        packet: [u8; ..1500],
+        part: Header::Part,
+        port: u16,
+        now: Time::Moment,
+    ) = bool {
+        segment = when Segment::read(packet, part) {
+            Some(segment) -> segment
+            Nothing -> ret false
+        }
+
+        kind = segment.flags & (Segment::begins | Segment::answers | Segment::resets)
+
+        when segment.to_port == port and kind == Segment::begins {
+            true -> none
+            false -> ret false
+        }
+
+        wish = Wish { from = part.from, segment = segment, came_at = now }
+        drop_old(backlog, now)
+
+        when replace(backlog, wish) {
+            true -> none
+            false -> add(backlog, wish)
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a wish in the place of the last one from the same port of the same computer. That one may
+    have begun again, and only its newest number is right.
+    """
+    replace(change backlog: TCP::Backlog<count>, wish: Wish) = bool {
+        for (index, held) in enumerate(backlog.wishes) {
+            is_same_port = held.segment.from_port == wish.segment.from_port
+            is_same = is_same_port and held.from == wish.from
+
+            when is_same and index < length(backlog.wishes) {
+                true -> {
+                    backlog.wishes[index] = wish
+
+                    ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    add(change backlog: TCP::Backlog<count>, wish: Wish) = none {
+        when length(backlog.wishes) < count {
+            true -> Bounded::append(backlog.wishes, wish)
+            false -> none
+        }
+    }
+
+    drop_old(change backlog: TCP::Backlog<count>, now: Time::Moment) = none {
+        backlog.wishes = keep(
+            backlog.wishes,
+            (wish) -> not Time::is_over(wish.came_at, now, longest_wait),
+        )
+    }
+
+    @function """
+    Lets a stream that listens take the oldest wish for its port.
+    """
+    take_wish(
+        change backlog: TCP::Backlog<count>,
+        change stream: TCP::Stream<room>,
+        now: Time::Moment,
+    ) = none {
+        drop_old(backlog, now)
+        var left: Bounded<Wish, count> = Bounded()
+
+        for wish in backlog.wishes {
+            is_right = stream.stage == Listening and wish.segment.to_port == stream.own_port
+
+            when is_right and Hearing::greet(stream, wish.segment, wish.from, now) {
+                true -> none
+                false -> when length(left) < count {
+                    true -> Bounded::append(left, wish)
+                    false -> none
+                }
+            }
+        }
+
+        backlog.wishes = left
+    } $ {
+        public
+    }
+}

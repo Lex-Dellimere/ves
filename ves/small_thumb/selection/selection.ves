@@ -1,0 +1,336 @@
+module SmallThumb::Selection::Selection {
+    use IR::Program
+    use Machine::Registers::Dominators
+    use Machine::Registers::InstructionPatterns
+    use Machine::Registers::Liveness
+    use Machine::Registers::Shape
+    use SmallThumb::Selection::Fits
+    use SmallThumb::Selection::Joining
+    use SmallThumb::Selection::MemoryBlocks
+    use SmallThumb::Selection::OperandOrder
+    use Thumb::Encoding::Fields
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Work
+
+    kept: u32 = 0xF0 $ {
+        public
+    }
+
+    changed: u32 = 0x0F $ {
+        public
+    }
+
+    find(change work: Work::Tables) = none {
+        Dominators::find(work)
+        Joining::find(work)
+
+        for index in 1..length(work.shape.order) {
+            block = work.shape.order[index -% 1]
+            list_block(work, block)
+        }
+    } $ {
+        public
+    }
+
+    list_block(change work: Work::Tables, block: u32) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            _ = at != 0 or ret
+
+            when Shape::role_of(work, at) {
+                Plain -> list_operation(work, at)
+                _ -> none
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    list_operation(change work: Work::Tables, number: u32) = none {
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Constant -> none
+            StaticAddress -> none
+            FrameAddress -> none
+            Jump -> none
+            Unreachable -> none
+            Parameter -> none
+            Merge -> list_merge(work, operation)
+            Load -> list_address(work, operation, number)
+            Store -> {
+                list_address(work, operation, number)
+                list(work, operation.second, number)
+            }
+            Branch -> list(work, operation.first, number)
+            FaultWhen -> list(work, operation.first, number)
+            Select -> {
+                list(work, operation.first, number)
+                list(work, operation.second, number)
+                list(work, operation.third, number)
+            }
+            Return -> {
+                list_given(work, operation.first, number)
+                list_given(work, operation.second, number)
+            }
+            ClearMemory -> list_block_part(work, operation, operation.first, number)
+            CopyMemory -> {
+                list_block_part(work, operation, operation.first, number)
+                list_block_part(work, operation, operation.second, number)
+            }
+            Call -> list_call(work, number, operation)
+            Native -> list_call(work, number, operation)
+            Instruction -> list_instruction(work, number, operation)
+            AtomicAdd -> list_both(work, number, operation)
+            AtomicSwap -> list_both(work, number, operation)
+            HighResult -> list(work, operation.first, number)
+            _ -> list_calculation(work, number, operation)
+        }
+    }
+
+    list_both(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        list(work, held.first, number)
+        list(work, held.second, number)
+    }
+
+    list_instruction(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        for index in 1..held.second {
+            operand = work.program.operands[(held.first +% index) -% 1]
+
+            when InstructionPatterns::has_letter(work, held.constant, 0x60 +% index) {
+                true -> list(work, operand, number)
+                false -> none
+            }
+        }
+    }
+
+    list(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when Shape::role_of(work, value) {
+            Plain -> when Operands::is_fixed(held) {
+                true -> hold_fixed(work, value, user)
+                false -> Shape::add_use(work, value, user)
+            }
+            Fixed -> hold_fixed(work, value, user)
+            Joined -> list_inner(work, held, user)
+            Dropped -> none
+        }
+    } $ {
+        depth 64
+    }
+
+    is_ready(work: Work::Tables, value: u32, user: u32) = bool {
+        made = work.shape.values[Shape::index_of(work, value)]
+        used = work.shape.values[Shape::index_of(work, user)]
+
+        when made.home == used.home {
+            true -> made.place < used.place
+            false -> made.home != 0 and Dominators::is_above(work, made.home, used.home)
+        }
+    }
+
+    hold_fixed(change work: Work::Tables, value: u32, user: u32) = none {
+        when is_ready(work, value, user) {
+            true -> {
+                work.shape.values[Shape::index_of(work, value)].role = Plain
+                Shape::add_use(work, value, user)
+            }
+            false -> none
+        }
+    }
+
+    list_inner(change work: Work::Tables, held: Program::Operation, user: u32) = none {
+        list_pair(work, held, user)
+
+        when held.kind {
+            CompareWide -> list_lower(work, held.third, user)
+            _ -> none
+        }
+    } $ {
+        depth 64
+    }
+
+    list_lower(change work: Work::Tables, lower: u32, user: u32) = none {
+        held = work.program.operations[lower]
+        list_pair(work, held, user)
+    } $ {
+        depth 64
+    }
+
+    raised_by(held: Program::Operation) = u32 {
+        when held.kind {
+            Compare -> wrap(held.constant, u32)
+            _ -> 0
+        }
+    }
+
+    list_pair(change work: Work::Tables, held: Program::Operation, user: u32) = none {
+        is_swapped = held.kind == Compare and Patterns::faces_other_way(work, held)
+
+        when held.kind {
+            ExtendSign -> list(work, held.first, user)
+            TurnBytes -> list(work, held.first, user)
+            _ -> {
+                (first, second) = when is_swapped {
+                    true -> (held.second, held.first)
+                    false -> OperandOrder::ordered(work, held)
+                }
+
+                list(work, first, user)
+                list_second(work, held, second, user)
+            }
+        }
+    } $ {
+        depth 64
+    }
+
+    list_second(
+        change work: Work::Tables,
+        held: Program::Operation,
+        second: u32,
+        user: u32,
+    ) = none {
+        fits = when Operands::number_of(work, second) {
+            Some(value) -> Fits::second(held.kind, value +% raised_by(held))
+            Nothing -> false
+        }
+
+        when fits {
+            true -> none
+            false -> list(work, second, user)
+        }
+    } $ {
+        depth 64
+    }
+
+    list_calculation(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        is_turn = held.kind == OrBits and list_turn(work, number, held)
+        _ = not is_turn or ret
+        list_pair(work, held, number)
+
+        when held.kind {
+            CompareWide -> list_lower(work, held.third, number)
+            _ -> none
+        }
+    }
+
+    list_turn(change work: Work::Tables, number: u32, held: Program::Operation) = bool {
+        when Fields::reversed(work, number, held) {
+            Some(root) -> {
+                list(work, root, number)
+
+                ret true
+            }
+            Nothing -> none
+        }
+
+        when Fields::rotation(work, held) {
+            Some(turn) -> {
+                list(work, turn.value, number)
+
+                when turn.by {
+                    0 -> list(work, turn.register, number)
+                    _ -> none
+                }
+
+                true
+            }
+            Nothing -> false
+        }
+    }
+
+    list_given(change work: Work::Tables, operand: u32, user: u32) = none {
+        when operand {
+            0 -> none
+            _ -> list_moved(work, operand, user)
+        }
+    }
+
+    list_moved(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+        is_number = Operands::is_fixed(work.program.operations[value])
+
+        when Shape::role_of(work, value) == Plain and not is_number {
+            true -> Shape::add_use(work, value, user)
+            false -> none
+        }
+    }
+
+    list_address(change work: Work::Tables, operation: Program::Operation, user: u32) = none {
+        value = Shape::source(work, operation.first)
+
+        when Shape::role_of(work, value) {
+            Joined -> none
+            _ -> {
+                list_base(work, value, user)
+
+                ret
+            }
+        }
+
+        sum = work.program.operations[value]
+
+        when Operands::number_of(work, sum.second) {
+            Some(_) -> list_base(work, sum.first, user)
+            Nothing -> {
+                list(work, sum.first, user)
+                list(work, sum.second, user)
+            }
+        }
+    }
+
+    list_base(change work: Work::Tables, operand: u32, user: u32) = none {
+        when Operands::inner(work, operand).kind {
+            FrameAddress -> none
+            _ -> list(work, operand, user)
+        }
+    }
+
+    list_merge(change work: Work::Tables, operation: Program::Operation) = none {
+        for way in 1..operation.second {
+            place = operation.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+            value = Shape::source(work, work.program.operands[place +% 1])
+            is_reached = block != 0 and work.shape.places[Shape::block_index(work, block)].reached
+            is_number = Operands::is_fixed(work.program.operations[value])
+
+            when is_reached and not is_number and Shape::role_of(work, value) == Plain {
+                true -> Shape::add_use(work, value, Liveness::way_mark +% block)
+                false -> none
+            }
+        }
+    }
+
+    list_block_part(
+        change work: Work::Tables,
+        operation: Program::Operation,
+        operand: u32,
+        user: u32,
+    ) = none {
+        when MemoryBlocks::is_called(operation) {
+            true -> {
+                list_moved(work, operand, user)
+                note_call(work, user)
+            }
+            false -> list_base(work, operand, user)
+        }
+    }
+
+    note_call(change work: Work::Tables, number: u32) = none {
+        place = work.shape.values[Shape::index_of(work, number)].place
+        Bounded::append(work.shape.calls, place)
+    }
+
+    list_call(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        note_call(work, number)
+
+        for index in 1..operation.second {
+            operand = work.program.operands[(index -% 1) +% operation.first]
+            list_moved(work, operand, number)
+        }
+    }
+}

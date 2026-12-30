@@ -1,0 +1,306 @@
+module Source::TypeParser {
+    use Source::CWords
+    use Source::ExpressionParser
+    use Source::Stream
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    is_small_type(word: u32) = bool {
+        word >= Words::word_u8 and word <= Words::word_vector3
+    } $ {
+        public
+    }
+
+    starts_type(work: Work::Tables) = bool {
+        word = Stream::word_now(work)
+
+        when word {
+            ^Words::word_fresh -> Stream::is_next(work, 1, Words::mark_less)
+            ^Words::word_vector3 -> false
+            _ -> is_small_type(word)
+        }
+    } $ {
+        public
+    }
+
+    type_mark(word: u32) = u64 {
+        when word {
+            ^Words::word_untrusted -> Tree::mark_untrusted
+            ^Words::word_secret -> Tree::mark_secret
+            ^Words::word_atomic -> Tree::mark_atomic
+            ^Words::word_dma -> Tree::mark_dma
+            _ -> 0
+        }
+    }
+
+    is_unknown(work: Work::Tables, node: u32) = bool {
+        item = work.tree.nodes[node]
+
+        is_kept = (is_small_type(item.word) or item.word == Words::word_none or
+            item.word == Words::word_never or item.word == Words::word_type or
+            item.word == Words::word_code or item.word == Words::word_name)
+
+        (item.kind == TypeName and item.word != 0 and not is_kept and item.count == 0 and
+            not Words::is_capital(work.words, item.word))
+    }
+
+    read(change work: Work::Tables, in_parameter: bool) = u32 {
+        node = read_any(work, in_parameter)
+
+        when not work.reading.failed and is_unknown(work, node) {
+            true -> CWords::refuse_type(work, node)
+            false -> none
+        }
+
+        node
+    } $ {
+        public
+        depth 800
+    }
+
+    read_any(change work: Work::Tables, in_parameter: bool) = u32 {
+        Stream::enter(work)
+        node = read_level(work, in_parameter)
+        Stream::leave(work)
+
+        node
+    } $ {
+        depth 800
+    }
+
+    read_level(change work: Work::Tables, in_parameter: bool) = u32 {
+        start = work.reading.at
+        mark = type_mark(Stream::word_now(work))
+
+        when mark {
+            0 -> read_plain(work, in_parameter)
+            _ -> {
+                Stream::step(work)
+                inner = read(work, false)
+                Stream::make(work, MarkedType, start, 0, inner, 0, 0, mark)
+            }
+        }
+    }
+
+    read_plain(change work: Work::Tables, in_parameter: bool) = u32 {
+        start = work.reading.at
+
+        when Stream::is(work, Words::mark_open_square) {
+            true -> ret read_array(work, start)
+            false -> none
+        }
+
+        when Stream::is(work, Words::mark_open_round) {
+            true -> ret read_tuple(work, start, in_parameter)
+            false -> none
+        }
+
+        read_named(work, start)
+    }
+
+    read_array(change work: Work::Tables, start: u32) = u32 {
+        Stream::open(work, Words::mark_open_square, "[")
+        item = read(work, false)
+        Stream::expect(work, Words::mark_semicolon, "; and a length")
+        is_view = Stream::accept(work, Words::mark_range)
+        count = ExpressionParser::read(work)
+        Stream::close(work, Words::mark_close_square, "]")
+
+        kind: Tree::NodeKind = when is_view {
+            true -> ViewType
+            false -> ArrayType
+        }
+
+        Stream::make(work, kind, start, 0, item, count, 0, 0)
+    }
+
+    read_tuple(change work: Work::Tables, start: u32, in_parameter: bool) = u32 {
+        mark = Stream::start_list(work)
+        Stream::open(work, Words::mark_open_round, "(")
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_round) or work.reading.failed {
+                true -> ret end_tuple(work, start, mark, in_parameter)
+                false -> none
+            }
+
+            item = read(work, false)
+            Stream::add_child(work, item)
+
+            when Stream::accept(work, Words::mark_comma) {
+                true -> none
+                false -> ret end_tuple(work, start, mark, in_parameter)
+            }
+        }
+
+        0
+    }
+
+    end_tuple(change work: Work::Tables, start: u32, mark: u32, in_parameter: bool) = u32 {
+        Stream::close(work, Words::mark_close_round, ")")
+
+        when in_parameter and Stream::accept(work, Words::mark_arrow) {
+            true -> {
+                result = read(work, false)
+                node = Stream::make(work, FunctionType, start, 0, result, 0, 0, 0)
+                Stream::finish_list(work, node, mark)
+            }
+            false -> {
+                node = Stream::make(work, TupleType, start, 0, 0, 0, 0, 0)
+                Stream::finish_list(work, node, mark)
+            }
+        }
+    }
+
+    read_named(change work: Work::Tables, start: u32) = u32 {
+        mark = Stream::start_list(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is_next(work, 1, Words::mark_path) and Stream::is_capital_name(work, 0) {
+                true -> {
+                    Stream::add_child(work, Stream::word_now(work))
+                    Stream::step(work)
+                    Stream::step(work)
+                }
+                false -> ret read_last_name(work, start, mark)
+            }
+        }
+
+        0
+    }
+
+    may_name_type(work: Work::Tables) = bool {
+        word = Stream::word_now(work)
+
+        is_kept_word = (word == Words::word_none or word == Words::word_never or
+            word == Words::word_type or word == Words::word_code or word == Words::word_name)
+
+        is_small = Stream::is_small_name(work, 0)
+
+        (Stream::now(work).kind == Word and
+            (is_kept_word or is_small or Stream::is_capital_name(work, 0)))
+    }
+
+    read_last_name(change work: Work::Tables, start: u32, mark: u32) = u32 {
+        word = Stream::word_now(work)
+
+        when may_name_type(work) {
+            true -> Stream::step(work)
+            false -> Stream::fail(work, "a type")
+        }
+
+        arguments = when Stream::is(work, Words::mark_less) {
+            true -> read_arguments(work)
+            false -> 0
+        }
+
+        unit = when Stream::accept(work, Words::word_of) {
+            true -> read_unit(work)
+            false -> 0
+        }
+
+        state = when Stream::accept(work, Words::word_in) {
+            true -> {
+                held = Stream::word_now(work)
+
+                when Stream::is_capital_name(work, 0) or Stream::is_small_name(work, 0) {
+                    true -> Stream::step(work)
+                    false -> Stream::fail(work, "a state or a frame")
+                }
+
+                held
+            }
+            false -> 0
+        }
+
+        node = Stream::make(work, TypeName, start, word, arguments, unit, 0, state)
+
+        Stream::finish_list(work, node, mark)
+    }
+
+    unit_name(change work: Work::Tables) = u32 {
+        when Stream::is_capital_name(work, 0) {
+            true -> Stream::capital_name(work, "a unit")
+            false -> Stream::small_name(work, "a unit")
+        }
+    }
+
+    read_unit(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        mark = Stream::start_list(work)
+        word = unit_name(work)
+        Stream::add_child(work, word)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::accept(work, Words::word_per) {
+                true -> {
+                    next = unit_name(work)
+                    Stream::add_child(work, next)
+                }
+                false -> {
+                    node = Stream::make(work, UnitNode, start, 0, 0, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+            }
+        }
+
+        0
+    }
+
+    begins_sum(work: Work::Tables) = bool {
+        is_value = Stream::now(work).kind == Number or Stream::is_small_name(work, 0)
+        next = Stream::token_after(work, 1)
+
+        is_value and next.kind == Mark and ExpressionParser::is_sum_mark(next.word)
+    }
+
+    read_argument(change work: Work::Tables) = u32 {
+        when begins_sum(work) {
+            true -> {
+                outer = work.reading.in_angle
+                work.reading.in_angle = true
+                sum = ExpressionParser::read_sum(work)
+                work.reading.in_angle = outer
+
+                ret sum
+            }
+            false -> none
+        }
+
+        when Stream::is_next(work, 1, Words::word_per) {
+            true -> ret read_unit(work)
+            false -> none
+        }
+
+        when Stream::now(work).kind {
+            Number -> ExpressionParser::read_literal(work)
+            Quantity -> ExpressionParser::read_literal(work)
+            _ -> read_any(work, false)
+        }
+    }
+
+    read_arguments(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        mark = Stream::start_list(work)
+        Stream::open(work, Words::mark_less, "<")
+
+        for _ in work.reading.at..work.reading.end {
+            argument = read_argument(work)
+            Stream::add_child(work, argument)
+
+            when Stream::accept(work, Words::mark_comma) {
+                true -> none
+                false -> {
+                    Stream::close_angle(work)
+                    node = Stream::make(work, ListNode, start, 0, 0, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+            }
+        }
+
+        0
+    }
+}

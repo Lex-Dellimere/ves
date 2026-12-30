@@ -1,0 +1,450 @@
+module LSP::Editing::Growing {
+    use Kept::Columns
+    use LSP::Protocol::Answers
+    use LSP::Analysis::Changing
+    use LSP::Desk
+    use LSP::Looking::Index
+    use LSP::Protocol::JSON
+    use LSP::Colours::Lexing
+    use LSP::Protocol::Locations
+    use LSP::Protocol::Page
+    use LSP::Looking::Pointing
+    use Source::Tokens
+    use Source::Words
+    use Work
+
+    most_pieces: usize = 64
+
+    most_places: u32 = 100
+
+    type Piece: record {
+        start: u32
+        end: u32
+    }
+
+    type Walk: record {
+        held: Lexing::Held
+        place: u32
+        size: u32
+        first: u32
+        next: u32
+    }
+
+    type Side: choice -> u8 {
+        Opens
+        Closes
+        Parts
+        Turns
+        Joins
+        Plain
+    }
+
+    side_of(token: Tokens::Token) = Side {
+        when token.kind {
+            EndOfLine -> Parts
+            Mark -> when token.word {
+                ^Words::mark_open_round -> Opens
+                ^Words::mark_open_square -> Opens
+                ^Words::mark_open_brace -> Opens
+                ^Words::mark_close_round -> Closes
+                ^Words::mark_close_square -> Closes
+                ^Words::mark_close_brace -> Closes
+                ^Words::mark_comma -> Parts
+                ^Words::mark_assign -> Turns
+                ^Words::mark_arrow -> Turns
+                ^Words::mark_dot -> Joins
+                ^Words::mark_path -> Joins
+                _ -> Plain
+            }
+            _ -> Plain
+        }
+    }
+
+    side_at(work: Work::Tables, number: u32) = Side -> side_of(work.tokens.list[number])
+
+    ends_line(work: Work::Tables, number: u32) = bool -> work.tokens.list[number].kind == EndOfLine
+
+    start_of(work: Work::Tables, walk: Walk, number: u32) = u32 {
+        work.tokens.list[number].start -| walk.held.start
+    }
+
+    end_of(work: Work::Tables, walk: Walk, number: u32) = u32 {
+        start_of(work, walk, number) +| work.tokens.list[number].count
+    }
+
+    is_beside(work: Work::Tables, left: u32, right: u32) = bool {
+        token = work.tokens.list[left]
+
+        token.start +| token.count == work.tokens.list[right].start
+    }
+
+    find_open(work: Work::Tables, walk: Walk, from: u32) = Maybe<u32> {
+        _ = for back in 1..(from -| walk.held.first), reduce depth: u32 = 0 {
+            when side_at(work, from -| back) {
+                Closes -> depth +| 1
+                Opens -> when depth {
+                    0 -> ret Some(from -| back)
+                    _ -> depth -| 1
+                }
+                _ -> depth
+            }
+        }
+
+        Nothing
+    }
+
+    find_close(work: Work::Tables, walk: Walk, from: u32) = Maybe<u32> {
+        _ = for number in from..(walk.held.end - 1), reduce depth: u32 = 0 {
+            when side_at(work, number as u32) {
+                Opens -> depth +| 1
+                Closes -> when depth {
+                    0 -> ret Some(number as u32)
+                    _ -> depth -| 1
+                }
+                _ -> depth
+            }
+        }
+
+        Nothing
+    }
+
+    first_after(work: Work::Tables, walk: Walk, low: u32, wanted: Side) = u32 {
+        _ = for back in 1..(walk.first -| low), reduce depth: u32 = 0 {
+            number = walk.first -| back
+            side = side_at(work, number)
+
+            when side {
+                Closes -> depth +| 1
+                Opens -> depth -| 1
+                _ -> {
+                    when side == wanted and depth == 0 {
+                        true -> ret number +| 1
+                        false -> none
+                    }
+
+                    depth
+                }
+            }
+        }
+
+        low
+    }
+
+    first_from(work: Work::Tables, walk: Walk, high: u32, wanted: Side) = u32 {
+        _ = for number in walk.next..(high - 1), reduce depth: u32 = 0 {
+            side = side_at(work, number as u32)
+
+            when side {
+                Opens -> depth +| 1
+                Closes -> depth -| 1
+                _ -> {
+                    when side == wanted and depth == 0 {
+                        true -> ret number as u32
+                        false -> none
+                    }
+
+                    depth
+                }
+            }
+        }
+
+        high
+    }
+
+    keep(change pieces: Bounded<Piece, most_pieces>, walk: Walk, start: u32, end: u32) = none {
+        count = length(pieces)
+
+        when start <= walk.place and walk.place <= end and count < most_pieces {
+            true -> none
+            false -> ret
+        }
+
+        is_wider = when count {
+            0 -> true
+            _ -> {
+                last = pieces[count - 1]
+                holds = start <= last.start and end >= last.end
+                holds and (start < last.start or end > last.end)
+            }
+        }
+
+        when is_wider {
+            true -> Bounded::append(pieces, Piece { start = start, end = end })
+            false -> none
+        }
+    }
+
+    keep_tokens(
+        change pieces: Bounded<Piece, most_pieces>,
+        work: Work::Tables,
+        walk: Walk,
+        first: u32,
+        next: u32,
+    ) = none {
+        low = for number in first..(next - 1), reduce low: u32 = first {
+            when number == low and ends_line(work, low) {
+                true -> low +| 1
+                false -> low
+            }
+        }
+
+        high = for back in 1..(next -| low), reduce high: u32 = next {
+            when high == (next -| back) +| 1 and ends_line(work, next -| back) {
+                true -> next -| back
+                false -> high
+            }
+        }
+
+        when low < high {
+            true -> keep(pieces, walk, start_of(work, walk, low), end_of(work, walk, high -| 1))
+            false -> none
+        }
+    }
+
+    path_start(work: Work::Tables, walk: Walk, number: u32) = u32 {
+        for _ in 1..50, reduce first: u32 = number {
+            has_room = first >= walk.held.first +| 2
+
+            is_path = when has_room {
+                true -> (side_at(work, first -| 1) == Joins and
+                    work.tokens.list[first -| 2].kind == Word)
+                false -> false
+            }
+
+            when is_path {
+                true -> first -| 2
+                false -> ret first
+            }
+        }
+    }
+
+    chain_next(work: Work::Tables, walk: Walk, next: u32) = u32 {
+        when next +| 1 < walk.held.end and next > walk.held.first {
+            true -> none
+            false -> ret next
+        }
+
+        token = work.tokens.list[next]
+        side = side_of(token)
+        is_round = side == Opens and token.word != Words::mark_open_brace
+
+        when is_round and is_beside(work, next -| 1, next) {
+            true -> ret when find_close(work, walk, next +| 1) {
+                Some(close) -> close +| 1
+                Nothing -> next
+            }
+            false -> none
+        }
+
+        when side == Joins and work.tokens.list[next +| 1].kind == Word {
+            true -> next +| 2
+            false -> next
+        }
+    }
+
+    keep_chain(
+        change pieces: Bounded<Piece, most_pieces>,
+        work: Work::Tables,
+        walk: Walk,
+        first: u32,
+        last: u32,
+    ) = none {
+        start = path_start(work, walk, first)
+        keep_tokens(pieces, work, walk, start, last)
+
+        _ = for _ in 1..50, reduce next: u32 = last {
+            after = chain_next(work, walk, next)
+
+            when after {
+                ^next -> ret
+                _ -> keep_tokens(pieces, work, walk, start, after)
+            }
+
+            after
+        }
+    }
+
+    is_name_before(work: Work::Tables, walk: Walk, open: u32) = bool {
+        when open > walk.held.first {
+            true -> work.tokens.list[open -| 1].kind == Word and is_beside(work, open -| 1, open)
+            false -> false
+        }
+    }
+
+    grow_out(
+        change pieces: Bounded<Piece, most_pieces>,
+        work: Work::Tables,
+        change walk: Walk,
+    ) = bool {
+        open = find_open(work, walk, walk.first)
+        close = find_close(work, walk, walk.next)
+
+        (low, high) = when (open, close) {
+            (Some(before), Some(after)) -> (before +| 1, after)
+            _ -> (walk.held.first, walk.held.end -| 1)
+        }
+
+        first = first_after(work, walk, low, Parts)
+        next = first_from(work, walk, high, Parts)
+        side_first: u32 = max([first, first_after(work, walk, low, Turns)])
+        side_next: u32 = min([next, first_from(work, walk, high, Turns)])
+        keep_tokens(pieces, work, walk, side_first, side_next)
+        keep_tokens(pieces, work, walk, first, next)
+        keep_tokens(pieces, work, walk, low, high)
+
+        when (open, close) {
+            (Some(before), Some(after)) -> {
+                keep_tokens(pieces, work, walk, before, after +| 1)
+                walk.first = before
+                walk.next = after +| 1
+
+                when is_name_before(work, walk, before) {
+                    true -> keep_chain(pieces, work, walk, before -| 1, after +| 1)
+                    false -> none
+                }
+
+                true
+            }
+            _ -> false
+        }
+    }
+
+    stand_at(work: Work::Tables, change walk: Walk) = none {
+        walk.first = walk.held.end -| 1
+        walk.next = walk.first
+
+        for number in walk.held.first..(walk.held.end - 1) {
+            token = work.tokens.list[number]
+            start = start_of(work, walk, number as u32)
+            end = end_of(work, walk, number as u32)
+            is_word = token.kind != EndOfLine and token.kind != Mark
+            holds = start <= walk.place and (walk.place < end or (is_word and walk.place == end))
+
+            when holds and token.kind != EndOfLine and token.count > 0 {
+                true -> {
+                    walk.first = number as u32
+                    walk.next = walk.first +| 1
+
+                    ret
+                }
+                false -> none
+            }
+
+            when start >= walk.place {
+                true -> {
+                    walk.first = number as u32
+                    walk.next = walk.first
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    grow(change pieces: Bounded<Piece, most_pieces>, work: Work::Tables, change walk: Walk) = none {
+        stand_at(work, walk)
+
+        when walk.next > walk.first {
+            true -> {
+                keep_tokens(pieces, work, walk, walk.first, walk.next)
+
+                when work.tokens.list[walk.first].kind == Word {
+                    true -> keep_chain(pieces, work, walk, walk.first, walk.next)
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        for _ in 1..200 {
+            when grow_out(pieces, work, walk) {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    write_pieces(
+        change desk: Desk::Table,
+        pieces: Bounded<Piece, most_pieces>,
+        document: u32,
+    ) = none {
+        start = desk.documents.list[document].start
+
+        for number in 0..(length(pieces) - 1) {
+            piece = pieces[number]
+
+            when number {
+                0 -> none
+                _ -> Page::name(desk.page, "parent")
+            }
+
+            Page::open_object(desk.page)
+            Page::name(desk.page, "range")
+            unit = desk.cursor.unit
+            from = Columns::place_of(desk.documents.letters, start, start +| piece.start, unit)
+            to = Columns::place_of(desk.documents.letters, start, start +| piece.end, unit)
+            Locations::write_ends(desk.page, from, to)
+        }
+
+        each(pieces, (_) -> Page::close_object(desk.page))
+    }
+
+    answer(
+        change work: Work::Tables,
+        change desk: Desk::Table,
+        index: Index::Table,
+        change out: Stdout,
+        params: u32,
+    ) = none {
+        point = Pointing::find_file(desk, index, params)
+        Answers::start_result(desk.page, desk.id)
+
+        when point.is_open {
+            true -> none
+            false -> {
+                Page::word(desk.page, "null")
+
+                ret Answers::send(desk.page, out)
+            }
+        }
+
+        held = Lexing::read(work, desk.documents, point.document)
+        places = desk.json.nodes[JSON::child(desk.json, params, "positions")]
+        Page::open_list(desk.page)
+
+        _ = for _ in 1..min([places.count, most_places]), reduce at: u32 = places.first {
+            var walk: Walk = Walk {
+                held = held,
+                place = Changing::offset_of(desk, point.document, at),
+                size = desk.documents.list[point.document].count,
+                first = held.first,
+                next = held.first,
+            }
+
+            var pieces: Bounded<Piece, most_pieces> = Bounded()
+
+            when held.end {
+                0 -> none
+                _ -> grow(pieces, work, walk)
+            }
+
+            keep(pieces, walk, 0, walk.size)
+
+            when length(pieces) {
+                0 -> Bounded::append(pieces, Piece { start = walk.place, end = walk.place })
+                _ -> none
+            }
+
+            write_pieces(desk, pieces, point.document)
+            desk.json.nodes[at].next
+        }
+
+        Lexing::forget(work, held)
+        Page::close_list(desk.page)
+        Answers::send(desk.page, out)
+    } $ {
+        public
+    }
+}

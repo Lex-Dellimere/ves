@@ -1,0 +1,143 @@
+type Word: layout {
+    value: u32 at byte 0
+} states {
+    Any ? true
+}
+
+pending: Word at 0xE000_E204
+
+busy(nanoseconds: u64) = none {
+    start = Bare::time_now()
+    for _ in 1..2_000_000 {
+        when Bare::time_now() -% start > nanoseconds {
+            true -> ret
+            false -> none
+        }
+    }
+}
+
+type Times: record {
+    count: u32
+    last: u64
+    least: u64
+    most: u64
+}
+
+at_rest() = Times -> Times { count = 0, last = 0, least = 0xFFFF_FFFF, most = 0 }
+
+note(change times: Times) = none {
+    now = Bare::time_now()
+    when times.count {
+        0 -> none
+        _ -> {
+            times.least = min([times.least, now -% times.last])
+            times.most = max([times.most, now -% times.last])
+        }
+    }
+
+    times.last = now
+    times.count = times.count +% 1
+}
+
+motor_runs: atomic u32 = 0
+pulse_runs: atomic u32 = 0
+faults: atomic u32 = 0
+
+reactor Motor {
+    var times: Times = at_rest()
+    var shared: u32 = 0
+    var halves: u32 = 0
+    var zero: u32 = 0
+    output speeds: u32
+
+    on start {
+        Log::info("motor starts")
+        times = at_rest()
+    }
+
+    on every 1ms {
+        note(times)
+        Atomic::add(motor_runs, 1)
+        when shared == halves {
+            true -> none
+            false -> Log::info("the state was torn")
+        }
+
+        shared = shared +% 1
+        halves = halves +% 1
+        send(speeds, shared)
+        when Atomic::read(motor_runs) {
+            20 -> {
+                Atomic::add(faults, 1)
+                shared = shared / zero
+            }
+            80 -> {
+                is_even: bool = times.least >= 980_000 and times.most <= 1_020_000
+                Log::info("motor ran in time {is_even}")
+            }
+            _ -> none
+        }
+    } $ {
+        priority 1
+    }
+
+    on every 7ms {
+        shared = shared +% 1
+        busy(5_000)
+        halves = halves +% 1
+    }
+}
+
+reactor Pulse {
+    var times: Times = at_rest()
+
+    on every 500us {
+        note(times)
+        when Atomic::read_and_add(pulse_runs, 1) {
+            150 -> {
+                is_even: bool = times.least >= 480_000 and times.most <= 520_000
+                Log::info("pulse ran in time {is_even}")
+            }
+            _ -> none
+        }
+    } $ {
+        priority 0
+    }
+}
+
+reactor Serial {
+    owns lines: Word = pending
+    var runs: u32 = 0
+
+    on every 25ms {
+        lines.value = 0x20
+    }
+
+    on interrupt usart1 {
+        runs = runs +% 1
+        busy(8_000_000)
+    } $ {
+        priority 5
+    }
+
+    on every 100ms {
+        motor = Atomic::read(motor_runs)
+        pulse = Atomic::read(pulse_runs)
+        faulted = Atomic::read(faults)
+        Log::info("serial ran {runs}, motor {motor}, pulse {pulse}, faults {faulted}")
+        Bare::exit(0)
+    }
+}
+
+reactor Panel {
+    var latest: u32 = 0
+    input speeds: u32
+
+    on input speeds(speed) {
+        latest = speed
+    } $ {
+        overrun latest
+    }
+}
+
+connect Motor.speeds -> Panel.speeds

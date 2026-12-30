@@ -1,0 +1,335 @@
+@module """
+Lets a few small boards share their work by heartbeats, with no board that leads.
+"""
+module Alph::Cluster {
+    use Alph::Cluster::Beat
+    use Alph::Cluster::BeatWriter
+    use Alph::Cluster::Bytes
+    use Alph::Cluster::Choosing
+    use Alph::Cluster::CommonClock
+    use Alph::Cluster::Others
+    use Alph::Cluster::Plan
+    use Alph::Cluster::PlanSum
+    use Alph::Cluster::Votes
+    use Time
+
+    @type """
+    A board is gone after silence, and back once it was heard for settle. Choose lease above twice
+    the longest delay of the line and two and a half beats, or an Exclusive duty comes and goes.
+    """
+    type Pace: record {
+        beat: Time::Span
+        silence: Time::Span
+        settle: Time::Span
+        lease: Time::Span
+    } ? (beat > 0 and beat <= 60_000 and silence >= beat * 3 and lease >= beat * 4 and
+        lease <= beat * 15 and silence <= beat * 200) $ {
+        public
+    }
+
+    @type """
+    One board of a cluster. jumps counts beats whose clock was far ahead, and others_plan counts
+    beats from boards with another plan or pace.
+    """
+    type Cluster<boards: Boards, duties: Duties>: record {
+        me: u8
+        start: Beat::Start
+        beat: Time::Span
+        silence: Time::Span
+        settle: Time::Span
+        lease: Time::Span
+        started_at: Time::Moment
+        has_beaten: bool
+        beat_at: Time::Moment
+        clock: u32
+        knows_clock: bool
+        number: u16
+        offers: u16
+        plan_sum: u16
+        others_plan: u32
+        jumps: u32
+        twin_at: Time::Moment
+        saw_twin: bool
+        heard: [Others::Heard; boards]
+        sent: [Votes::Sent; 16]
+        sent_place: u8
+        grants: [Votes::Promise; duties]
+        votes: [[Votes::Promise; boards]; duties]
+    } $ {
+        public
+    }
+
+    @type """
+    How many boards a cluster has.
+    """
+    type Boards: usize ? 2..8 $ {
+        public
+    }
+
+    type Duties: usize ? 1..16
+
+    @function """
+    Give another start at each start of the board, as Startup counts them. The board offers every
+    duty, and takes none before it has listened for silence.
+    """
+    begin(
+        change cluster: Cluster<boards, duties>,
+        plan: [Plan::Duty<places>; duties],
+        me: u8,
+        start: u32,
+        pace: Pace,
+        now: Time::Moment,
+    ) = none {
+        cluster.me = me
+        cluster.start = make_mark(start)
+        cluster.beat = pace.beat
+        cluster.silence = pace.silence
+        cluster.settle = pace.settle
+        cluster.lease = pace.lease
+
+        cluster.started_at = now
+        cluster.has_beaten = false
+        cluster.beat_at = now
+        cluster.clock = 0
+        cluster.knows_clock = false
+        cluster.number = wrap(start *% 40_503, u16)
+
+        cluster.offers = 0xFFFF
+        cluster.plan_sum = PlanSum::add_up(plan, boards, pace)
+        cluster.others_plan = 0
+        cluster.jumps = 0
+        cluster.saw_twin = false
+
+        for board in 0..(boards - 1) {
+            cluster.heard[board].is_known = false
+        }
+
+        Votes::clear(cluster)
+    } $ {
+        public
+    }
+
+    @function """
+    A start counted round to 31. The count of Startup goes from 65,535 to 1, and the shift in its
+    upper half keeps those two apart, with the 14 starts before and after them.
+    """
+    make_mark(start: u32) = Beat::Start -> (start % 31 + ((start >> 15) & 1) * 15) % 31
+
+    check make_mark(65_535) != make_mark(1)
+    check make_mark(32_767) != make_mark(32_768)
+
+    @function """
+    Says whether this board can do a duty now. When it can't, the next board in the plan takes it.
+    """
+    offer(change cluster: Cluster<boards, duties>, duty: usize, is_offered: bool) = none {
+        when duty < duties {
+            true -> none
+            false -> ret
+        }
+
+        bit: u16 = wrap((1 as u32) << wrap(duty & 15, u8), u16)
+
+        cluster.offers = when is_offered {
+            true -> cluster.offers | bit
+            false -> cluster.offers & (bit ^ 0xFFFF)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a packet from the line, and gives true when it was a beat of this cluster. Give it no
+    packet that this board sent, because a beat with its own number means that it has a twin.
+    """
+    hear(change cluster: Cluster<boards, duties>, packet: [u8; ..128], now: Time::Moment) = bool {
+        front = when Beat::Front::view(packet) {
+            Ok(front) if front.kind == Beat::kind_byte -> front
+            _ -> ret false
+        }
+
+        board: usize = Beat::find_board(front.who)
+        has_right_size = length(packet) == count_bytes(boards, duties)
+
+        when has_right_size and board == cluster.me {
+            true -> {
+                cluster.saw_twin = true
+                cluster.twin_at = now
+
+                ret false
+            }
+            false -> none
+        }
+
+        when has_right_size and front.plan == cluster.plan_sum and board < boards {
+            true -> {
+                take_beat(cluster, packet, front, board, now)
+                true
+            }
+            false -> {
+                cluster.others_plan = cluster.others_plan +| 1
+                false
+            }
+        }
+    } $ {
+        public
+    }
+
+    take_beat(
+        change cluster: Cluster<boards, duties>,
+        packet: [u8; ..128],
+        front: Beat::Front,
+        board: usize,
+        now: Time::Moment,
+    ) = none ? board < boards {
+        is_alone = not cluster.has_beaten or Others::find_heard(cluster, now) == 0
+
+        when Others::note_beat(cluster, board, front, now) {
+            true -> {
+                CommonClock::follow(cluster, front.clock, is_alone)
+                Votes::take_votes(cluster, packet, board, now)
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Tells whether another board with the same number was heard lately. This board then does nothing
+    and offers nothing, since votes for the number would count for both.
+    """
+    has_twin(cluster: Cluster<boards, duties>, now: Time::Moment) = bool {
+        cluster.saw_twin and not Time::is_over(cluster.twin_at, now, cluster.lease *| 2)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether one clock of the cluster is ahead of another. It wraps after some months, and half
+    of its range counts as ahead.
+    """
+    is_newer_clock(clock: u32, other: u32) = bool {
+        ahead = clock -% other
+
+        ahead > 0 and ahead < 0x8000_0000
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a packet with the next beat, and gives true when one is due. A board whose number is
+    outside the cluster says nothing and gets no duty.
+    """
+    transmit(
+        change cluster: Cluster<boards, duties>,
+        plan: [Plan::Duty<places>; duties],
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        accept_room(room, boards, duties)
+
+        when cluster.me < boards and find_sleep_time(cluster, now) == 0 {
+            true -> none
+            false -> ret false
+        }
+
+        forget_old(cluster, now)
+        count_beat(cluster, now)
+        BeatWriter::write_front(packet, cluster, now)
+        BeatWriter::write_echoes(packet, cluster)
+
+        for (duty, planned) in enumerate(plan) {
+            chosen = Votes::give(cluster, planned, duty, now)
+            Bytes::put(packet, Votes::name_chosen(cluster, chosen))
+        }
+
+        Votes::note_sent(cluster, now)
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Keeps what was long ago from looking new again when the time wraps.
+    """
+    forget_old(change cluster: Cluster<boards, duties>, now: Time::Moment) = none {
+        cluster.started_at = Time::make_aged(cluster.started_at, now)
+        cluster.saw_twin = has_twin(cluster, now)
+        Votes::drop_old(cluster, now)
+
+        Others::age(cluster, now)
+    }
+
+    count_beat(change cluster: Cluster<boards, duties>, now: Time::Moment) = none {
+        cluster.clock = cluster.clock +% 1
+        cluster.knows_clock = true
+        cluster.number = cluster.number +% 1
+        cluster.has_beaten = true
+        cluster.beat_at = now
+    }
+
+    @function """
+    How many bytes a beat takes.
+    """
+    count_bytes(boards: usize, duties: usize) = usize {
+        (Beat::front_size +% (boards *% 2)) +% duties
+    } $ {
+        public
+    }
+
+    @function """
+    Stops the build when a packet has less room than a beat takes.
+    """
+    accept_room(
+        room: usize,
+        boards: Boards,
+        duties: Duties,
+    ) = none ? room >= Beat::front_size + boards * 2 + duties {
+        none
+    }
+
+    @function """
+    Tells whether this board does a duty now. Ask it each time before you act, since the answer ends
+    by itself when the board is cut off.
+    """
+    holds(
+        cluster: Cluster<boards, duties>,
+        plan: [Plan::Duty<places>; duties],
+        duty: usize,
+        now: Time::Moment,
+    ) = bool {
+        when duty < duties and not has_twin(cluster, now) {
+            true -> none
+            false -> ret false
+        }
+
+        planned = plan[duty]
+
+        when planned.kind {
+            Shared -> Choosing::choose_board(cluster, planned, duty, now) == cluster.me
+            Exclusive -> Votes::has_most(cluster, duty, now)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether another board was heard lately, and for long enough without a gap.
+    """
+    is_here(cluster: Cluster<boards, duties>, board: usize, now: Time::Moment) = bool {
+        Others::is_settled(cluster, board, now)
+    } $ {
+        public
+    }
+
+    @function """
+    How long transmit has nothing to send. The board may sleep that long, when a packet wakes it.
+    """
+    find_sleep_time(cluster: Cluster<boards, duties>, now: Time::Moment) = Time::Span {
+        when cluster.has_beaten {
+            true -> Time::count_left(cluster.beat_at, now, cluster.beat)
+            false -> Time::count_left(cluster.started_at, now, cluster.silence)
+        }
+    } $ {
+        public
+    }
+}

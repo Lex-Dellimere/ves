@@ -1,0 +1,395 @@
+module Check::Choices::RowGuards {
+    use Check::Evaluation::Destinations
+    use Check::Calling::Functions
+    use Check::Memory::Globals
+    use Check::Naming::NamedLines
+    use Check::Calling::Signatures
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Inside: record {
+        locals: u32
+        roots: u32
+        returns_here: bool
+    } $ {
+        public
+    }
+
+    type Asked: record {
+        node: u32
+        first: u32
+        end: u32
+    } $ {
+        public
+    }
+
+    type Table: record {
+        inside: Inside
+        asked: Bounded<Asked, 65_536>
+    } $ {
+        public
+    }
+
+    changes_outside: u8 = 1 $ {
+        public
+    }
+
+    sends: u8 = 2 $ {
+        public
+    }
+
+    waits: u8 = 3 $ {
+        public
+    }
+
+    enter(change work: Work::Tables) = Inside {
+        earlier = work.row_guards.inside
+
+        when earlier.locals == 0 or earlier.returns_here {
+            true -> work.row_guards.inside = Inside {
+                locals = length(work.locals) as u32,
+                roots = work.scope.roots,
+                returns_here = false,
+            }
+            false -> none
+        }
+
+        earlier
+    } $ {
+        public
+    }
+
+    enter_copy(change work: Work::Tables) = Inside {
+        earlier = work.row_guards.inside
+        work.row_guards.inside.returns_here = true
+
+        earlier
+    } $ {
+        public
+    }
+
+    leave_copy(change work: Work::Tables, earlier: Inside) = none {
+        work.row_guards.inside = earlier
+    } $ {
+        public
+    }
+
+    leave(change work: Work::Tables, node: u32, earlier: Inside, first: u32) = none {
+        work.row_guards.inside = earlier
+        asked = Asked { node = node, first = first, end = length(work.program.operations) as u32 }
+        Bounded::append(work.row_guards.asked, asked)
+    } $ {
+        public
+    }
+
+    refuses_call(
+        change work: Work::Tables,
+        node: u32,
+        held: Signatures::Signature,
+        item: Tree::Node,
+        mark: u32,
+    ) = bool {
+        foreign = when held.is_foreign {
+            true -> refuses_act(work, node, changes_outside)
+            false -> false
+        }
+
+        for number in 0..(held.count - 1), reduce refused: bool = foreign {
+            parameter = work.tree.nodes[Functions::parameter_node(work, item, number)]
+            kind = work.signatures.kinds[held.kinds + number + 1]
+            term = work.terms[mark + number]
+            is_lent = parameter.value == Tree::mode_change or parameter.value == Tree::mode_take
+
+            found = when (is_lent, Types::is_handle(work.types, kind)) {
+                (true, true) -> refuses_handle_change(work, term, kind)
+                (true, false) -> refuses_change(work, term.node, term)
+                (false, true) -> refuses_handle_use(work, term, kind)
+                (false, false) -> false
+            }
+
+            refused or found
+        }
+    } $ {
+        public
+    }
+
+    refuses_handle_change(change work: Work::Tables, term: Terms::Term, kind: u32) = bool {
+        entry = work.types.list[kind]
+        is_capability = entry.form == HandleForm or entry.is_device
+
+        when work.row_guards.inside.locals == 0 and is_capability {
+            true -> {
+                note(work, changes_outside)
+                false
+            }
+            false -> refuses_change(work, term.node, term)
+        }
+    }
+
+    refuses_handle_use(change work: Work::Tables, term: Terms::Term, kind: u32) = bool {
+        when work.row_guards.inside.locals == 0 or only_reads(work, kind) {
+            true -> false
+            false -> {
+                start(work, term.node, "this guard uses the capability ")
+                Report::source(work, term.node)
+                finish(work, call_of(work, term.node), "the call can stand before the when")
+                true
+            }
+        }
+    }
+
+    call_of(work: Work::Tables, node: u32) = u32 {
+        parent = Destinations::parent_of(work, node)
+
+        when work.tree.nodes[parent].kind {
+            CallNode -> parent
+            _ -> node
+        }
+    }
+
+    only_reads(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        is_read = (entry.word == Words::name_clock or entry.word == Words::name_arguments or
+            entry.word == Words::name_pin or entry.word == Words::name_dma_channel or
+            entry.word == Words::name_dma_token)
+
+        entry.form != HandleForm or is_read
+    }
+
+    refuses_change(change work: Work::Tables, node: u32, term: Terms::Term) = bool {
+        when work.row_guards.inside.locals {
+            0 -> {
+                when term.device or term.root >= Globals::static_roots {
+                    true -> note(work, changes_outside)
+                    false -> none
+                }
+
+                false
+            }
+            _ -> when term.device or is_outer(work, term.root, term.local) {
+                true -> {
+                    start(work, node, "this guard changes ")
+                    Report::source(work, node)
+                    finish(work, call_of(work, node), "the call can stand before the when")
+                    true
+                }
+                false -> false
+            }
+        }
+    } $ {
+        public
+    }
+
+    refuses_assignment(
+        change work: Work::Tables,
+        node: u32,
+        root: u32,
+        local: u32,
+        device: bool,
+    ) = bool {
+        when work.row_guards.inside.locals {
+            0 -> {
+                when device or root >= Globals::static_roots {
+                    true -> note(work, changes_outside)
+                    false -> none
+                }
+
+                false
+            }
+            _ -> when device or is_outer(work, root, local) {
+                true -> {
+                    start(work, node, "this guard changes ")
+                    Report::source(work, node)
+                    finish(work, 0, "the change can stand before the when")
+                    true
+                }
+                false -> false
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_outer(work: Work::Tables, root: u32, local: u32) = bool {
+        inside = work.row_guards.inside
+
+        when root {
+            0 -> local != 0 and local < inside.locals
+            _ -> root >= Globals::static_roots or root <= inside.roots
+        }
+    }
+
+    refuses_act(change work: Work::Tables, node: u32, act: u8) = bool {
+        when work.row_guards.inside.locals {
+            0 -> {
+                note(work, act)
+                false
+            }
+            _ -> {
+                when act {
+                    ^sends -> {
+                        start(work, node, "this guard sends a value")
+                        finish(work, 0, "a line before the when can send it")
+                    }
+                    ^waits -> {
+                        start(work, node, "this guard waits")
+                        finish(work, 0, "a when around this one can wait first")
+                    }
+                    _ -> {
+                        start(work, node, "this guard calls C, which may change anything")
+                        finish(work, node, "the call can stand before the when")
+                    }
+                }
+
+                true
+            }
+        }
+    } $ {
+        public
+    }
+
+    refuses_leaving(change work: Work::Tables, node: u32) = bool {
+        inside = work.row_guards.inside
+
+        when inside.locals == 0 or inside.returns_here {
+            true -> false
+            false -> {
+                start(work, node, "this guard leaves the function")
+                finish(work, 0, "a row of the when can leave the function")
+                true
+            }
+        }
+    } $ {
+        public
+    }
+
+    start(change work: Work::Tables, node: u32, what: [u8; ..96]) = none {
+        Report::start(work, 305, node)
+        Report::add(work, what)
+    }
+
+    finish(change work: Work::Tables, node: u32, outcome: [u8; ..96]) = none {
+        Report::add(work, ", and rows may be tested in any order")
+        Report::end_title(work)
+        is_call = work.tree.nodes[node].kind == CallNode
+        line = NamedLines::make(work, node, 0, "result", false)
+
+        when is_call and NamedLines::exists(line) {
+            true -> {
+                Report::add(work, "help: ")
+                Report::add(work, outcome)
+                Report::add(work, ", and the row tests its result")
+                NamedLines::add(work, line)
+            }
+            false -> Helps::say(work, outcome)
+        }
+
+        Report::finish(work)
+    }
+
+    note_change(change work: Work::Tables) = none {
+        note(work, changes_outside)
+    } $ {
+        public
+    }
+
+    note(change work: Work::Tables, act: u8) = none {
+        number = work.building.function
+
+        when work.program.functions[number].acts {
+            0 -> work.program.functions[number].acts = act
+            _ -> none
+        }
+    }
+
+    inspect(change work: Work::Tables) = none {
+        when length(work.row_guards.asked) {
+            0 -> ret
+            _ -> none
+        }
+
+        for _ in 1..1000 {
+            when join_calls(work) {
+                true -> none
+                false -> ret inspect_asked(work)
+            }
+        }
+    } $ {
+        public
+    }
+
+    join_calls(change work: Work::Tables) = bool {
+        for number in 1..(length(work.program.functions) - 1), reduce changed: bool = false {
+            held = work.program.functions[number]
+
+            act = when held.acts {
+                0 -> act_between(work, held.first_operation, held.operation_count)
+                _ -> held.acts
+            }
+
+            work.program.functions[number].acts = act
+            changed or act != held.acts
+        }
+    }
+
+    act_between(work: Work::Tables, first: u32, count: u32) = u8 {
+        for index in 1..count, reduce act: u8 = 0 {
+            at: u32 = first +% index -% 1
+
+            when act {
+                0 -> act_of(work, at)
+                _ -> act
+            }
+        }
+    }
+
+    act_of(work: Work::Tables, at: u32) = u8 {
+        called = Program::called_by(work.program.operations[at])
+
+        when called == 0 or work.program.functions[called].is_trace {
+            true -> 0
+            false -> work.program.functions[called].acts
+        }
+    }
+
+    inspect_asked(change work: Work::Tables) = none {
+        for index in 0..(length(work.row_guards.asked) - 1) {
+            asked = work.row_guards.asked[index]
+            inspect_guard(work, asked)
+        }
+    }
+
+    inspect_guard(change work: Work::Tables, asked: Asked) = none {
+        for at in asked.first..(asked.end - 1) {
+            act = act_of(work, at)
+
+            when act {
+                0 -> none
+                _ -> {
+                    called = Program::called_by(work.program.operations[at])
+                    start(work, asked.node, "this guard calls ")
+                    Report::word(work, work.program.functions[called].word)
+                    add_act(work, act)
+                    finish(work, asked.node, "the call can stand before the when")
+
+                    ret
+                }
+            }
+        }
+    }
+
+    add_act(change work: Work::Tables, act: u8) = none {
+        when act {
+            ^sends -> Report::add(work, ", which sends a value")
+            ^waits -> Report::add(work, ", which waits")
+            _ -> Report::add(work, ", which changes a value outside it")
+        }
+    }
+}

@@ -1,0 +1,560 @@
+use Alph::Once
+use Crypto::HKDF
+use Crypto::Random
+use Dice
+use Link::Seal
+use Link::Seal::Meeting
+use Marks
+
+serials: usize = 100_000
+
+lives: usize = 2000
+
+type Which: usize ? 0..1
+
+@type """
+A sealed message as the attacker keeps it. serial is 0 for a greeting.
+"""
+type Item: record {
+    message: Bounded<u8, 64>
+    from: u8
+    serial: u32
+}
+
+type Side: record {
+    life: u32
+    newest_message: u32
+    newest_update: u32
+    waiting: Item
+    waiting_for: Meeting::Listener
+    has_waiting: bool
+}
+
+@type """
+What went wrong, and what was tried.
+"""
+type Tally: record {
+    twice: u32
+    foreign: u32
+    changed: u32
+    old_life: u32
+    out_of_order: u32
+    good_refused: u32
+    nonce_again: u32
+    readable: u32
+    lost_in_calm: u32
+    messages: u32
+    updates: u32
+    greetings: u32
+    refused: u32
+    restarts: u32
+}
+
+type World: record {
+    sides: [Side; 2]
+    recorded: [Item; 64]
+    maker: [u8; serials]
+    meant_life: [u32; serials]
+    is_update: [bool; serials]
+    is_taken: [bool; serials]
+    marks: [[[u8; 16]; lives]; 2]
+    tally: Tally
+    serial: u32
+    now: u32
+    is_calm: bool
+}
+
+type Talks: record {
+    rover: Seal::Session
+    arm: Seal::Session
+} $ {
+    linear
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+count_if(change count: u32, happened: bool) = none {
+    when happened {
+        true -> count = count +% 1
+        false -> none
+    }
+}
+
+begin_session(change marks: Random::Source, board: u8, other: u8, now: u32) = Maybe<Seal::Session> {
+    Seal::begin(HKDF::extract("a salt", [1, 2, 3, 4]), board, other, Marks::draw(marks), now)
+}
+
+is_refused_for_one_number(change marks: Random::Source) = bool {
+    when begin_session(marks, 5, 5, 0) {
+        Some(session) -> {
+            Seal::close(session)
+            false
+        }
+        Nothing -> true
+    }
+}
+
+begin_first_session(change marks: Random::Source, board: u8) = Seal::Session {
+    when begin_session(marks, board, 3 -| board, 0) {
+        Some(session) -> session
+        Nothing -> Linux::exit(3)
+    }
+}
+
+begin_again(
+    change held: Seal::Session,
+    change marks: Random::Source,
+    which: Which,
+    now: u32,
+) = none {
+    board: u8 = which + 1
+    Seal::close(held)
+
+    held = when begin_session(marks, board, 3 - board, now) {
+        Some(session) -> session
+        Nothing -> Linux::exit(3)
+    }
+}
+
+mark_of(talks: Talks, which: Which) = [u8; 16] {
+    when which {
+        0 -> talks.rover.sender.mark
+        1 -> talks.arm.sender.mark
+    }
+}
+
+talk_of(talks: Talks, which: Which) = Meeting::Talk {
+    when which {
+        0 -> talks.rover.talk
+        1 -> talks.arm.talk
+    }
+}
+
+find_listener(talks: Talks, which: Which) = Meeting::Listener {
+    Meeting::Listener { mark = mark_of(talks, which), ticket = talk_of(talks, which).ticket }
+}
+
+renew(change talks: Talks, which: Which) = none {
+    when which {
+        0 -> Seal::renew(talks.rover)
+        1 -> Seal::renew(talks.arm)
+    }
+}
+
+restart(
+    change world: World,
+    change marks: Random::Source,
+    change talks: Talks,
+    which: Which,
+) = none {
+    life = world.sides[which].life +% 1
+    world.sides[which].life = life
+    world.sides[which].newest_message = 0
+    world.sides[which].newest_update = 0
+    world.sides[which].has_waiting = false
+    now = world.now
+
+    when which {
+        0 -> begin_again(talks.rover, marks, which, now)
+        1 -> begin_again(talks.arm, marks, which, now)
+    }
+
+    mark = mark_of(talks, which)
+    is_known = any(world.marks[which], (known) -> known == mark)
+    count_if(world.tally.nonce_again, is_known or mark == Meeting::nobody.mark)
+
+    when life < lives {
+        true -> world.marks[which][life] = mark
+        false -> none
+    }
+}
+
+change_byte(change source: Dice::Source, item: Item) = Item {
+    var changed: Item = item
+    size = wrap(length(item.message), u32)
+    at: usize = Dice::take_below(source, max([size, 1]))
+
+    when at < length(changed.message) {
+        true -> {
+            flip = wrap(Dice::take_below(source, 255) + 1, u8)
+            changed.message[at] = changed.message[at] ^ flip
+        }
+        false -> none
+    }
+
+    changed
+}
+
+@function """
+The attacker gets each message first. It mostly passes it on, and may drop, change, repeat or
+reflect it.
+"""
+attack(
+    change world: World,
+    change source: Dice::Source,
+    change talks: Talks,
+    item: Item,
+    meant_for: Meeting::Listener,
+) = none {
+    world.recorded[Dice::take_next(source) % 64] = item
+    which: Which = item.from & 1
+    other: Which = 1 - which
+    before = world.tally.messages +% world.tally.updates
+    is_met = talk_of(talks, other).other.mark == mark_of(talks, which)
+    is_good = item.serial > 0 and is_met and meant_for == find_listener(talks, other)
+
+    choice_made = when world.is_calm {
+        true -> 0 as u32
+        false -> Dice::take_below(source, 100)
+    }
+
+    when choice_made {
+        0..69 -> {
+            deliver(world, talks, other, item, false)
+            after = world.tally.messages +% world.tally.updates
+            count_if(world.tally.good_refused, is_good and before == after)
+        }
+        70..79 -> none
+        80..89 -> {
+            changed = change_byte(source, item)
+            deliver(world, talks, other, changed, true)
+        }
+        90..94 -> {
+            deliver(world, talks, other, item, false)
+            deliver(world, talks, other, item, false)
+        }
+        _ -> deliver(world, talks, which, item, false)
+    }
+}
+
+greet(change world: World, change source: Dice::Source, change talks: Talks, which: Which) = none {
+    let_go(world, source, talks, which)
+    var message: Bounded<u8, 64> = Bounded()
+    now = world.now
+
+    _ = when which {
+        0 -> Seal::greet(talks.rover, now, message)
+        1 -> Seal::greet(talks.arm, now, message)
+    }
+
+    item = Item { message = message, from = which as u8, serial = 0 }
+
+    attack(world, source, talks, item, Meeting::nobody)
+}
+
+answer_greetings(change world: World, change source: Dice::Source, change talks: Talks) = none {
+    for turn in 1..6 {
+        which: Which = turn % 2
+
+        is_wanted = when which {
+            0 -> Seal::needs_greeting(talks.rover, world.now)
+            1 -> Seal::needs_greeting(talks.arm, world.now)
+        }
+
+        when is_wanted {
+            true -> greet(world, source, talks, which)
+            false -> none
+        }
+    }
+}
+
+open_link(change world: World, change source: Dice::Source, change talks: Talks) = none {
+    for number in 0..1 {
+        which: Which = number
+        let_go(world, source, talks, which)
+
+        renew(talks, which)
+    }
+
+    answer_greetings(world, source, talks)
+}
+
+speak(change world: World, change source: Dice::Source, change talks: Talks, which: Which) = none {
+    when world.serial + 1 < serials {
+        true -> none
+        false -> ret
+    }
+
+    serial = world.serial +% 1
+    var message: Bounded<u8, 64> = Bounded()
+    each(0..3, (index) -> Bounded::append(message, wrap(serial >> (index * 8), u8)))
+    each(1..Dice::take_below(source, 30), (_) -> Bounded::append(message, 0x55))
+    is_update = Dice::take_below(source, 3) == 0
+
+    outcome = when (which, is_update) {
+        (0, false) -> Seal::seal(talks.rover, message)
+        (1, false) -> Seal::seal(talks.arm, message)
+        (0, true) -> Seal::seal_update(talks.rover, message)
+        (1, true) -> Seal::seal_update(talks.arm, message)
+    }
+
+    when outcome {
+        Sealed -> none
+        _ -> {
+            count_if(world.tally.lost_in_calm, world.is_calm)
+
+            ret
+        }
+    }
+
+    count_if(world.tally.readable, has_plain_run(message))
+    world.serial = serial
+    world.maker[serial] = which as u8
+    world.meant_life[serial] = world.sides[1 - which].life
+    world.is_update[serial] = is_update
+    item = Item { message = message, from = which as u8, serial = serial }
+
+    pass_on(world, source, talks, item, is_update)
+}
+
+@function """
+Holds a message back at times, as a link does that sends it again, so that updates pass it. The next
+message of the same board lets it go first.
+"""
+pass_on(
+    change world: World,
+    change source: Dice::Source,
+    change talks: Talks,
+    item: Item,
+    is_update: bool,
+) = none {
+    which: Which = item.from & 1
+    meant_for = talk_of(talks, which).other
+
+    when is_update {
+        true -> {
+            attack(world, source, talks, item, meant_for)
+
+            ret
+        }
+        false -> let_go(world, source, talks, which)
+    }
+
+    when Dice::take_below(source, 3) {
+        0 -> {
+            world.sides[which].waiting = item
+            world.sides[which].waiting_for = meant_for
+            world.sides[which].has_waiting = true
+        }
+        _ -> attack(world, source, talks, item, meant_for)
+    }
+}
+
+let_go(change world: World, change source: Dice::Source, change talks: Talks, which: Which) = none {
+    when world.sides[which].has_waiting {
+        true -> none
+        false -> ret
+    }
+
+    world.sides[which].has_waiting = false
+    item = world.sides[which].waiting
+    meant_for = world.sides[which].waiting_for
+    attack(world, source, talks, item, meant_for)
+}
+
+has_plain_run(message: Bounded<u8, 64>) = bool {
+    longest = for byte in message, reduce run: u32 = 0 {
+        when run {
+            0..3 -> when byte {
+                0x55 -> run + 1
+                _ -> 0
+            }
+            _ -> run
+        }
+    }
+
+    longest >= 4
+}
+
+read_serial(message: Bounded<u8, 64>) = u32 {
+    when message {
+        [first, second, third, 0, ..] -> first + (second * 256) + (third * 65_536)
+        _ -> 0
+    }
+}
+
+deliver(
+    change world: World,
+    change talks: Talks,
+    which: Which,
+    item: Item,
+    is_changed: bool,
+) = none {
+    var message: Bounded<u8, 64> = item.message
+
+    content = when which {
+        0 -> Seal::open(talks.rover, message)
+        1 -> Seal::open(talks.arm, message)
+    }
+
+    when content {
+        Refused -> {
+            world.tally.refused = world.tally.refused +% 1
+            count_if(world.tally.lost_in_calm, world.is_calm)
+
+            ret
+        }
+        Message -> judge(world, which, read_serial(message), false)
+        Update -> judge(world, which, read_serial(message), true)
+        Greeting -> world.tally.greetings = world.tally.greetings +% 1
+    }
+
+    count_if(world.tally.changed, is_changed)
+}
+
+judge(change world: World, which: Which, serial: u32, is_update: bool) = none {
+    when serial > 0 and serial <= world.serial {
+        true -> none
+        false -> {
+            world.tally.foreign = world.tally.foreign +% 1
+
+            ret
+        }
+    }
+
+    is_foreign = world.maker[serial] == which or world.is_update[serial] != is_update
+    count_if(world.tally.foreign, is_foreign)
+    count_if(world.tally.old_life, world.meant_life[serial] != world.sides[which].life)
+    count_if(world.tally.twice, world.is_taken[serial])
+    world.is_taken[serial] = true
+
+    when is_update {
+        true -> {
+            count_if(world.tally.out_of_order, serial <= world.sides[which].newest_update)
+            world.sides[which].newest_update = serial
+            world.tally.updates = world.tally.updates +% 1
+        }
+        false -> {
+            count_if(world.tally.out_of_order, serial <= world.sides[which].newest_message)
+            world.sides[which].newest_message = serial
+            world.tally.messages = world.tally.messages +% 1
+        }
+    }
+}
+
+step(
+    change world: World,
+    change source: Dice::Source,
+    change marks: Random::Source,
+    change talks: Talks,
+) = none {
+    world.now = world.now +% 700
+    which: Which = Dice::take_next(source) % 2
+    answer_greetings(world, source, talks)
+
+    when Dice::take_below(source, 100) {
+        0..79 -> speak(world, source, talks, which)
+        80..95 -> {
+            item = world.recorded[Dice::take_next(source) % 64]
+            deliver(world, talks, which, item, false)
+        }
+        96 -> restart(world, marks, talks, which)
+        97 -> renew(talks, which)
+        _ -> {
+            world.tally.restarts = world.tally.restarts +% 1
+            restart(world, marks, talks, which)
+            open_link(world, source, talks)
+        }
+    }
+}
+
+show(change out: Stdout, words: [u8; ..64], count: u32) = none {
+    Show::words(out, words)
+
+    Show::unsigned(out, count)
+}
+
+@function """
+Tells whether every bit of a mark changes at least once in 200 marks.
+"""
+are_marks_wide(change marks: Random::Source) = bool {
+    var seen: [u32; 4] = map(0..3, (_) -> 0)
+    var first: u32 = 0
+
+    for _ in 1..200 {
+        when Once::draw_mark(marks) {
+            Some(mark) -> {
+                for index in 0..3 {
+                    seen[index] = seen[index] | (((mark ^ first) >> (index * 8)) & 0xFF)
+                }
+
+                first = mark
+            }
+            Nothing -> ret false
+        }
+    }
+
+    all(seen, (bits_seen) -> bits_seen == 0xFF)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns given: Arguments = arguments
+    owns world: World = world_store
+
+    on start {
+        var source: Dice::Source = Dice::Source { state = 9 }
+        var marks = Marks::open_source(5)
+        var others = Marks::open_source(6)
+        Show::words(out, "a mark has four random bytes ")
+        Show::truth(out, are_marks_wide(others))
+        Show::line(out)
+
+        var talks: Talks = Talks {
+            rover = begin_first_session(marks, 1),
+            arm = begin_first_session(marks, 2),
+        }
+
+        restart(world, marks, talks, 0)
+        restart(world, marks, talks, 1)
+        open_link(world, source, talks)
+        each(1..20_000, (_) -> step(world, source, marks, talks))
+        world.is_calm = true
+
+        for _ in 1..3 {
+            world.now = world.now +% 10_000
+            open_link(world, source, talks)
+        }
+
+        world.tally.lost_in_calm = 0
+
+        for turn in 1..200 {
+            which: Which = turn % 2
+            speak(world, source, talks, which)
+        }
+
+        tally = world.tally
+        show(out, "twice ", tally.twice)
+        show(out, "forged or reflected ", tally.foreign)
+        show(out, "changed ", tally.changed)
+        show(out, "from before a reset ", tally.old_life)
+        show(out, "out of order ", tally.out_of_order)
+        show(out, "good ones refused ", tally.good_refused)
+        show(out, "nonce used again ", tally.nonce_again)
+        show(out, "readable ", tally.readable)
+        show(out, "lost in calm ", tally.lost_in_calm)
+        Show::words(out, "one number for both refused ")
+        Show::truth(out, is_refused_for_one_number(marks))
+        Show::words(out, "all tried ")
+        is_heard = tally.messages > 2000 and tally.updates > 1000
+        Show::truth(out, is_heard and tally.refused > 3000 and tally.restarts > 300)
+        Show::line(out)
+
+        when Linux::argument_count(given) {
+            0..1 -> none
+            _ -> {
+                show(out, "messages ", tally.messages)
+                show(out, "updates ", tally.updates)
+                show(out, "greetings ", tally.greetings)
+                show(out, "refused ", tally.refused)
+                show(out, "restarts ", tally.restarts)
+                show(out, "sealed ", world.serial)
+                Show::line(out)
+            }
+        }
+
+        Linux::exit(0)
+    }
+}

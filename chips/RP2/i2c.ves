@@ -1,0 +1,286 @@
+@module """
+I2C buses with this chip as the one that asks. An address has 7 bits. A device may hold the clock
+line for up to 20 ms in front of each byte, or for as long as I2C::set_longest_wait says.
+
+    wires: I2C = i2c0 $ {
+        pins gp4, gp5
+    }
+
+    owns bus: I2C = wires
+    owns clock: Clock = core_clock
+
+    on start {
+        bus = I2C::start(bus, clock)
+        is_there = I2C::write(bus, 0x68, [0x6B, 0])
+        Log::info("{is_there}")
+    }
+"""
+module I2C {
+    use BusLines
+    use BusWaits
+    use StuckBus
+
+    @type """
+    The address of a device, without the bit for the direction.
+    """
+    type Address: u8 ? 0..127 $ {
+        public
+    }
+
+    reads: u16 = 0x100
+    ends: u16 = 0x200
+    starts_anew: u16 = 0x400
+
+    speed: u32 = 100_000
+
+    number_of(bus: I2C) = usize -> (bits(bus, usize) >> 15) & 1
+
+    @function """
+    Turns a bus on at 100 kilobits a second. The clock line is low for 3 fifths of each bit, as the
+    slowest devices need. When a device that was cut off holds the data line low, it frees the bus
+    first, as free_lines does.
+    """
+    start(take bus: I2C in Off, clock: Clock) = I2C in On {
+        period: u32 = Clock::hertz(clock) / speed
+        low: u32 = (period / 5) * 3
+        BusWaits::forget(number_of(bus))
+
+        when is_stuck(bus) {
+            true -> {
+                _ = clock_lines_free(bus)
+            }
+            false -> none
+        }
+
+        bus.control.master = true
+        bus.control.speed = 2
+        bus.control.restarts = true
+        bus.control.ignores_calls = true
+        bus.control.empty_when_sent = true
+        bus.send_mark = 0
+        bus.low_cycles = clamp(low, u16)
+        bus.high_cycles = clamp(period - low, u16)
+        bus.spike_cycles = clamp(max([low / 16, 1]), u8)
+        bus.hold_cycles = clamp((Clock::hertz(clock) / 10_000_000) * 3 + 1, u16)
+        bus.enable = true
+
+        bus
+    } $ {
+        public
+    }
+
+    is_stuck(bus: I2C) = bool {
+        when BusLines::find_data(bus) {
+            Some(data) -> not BusLines::is_high(data)
+            Nothing -> false
+        }
+    }
+
+    clock_lines_free(bus: I2C) = bool {
+        when (BusLines::find_clock(bus), BusLines::find_data(bus)) {
+            (Some(clock), Some(data)) -> StuckBus::free(clock, data)
+            _ -> false
+        }
+    }
+
+    @function """
+    Frees a bus after a device was cut off in a transfer and holds the data line low: up to nine
+    pulses of the clock, and a stop. It says whether both lines are high again. When they are not,
+    only a reset of the device or its supply helps.
+    """
+    free_lines(change bus: I2C in On) = bool {
+        bus.enable = false
+        is_free = clock_lines_free(bus)
+        is_off = comes(number_of(bus), () -> not bus.runs)
+        _ = bus.abort_ends
+        _ = bus.stop_ends
+        bus.enable = true
+
+        is_free and is_off
+    } $ {
+        public
+    }
+
+    @function """
+    Sets how long a device may hold the clock line in front of each byte. The bus starts with 20
+    milliseconds. A transfer that has to wait longer gives false.
+    """
+    set_longest_wait(change bus: I2C in On, span: BusWaits::Span) = none {
+        BusWaits::choose(number_of(bus), span)
+    } $ {
+        public
+    }
+
+    @function """
+    Waits until something holds, and gives false when the longest wait of a bus is over.
+    """
+    comes(number: usize, is_there: () -> bool) = bool {
+        for _ in 1..BusWaits::parts_of(number) {
+            when wait is_there() within CoreSpeed::hertz / 10_000 cycles {
+                Done(_) -> ret true
+                Late -> none
+            }
+        }
+
+        false
+    }
+
+    wait_for_end(change bus: I2C in On) = bool {
+        when comes(number_of(bus), () -> bus.events.stopped) {
+            true -> {
+                _ = bus.stop_ends
+                true
+            }
+            false -> false
+        }
+    }
+
+    @function """
+    Clears a refusal of the device. The bus has then ended the transfer by itself.
+    """
+    was_refused(change bus: I2C in On) = bool {
+        when bus.events.aborted {
+            true -> {
+                _ = bus.abort_ends
+                _ = wait_for_end(bus)
+                true
+            }
+            false -> false
+        }
+    }
+
+    @function """
+    Chooses the device for the next transfer, which only a bus that is off takes.
+    """
+    choose(change bus: I2C in On, address: Address) = bool {
+        bus.enable = false
+        is_off = comes(number_of(bus), () -> not bus.runs)
+
+        when is_off {
+            true -> bus.target = address
+            false -> none
+        }
+
+        bus.enable = true
+
+        is_off
+    }
+
+    @function """
+    Sends one byte and says whether the device took it.
+    """
+    send_one(change bus: I2C in On, command: u16) = bool {
+        bus.command = command
+
+        comes(number_of(bus), () -> bus.events.empty) and not was_refused(bus)
+    }
+
+    send_bytes(change bus: I2C in On, bytes: [u8; ..256], last: u16) = bool {
+        for (index, byte) in enumerate(bytes) {
+            ended = when index + 1 == length(bytes) {
+                true -> last
+                false -> 0
+            }
+
+            when send_one(bus, byte | ended) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    read_byte(change bus: I2C in On, command: u16) = Waited<untrusted u8> {
+        bus.command = command
+
+        when comes(number_of(bus), () -> bus.received > 0 or bus.events.aborted) {
+            true -> none
+            false -> ret Late
+        }
+
+        when was_refused(bus) {
+            true -> Late
+            false -> Done(bus.data)
+        }
+    }
+
+    read_bytes(change bus: I2C in On, change bytes: untrusted [u8; ..256], first: u16) = bool {
+        for index in 0..(length(bytes) - 1) {
+            begins = when index {
+                0 -> first
+                _ -> 0
+            }
+
+            ended = when index + 1 == length(bytes) {
+                true -> ends
+                false -> 0
+            }
+
+            when read_byte(bus, reads | begins | ended) {
+                Done(byte) -> bytes[index] = byte
+                Late -> ret false
+            }
+        }
+
+        wait_for_end(bus)
+    }
+
+    @function """
+    Sends bytes to a device. It gives false when the device refuses or does not answer.
+    """
+    write(change bus: I2C in On, address: Address, sent: [u8; ..256]) = bool {
+        when choose(bus, address) {
+            true -> none
+            false -> ret false
+        }
+
+        when send_bytes(bus, sent, ends) {
+            true -> none
+            false -> ret false
+        }
+
+        wait_for_end(bus)
+    } $ {
+        public
+    }
+
+    @function """
+    Reads as many bytes from a device as the list has places. It gives false when the device refuses
+    or does not answer, and the list then holds what came before that.
+    """
+    read(change bus: I2C in On, address: Address, change received: untrusted [u8; ..256]) = bool {
+        when choose(bus, address) {
+            true -> none
+            false -> ret false
+        }
+
+        read_bytes(bus, received, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Sends bytes and reads the answer in one transfer, as devices with registers ask for it.
+    """
+    write_read(
+        change bus: I2C in On,
+        address: Address,
+        sent: [u8; ..256],
+        change received: untrusted [u8; ..256],
+    ) = bool {
+        when choose(bus, address) {
+            true -> none
+            false -> ret false
+        }
+
+        when send_bytes(bus, sent, 0) {
+            true -> none
+            false -> ret false
+        }
+
+        read_bytes(bus, received, starts_anew)
+    } $ {
+        public
+    }
+}

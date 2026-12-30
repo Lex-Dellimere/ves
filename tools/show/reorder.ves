@@ -1,0 +1,234 @@
+module Show::Reorder {
+    use Check::Calling::Functions
+    use Check::Naming::Names
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use Show::Lines
+    use Source::Tree
+    use Work
+
+    type Kinds: record {
+        list: Bounded<u32, 1024>
+    }
+
+    widest: u32 = 100
+
+    better_size(work: Work::Tables, kind: u32) = u64 {
+        entry = work.types.list[kind]
+
+        when entry.form == RecordForm and entry.node != 0 and entry.member_count <= 64 {
+            true -> none
+            false -> ret 0
+        }
+
+        when Report::is_own(work, entry.node) {
+            true -> none
+            false -> ret 0
+        }
+
+        var order: Bounded<u32, 64> = Bounded()
+        sort(work, entry, order)
+        size = size_in(work, entry, order)
+
+        when size < entry.size and not is_fixed(work, kind) {
+            true -> size
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, kind: u32) = none {
+        size = better_size(work, kind)
+
+        when size {
+            0 -> ret
+            _ -> none
+        }
+
+        entry = work.types.list[kind]
+        var order: Bounded<u32, 64> = Bounded()
+        sort(work, entry, order)
+        write_order(work, entry, order, size)
+    } $ {
+        public
+    }
+
+    align_of(work: Work::Tables, entry: Types::Entry, index: u32) = u64 {
+        work.types.list[work.types.members[entry.members +% index].kind].align
+    }
+
+    sort(work: Work::Tables, entry: Types::Entry, change order: Bounded<u32, 64>) = none {
+        aligns: [u64; 5] = [16, 8, 4, 2, 1]
+
+        for align in aligns {
+            for index in 0..(entry.member_count - 1) {
+                when align_of(work, entry, index as u32) == align and length(order) < 64 {
+                    true -> Bounded::append(order, index as u32)
+                    false -> none
+                }
+            }
+        }
+    }
+
+    size_in(work: Work::Tables, entry: Types::Entry, order: Bounded<u32, 64>) = u64 {
+        end = for index in order, reduce at: u64 = 0 {
+            member = work.types.members[entry.members +% index]
+            held = work.types.list[member.kind]
+            Types::round_up(at, held.align) +| held.size
+        }
+
+        when length(order) == entry.member_count {
+            true -> Types::round_up(end, entry.align)
+            false -> entry.size
+        }
+    }
+
+    write_order(
+        change work: Work::Tables,
+        entry: Types::Entry,
+        order: Bounded<u32, 64>,
+        size: u64,
+    ) = none {
+        var line: u32 = length(work.printed.bytes) as u32
+        Lines::add(work, "    In the order")
+
+        for place in 0..(length(order) - 1) {
+            when place {
+                0 -> none
+                _ -> Lines::add(work, ",")
+            }
+
+            word = work.types.members[entry.members +% order[place]].word
+            line = write_word(work, word, line)
+        }
+
+        when (length(work.printed.bytes) as u32) -| line > widest -| 30 {
+            true -> Lines::add(work, "\n   ")
+            false -> none
+        }
+
+        Lines::add(work, " it would take ")
+        Lines::add_number(work, size)
+        Lines::add(work, " bytes.\n")
+    }
+
+    write_word(change work: Work::Tables, word: u32, line: u32) = u32 {
+        used = (length(work.printed.bytes) as u32) -| line
+
+        next: u32 = when used +| 24 > widest {
+            true -> {
+                Lines::add(work, "\n")
+                open = length(work.printed.bytes) as u32
+                Lines::add(work, "   ")
+                open
+            }
+            false -> line
+        }
+
+        Lines::add(work, " ")
+        Lines::add_word(work, word)
+
+        next
+    }
+
+    is_fixed(work: Work::Tables, kind: u32) = bool {
+        var fixed: Kinds = Kinds { list = Bounded() }
+        add_placed(work, fixed)
+        add_foreign(work, fixed)
+        add_stored(work, fixed)
+        add_inside(work, fixed)
+        plain = work.types.list[kind].plain
+
+        any(fixed.list, (held) -> held == kind or work.types.list[held].plain == plain)
+    }
+
+    add(change fixed: Kinds, kind: u32) = none {
+        is_new = not any(fixed.list, (held) -> held == kind)
+
+        when kind != 0 and is_new and length(fixed.list) < 1024 {
+            true -> Bounded::append(fixed.list, kind)
+            false -> none
+        }
+    }
+
+    add_placed(work: Work::Tables, change fixed: Kinds) = none {
+        for declaration in work.names.list {
+            when declaration.kind {
+                PlacementName -> add(fixed, declaration.kind_number)
+                _ -> none
+            }
+        }
+    }
+
+    add_foreign(work: Work::Tables, change fixed: Kinds) = none {
+        for signature in 1..(length(work.signatures.list) - 1) {
+            held = work.signatures.list[signature]
+
+            when held.is_foreign {
+                true -> {
+                    for number in 0..(held.count - 1) {
+                        add(fixed, Functions::parameter_kind(work, signature as u32, number as u32))
+                    }
+
+                    add(fixed, Functions::result_kind(work, signature as u32))
+                }
+                false -> none
+            }
+        }
+    }
+
+    add_stored(work: Work::Tables, change fixed: Kinds) = none {
+        for kind in 1..(length(work.types.list) - 1) {
+            entry = work.types.list[kind]
+
+            when entry.form {
+                BufferForm -> add(fixed, entry.item)
+                RecordForm -> when is_journal(work, entry) {
+                    true -> add(fixed, kind as u32)
+                    false -> none
+                }
+                _ -> none
+            }
+        }
+    }
+
+    is_journal(work: Work::Tables, entry: Types::Entry) = bool {
+        item = work.tree.nodes[entry.node]
+
+        when item.kind {
+            TypeItem -> work.tree.nodes[item.first].kind == JournalBase
+            JournalBase -> true
+            _ -> false
+        }
+    }
+
+    add_inside(work: Work::Tables, change fixed: Kinds) = none {
+        for index in 0..1023 {
+            when index < length(fixed.list) {
+                true -> add_parts(work, fixed, fixed.list[index])
+                false -> none
+            }
+        }
+    }
+
+    add_parts(work: Work::Tables, change fixed: Kinds, kind: u32) = none {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            RecordForm -> add_members(work, fixed, entry)
+            TupleForm -> add_members(work, fixed, entry)
+            ChoiceForm -> add_members(work, fixed, entry)
+            ArrayForm -> add(fixed, entry.item)
+            BoundedForm -> add(fixed, entry.item)
+            BufferForm -> add(fixed, entry.item)
+            _ -> none
+        }
+    }
+
+    add_members(work: Work::Tables, change fixed: Kinds, entry: Types::Entry) = none {
+        for index in 0..(entry.member_count - 1) {
+            add(fixed, work.types.members[entry.members +% index].kind)
+        }
+    }
+}

@@ -1,0 +1,427 @@
+use Dice
+use Telemetry
+use Telemetry::BitReader
+use Telemetry::BitWriter
+use Telemetry::Channel
+use Telemetry::Frame
+use Telemetry::Listener
+
+type Motion: record {
+    height: u32 ? 0..500_000
+    speed: i16 ? -3000..3000
+}
+
+type Power: record {
+    battery: u16 ? 0..5000
+    current: i16 ? -20_000..20_000
+}
+
+~Telemetry::pack(write_motion, read_motion, describe_motion, Motion)
+
+~Telemetry::pack(write_power, read_power, describe_power, Power)
+
+motion_number: Frame::Number = 1
+
+power_number: Frame::Number = 2
+
+motion_size: Frame::Size = 19 + 13
+
+power_size: Frame::Size = 13 + 16
+
+motion_pace: Channel::Pace = Channel::Pace { shortest = 100, longest = 5000 }
+
+power_pace: Channel::Pace = Channel::Pace { shortest = 1000, longest = 10_000 }
+
+@type """
+What the drone has to say.
+"""
+type Drone: record {
+    start: u8
+    count: u16
+    motion: Channel::Channel<Motion>
+    power: Channel::Channel<Power>
+}
+
+@type """
+What the ground knows.
+"""
+type Ground: record {
+    listener: Listener::Listener
+    motion: Motion
+    power: Power
+    frames_of_power: u32
+}
+
+var drone_memory: Drone $ {
+    zeroed
+}
+
+var ground_memory: Ground $ {
+    zeroed
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+make_writer() = BitWriter::Writer<32> {
+    BitWriter::Writer { bytes = Bounded(), free = 0, is_full = false }
+}
+
+has_motion_moved(old: Motion, new: Motion) = bool {
+    Channel::is_apart(old.height, new.height, 50) or Channel::is_apart(old.speed, new.speed, 20)
+}
+
+has_power_moved(old: Power, new: Power) = bool -> Channel::is_apart(old.battery, new.battery, 100)
+
+@function """
+Fills a frame with what is due. Gives false when nothing is.
+"""
+fill_frame(change drone: Drone, change writer: BitWriter::Writer<32>, now: u32) = bool {
+    is_motion = Channel::is_due(
+        drone.motion,
+        motion_pace,
+        now,
+        (old, new) -> has_motion_moved(old, new),
+    )
+
+    is_power = Channel::is_due(
+        drone.power,
+        power_pace,
+        now,
+        (old, new) -> has_power_moved(old, new),
+    )
+
+    when is_motion or is_power {
+        true -> none
+        false -> ret false
+    }
+
+    drone.count = drone.count +% 1
+    front = Frame::Front { start = drone.start, count = drone.count, time = now }
+    Frame::begin(writer, front)
+    motion_entry = Frame::Entry { number = motion_number, size = motion_size }
+    power_entry = Frame::Entry { number = power_number, size = power_size }
+
+    when is_motion and Frame::add_entry(writer, motion_entry) {
+        true -> {
+            write_motion(writer, drone.motion.value)
+            Channel::note_sent(drone.motion, now)
+        }
+        false -> none
+    }
+
+    when is_power and Frame::add_entry(writer, power_entry) {
+        true -> {
+            write_power(writer, drone.power.value)
+            Channel::note_sent(drone.power, now)
+        }
+        false -> none
+    }
+
+    true
+}
+
+read_values(change ground: Ground, change reader: BitReader::Reader<32>) = none {
+    for _ in 1..8 {
+        entry = when Frame::read_entry(reader) {
+            Some(entry) -> entry
+            Nothing -> ret
+        }
+
+        when entry.number {
+            ^motion_number -> read_motion(reader, ground.motion)
+            ^power_number -> {
+                read_power(reader, ground.power)
+                ground.frames_of_power = ground.frames_of_power +| 1
+            }
+            _ -> BitReader::skip(reader, entry.size)
+        }
+    }
+}
+
+hear_frame(change ground: Ground, bytes: [u8; ..32]) = Listener::News {
+    var reader: BitReader::Reader<32> = BitReader::Reader {
+        bytes = Bounded(),
+        place = 0,
+        is_wrong = false,
+    }
+
+    front = when Frame::open(reader, bytes) {
+        Some(front) -> front
+        Nothing -> ret Old
+    }
+
+    news = Listener::take_front(ground.listener, front)
+
+    when news {
+        Old -> none
+        _ -> read_values(ground, reader)
+    }
+
+    news
+}
+
+is_newest(drone: Drone, ground: Ground) = bool {
+    is_near = not has_motion_moved(drone.motion.value, ground.motion)
+
+    is_near and not has_power_moved(drone.power.value, ground.power)
+}
+
+@function """
+Ten minutes of flight in steps of 20 ms, with a fifth of the frames lost, and a new start.
+"""
+try_flight(change out: Stdout, change drone: Drone, change ground: Ground) = none {
+    var dice: Dice::Source = Dice::Source { state = 21 }
+    var height: u32 = 1000
+    var battery: u16 = 4200
+    var sent: u32 = 0
+    var lost: u32 = 0
+    var bytes: u32 = 0
+    var now: u32 = 0xFFFF_0000
+    var writer: BitWriter::Writer<32> = make_writer()
+    drone.start = 7
+    Listener::clear(ground.listener)
+
+    for step in 1..30_000 {
+        now = now +% 20
+        height = clamp(height +| Dice::take_below(dice, 9), u32)
+        motion = Motion { height = clamp(height, u32) % 500_000, speed = 150 }
+
+        when step % 3000 {
+            0 -> battery = battery -| 90
+            _ -> none
+        }
+
+        Channel::set(drone.motion, motion)
+        Channel::set(drone.power, Power { battery = min([battery, 5000]), current = -1500 })
+
+        when fill_frame(drone, writer, now) {
+            true -> {
+                sent = sent +% 1
+                bytes = bytes +% length(writer.bytes)
+
+                when Dice::take_below(dice, 5) {
+                    0 -> lost = lost +% 1
+                    _ -> {
+                        _ = hear_frame(ground, writer.bytes)
+                    }
+                }
+            }
+            false -> none
+        }
+    }
+
+    _ = hear_frame(ground, writer.bytes)
+    is_counted = ground.listener.missing <= lost and ground.listener.missing + 3 >= lost
+    say(out, "the ground knows what is missing ", is_counted and lost > 100)
+    say(out, "a value goes out when it has moved ", sent > 2000 and sent < 4000)
+    say(out, "a frame has less than 20 bytes ", bytes / max([sent, 1]) < 20)
+
+    for _ in 1..600 {
+        now = now +% 20
+
+        when fill_frame(drone, writer, now) {
+            true -> {
+                _ = hear_frame(ground, writer.bytes)
+            }
+            false -> none
+        }
+    }
+
+    say(out, "after a while all is as it is above ", is_newest(drone, ground))
+}
+
+first_of_start: u32 = 100_000
+
+too_old: u32 = 200_000
+
+@function """
+How many frames are missing before this one, or one of the two numbers above.
+"""
+hear_front(change ground: Ground, front: Frame::Front) = u32 {
+    when Listener::take_front(ground.listener, front) {
+        FirstOfStart -> first_of_start
+        InOrder -> 0
+        Missing(count) -> count
+        Old -> too_old
+    }
+}
+
+try_order(change out: Stdout, change ground: Ground) = none {
+    Listener::clear(ground.listener)
+    var front: Frame::Front = Frame::Front { start = 1, count = 65_534, time = 0 }
+    is_first = hear_front(ground, front) == first_of_start
+    front.count = 65_535
+    is_next = hear_front(ground, front) == 0
+    front.count = 2
+    is_gap = hear_front(ground, front) == 2
+    is_twice = hear_front(ground, front) == too_old
+    front.count = 1
+    is_late = hear_front(ground, front) == too_old
+    front = Frame::Front { start = 2, count = 1, time = 0 }
+    is_new = hear_front(ground, front) == first_of_start
+    say(out, "frames are counted over the end ", is_first and is_next and is_gap)
+
+    say(out, "late ones and a new start are told apart ", is_twice and is_late and is_new)
+}
+
+@function """
+A frame with a channel that the ground doesn't know, and every cut of it.
+"""
+try_strange(change out: Stdout, change ground: Ground) = none {
+    var writer: BitWriter::Writer<32> = make_writer()
+    Listener::clear(ground.listener)
+    Frame::begin(writer, Frame::Front { start = 1, count = 1, time = 0 })
+    _ = Frame::add_entry(writer, Frame::Entry { number = 40, size = 11 })
+    BitWriter::write_bits(writer, 1234, 11)
+    _ = Frame::add_entry(writer, Frame::Entry { number = power_number, size = power_size })
+    write_power(writer, Power { battery = 4321, current = 77 })
+    before = ground.frames_of_power
+    _ = hear_frame(ground, writer.bytes)
+    is_read = ground.power.battery == 4321 and ground.frames_of_power == before + 1
+    say(out, "an unknown channel is passed over ", is_read)
+
+    var is_right: bool = true
+
+    for count in 0..(length(writer.bytes) - 1) {
+        var bytes = writer.bytes
+        Bounded::shorten(bytes, min([count, length(bytes)]))
+        Listener::clear(ground.listener)
+        heard = ground.frames_of_power
+        _ = hear_frame(ground, bytes)
+        is_right = is_right and ground.frames_of_power == heard
+    }
+
+    say(out, "a frame that is cut changes nothing ", is_right)
+}
+
+@function """
+A frame with room for one value, one of another version, and one with a value behind its end.
+"""
+try_limits(change out: Stdout, change ground: Ground) = none {
+    front = Frame::Front { start = 1, count = 1, time = 0 }
+
+    var small: BitWriter::Writer<12> = BitWriter::Writer {
+        bytes = Bounded(),
+        free = 0,
+        is_full = false,
+    }
+
+    Frame::begin(small, front)
+    is_told = not Frame::add_entry(small, Frame::Entry { number = 1, size = 25 })
+    is_fitting = Frame::add_entry(small, Frame::Entry { number = 1, size = 16 })
+    BitWriter::write_bits(small, 0xFFFF, 16)
+    BitWriter::write_bits(small, 1, 1)
+    is_ended = small.is_full and length(small.bytes) == 12
+    BitWriter::write_bits(small, 0, 0)
+    say(out, "a full frame takes nothing more ", is_told and is_fitting and is_ended)
+
+    var writer: BitWriter::Writer<32> = make_writer()
+    Frame::begin(writer, front)
+    _ = Frame::add_entry(writer, Frame::Entry { number = 0, size = 0 })
+    _ = Frame::add_entry(writer, Frame::Entry { number = power_number, size = power_size })
+    write_power(writer, Power { battery = 1, current = 1 })
+    heard = ground.frames_of_power
+    Listener::clear(ground.listener)
+    _ = hear_frame(ground, writer.bytes)
+    is_over = ground.frames_of_power == heard
+    var other = writer.bytes
+
+    when length(other) > 0 {
+        true -> other[0] = other[0] +% 1
+        false -> none
+    }
+
+    Listener::clear(ground.listener)
+    _ = hear_frame(ground, other)
+    is_strange = not ground.listener.starts.has_heard
+
+    say(out, "a frame ends at 0, and another version is none ", is_over and is_strange)
+}
+
+@function """
+A listener that was away while the count went round, and a sender that starts again.
+"""
+try_long_silence(change out: Stdout, change ground: Ground) = none {
+    Listener::clear(ground.listener)
+    var front: Frame::Front = Frame::Front { start = 1, count = 10, time = 1000 }
+    _ = hear_front(ground, front)
+    front.count = 40_010
+    front.time = 5_000_000
+    is_back = hear_front(ground, front) == 39_999
+    front.count = 40_009
+    front.time = 4_999_900
+    is_late = hear_front(ground, front) == too_old
+    say(out, "a listener that was away for long goes on ", is_back and is_late)
+    front = Frame::Front { start = 2, count = 0, time = 5 }
+    is_new = hear_front(ground, front) == first_of_start
+    old_front = Frame::Front { start = 1, count = 40_011, time = 5_000_100 }
+    var is_left: bool = hear_front(ground, old_front) == too_old
+    front.count = 1
+    _ = hear_front(ground, front)
+
+    for _ in 1..7 {
+        is_left = is_left and hear_front(ground, old_front) == too_old
+    }
+
+    is_again = hear_front(ground, old_front) == first_of_start
+
+    Listener::clear(ground.listener)
+    front = Frame::Front { start = 5, count = 1, time = 1 }
+    _ = hear_front(ground, front)
+    front.start = 0
+    is_zero = hear_front(ground, front) == first_of_start
+    say(out, "a start may have the number 0 ", is_zero)
+
+    say(out, "a late frame from before a start is old ", is_new and is_left and is_again)
+}
+
+@function """
+A value that never moves goes out once when longest is 0.
+"""
+try_pace(change out: Stdout) = none {
+    pace: Channel::Pace = Channel::Pace { shortest = 0, longest = 0 }
+
+    var channel: Channel::Channel<Motion> = Channel::Channel {
+        value = Motion { height = 0, speed = 0 },
+        sent = Motion { height = 0, speed = 0 },
+        sent_at = 0,
+        has_value = false,
+        has_sent = false,
+    }
+
+    is_empty = Channel::is_due(channel, pace, 5, (old, new) -> has_motion_moved(old, new))
+    Channel::set(channel, Motion { height = 5, speed = 5 })
+    is_new = Channel::is_due(channel, pace, 5, (old, new) -> has_motion_moved(old, new))
+    Channel::note_sent(channel, 5)
+    is_again = Channel::is_due(channel, pace, 900_000, (old, new) -> has_motion_moved(old, new))
+    Channel::send_again(channel)
+    is_asked = Channel::is_due(channel, pace, 6, (old, new) -> has_motion_moved(old, new))
+
+    say(
+        out,
+        "a value that rests goes out once ",
+        is_new and is_asked and not is_empty and not is_again,
+    )
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns drone: Drone = drone_memory
+    owns ground: Ground = ground_memory
+
+    on start {
+        try_flight(out, drone, ground)
+        try_order(out, ground)
+        try_long_silence(out, ground)
+        try_strange(out, ground)
+        try_limits(out, ground)
+        try_pace(out)
+
+        Linux::exit(0)
+    }
+}

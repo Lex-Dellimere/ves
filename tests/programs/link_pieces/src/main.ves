@@ -1,0 +1,274 @@
+use Dice
+use Link::Parcel
+
+type Packet: record {
+    is_used: bool
+    due: u32
+    bytes: Bounded<u8, 40>
+}
+
+@type """
+The two boards and the messages on their way. The taker writes into store, which outlives a reset
+with its record.
+"""
+type World: record {
+    sender: Parcel::Sender
+    taker: Parcel::Taker
+    data: [u8; 700]
+    store: [u8; 700]
+    size: u32
+    sum: u32
+    name: u32
+    there: [Packet; 64]
+    back: [Packet; 64]
+    now: u32
+    lose: u32
+    repeat: u32
+    delay: u32
+    restart: u32
+    wholes: u32
+    wrong: u32
+    broken: u32
+    restarts: u32
+    is_calm: bool
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+happens(world: World, change dice: Dice::Source, chance: u32) = bool {
+    Dice::take_below(dice, 1000) < chance and not world.is_calm
+}
+
+read_byte(world: World, place: u32) = u8 {
+    when place < 700 {
+        true -> world.data[place]
+        false -> 0
+    }
+}
+
+put(change list: [Packet; 64], world_now: u32, delay: u32, message: Bounded<u8, 40>) = none {
+    for place in 0..63 {
+        when list[place].is_used {
+            true -> none
+            false -> {
+                list[place] = Packet { is_used = true, due = world_now +% delay, bytes = message }
+
+                ret
+            }
+        }
+    }
+}
+
+send(
+    change world: World,
+    change dice: Dice::Source,
+    message: Bounded<u8, 40>,
+    is_there: bool,
+) = none {
+    copies: u32 = when (happens(world, dice, world.lose), happens(world, dice, world.repeat)) {
+        (true, _) -> 0
+        (false, true) -> 2
+        (false, false) -> 1
+    }
+
+    for _ in 1..copies {
+        delay = when world.is_calm {
+            true -> 1
+            false -> Dice::take_below(dice, world.delay +| 1)
+        }
+
+        now = world.now
+
+        when is_there {
+            true -> put(world.there, now, delay, message)
+            false -> put(world.back, now, delay, message)
+        }
+    }
+}
+
+begin_parcel(change world: World, change dice: Dice::Source) = none {
+    world.size = when Dice::take_below(dice, 8) {
+        0 -> 0
+        _ -> Dice::take_below(dice, 700)
+    }
+
+    world.name = world.name +% 1
+
+    for place in 0..699 {
+        world.data[place] = wrap(Dice::take_next(dice), u8)
+    }
+
+    offer(world)
+}
+
+offer(change world: World) = none {
+    whole: World = world
+    world.sum = Parcel::make_sum(world.size, (place) -> read_byte(whole, place))
+
+    Parcel::offer(world.sender, world.name, world.size, world.sum, 30)
+}
+
+accept(change world: World, change dice: Dice::Source, message: Bounded<u8, 40>) = none {
+    var bytes: Bounded<u8, 40> = message
+
+    when Parcel::hear_piece(world.taker, bytes) {
+        Piece(place) -> {
+            for (index, byte) in enumerate(bytes) {
+                at: usize = (place as usize) +% index
+
+                when at < 700 {
+                    true -> world.store[at] = byte
+                    false -> none
+                }
+
+                when happens(world, dice, world.restart) {
+                    true -> {
+                        world.restarts = world.restarts +% 1
+
+                        ret
+                    }
+                    false -> none
+                }
+            }
+
+            when Parcel::finish_writing(world.taker) {
+                Whole -> check_whole(world)
+                Broken -> world.broken = world.broken +% 1
+                _ -> none
+            }
+        }
+        Whole -> check_whole(world)
+        Broken -> world.broken = world.broken +% 1
+        _ -> none
+    }
+}
+
+check_whole(change world: World) = none {
+    world.wholes = world.wholes +% 1
+    is_same = all(0..699, (place) -> place >= world.size or world.store[place] == world.data[place])
+
+    when is_same and world.taker.size == world.size {
+        true -> none
+        false -> world.wrong = world.wrong +% 1
+    }
+}
+
+deliver(change world: World, change dice: Dice::Source) = none {
+    for place in 0..63 {
+        packet = world.there[place]
+
+        when packet.is_used and world.now -% packet.due < 0x8000_0000 {
+            true -> {
+                world.there[place].is_used = false
+                accept(world, dice, packet.bytes)
+            }
+            false -> none
+        }
+
+        answer = world.back[place]
+
+        when answer.is_used and world.now -% answer.due < 0x8000_0000 {
+            true -> {
+                world.back[place].is_used = false
+                var bytes: Bounded<u8, 40> = answer.bytes
+                _ = Parcel::hear(world.sender, bytes)
+            }
+            false -> none
+        }
+    }
+}
+
+step(change world: World, change dice: Dice::Source) = none {
+    world.now = world.now +% 1
+
+    when happens(world, dice, world.restart) {
+        true -> {
+            world.restarts = world.restarts +% 1
+
+            when Dice::take_below(dice, 3) {
+                0 -> offer(world)
+                1 -> Parcel::renew(world.sender)
+                _ -> when Dice::take_below(dice, 3) {
+                    0 -> Parcel::clear(world.taker)
+                    _ -> none
+                }
+            }
+        }
+        false -> none
+    }
+
+    var message: Bounded<u8, 40> = Bounded()
+    whole: World = world
+    now = world.now
+
+    when Parcel::transmit(world.sender, message, now, (place) -> read_byte(whole, place)) {
+        true -> send(world, dice, message, true)
+        false -> none
+    }
+
+    var reply: Bounded<u8, 40> = Bounded()
+
+    when Parcel::reply(world.taker, reply) {
+        true -> send(world, dice, reply, false)
+        false -> none
+    }
+
+    deliver(world, dice)
+}
+
+is_delivered(world: World) = bool {
+    when world.sender.progress {
+        Delivered -> true
+        _ -> false
+    }
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 9 }
+        var late: u32 = 0
+        var lying: u32 = 0
+        Parcel::clear(world.taker)
+
+        for _ in 1..150 {
+            world.lose = Dice::take_below(dice, 300)
+            world.repeat = Dice::take_below(dice, 300)
+            world.delay = Dice::take_below(dice, 12)
+            world.restart = Dice::take_below(dice, 15)
+            world.is_calm = false
+            begin_parcel(world, dice)
+            each(1..(50 + Dice::take_below(dice, 300)), (_) -> step(world, dice))
+            world.is_calm = true
+            each(1..600, (_) -> step(world, dice))
+
+            is_right = all(
+                0..699,
+                (place) -> place >= world.size or world.store[place] == world.data[place],
+            )
+
+            when (is_delivered(world), is_right) {
+                (true, true) -> none
+                (true, false) -> lying = lying +% 1
+                (false, _) -> late = late +% 1
+            }
+        }
+
+        say(out, "every parcel arrives through restarts and a bad line ", late == 0)
+        say(out, "no board says so before all of it is there ", lying == 0 and world.wrong == 0)
+        say(out, "all tried ", world.restarts > 200 and world.wholes >= 150)
+
+        Linux::exit(0)
+    }
+}

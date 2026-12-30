@@ -1,0 +1,185 @@
+@module """
+The LD19 and the LD06, which turn 10 times a second and measure 4500 points in it, on a serial port
+at 230,400 baud. They send by themselves, and nothing has to be sent to them.
+"""
+module Lidar::LD19 {
+    use Lidar
+
+    @type """
+    bytes are the packet that is coming in. Zeroed memory is a reader that waits for its first one.
+    """
+    type Reader: record {
+        bytes: Bounded<u8, 47>
+    } $ {
+        public
+    }
+
+    @type """
+    speed is in degrees a second, and the points stand in the order in which the sensor turns.
+    """
+    type Sweep: record {
+        speed: u16
+        points: [Lidar::Point; 12]
+    } $ {
+        public
+    }
+
+    @type """
+    What a byte brought: nothing yet, the points of a packet, or a packet whose sum was wrong.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Swept: Sweep
+        Damaged
+    } $ {
+        public
+    }
+
+    first_byte: u8 = 0x54
+
+    @doc """
+    Kind 1, with 12 points.
+    """
+    second_byte: u8 = 0x2C
+
+    size: usize = 47
+
+    whole_turn: u32 = 36_000
+
+    @doc """
+    Twelve points span about 9 degrees, and never as much as this.
+    """
+    widest: u32 = 6_000
+
+    @function """
+    Gives a reader that has heard nothing yet.
+    """
+    make_reader() = Reader {
+        Reader { bytes = Bounded() }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the next byte of the serial port. Gives NoNews until a packet of 47 bytes is whole and its
+    sum is right.
+    """
+    receive(change reader: Reader, byte: untrusted u8) = News {
+        keep_byte(reader.bytes, validate(byte))
+
+        when length(reader.bytes) {
+            ^size -> none
+            _ -> ret NoNews
+        }
+
+        when read_packet(reader.bytes[0..46]) {
+            Some(sweep) -> {
+                Bounded::clear(reader.bytes)
+
+                Swept(sweep)
+            }
+            Nothing -> {
+                find_next_start(reader.bytes)
+
+                Damaged
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep_byte(change bytes: Bounded<u8, 47>, byte: u8) = none {
+        when length(bytes) {
+            0 -> when byte {
+                ^first_byte -> Bounded::append(bytes, byte)
+                _ -> none
+            }
+            1 -> when byte {
+                ^second_byte -> Bounded::append(bytes, byte)
+                ^first_byte -> none
+                _ -> Bounded::clear(bytes)
+            }
+            2..46 -> Bounded::append(bytes, byte)
+            _ -> Bounded::clear(bytes)
+        }
+    }
+
+    @function """
+    The two first bytes may also stand inside a packet. A reader that took them for a start goes on
+    with the next place that can be one, so it loses no more than it has to.
+    """
+    find_next_start(change bytes: Bounded<u8, 47>) = none {
+        old = bytes
+        Bounded::clear(bytes)
+
+        for index in 1..46 {
+            when index < length(old) {
+                true -> keep_byte(bytes, old[index])
+                false -> none
+            }
+        }
+    }
+
+    read_packet(bytes: [u8; 47]) = Maybe<Sweep> {
+        when find_check(bytes[0..45]) == bytes[46] {
+            true -> none
+            false -> ret Nothing
+        }
+
+        first: u32 = read_pair(bytes, 4)
+        last: u32 = read_pair(bytes, 42)
+
+        when first < whole_turn and last < whole_turn {
+            true -> none
+            false -> ret Nothing
+        }
+
+        span: u32 = (last + whole_turn - first) % whole_turn
+
+        when span < widest {
+            true -> none
+            false -> ret Nothing
+        }
+
+        Some(Sweep {
+            speed = read_pair(bytes, 2),
+            points = map(
+                0..11,
+                (index) -> Lidar::Point {
+                    angle = (first + span * index / 11) % whole_turn,
+                    sight = find_sight(read_pair(bytes, 6 + index * 3)),
+                },
+            ),
+        })
+    }
+
+    type Place: usize ? 0..45
+
+    @function """
+    The low byte comes first.
+    """
+    read_pair(bytes: [u8; 47], place: Place) = u16 {
+        ((bytes[place + 1] as u16) << 8) | bytes[place]
+    }
+
+    find_sight(distance: u16) = Lidar::Sight {
+        when distance {
+            0 -> Unseen
+            1..65_535 -> Seen(distance)
+        }
+    }
+
+    @function """
+    A CRC of 8 bits with the polynomial 0x4D.
+    """
+    find_check(bytes: [u8; 46]) = u8 {
+        for byte in bytes, reduce code: u8 = 0 {
+            for _ in 1..8, reduce rest: u8 = code ^ byte {
+                when rest & 0x80 {
+                    0 -> wrap(rest << 1, u8)
+                    _ -> wrap(rest << 1, u8) ^ 0x4D
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,317 @@
+use Dice
+use Readings
+use Readings::Kept
+
+@doc """
+How many writes a reading of 6 bytes takes with its check.
+"""
+writes: u32 = (11 + Flash::unit) / Flash::unit
+
+slots: u32 = when Flash::unit {
+    4 -> 338
+    _ -> 254
+}
+
+@type """
+A board that keeps readings in flash and loses its power again and again, and a computer that takes
+them at times. values holds what each reading had, and progress how far it came.
+"""
+type World: record {
+    store: Kept::Store<6>
+    taker: Readings::Taker<6>
+    values: [u32; 8192]
+    progress: [State; 8192]
+    newest: u32
+    has_any: bool
+    cuts: u32
+    starts_wrong: u32
+    gone: u32
+    wrong: u32
+    handed: u32
+    last_handed: u32
+    out_of_order: u32
+    passed_over: u32
+    stores: u32
+    written: u32
+}
+
+@type """
+How far a reading came. One that the power cut off may read right at one time and wrong at another,
+and so may one that the store gave up, when the power went before its sector was erased.
+"""
+type State: choice -> u8 {
+    Unused
+    CutOff
+    Written
+    GivenUp
+}
+
+var world_memory: World $ {
+    zeroed
+}
+
+make_bytes(value: u32) = [u8; 6] {
+    [
+        wrap(value, u8),
+        wrap(value >> 8, u8),
+        wrap(value >> 16, u8),
+        wrap(value >> 24, u8),
+        wrap(value, u8) ^ 0x5A,
+        0,
+    ]
+}
+
+is_equal(left: [u8; 6], right: [u8; 6]) = bool {
+    all(zip(left, right), ((one, other)) -> one == other)
+}
+
+@function """
+Adds readings until the power goes or enough are there.
+"""
+measure(change world: World, change space: Region, change dice: Dice::Source) = none {
+    for _ in 1..Dice::take_below(dice, 900) {
+        number = world.store.end
+        value = Dice::take_next(dice)
+        is_kept = Kept::add(world.store, space, make_bytes(value))
+        used = world.store.end -% 1
+        at = place_of(used)
+
+        when is_kept {
+            true -> {
+                world.values[at] = value
+                world.progress[at] = Written
+                world.written = world.written +% 1
+                world.newest = used
+                world.has_any = true
+            }
+            false -> {
+                when world.store.end != number {
+                    true -> {
+                        world.values[at] = value
+                        world.progress[at] = CutOff
+                    }
+                    false -> none
+                }
+
+                ret
+            }
+        }
+    }
+}
+
+@function """
+How many writes the power lasts. Often it goes right after a start, or while a sector begins.
+"""
+count_steps_to_cut(world: World, change dice: Dice::Source) = u32 {
+    left = slots -| (world.store.end -% world.store.base)
+
+    when Dice::take_below(dice, 3) {
+        0 -> Dice::take_below(dice, 2600) +| 1
+        1 -> Dice::take_below(dice, 5) +| 1
+        _ -> (left *| writes) +| Dice::take_below(dice, 16) +| 1
+    }
+}
+
+@function """
+Compares every reading that the store says it holds with what was added.
+"""
+look_through(change world: World) = none {
+    first = world.store.first
+    held = world.store.end -% first
+
+    when world.has_any {
+        true -> {
+            is_there = world.newest -% first < held
+            is_long = held +| 3 >= 15 * slots or first == 0
+
+            when is_there and is_long and held <= 16 * slots {
+                true -> none
+                false -> world.starts_wrong = world.starts_wrong +% 1
+            }
+        }
+        false -> none
+    }
+
+    for count in 1..held {
+        number = first +% count -% 1
+        at = place_of(number)
+        expected = make_bytes(world.values[at])
+        progress = world.progress[at]
+
+        when Kept::read(world.store, number) {
+            Some(bytes) -> when progress != Unused and is_equal(bytes, expected) {
+                true -> none
+                false -> world.wrong = world.wrong +% 1
+            }
+            Nothing -> when progress == Written {
+                true -> world.gone = world.gone +% 1
+                false -> none
+            }
+        }
+    }
+}
+
+@function """
+Lets the computer take readings for some rounds. lose is how many of 1000 messages the line loses.
+"""
+hand_over(change world: World, change dice: Dice::Source, rounds: u32, lose: u32) = none {
+    Kept::renew(world.store)
+
+    for now in 1..rounds {
+        var message: Bounded<u8, 64> = Bounded()
+        is_sent = Kept::transmit(world.store, message, now)
+
+        when is_sent and Dice::take_below(dice, 1000) >= lose {
+            true -> take_all(world, message)
+            false -> none
+        }
+
+        var answer: Bounded<u8, 64> = Bounded()
+        is_answered = Readings::reply(world.taker, answer)
+
+        when is_answered and Dice::take_below(dice, 1000) >= lose {
+            true -> {
+                _ = Kept::hear(world.store, answer)
+            }
+            false -> none
+        }
+    }
+}
+
+take_all(change world: World, change message: Bounded<u8, 64>) = none {
+    when Readings::hear_store(world.taker, message) {
+        NewStore(_) -> when world.has_any {
+            true -> world.stores = world.stores +% 1
+            false -> none
+        }
+        _ -> none
+    }
+
+    for _ in 1..20 {
+        when Readings::read_next(world.taker, message) {
+            Some(reading) -> note(world, reading)
+            Nothing -> none
+        }
+    }
+}
+
+@function """
+Keeps a reading that was handed over. None may be wrong, come twice or come out of order.
+"""
+note(change world: World, reading: Readings::Reading<6>) = none {
+    is_later = reading.number -% world.last_handed -% 1 < 0x8000_0000
+
+    when world.handed == 0 or is_later {
+        true -> none
+        false -> world.out_of_order = world.out_of_order +% 1
+    }
+
+    when is_equal(reading.bytes, make_bytes(world.values[place_of(reading.number)])) {
+        true -> none
+        false -> world.wrong = world.wrong +% 1
+    }
+
+    when world.handed > 0 and is_later {
+        true -> look_at_gap(world, reading.number)
+        false -> none
+    }
+
+    world.handed = world.handed +% 1
+    world.last_handed = reading.number
+}
+
+@function """
+Counts the readings between the last one and this one that still stand in the store.
+"""
+look_at_gap(change world: World, number: u32) = none {
+    for count in 1..min([number -% world.last_handed -% 1, 8191]) {
+        skipped = number -% count
+        is_written = world.progress[place_of(skipped)] == Written
+
+        when Kept::read(world.store, skipped) {
+            Some(_) if is_written -> world.passed_over = world.passed_over +% 1
+            _ -> none
+        }
+    }
+}
+
+place_of(number: u32) = usize -> (number % 8192) as usize
+
+@function """
+Marks what the store gave up, and frees the places for the next numbers.
+"""
+forget_old(change world: World) = none {
+    first = world.store.first
+    end = world.store.end
+
+    for count in 1..(8192 - 16 * slots) {
+        at = place_of(first -% count)
+        world.progress[at] = GivenUp
+    }
+
+    for count in 0..999 {
+        at = place_of(end +% count)
+        world.progress[at] = Unused
+    }
+}
+
+@function """
+One start of the board: it looks at its readings, hands some over and measures until the power goes.
+"""
+live_once(change world: World, change space: Region, change dice: Dice::Source, mark: u32) = none {
+    _ = Kept::open(world.store, space, mark, 50)
+    look_through(world)
+    forget_old(world)
+    lose = Dice::take_below(dice, 2) *% 100
+
+    when Dice::take_below(dice, 3) {
+        0 -> hand_over(world, dice, Dice::take_below(dice, 60), lose)
+        1 -> hand_over(world, dice, 1200, lose)
+        _ -> none
+    }
+
+    Flash::cut_after(count_steps_to_cut(world, dice) as usize)
+    measure(world, space, dice)
+    forget_old(world)
+
+    when Flash::is_cut() {
+        true -> world.cuts = world.cuts +% 1
+        false -> {
+            look_through(world)
+            hand_over(world, dice, Dice::take_below(dice, 2) *% 1200, lose)
+        }
+    }
+
+    Flash::power_on(Dice::take_next(dice))
+}
+
+show_results(change out: Stdout, world: World) = none {
+    is_whole = world.last_handed -% world.newest < 1000 and Kept::count_waiting(world.store) == 0
+    Claims::claim(out, "every reading kept is there after a cut ", world.gone == 0)
+    Claims::claim(out, "the store goes on where it was ", world.starts_wrong == 0)
+    Claims::claim(out, "no reading is wrong ", world.wrong == 0)
+    is_ordered = world.out_of_order == 0 and world.stores <= 1
+    Claims::claim(out, "each comes once and in order ", is_ordered)
+    Claims::claim(out, "all that are there arrive ", is_whole)
+    Claims::claim(out, "all tried ", world.cuts > 500 and world.written > 60_000)
+
+    Claims::claim(out, "none that is there is passed over ", world.passed_over == 0)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns space: Region = flash
+    owns world: World = world_memory
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 81_194_372_709_177 }
+        Readings::clear(world.taker)
+        each(1..900, (round) -> live_once(world, space, dice, 1000 + round))
+        _ = Kept::open(world.store, space, 1, 50)
+        hand_over(world, dice, 1200, 0)
+        look_through(world)
+        show_results(out, world)
+
+        Linux::exit(0)
+    }
+}

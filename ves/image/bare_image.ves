@@ -1,0 +1,274 @@
+module Image::BareImage {
+    use Archives::Applying
+    use Archives::ShownNames
+    use Check::Memory::Regions
+    use Diagnostics::Report
+    use Figures::Counting::Nesting
+    use Image::ChipFacts
+    use Image::HandlerTable
+    use Image::Headers
+    use Image::Homes
+    use Image::Image
+    use Image::Layout
+    use Image::Parts
+    use Image::StartNote
+    use Image::Vectors
+    use Image::Writing
+    use Machine::Registers::Backend
+    use Project::Processors
+    use Project::Settings
+    use Source::Words
+    use Work
+
+    header_room(work: Work::Tables) = u32 {
+        when work.settings.address_bits {
+            64 -> 0x200
+            _ -> 0x100
+        }
+    }
+
+    write(change work: Work::Tables) = none {
+        first_place = header_room(work)
+        flash = region_of(work, Regions::code_word(work), false)
+        memory = region_of(work, Words::word_sram, true)
+        each(1..first_place, (_) -> Writing::byte(work, 0))
+        table_place = first_place +% ChipFacts::write_stage(work, flash.start)
+        table_start = flash.start +% ((table_place -% first_place) as u64)
+        has_levels = Processors::keeps_levels(work)
+
+        when has_levels {
+            true -> none
+            false -> {
+                each(1..Vectors::count(work), (_) -> Writing::word(work, 0))
+                ChipFacts::write_block(work)
+            }
+        }
+
+        work.image.base = flash.start -% first_place
+        Layout::align_code(work, work.image.base)
+        code_place: u32 = length(work.image.file)
+
+        for index in 1..length(work.image.code) {
+            code = work.image.code[index -% 1]
+            Writing::byte(work, code)
+        }
+
+        Layout::place_statics(work, false)
+        Writing::fill_to(work, Layout::largest_align(work))
+        data_place: u32 = length(work.image.file)
+        values_start = start_of_values(work, memory)
+        work.image.data_base = values_start -% data_place
+        Layout::place_statics(work, true)
+        Writing::fill_to(work, 4)
+        data_end: u32 = length(work.image.file)
+        zero_start = work.image.data_base +% data_end
+        small_end = Layout::place_zeroed(work, zero_start, false, 4, 0)
+        zero_end = Layout::place_zeroed(work, small_end, true, 4, 0)
+        code_start = work.image.base +% code_place
+        name_places(work, code_start, data_place, zero_start, zero_end)
+
+        first_row = Image::Row {
+            load = work.image.base +% data_place,
+            run = values_start,
+            zero = zero_start,
+            end = (zero_end +% 3) & 0xFFFF_FFFC,
+        }
+
+        Homes::add_row(work, first_row)
+        fault_stack = Vectors::fault_room(work)
+        Homes::add_used(work, memory.start, memory.start +% fault_stack)
+        Homes::add_used(work, values_start, zero_end)
+        Homes::place_all(work, code_start)
+        Homes::write_rows(work)
+        lines_place: u32 = length(work.image.file)
+        table_static = work.image.table_static
+        fault_stack_static = work.image.fault_stack_static
+
+        work.program.statics[table_static].place = when has_levels {
+            true -> {
+                HandlerTable::write(work, code_start)
+                work.image.base +% lines_place
+            }
+            false -> table_start
+        }
+
+        loaded_end: u32 = length(work.image.file)
+        work.program.statics[fault_stack_static].place = memory.start +% fault_stack
+        Layout::relocate_data(work)
+        Layout::link_code(work, code_place, code_start)
+        Applying::apply(work)
+
+        when has_levels {
+            true -> none
+            false -> {
+                check_table(work, flash, table_start)
+                Vectors::write(work, table_place, values_start, code_start)
+            }
+        }
+
+        work.image.loaded = Image::Loaded {
+            first = first_place,
+            end = loaded_end,
+            address = flash.start,
+        }
+
+        constants = code_place +% ShownNames::code_size(work, code_start)
+        constant_start = work.image.base +% constants
+        data_size = data_end -% data_place
+        rest_start = work.image.base +% data_end
+        rest_size = loaded_end -% data_end
+        zero_size = zero_end -% zero_start
+        Parts::add(work, VectorPart, flash.start, first_place, code_place -| first_place)
+        Parts::add(work, ConstantPart, constant_start, constants, data_place -| constants)
+        Parts::add(work, ValuePart, values_start, data_place, data_size)
+        Parts::add(work, ZeroPart, zero_start, data_end, zero_size)
+        Parts::add(work, LoadPart, rest_start, data_end, rest_size)
+        sections = Headers::write_symbols(work, code_place, code_start)
+        Headers::write(work, Backend::called_at(work, code_start), sections)
+        code_size = data_place -% first_place
+        Headers::write_segment(work, 0, first_place, flash.start, (code_size, code_size), 5)
+        Headers::write_segment(work, 1, data_place, values_start, (data_size, data_size), 6)
+        load_start = work.image.base +% data_place
+        Headers::load_segment_at(work, 1, load_start)
+        Headers::write_segment(work, 2, data_end, zero_start, (0, zero_size), 6)
+        Headers::write_segment(work, 3, data_end, rest_start, (rest_size, rest_size), 4)
+        Headers::count_segments(work, 4)
+
+        when Processors::is_bare_x86(work) {
+            true -> StartNote::write(work, code_start)
+            false -> none
+        }
+
+        check_room(work, flash, (loaded_end -% first_place) as u64)
+        used = max([zero_end -% values_start, (memory.start +% memory.size) -% values_start])
+        check_room(work, memory, used)
+        Nesting::keep_room(work, flash, loaded_end -| first_place, false)
+        Nesting::inspect_room(work, memory, used)
+    } $ {
+        public
+    }
+
+    start_of_values(change work: Work::Tables, memory: Settings::RegionEntry) = u64 {
+        changed = Layout::round_up(Layout::changed_size(work), 4)
+        small_end = Layout::place_zeroed(work, changed, false, 4, 0)
+        size = Layout::place_zeroed(work, small_end, true, 4, 0)
+        align = max([Layout::largest_align(work) as u64, Layout::largest_zeroed(work)])
+        end = memory.start +% memory.size
+
+        when size +% align > memory.size {
+            true -> ret memory.start
+            false -> none
+        }
+
+        (end -% size) / align *% align
+    }
+
+    check_table(change work: Work::Tables, flash: Settings::RegionEntry, start: u64) = none {
+        entries: u64 = Vectors::count(work)
+
+        step: u64 = for _ in 1..8, reduce step: u64 = 128 as u64 {
+            when step < entries *% 4 {
+                true -> step *% 2
+                false -> step
+            }
+        }
+
+        when start % step {
+            0 -> ret
+            _ -> none
+        }
+
+        work.messages.quiet = false
+        Report::start(work, 1610, flash.node)
+        Report::word(work, flash.word)
+        Report::add(work, " must start at a multiple of ")
+        Report::number(work, step)
+        Report::add(work, ", since the vector table stands there")
+        Report::finish(work)
+    }
+
+    name_places(
+        change work: Work::Tables,
+        code_start: u64,
+        data_place: u32,
+        zero_start: u64,
+        zero_end: u64,
+    ) = none {
+        code_static = work.image.code_static
+        load_static = work.image.load_static
+        data_static = work.image.data_static
+        zero_static = work.image.zero_static
+        end_static = work.image.end_static
+        work.program.statics[code_static].place = code_start
+        work.program.statics[load_static].place = work.image.base +% data_place
+        work.program.statics[data_static].place = work.image.data_base +% data_place
+        work.program.statics[zero_static].place = zero_start
+        work.program.statics[end_static].place = (zero_end +% 3) & 0xFFFF_FFFC
+    }
+
+    region_of(change work: Work::Tables, word: u32, is_ram: bool) = Settings::RegionEntry {
+        for region in work.settings.regions {
+            when region.word == word {
+                true -> ret region
+                false -> none
+            }
+        }
+
+        for region in work.settings.regions {
+            when (region.start >= 0x2000_0000) == is_ram {
+                true -> ret region
+                false -> none
+            }
+        }
+
+        work.messages.quiet = false
+
+        Report::named(
+            work,
+            1602,
+            work.settings.node,
+            word,
+            " is a region build.ves does not declare",
+        )
+
+        Settings::RegionEntry {
+            word = word,
+            node = 0,
+            start = 0,
+            size = 0,
+            used = 0,
+            runs_code = true,
+            takes_stores = true,
+            journal_room = 0,
+        }
+    }
+
+    check_room(change work: Work::Tables, region: Settings::RegionEntry, used: u64) = none {
+        when used > region.size -| region.journal_room and region.size > 0 {
+            true -> {
+                work.messages.quiet = false
+
+                node = when work.settings.image_node {
+                    0 -> region.node
+                    given -> given
+                }
+
+                Report::start(work, 1602, node)
+                Report::word(work, region.word)
+                Report::add(work, " is too small for the image")
+
+                when region.journal_room {
+                    0 -> none
+                    room -> {
+                        Report::add(work, " and the ")
+                        Report::number(work, room)
+                        Report::add(work, " bytes of its journals")
+                    }
+                }
+
+                Report::finish(work)
+            }
+            false -> none
+        }
+    }
+}

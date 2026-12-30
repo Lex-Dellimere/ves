@@ -1,0 +1,681 @@
+module LSP::Completion::Wants {
+    use LSP::Completion::Chains
+    use LSP::Completion::ClaimWants
+    use LSP::Completion::Finding
+    use LSP::Looking::Index
+    use LSP::Completion::MeasureWants
+
+    type WantForm: choice -> u8 {
+        NothingWanted
+        FieldWanted
+        PathWanted
+        TypeWanted
+        ModuleWanted
+        RowWanted
+        PartWanted
+        ValueWanted
+        StatementWanted
+        TriggerWanted
+        FrameWanted
+        UnitWanted
+        ClaimWanted
+    } $ {
+        public
+    }
+
+    type Want: record {
+        form: WantForm
+        kind: u32
+        owner: u32
+        start: u32
+        end: u32
+    } $ {
+        public
+    }
+
+    plain(form: WantForm, kind: u32) = Want {
+        Want { form = form, kind = kind, owner = 0, start = 0, end = 0 }
+    }
+
+    line_start(letters: [u8; ..268_435_456], first: u32, end: u32) = u32 {
+        for back in 1..(end -| first) {
+            when letters[end - back] {
+                0x0A -> ret (end -| back) +| 1
+                _ -> none
+            }
+        }
+
+        min([first, end]) as u32
+    } $ {
+        public
+    }
+
+    line_end(letters: [u8; ..268_435_456], start: u32, end: u32) = u32 {
+        for at in start..(end - 1) {
+            when letters[at] {
+                0x0A -> ret at as u32
+                _ -> none
+            }
+        }
+
+        end
+    }
+
+    is_quoted(letters: [u8; ..268_435_456], start: u32, end: u32) = bool {
+        nothing: (bool, bool) = (false, false)
+
+        (inside, in_part) = for at in start..(end - 1), reduce state: (bool, bool) = nothing {
+            (inside, _) = state
+
+            when letters[at] {
+                0x22 -> (not inside, false)
+                0x7B -> (inside, inside)
+                0x7D -> (inside, false)
+                _ -> state
+            }
+        }
+
+        inside and not in_part
+    } $ {
+        public
+    }
+
+    ends_with(letters: [u8; ..268_435_456], first: u32, end: u32, ending: [u8; ..32]) = bool {
+        size: u32 = length(ending)
+
+        when end -| first >= size {
+            true -> all(0..(size - 1), (at) -> letters[(end -| size) +| at] == ending[at])
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    find(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        start: u32,
+    ) = Want {
+        line = line_start(letters, place.first, start)
+
+        when is_quoted(letters, line, start) {
+            true -> ret plain(NothingWanted, 0)
+            false -> none
+        }
+
+        trigger = trigger_start(letters, line, start)
+
+        when trigger {
+            0 -> none
+            _ -> ret Want {
+                form = TriggerWanted,
+                kind = 0,
+                owner = 0,
+                start = trigger,
+                end = start,
+            }
+        }
+
+        last = Chains::byte_before(letters, place.first, start)
+        before = Chains::byte_before(letters, place.first, start -| 1)
+
+        when (last, before) {
+            (0x2E, 0x2F..0xFF) -> {
+                ret plain(FieldWanted, Chains::kind_of(index, place, letters, start -| 1, 0))
+            }
+            (0x3A, 0x3A) -> ret path_want(index, place, letters, line, start)
+            _ -> none
+        }
+
+        end = Chains::skip_spaces(letters, line, start)
+
+        when end <= line {
+            true -> start_want(index, place, letters, start)
+            false -> inner_want(index, place, letters, line, end)
+        }
+    } $ {
+        public
+    }
+
+    trigger_start(letters: [u8; ..268_435_456], line: u32, start: u32) = u32 {
+        head = for at in line..(start - 1), reduce found: u32 = start {
+            when letters[at] != 0x20 and found == start {
+                true -> at as u32
+                false -> found
+            }
+        }
+
+        when head +| 3 <= start and letters[head] == 0x6F and letters[head +| 1] == 0x6E {
+            true -> when letters[head +| 2] {
+                0x20 -> head +| 3
+                _ -> 0
+            }
+            false -> 0
+        }
+    }
+
+    module_path_start(letters: [u8; ..268_435_456], line: u32, end: u32) = u32 {
+        for back in 1..(end -| line) {
+            at = end -| back
+
+            when letters[at] == 0x3A or Finding::is_letter(letters[at]) {
+                true -> none
+                false -> {
+                    after = at +| 1
+                    is_use = ends_with(letters, line, after, "use ")
+
+                    ret when is_use {
+                        true -> after
+                        false -> 0
+                    }
+                }
+            }
+        }
+
+        0
+    }
+
+    path_want(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        line: u32,
+        start: u32,
+    ) = Want {
+        path = module_path_start(letters, line, start)
+
+        when path {
+            0 -> none
+            _ -> ret Want { form = ModuleWanted, kind = 0, owner = 0, start = path, end = start }
+        }
+
+        end = start -| 2
+        from = Finding::name_start(letters, place.first, end)
+        name = Finding::Letters { start = from, count = end -| from }
+        target = Finding::find_module(index, place.file, letters, name)
+
+        want = when Chains::skip_spaces(letters, line, from) > line {
+            true -> {
+                before = Chains::skip_spaces(letters, line, from)
+                inner_want(index, place, letters, line, before)
+            }
+            false -> plain(ValueWanted, 0)
+        }
+
+        owner = when target {
+            0 -> Finding::find_name(index, place.file, place.offset, letters, name)
+            _ -> target
+        }
+
+        Want { form = PathWanted, kind = want.kind, owner = owner, start = from, end = end }
+    }
+
+    start_want(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        start: u32,
+    ) = Want {
+        open = Chains::opening_of(letters, place.first, start, 100_000)
+
+        when open {
+            0 -> ret plain(StatementWanted, 0)
+            _ -> none
+        }
+
+        when letters[open - 1] {
+            0x7B -> none
+            _ -> ret argument_want(index, place, letters, open, start)
+        }
+
+        group = ClaimWants::group_of(letters, place.first, open)
+
+        when group {
+            0 -> none
+            _ -> ret Want {
+                form = ClaimWanted,
+                kind = group,
+                owner = 0,
+                start = open,
+                end = closing_of(letters, open, start),
+            }
+        }
+
+        line = line_start(letters, place.first, open)
+        head = Chains::skip_spaces(letters, line, open -| 1)
+        subject = when_subject(letters, line, head)
+
+        when subject {
+            0 -> none
+            _ -> {
+                kind = Chains::kind_of(index, place, letters, head, 0)
+
+                ret Want {
+                    form = RowWanted,
+                    kind = kind,
+                    owner = 0,
+                    start = open,
+                    end = closing_of(letters, open, start),
+                }
+            }
+        }
+
+        record_want(index, place, letters, open, start)
+    }
+
+    record_want(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        open: u32,
+        start: u32,
+    ) = Want {
+        head = Chains::skip_spaces(letters, place.first, open -| 1)
+        from = Finding::name_start(letters, place.first, head)
+
+        is_type = when from < head {
+            true -> letters[from] >= 0x41 and letters[from] <= 0x5A
+            false -> false
+        }
+
+        when is_type {
+            true -> none
+            false -> ret plain(StatementWanted, 0)
+        }
+
+        number = Chains::symbol_of(index, place, letters, head)
+        symbol = index.symbols[number]
+
+        when symbol.kind {
+            TypeSymbol -> Want {
+                form = PartWanted,
+                kind = symbol.kind_number,
+                owner = number,
+                start = open,
+                end = closing_of(letters, open, start),
+            }
+            _ -> plain(StatementWanted, 0)
+        }
+    }
+
+    when_subject(letters: [u8; ..268_435_456], line: u32, end: u32) = u32 {
+        for back in 5..(end -| line) {
+            at = end -| back
+            is_word = ends_with(letters, line, at +| 5, "when ")
+            is_whole = at == line or not Finding::is_letter(letters[max([at, 1]) - 1])
+
+            when is_word and is_whole {
+                true -> ret at +| 5
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    closing_of(letters: [u8; ..268_435_456], open: u32, start: u32) = u32 {
+        whole: u32 = length(letters)
+        end = min([whole, start +| 100_000])
+
+        _ = for at in open..(end - 1), reduce depth: u32 = 0 {
+            when letters[at] {
+                0x7B -> depth +| 1
+                0x7D -> when depth {
+                    0 -> ret at as u32
+                    _ -> depth -| 1
+                }
+                _ -> depth
+            }
+        }
+
+        end as u32
+    } $ {
+        public
+    }
+
+    has_line_word(
+        index: Index::Table,
+        word: Index::Span,
+        letters: [u8; ..268_435_456],
+        start: u32,
+        end: u32,
+    ) = bool {
+        _ = for at in start..(end - 1), reduce fresh_line: bool = true {
+            byte = letters[at]
+            before = at > start and Finding::is_letter(letters[at - 1])
+
+            when fresh_line and not before and Finding::is_letter(byte) {
+                true -> when starts_word(index, word, letters, at as u32, end) {
+                    true -> ret true
+                    false -> false
+                }
+                false -> byte == 0x0A or byte == 0x2C or (fresh_line and byte == 0x20)
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    starts_word(
+        index: Index::Table,
+        word: Index::Span,
+        letters: [u8; ..268_435_456],
+        at: u32,
+        end: u32,
+    ) = bool {
+        after = at +| word.count
+
+        when after < end {
+            true -> none
+            false -> ret false
+        }
+
+        same = Index::has_word(index, word, letters, at, word.count)
+
+        same and not Finding::is_letter(letters[after])
+    }
+
+    argument_number(letters: [u8; ..268_435_456], open: u32, end: u32) = u32 {
+        state = for at in open..(end - 1), reduce state: (u32, u32, bool) = (0, 0, false) {
+            (number, depth, quoted) = state
+            byte = letters[at]
+
+            when quoted {
+                true -> (number, depth, byte != 0x22)
+                false -> when Chains::bracket_step(byte) {
+                    Opens -> (number, depth +| 1, false)
+                    Closes -> (number, depth -| 1, false)
+                    Quotes -> (number, depth, true)
+                    Neither -> when byte == 0x2C and depth == 0 {
+                        true -> (number +| 1, 0, false)
+                        false -> state
+                    }
+                }
+            }
+        }
+
+        (number, _, _) = state
+
+        number
+    } $ {
+        public
+    }
+
+    parameter_of(index: Index::Table, function: u32, number: u32) = u32 {
+        held = index.symbols[function]
+        first = function +| 1
+        end = min([first +| held.parameter_count, length(index.symbols)])
+
+        when first +| number < end {
+            true -> first +| number
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    argument_want(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        open: u32,
+        end: u32,
+    ) = Want {
+        when letters[max([open, 1]) - 1] {
+            0x28 -> none
+            _ -> ret plain(ValueWanted, 0)
+        }
+
+        function = Chains::symbol_of(index, place, letters, open -| 1)
+
+        when index.symbols[function].kind {
+            FunctionSymbol -> none
+            _ -> ret plain(ValueWanted, 0)
+        }
+
+        parameter = parameter_of(index, function, argument_number(letters, open, end))
+
+        plain(ValueWanted, index.symbols[parameter].kind_number)
+    }
+
+    type_named(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        start: u32,
+        end: u32,
+    ) = u32 {
+        from = start
+
+        for number in 1..(min([length(index.kinds), 24]) - 1) {
+            name = index.kinds[number].name
+
+            when Index::has_word(index, name, letters, from, end -| from) {
+                true -> ret number as u32
+                false -> none
+            }
+        }
+
+        index.symbols[Chains::symbol_of(index, place, letters, end)].kind_number
+    }
+
+    colon_before(letters: [u8; ..268_435_456], line: u32, end: u32) = u32 {
+        for back in 1..(end -| line) {
+            at = end -| back
+
+            is_path = (letters[at] == 0x3A and
+                (letters[at + 1] == 0x3A or letters[max([at, 1]) - 1] == 0x3A))
+
+            when letters[at] == 0x3A and not is_path {
+                true -> ret at +| 1
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    inner_want(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        line: u32,
+        end: u32,
+    ) = Want {
+        last = letters[max([end, 1]) - 1]
+        before = Chains::byte_before(letters, line, end -| 1)
+        head = Chains::skip_spaces(letters, line, end -| 1)
+
+        when ends_with(letters, line, end, "use") {
+            true -> ret plain(ModuleWanted, 0)
+            false -> none
+        }
+
+        when ends_with(letters, line, end, "ret") {
+            true -> ret plain(ValueWanted, result_kind(index, place))
+            false -> none
+        }
+
+        when ends_with(letters, line, end, "record of") {
+            true -> ret plain(TypeWanted, 0)
+            false -> none
+        }
+
+        when MeasureWants::find(index, place, letters, line, end) {
+            FrameMeaning -> ret plain(FrameWanted, 0)
+            UnitMeaning -> ret plain(UnitWanted, 0)
+            PlainMeaning -> none
+        }
+
+        when last {
+            0x3A -> plain(TypeWanted, 0)
+            0x3C -> plain(TypeWanted, 0)
+            0x3D -> when before {
+                0x3D -> plain(ValueWanted, compared_kind(index, place, letters, line, end -| 2))
+                0x21 -> plain(ValueWanted, compared_kind(index, place, letters, line, end -| 2))
+                0x3C -> plain(ValueWanted, compared_kind(index, place, letters, line, end -| 2))
+                0x3E -> plain(ValueWanted, compared_kind(index, place, letters, line, end -| 2))
+                _ -> assigned_want(index, place, letters, line, head)
+            }
+            0x3E -> when before {
+                0x2D -> plain(ValueWanted, block_kind(index, place))
+                _ -> plain(ValueWanted, compared_kind(index, place, letters, line, end -| 1))
+            }
+            0x28 -> argument_want(index, place, letters, end, end)
+            0x2C -> list_want(index, place, letters, end)
+            0x7B -> start_want(index, place, letters, end)
+            _ -> plain(ValueWanted, 0)
+        }
+    }
+
+    list_want(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        end: u32,
+    ) = Want {
+        open = Chains::opening_of(letters, place.first, end, 100_000)
+
+        when open {
+            0 -> ret plain(ValueWanted, 0)
+            _ -> none
+        }
+
+        when letters[open - 1] {
+            0x7B -> {
+                want = record_want(index, place, letters, open, end)
+
+                when want.form {
+                    PartWanted -> want
+                    _ -> plain(ValueWanted, 0)
+                }
+            }
+            _ -> argument_want(index, place, letters, open, end)
+        }
+    }
+
+    compared_kind(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        line: u32,
+        end: u32,
+    ) = u32 {
+        Chains::kind_of(index, place, letters, Chains::skip_spaces(letters, line, end), 0)
+    }
+
+    assigned_want(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        line: u32,
+        end: u32,
+    ) = Want {
+        when Chains::byte_before(letters, line, end) {
+            0x29 -> ret plain(TypeWanted, 0)
+            _ -> none
+        }
+
+        colon = colon_before(letters, line, end)
+
+        when colon {
+            0 -> none
+            _ -> {
+                start = for at in colon..end, reduce first: u32 = colon {
+                    when letters[at] {
+                        0x20 -> first +| 1
+                        _ -> ret plain(ValueWanted, type_named(index, place, letters, first, end))
+                    }
+                }
+
+                ret plain(ValueWanted, type_named(index, place, letters, start, end))
+            }
+        }
+
+        open = Chains::opening_of(letters, place.first, end, 100_000)
+
+        part = when open {
+            0 -> 0
+            _ -> part_kind(index, place, letters, open, end)
+        }
+
+        plain(
+            ValueWanted,
+            when part {
+                0 -> Chains::kind_of(index, place, letters, end, 0)
+                _ -> part
+            },
+        )
+    }
+
+    part_kind(
+        index: Index::Table,
+        place: Chains::Place,
+        letters: [u8; ..268_435_456],
+        open: u32,
+        end: u32,
+    ) = u32 {
+        when letters[max([open, 1]) - 1] {
+            0x7B -> none
+            _ -> ret 0
+        }
+
+        want = record_want(index, place, letters, open, end)
+
+        when want.form {
+            PartWanted -> none
+            _ -> ret 0
+        }
+
+        from = Finding::name_start(letters, place.first, end)
+        name = Finding::Letters { start = from, count = end -| from }
+        number = Chains::member_of(index, want.kind, letters, name)
+
+        when number {
+            4_294_967_295 -> 0
+            _ -> index.members[number].kind
+        }
+    }
+
+    result_kind(index: Index::Table, place: Chains::Place) = u32 {
+        held = index.files[place.file]
+        end = held.symbols +| held.symbol_count
+
+        for number in held.symbols..(end - 1), reduce kind: u32 = 0 {
+            symbol = index.symbols[number]
+            holds = symbol.whole_start <= place.offset and place.offset <= symbol.whole_end
+
+            when holds and symbol.kind == FunctionSymbol {
+                true -> symbol.kind_number
+                false -> kind
+            }
+        }
+    }
+
+    block_kind(index: Index::Table, place: Chains::Place) = u32 {
+        held = index.files[place.file]
+        first = held.facts
+
+        best = for number in first..((first +| held.fact_count) - 1), reduce best: u32 = 0 {
+            fact = index.facts[number]
+            holds = fact.start <= place.offset and place.offset <= fact.end
+            size = fact.end -| fact.start
+            is_better = best == 0 or size < index.facts[best].end -| index.facts[best].start
+
+            when fact.form == BlockFact and holds and is_better {
+                true -> number as u32
+                false -> best
+            }
+        }
+
+        when best {
+            0 -> result_kind(index, place)
+            _ -> index.facts[best].kind
+        }
+    }
+}

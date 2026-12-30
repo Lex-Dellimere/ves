@@ -1,0 +1,282 @@
+@module """
+Writes and erases the flash of the board through the functions of the boot ROM. Any read of flash is
+a bus fault meanwhile, so the calls run from RAM with every interrupt held back: up to 3 ms for a
+unit and 400 ms for a sector, by the data sheet of the W25Q16JV.
+"""
+module Flash {
+    use ROM
+
+    @type """
+    Sectors of one size that follow each other. longest_erase is the time that the data sheet gives
+    for one of them at most, in milliseconds.
+    """
+    type Run: record {
+        count: usize
+        size: usize
+        longest_erase: u32
+    } $ {
+        public
+    }
+
+    start: usize = 0x1000_0000 $ {
+        public
+    }
+
+    runs: [Run; 1] = [Run { count = 512, size = 4KiB, longest_erase = 400 }] $ {
+        public
+    }
+
+    @doc """
+    The bytes that one write programs. The ROM writes whole pages of 256 bytes, and the data sheet
+    lets a page be written in parts, so the rest of the page goes out as ones, which change nothing.
+    """
+    unit: usize = 16 $ {
+        public
+    }
+
+    @doc """
+    Whether a unit takes the same words a second time. The data sheet speaks of erased bytes only.
+    """
+    repeats: bool = false $ {
+        public
+    }
+
+    @function """
+    Which start this is, for a program that lives through several. A chip starts a program afresh.
+    """
+    start_number() = u16 {
+        0
+    } $ {
+        public
+    }
+
+    @doc """
+    How many erases a sector stands.
+    """
+    endurance: u32 = 100_000 $ {
+        public
+    }
+
+    page_words: usize = 64
+
+    page: [u32; page_words] $ {
+        zeroed
+    }
+
+    @doc """
+    The code below, where the core can run it while the flash is away.
+    """
+    room: [u32; 15] $ {
+        zeroed
+    }
+
+    @doc """
+    A copy of the boot stage, which makes the flash readable again, at its full speed.
+    """
+    reader: [u32; page_words] $ {
+        zeroed
+    }
+
+    @doc """
+    The stack of the ROM's functions, so that no figure of the program's own stack has to count it.
+    """
+    own_stack: [u32; 256] $ {
+        zeroed
+    }
+
+    @doc """
+    The calls to carry out, five words each: a function and its four arguments. A zero ends them,
+    and the result of the last one goes behind it.
+    """
+    calls: [u32; 32] $ {
+        zeroed
+    }
+
+    @doc """
+    push r0 to r7, lr and r12, take the stack that the end of this code names, and make each call of
+    the list that it names too. The list and the old stack lie on the new stack meanwhile, since the
+    boot stage changes r4 to r7. The last result goes behind the list, and all registers come back.
+    """
+    caller: [u32; 13] = [
+        0x4660_B5FF, 0x466D_B401, 0x46A5_4C0B, 0xB430_4C09,
+        0x6825_9C00, 0xD007_2D00, 0x68A1_6860, 0x6923_68E2,
+        0x9400_3414, 0xE7F3_47A8, 0xBC30_6060, 0xBC01_46AD,
+        0xBDFF_4684,
+    ]
+
+    place_of(list: usize, index: usize) = usize -> list +% (index *% 4)
+
+    put(list: usize, index: usize, value: usize) = none {
+        Native::store_word(place_of(list, index), value)
+    }
+
+    add_call(index: usize, function: usize, arguments: [usize; 4]) = none {
+        list = bits(ref calls, usize) +% (index *% 20)
+        put(list, 0, function)
+        each(enumerate(arguments), ((place, argument)) -> put(list, place +% 1, argument))
+        put(list, 5, 0)
+    }
+
+    @function """
+    Calls caller, which keeps every register but lr, and puts lr back. It pushes ten
+    registers, 40 bytes, before it takes own_stack.
+    """
+    jump(code: usize) = none {
+        link: u32 = Native::thumb("0100 0110 d111 0ddd")
+        Native::thumb("0100 0111 1aaa a000", code)
+        Native::thumb("0100 0110 1aaa a110", link)
+    } $ {
+        stack 40
+    }
+
+    @function """
+    Makes the calls of the list and gives the result of the last one.
+    """
+    run(count: usize) = usize {
+        code = bits(ref room, usize)
+        each(enumerate(caller), ((index, word)) -> put(code, index, word))
+        put(code, 13, bits(ref calls, usize))
+        put(code, 14, (bits(ref own_stack, usize) +% 1024) & 0xFFFF_FFF8)
+        before: u32 = Native::thumb("1111 0011 1110 1111 1000 dddd 0001 0000")
+        Native::thumb("1011 0110 0111 0010")
+        Native::thumb("1111 0011 1011 1111 1000 1111 0100 1111")
+        Native::thumb("1111 0011 1011 1111 1000 1111 0110 1111")
+        jump(code | 1)
+
+        when before {
+            0 -> Native::thumb("1011 0110 0110 0010")
+            _ -> none
+        }
+
+        Native::load_word(place_of(bits(ref calls, usize), (count *% 5) +% 1))
+    }
+
+    @function """
+    Says whether an address lies in the flash.
+    """
+    is_inside(place: usize) = bool -> place < runs[0].count *% runs[0].size
+
+    @function """
+    Takes the flash off the bus, lets one function of the ROM work on it, and puts it back.
+    """
+    work(function: usize, arguments: [usize; 4]) = bool {
+        join_pads = ROM::find_function(0x49, 0x46)
+        leave_reading = ROM::find_function(0x45, 0x58)
+        flush = ROM::find_function(0x46, 0x43)
+        has_all = join_pads != 0 and leave_reading != 0 and flush != 0 and function != 0
+
+        when has_all {
+            true -> none
+            false -> ret false
+        }
+
+        own_reader = bits(ref reader, usize)
+
+        for index in 0..(page_words - 1) {
+            put(own_reader, index, Native::load_word(place_of(start, index)))
+        }
+
+        add_call(0, join_pads, [0, 0, 0, 0])
+        add_call(1, leave_reading, [0, 0, 0, 0])
+        add_call(2, function, arguments)
+        add_call(3, flush, [0, 0, 0, 0])
+        add_call(4, own_reader | 1, [0, 0, 0, 0])
+        _ = run(5)
+
+        true
+    }
+
+    @function """
+    Reads a word.
+    """
+    read(address: usize) = u32 {
+        wrap(Native::load_word(address), u32)
+    } $ {
+        public
+    }
+
+    @function """
+    Clears the page and the stack of the ROM's functions, which may hold words of the page.
+    """
+    forget_words() = none {
+        each(0..(page_words - 1), (index) -> put(bits(ref page, usize), index, 0xFFFF_FFFF))
+        each(0..255, (index) -> put(bits(ref own_stack, usize), index, 0))
+    }
+
+    @function """
+    Writes one unit with the words from first on. Gives false when the flash did not take it.
+    """
+    program(address: usize, list: [u32; ..1024], first: usize) = bool {
+        place = address -% start
+
+        when is_inside(place) and first +% 3 < length(list) {
+            true -> none
+            false -> ret false
+        }
+
+        lines = bits(ref page, usize)
+        each(0..(page_words - 1), (index) -> put(lines, index, 0xFFFF_FFFF))
+
+        for index in 0..3 {
+            when first +% index < length(list) {
+                true -> put(lines, ((place % 256) / 4) +% index, list[first +% index])
+                false -> none
+            }
+        }
+
+        write_page(place & 0xFFFF_FF00)
+    }
+
+    @function """
+    Writes a whole page of 256 bytes at once, in the time that program takes for one unit. Gives
+    false when the flash did not take it.
+    """
+    program_page(address: usize, list: [u32; page_words]) = bool {
+        place = address -% start
+
+        when is_inside(place) and place % 256 == 0 {
+            true -> none
+            false -> ret false
+        }
+
+        lines = bits(ref page, usize)
+        each(enumerate(list), ((index, word)) -> put(lines, index, word))
+
+        write_page(place)
+    }
+
+    @function """
+    Says whether a write stays inside a region that the program does not run from.
+    """
+    may_change(region: Region, address: usize, size: usize) = bool {
+        code = Native::code_start()
+        runs_there = code >= region.start and code -% region.start < region.size
+
+        not runs_there and Memory::may_change(region, bits(address, addr), size, 4)
+    } $ {
+        public
+    }
+
+    write_page(place: usize) = bool {
+        is_written = work(ROM::find_function(0x52, 0x50), [place, bits(ref page, usize), 256, 0])
+
+        when SecretMemory::is_in_program() {
+            true -> forget_words()
+            false -> none
+        }
+
+        is_written
+    }
+
+    @function """
+    Erases the sector that starts at an address. Gives false when the flash did not erase.
+    """
+    erase(address: usize) = bool {
+        place = address -% start
+
+        when is_inside(place) and place % 4096 == 0 {
+            true -> work(ROM::find_function(0x52, 0x45), [place, 4096, 0x1_0000, 0xD8])
+            false -> false
+        }
+    }
+}

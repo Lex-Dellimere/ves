@@ -1,0 +1,172 @@
+@module """
+The second phase of the f64 tangent, on 128 bits, for the results close to a tie.
+"""
+module Math::Kernel::TangentExact64 {
+    use Math::Float64::Rounding
+    use Math::Kernel::Arcs64
+    use Math::Kernel::Quotient64
+    use Math::Kernel::Tangents64
+    use Math::Kernel::Wide
+    use Processor
+
+    @function """
+    Gives tan(x) / x - 1 in units of 2^-128 from the square of x in units of 2^-142.
+    """
+    find_gain(square: Wide::Wide) = Wide::Wide {
+        seventh: u64 = 0x17_DA36 +% ((square.high * 0x27) >> 64)
+        sixth: u64 = 0xE_B69E_870B +% ((square.high * seventh) >> 64)
+        fifth: u64 = 0x0009_1371_AAF3_611E +% ((square.high * sixth) >> 64)
+
+        fourth = Wide::add(
+            Wide::Wide { high = 5, low = 0x993D_220B_043E_7CCB },
+            Wide::Wide { high = 0, low = (square.high * fifth) >> 64 },
+        )
+
+        third = Wide::add(
+            Wide::Wide { high = 0x0003_7437, low = 0x4374_3743_7437_4374 },
+            Wide::multiply(square, fourth),
+        )
+
+        second = Wide::add(
+            Wide::Wide { high = 0x0002_2222_2222, low = 0x2222_2222_2222_2222 },
+            Wide::multiply(square, third),
+        )
+
+        first = Wide::add(
+            Wide::Wide { high = 0x0001_5555_5555_5555, low = 0x5555_5555_5555_5555 },
+            Wide::multiply(square, second),
+        )
+
+        Wide::multiply(square, first)
+    }
+
+    @function """
+    Gives half the tangent of an angle in the units of its size.
+    """
+    find_half(arc: Arcs64::Arc) = Wide::Wide {
+        gain = Wide::multiply(arc.size, find_gain(Arcs64::square_arc(arc)))
+
+        Wide::add(Wide::lower_by(arc.size, 1), Wide::lower_by(gain, 1))
+    }
+
+    @function """
+    Gives the bits of the tangent of an angle below 2^-7.
+    """
+    round_small(arc: Arcs64::Arc) = u64 {
+        Rounding::join_scaled(find_half(arc), arc.down + 6)
+    } $ {
+        public
+    }
+
+    @type """
+    A tangent over / under * 2^(power - 1017), where under lies from 2^126 to 1.02 * 2^127.
+    """
+    type Parts: record {
+        over: Wide::Wide
+        under: Wide::Wide
+        power: u32
+    }
+
+    one: Wide::Wide = Wide::Wide { high = 0x8000_0000_0000_0000, low = 0 }
+
+    @function """
+    Rounds a quotient. Where the first 53 bits are 1 too small, what is left over still lies on the
+    right side of one half.
+    """
+    round_parts(parts: Parts) = u64 {
+        under = parts.under
+        quotient = Quotient64::divide(parts.over.high, under.high)
+        width = Quotient64::find_width(quotient)
+        whole = quotient >> width
+        left = Wide::subtract(Wide::raise_by(parts.over, 57 - width), Wide::times(under, whole))
+        beyond = Wide::subtract(left, Wide::lower_by(under, 1))
+        up = (beyond.high >> 63) ^ 1
+
+        (whole +% up) +% (((parts.power +% width) as u64) << 52)
+    }
+
+    @function """
+    Gives one over the tangent of an angle below 2^-7.
+    """
+    round_inverse(arc: Arcs64::Arc) = u64 {
+        half = find_half(arc)
+        zeros: u32 = Processor::zeros_above_64(half.high) & 63
+        under = Wide::raise_by(half, zeros -| 1)
+
+        round_parts(Parts { over = one, under = under, power = (1023 + arc.down) +% zeros })
+    }
+
+    @type """
+    A step of an eighth of a turn.
+    """
+    type Row: u32 ? 0..63
+
+    @type """
+    The row beside an angle and the angle from the middle of the row, which counts below 0 where
+    is_below is true.
+    """
+    type Point: record {
+        row: Row
+        arc: Arcs64::Arc
+        is_below: bool
+    }
+
+    @function """
+    Gives left - right where is_minus is true, else left + right.
+    """
+    add_signed(left: Wide::Wide, right: Wide::Wide, is_minus: bool) = Wide::Wide {
+        when is_minus {
+            true -> Wide::subtract(left, right)
+            false -> Wide::add(left, right)
+        }
+    }
+
+    @function """
+    Gives the tangent of a point, or one over it.
+    """
+    find_parts(point: Point, is_inverse: bool) = Parts {
+        raise = Tangents64::raises[point.row]
+        middle = Wide::Wide { high = Tangents64::high[point.row], low = Tangents64::low[point.row] }
+        half = find_half(point.arc)
+        product = Wide::lower_by(Wide::multiply(middle, half), raise + 7)
+
+        sine = add_signed(middle, Wide::lower_by(half, 6 - raise), point.is_below)
+        cosine = add_signed(one, product, not point.is_below)
+
+        when is_inverse {
+            true -> {
+                step = wrap(sine.high >> 63, u32)
+
+                Parts {
+                    over = cosine,
+                    under = Wide::lower_by(sine, step),
+                    power = (1018 + raise) - step,
+                }
+            }
+            false -> Parts { over = sine, under = cosine, power = 1016 - raise }
+        }
+    }
+
+    @function """
+    Gives the bits of the size of the tangent of an angle.
+    """
+    round_tangent(cut: Arcs64::Cut) = u64 {
+        fold = wrap(wrap(cut.place << 25, i32) >> 31, u32)
+        row = (cut.place ^ fold) & 63
+        is_below = Arcs64::is_below(cut) != (fold != 0)
+        is_inverse = (((cut.place >> 6) ^ (cut.place >> 7)) & 1) == 1
+
+        when (row == 0 and is_below, is_inverse) {
+            (true, false) -> round_small(Arcs64::measure_from_edge(cut))
+            (true, true) -> round_inverse(Arcs64::measure_from_edge(cut))
+            _ -> {
+                arc = Arcs64::measure_from_middle(cut)
+                point = Point { row = row, arc = arc, is_below = is_below }
+
+                round_parts(find_parts(point, is_inverse))
+            }
+        }
+    } $ {
+        public
+    }
+}

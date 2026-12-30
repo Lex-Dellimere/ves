@@ -1,0 +1,221 @@
+@module """
+Keeps a ledger of commands through a reset, in memory or in a journal in flash.
+"""
+module Alph::Command::Kept {
+    use Alph::Command::Label
+    use Alph::Command::Packed
+    use Alph::Command::ProgressBytes
+    use Alph::Once
+    use Journal
+    use Link::Parcel::WholeCheck
+
+    @type """
+    count is the length of the answer.
+    """
+    type Place<size: usize>: record {
+        number: u16
+        progress: u8
+        count: u8
+        bytes: [u8; size]
+    } $ {
+        public
+    }
+
+    @type """
+    Holds plain numbers, since memory holds any bits after the power was off. The copy with the
+    later turn is the newer one.
+    """
+    type Copy<places: usize, size: usize>: record {
+        turn: u32
+        sum: u32
+        mark: u32
+        run: u16
+        gone: u16
+        places: [Place<size>; places]
+    } $ {
+        public
+    }
+
+    @type """
+    Put it in a region named noinit. Answers have up to size bytes. What is in memory is lost with
+    the power.
+    """
+    type Ledger<places: usize, size: usize>: record {
+        copies: [Copy<places, size>; 2]
+    } $ {
+        public
+    }
+
+    @function """
+    Writes the older copy first and then the other, so a reset always leaves one of them whole.
+    Gives true when both read back as they were written.
+    """
+    save(
+        change held: Ledger<places, size>,
+        ledger: Once::Ledger<Bounded<u8, size>, places>,
+    ) = bool {
+        var older: Side = 0
+        var turn: u32 = 1
+
+        when find_newest(held) {
+            Some(side) -> {
+                older = 1 - side
+                turn = held.copies[side].turn +% 1
+            }
+            Nothing -> none
+        }
+
+        when write(held, older, turn, ledger) {
+            true -> write(held, 1 - older, turn +% 1, ledger)
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    write(
+        change held: Ledger<places, size>,
+        side: Side,
+        turn: u32,
+        ledger: Once::Ledger<Bounded<u8, size>, places>,
+    ) = bool {
+        held.copies[side].turn = turn
+        held.copies[side].mark = ledger.mark
+        held.copies[side].run = ledger.run
+        held.copies[side].gone = ledger.gone
+
+        for index in 0..(places - 1) {
+            entry = ledger.entries[index]
+            held.copies[side].places[index].number = entry.number
+            held.copies[side].places[index].progress = ProgressBytes::write(entry.progress)
+            held.copies[side].places[index].count = clamp(length(entry.answer), u8)
+
+            for at in 0..(size - 1) {
+                held.copies[side].places[index].bytes[at] = when at < length(entry.answer) {
+                    true -> entry.answer[at]
+                    false -> 0
+                }
+            }
+        }
+
+        held.copies[side].sum = add_up(held.copies[side])
+
+        is_whole(held.copies[side])
+    }
+
+    @function """
+    A command that had started is in doubt then. Gives false when no copy is whole, and leaves the
+    ledger as it is. Then clear it with a new mark, and save it.
+    """
+    load(
+        held: Ledger<places, size>,
+        change ledger: Once::Ledger<Bounded<u8, size>, places>,
+    ) = bool {
+        chosen = when find_newest(held) {
+            Some(side) -> held.copies[side]
+            Nothing -> ret false
+        }
+
+        ledger.mark = chosen.mark
+        ledger.run = chosen.run
+        ledger.gone = chosen.gone
+
+        for index in 0..(places - 1) {
+            place = chosen.places[index]
+            ledger.entries[index].number = place.number
+            ledger.entries[index].progress = ProgressBytes::read(place.progress)
+            ledger.entries[index].answer = read_answer(place)
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    read_answer(place: Place<size>) = Bounded<u8, size> {
+        var answer: Bounded<u8, size> = Bounded()
+
+        for at in 0..(size - 1) {
+            when at < place.count {
+                true -> Label::put(answer, place.bytes[at])
+                false -> none
+            }
+        }
+
+        answer
+    }
+
+    @function """
+    How many numbers pack needs for a ledger of so many places with answers of so many bytes.
+    """
+    count_words_for(places: Packed::Places, size: Packed::AnswerSize) = usize {
+        Packed::count_words(places, size)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a ledger as plain numbers, for a journal in flash. The build stops when there are fewer
+    of them than count_words_for says.
+    """
+    pack(ledger: Once::Ledger<Bounded<u8, size>, places>, change words: [u32; count]) = none {
+        Packed::pack(ledger, words)
+    } $ {
+        public
+    }
+
+    @function """
+    found is the condition of the journal. Gives false when the last record is damaged, was never
+    written or has another form. Then clear the ledger with a new mark, and commit it.
+    """
+    unpack(
+        words: [u32; count],
+        found: Journal::Found,
+        change ledger: Once::Ledger<Bounded<u8, size>, places>,
+    ) = bool {
+        when found {
+            Current -> Packed::unpack(words, ledger)
+            Migrated(_) -> Packed::unpack(words, ledger)
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    find_newest(held: Ledger<places, size>) = Maybe<Side> {
+        when (is_whole(held.copies[0]), is_whole(held.copies[1])) {
+            (false, false) -> Nothing
+            (true, false) -> Some(0)
+            (false, true) -> Some(1)
+            (true, true) -> when held.copies[1].turn -% held.copies[0].turn < 0x8000_0000 {
+                true -> Some(1)
+                false -> Some(0)
+            }
+        }
+    }
+
+    type Side: usize ? 0..1
+
+    is_whole(one: Copy<places, size>) = bool -> one.sum == add_up(one) and one.mark > 0
+
+    add_up(one: Copy<places, size>) = u32 {
+        front: [u32; 4] = [one.turn, one.mark, one.run, one.gone]
+
+        begun = for number in front, reduce sum: u32 = WholeCheck::start {
+            add_number(sum, number)
+        }
+
+        for place in one.places, reduce sum: u32 = begun {
+            numbered = add_number(sum, place.number)
+            told = WholeCheck::add(WholeCheck::add(numbered, place.progress), place.count)
+
+            for byte in place.bytes, reduce inner: u32 = told {
+                WholeCheck::add(inner, byte)
+            }
+        }
+    }
+
+    add_number(sum: u32, number: u32) = u32 {
+        reduce(0..3, sum, (grown, index) -> WholeCheck::add(grown, wrap(number >> (index * 8), u8)))
+    }
+}

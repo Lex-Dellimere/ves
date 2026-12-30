@@ -1,0 +1,168 @@
+use Diary
+use Igniters
+use Report
+use Rocket
+use Rocket::Charges
+use Rocket::Restart
+use Sensor::Air
+use Sensor::BMP388
+use Sensor::ICM42688P
+use Sensor::OverSPI
+use Sensor::Placing
+use Signal
+use Wires
+
+@doc """
+Take these from a simulation of your own rocket.
+"""
+settings: Rocket::Settings = Rocket::Settings {
+    opening_height = 150.0,
+    falling_speed = 20.0,
+    earliest = 3000,
+    latest = 12_000,
+}
+
+@doc """
+The X that is printed on the board of the push sensor points to the nose.
+"""
+placing: Placing::Placing = Placing::Placing { forward = Z, down = AgainstX }
+
+var pages_store: Restart::Pages $ {
+    region noinit
+}
+
+find_now() = u32 -> wrap(Bare::time_now() / 1_000_000, u32)
+
+@doc """
+A rocket with two parachutes, a push sensor and a barometer.
+"""
+reactor Main {
+    owns first_charge: Pin = Wires::first_charge
+    owns second_charge: Pin = Wires::second_charge
+    owns first_test: Pin = Wires::first_test
+    owns second_test: Pin = Wires::second_test
+    owns converter: ADC = adc
+    owns switch: Pin = Wires::switch
+    owns bus: SPI = Wires::sensor_bus
+    owns push_select: Pin = Wires::push_select
+    owns air_select: Pin = Wires::air_select
+    owns buzzer: Pin = Wires::buzzer
+    owns light: Pin = Wires::light
+    owns pages: Restart::Pages = pages_store
+    owns flights: Region = flights
+    var sensor: ICM42688P::Sensor = ICM42688P::make_sensor(placing)
+    var barometer: BMP388::Sensor = BMP388::make_sensor()
+    var rocket: Rocket::Rocket = Rocket::make_rocket(settings, 1ms)
+    var diary: Diary::Diary
+    var report: Report::Report = Report::make_report()
+    var has_igniters: bool = false
+
+    on start {
+        GPIO::low(first_charge)
+        GPIO::low(second_charge)
+        converter = ADC::start(converter)
+        SPI::start(bus)
+        SPI::set_speed(bus, 10_000_000)
+
+        diary = when Restart::go_on(pages, rocket, is_switch_on(switch), find_now()) {
+            true -> Diary::go_on(flights)
+            false -> Diary::open(flights)
+        }
+    }
+
+    on every 1ms {
+        now = find_now()
+
+        when now % 100 {
+            0 -> has_igniters = Igniters::are_whole(converter)
+            _ -> none
+        }
+
+        measured = Rocket::Measured {
+            motion = ICM42688P::read(sensor, bus, push_select, now),
+            air = measure_air(barometer, bus, air_select, now),
+            has_charges = has_igniters,
+            is_on = is_switch_on(switch) and Diary::is_ready(diary),
+        }
+
+        outputs = Rocket::step(rocket, measured, now)
+        set_level(first_charge, outputs.first)
+        set_level(second_charge, outputs.second)
+        Restart::note(pages, rocket, now)
+        keep_diary(diary, flights, rocket, now)
+        is_loud = Signal::is_on(rocket, now)
+        set_level(buzzer, is_loud)
+        set_level(light, is_loud)
+        answer_cable(report, flights, rocket, now)
+    }
+}
+
+is_switch_on(switch: Pin) = bool -> not GPIO::read(switch)
+
+set_level(change pin: Pin, is_high: bool) = none {
+    when is_high {
+        true -> GPIO::high(pin)
+        false -> GPIO::low(pin)
+    }
+}
+
+@function """
+Asks the barometer every 10 milliseconds.
+"""
+measure_air(
+    change barometer: BMP388::Sensor,
+    change bus: SPI,
+    change select: Pin,
+    now: u32,
+) = Maybe<Air::Air> {
+    when now % 10 {
+        0 -> none
+        _ -> ret Nothing
+    }
+
+    answer = OverSPI::obey(bus, select, BMP388::find_order(barometer, now), 1)
+
+    BMP388::hear(barometer, answer, now)
+}
+
+keep_diary(
+    change diary: Diary::Diary,
+    change flights: Region,
+    rocket: Rocket::Rocket,
+    now: u32,
+) = none {
+    when rocket.stage {
+        OnPad -> {
+            Diary::close(diary, flights)
+            Diary::prepare(diary, flights)
+        }
+        Landed -> Diary::close(diary, flights)
+        _ -> Diary::note(diary, flights, rocket, now)
+    }
+}
+
+@function """
+Any byte from the computer on the cable asks for the newest flight.
+"""
+answer_cable(
+    change report: Report::Report,
+    flights: Region,
+    rocket: Rocket::Rocket,
+    now: u32,
+) = none {
+    when rocket.stage {
+        OnPad -> none
+        Landed -> none
+        _ -> ret
+    }
+
+    when LogPort::read() {
+        Some(_) -> Report::begin(report, flights)
+        Nothing -> none
+    }
+
+    when now % 2 {
+        0 -> Report::go_on(report, flights)
+        _ -> none
+    }
+}

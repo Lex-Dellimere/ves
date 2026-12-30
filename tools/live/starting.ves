@@ -1,0 +1,437 @@
+module Live::Starting {
+    use Linux::Children
+    use Linux::Handles
+    use Live::Hardware::Boards
+    use Live::Hardware::GivenWords
+    use Live::Session
+
+    add_program(change session: Session::Table) = none {
+        Children::start_word(session.command)
+        each(session.built_root, (letter) -> Children::add_letter(session.command, letter))
+
+        when session.is_emulated {
+            true -> add_part(session.command, "build/emulated")
+            false -> add_part(session.command, "build/program")
+        }
+
+        Children::end_word(session.command)
+    }
+
+    add_loader(change session: Session::Table) = none {
+        Children::add_word(session.command, "/proc/self/exe")
+        Children::add_word(session.command, "put")
+        Children::start_word(session.command)
+        each(session.built_root, (letter) -> Children::add_letter(session.command, letter))
+        add_part(session.command, "build/program.uf2")
+        Children::end_word(session.command)
+        Children::add_word(session.command, "listen")
+    }
+
+    add_digits(change command: Children::Command, value: usize) = none {
+        when value {
+            0..9 -> Children::add_letter(command, (0x30 + value) as u8)
+            _ -> {
+                rest: usize = value / 10
+                add_digits(command, rest)
+                Children::add_letter(command, (0x30 + (value % 10)) as u8)
+            }
+        }
+    } $ {
+        depth 20
+    }
+
+    add_part(change command: Children::Command, letters: [u8; ..256]) = none {
+        each(letters, (letter) -> Children::add_letter(command, letter))
+    }
+
+    add_socket(
+        change command: Children::Command,
+        name: [u8; ..16],
+        number: usize,
+        handle: usize,
+    ) = none {
+        Children::add_word(command, "-chardev")
+        Children::start_word(command)
+        add_part(command, "socket,id=")
+        add_part(command, name)
+        add_digits(command, number)
+        add_part(command, ",fd=")
+        add_digits(command, handle)
+        Children::end_word(command)
+    } $ {
+        public
+    }
+
+    empty_plan: Children::Plan = Children::Plan {
+        reads_from = Handles::none_open,
+        writes_to = Handles::none_open,
+        reports_to = Handles::none_open,
+        more = Bounded(),
+        is_apart = true,
+        is_traced = false,
+    } $ {
+        public
+    }
+
+    add_stream(
+        change session: Session::Table,
+        handle: usize,
+        name: [u8; ..32],
+        is_log: bool,
+    ) = none {
+        when length(session.streams) < Session::most_streams {
+            true -> none
+            false -> {
+                var unused: usize = handle
+                Handles::close(unused)
+
+                ret
+            }
+        }
+
+        Handles::never_wait(handle)
+
+        var made: Session::Stream = Session::Stream {
+            handle = handle,
+            name = Bounded(),
+            is_log = is_log,
+            holds_faults = false,
+            held = Bounded(),
+            since = 0,
+            signs = Outside,
+        }
+
+        Session::say(made.name, name)
+        Bounded::append(session.streams, made)
+    }
+
+    add_serials(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        board: Boards::Entry,
+    ) = none {
+        for number in 1..board.serials {
+            ends = Handles::make_sockets()
+
+            when ends.is_open {
+                true -> none
+                false -> ret
+            }
+
+            Bounded::append(plan.more, ends.writing)
+            add_socket(session.command, "serial", number, ends.writing)
+            Children::add_word(session.command, "-serial")
+            Children::start_word(session.command)
+            add_part(session.command, "chardev:serial")
+            add_digits(session.command, number)
+            Children::end_word(session.command)
+
+            when number == board.console {
+                true -> {
+                    session.keys = ends.reading
+                    add_stream(session, ends.reading, "output", false)
+                }
+                false -> {
+                    var name: Bounded<u8, 32> = Bounded()
+                    Session::say(name, "serial ")
+                    Bounded::append(name, (0x30 + number) as u8)
+                    add_stream(session, ends.reading, name, false)
+                }
+            }
+        }
+    }
+
+    leave_out_firmware(change session: Session::Table, board: Boards::Entry) = none {
+        when board.leaves_out_firmware {
+            true -> {
+                Children::add_word(session.command, "-bios")
+                Children::add_word(session.command, "none")
+            }
+            false -> none
+        }
+    }
+
+    add_end(change session: Session::Table, board: Boards::Entry, given: [u8; ..64]) = none {
+        session.doubles_code = board.is_pc
+
+        when board.is_pc {
+            true -> {
+                Children::add_word(session.command, "-device")
+                Children::add_word(session.command, "isa-debug-exit,iobase=0xf4,iosize=4")
+            }
+            false -> {
+                Children::add_word(session.command, "-semihosting-config")
+                Children::add_word(session.command, given)
+            }
+        }
+    }
+
+    split_log(change session: Session::Table) = usize {
+        text = Handles::make_pipe()
+
+        when text.is_open and length(session.streams) > 0 {
+            true -> none
+            false -> ret Handles::none_open
+        }
+
+        line = session.streams[0].handle
+        session.streams[0].handle = text.reading
+        session.holder = text.writing
+        Handles::never_wait(text.reading)
+        Handles::never_wait(text.writing)
+
+        line
+    } $ {
+        public
+    }
+
+    add_holder(change session: Session::Table, change plan: Children::Plan) = none {
+        when session.is_held {
+            true -> none
+            false -> ret
+        }
+
+        Bounded::append(plan.more, session.holder)
+        add_socket(session.command, "debug", 0, session.holder)
+        Children::add_word(session.command, "-gdb")
+        Children::add_word(session.command, "chardev:debug0")
+        Children::add_word(session.command, "-S")
+    }
+
+    prepare_machine(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        board: Boards::Entry,
+    ) = none {
+        Children::add_word(session.command, "-M")
+        Children::add_word(session.command, board.machine)
+        leave_out_firmware(session, board)
+        Children::add_word(session.command, "-nodefaults")
+        Children::add_word(session.command, "-display")
+        Children::add_word(session.command, "none")
+        Children::add_word(session.command, "-icount")
+        Children::add_word(session.command, "shift=3")
+        log = Handles::make_sockets()
+
+        when log.is_open {
+            true -> {
+                Bounded::append(plan.more, log.writing)
+                add_socket(session.command, "log", 0, log.writing)
+                add_end(session, board, "enable=on,target=native,chardev=log0")
+                add_stream(session, log.reading, "log", true)
+            }
+            false -> none
+        }
+
+        add_serials(session, plan, board)
+        add_holder(session, plan)
+    }
+
+    finish(change session: Session::Table, board: Boards::Entry, disk: Files) = bool {
+        when session.awaits_disk {
+            true -> Session::say(session.problem, "--disk needs the path of a disk image")
+            false -> none
+        }
+
+        when (board.way, session.starts_from_firmware) {
+            (OnMachine, true) -> GivenWords::add_firmware(session, disk)
+            (OnMachine, false) -> {
+                Children::add_word(session.command, "-kernel")
+                add_program(session)
+            }
+            _ -> none
+        }
+
+        length(session.problem) == 0
+    } $ {
+        public
+    }
+
+    prepare(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        board: Boards::Entry,
+    ) = bool {
+        Bounded::clear(session.command.letters)
+        Bounded::clear(session.command.starts)
+        session.command.overfull = false
+        GivenWords::begin(session)
+        Bounded::clear(session.streams)
+
+        when board.way {
+            Here -> {
+                add_program(session)
+
+                ret true
+            }
+            OnBoard -> {
+                add_loader(session)
+
+                ret true
+            }
+            NoWay -> ret false
+            _ -> none
+        }
+
+        Bounded::clear(session.path)
+
+        when Children::find_program(board.emulator, session.path) {
+            true -> Children::add_word(session.command, session.path)
+            false -> ret false
+        }
+
+        add_processor(session, board)
+
+        when board.way {
+            OnMachine -> prepare_machine(session, plan, board)
+            _ -> add_program(session)
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    add_processor(change session: Session::Table, board: Boards::Entry) = none {
+        when length(board.processor) {
+            0 -> none
+            _ -> {
+                Children::add_word(session.command, "-cpu")
+                Children::add_word(session.command, board.processor)
+            }
+        }
+    } $ {
+        public
+    }
+
+    prepare_for_person(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        board: Boards::Entry,
+    ) = bool {
+        GivenWords::begin(session)
+
+        when board.way {
+            OnMachine -> none
+            _ -> ret prepare(session, plan, board)
+        }
+
+        Bounded::clear(session.path)
+
+        when Children::find_program(board.emulator, session.path) {
+            true -> Children::add_word(session.command, session.path)
+            false -> ret false
+        }
+
+        add_processor(session, board)
+        Children::add_word(session.command, "-M")
+        Children::add_word(session.command, board.machine)
+        leave_out_firmware(session, board)
+        Children::add_word(session.command, "-nodefaults")
+        Children::add_word(session.command, "-display")
+        Children::add_word(session.command, "none")
+        Children::add_word(session.command, "-icount")
+        Children::add_word(session.command, "shift=3")
+        Children::add_word(session.command, "-chardev")
+        Children::add_word(session.command, "stdio,id=keys,signal=on")
+        add_end(session, board, "enable=on,target=native")
+
+        for number in 1..board.serials {
+            Children::add_word(session.command, "-serial")
+
+            when number == board.console {
+                true -> Children::add_word(session.command, "chardev:keys")
+                false -> Children::add_word(session.command, "null")
+            }
+        }
+
+        add_holder(session, plan)
+
+        true
+    } $ {
+        public
+    }
+
+    share_pipe(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        in_pipe: Handles::Ends,
+        out_pipe: Handles::Ends,
+        copy error_pipe: Handles::Ends,
+    ) = none {
+        session.keys = in_pipe.writing
+        Handles::never_wait(session.keys)
+        add_stream(session, out_pipe.reading, "output", false)
+        session.streams[length(session.streams) -| 1].holds_faults = true
+        Handles::close(error_pipe.reading)
+        Handles::close(error_pipe.writing)
+        plan.reports_to = plan.writes_to
+    }
+
+    open_pipes(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        way: Boards::Way,
+    ) = bool {
+        in_pipe = Handles::make_pipe()
+        out_pipe = Handles::make_pipe()
+        error_pipe = Handles::make_pipe()
+        plan.reads_from = in_pipe.reading
+        plan.writes_to = out_pipe.writing
+        plan.reports_to = error_pipe.writing
+
+        when way {
+            OnBoard -> {
+                session.keys = in_pipe.writing
+                Handles::never_wait(session.keys)
+                add_stream(session, out_pipe.reading, "log", true)
+                add_stream(session, error_pipe.reading, "loader", false)
+            }
+            Here -> share_pipe(session, plan, in_pipe, out_pipe, error_pipe)
+            ThroughProgram -> share_pipe(session, plan, in_pipe, out_pipe, error_pipe)
+            _ -> {
+                var unused: usize = in_pipe.writing
+                Handles::close(unused)
+                add_stream(session, out_pipe.reading, "emulator", false)
+                add_stream(session, error_pipe.reading, "emulator", false)
+            }
+        }
+
+        in_pipe.is_open and out_pipe.is_open and error_pipe.is_open
+    } $ {
+        public
+    }
+
+    close_given(change plan: Children::Plan) = none {
+        Handles::close(plan.reads_from)
+
+        when plan.reports_to == plan.writes_to {
+            true -> plan.reports_to = Handles::none_open
+            false -> none
+        }
+
+        Handles::close(plan.writes_to)
+        Handles::close(plan.reports_to)
+        each(0..(length(plan.more) - 1), (index) -> Handles::close(plan.more[index]))
+        Bounded::clear(plan.more)
+    } $ {
+        public
+    }
+
+    close_all(change session: Session::Table) = none {
+        for index in 0..(length(session.streams) - 1) {
+            when session.streams[index].handle == session.keys {
+                true -> session.keys = Handles::none_open
+                false -> none
+            }
+
+            Handles::close(session.streams[index].handle)
+        }
+
+        Handles::close(session.keys)
+        Bounded::clear(session.streams)
+        Bounded::clear(session.to_program)
+    } $ {
+        public
+    }
+}

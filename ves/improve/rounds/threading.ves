@@ -1,0 +1,383 @@
+module Improve::Rounds::Threading {
+    use Improve::Storage::Copying
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Work
+
+    most_small: u32 = 6
+
+    run(change work: Work::Tables) = bool {
+        find_outside(work)
+        var changed: bool = false
+        count = length(work.improve.order)
+
+        for index in 1..(count - 1) {
+            block = work.improve.order[index]
+
+            when is_test(work, block) and thread_block(work, block) {
+                true -> changed = true
+                false -> none
+            }
+        }
+
+        changed
+    } $ {
+        public
+    }
+
+    mark_outside(change work: Work::Tables, block: u32, value: u32) = none {
+        when value == 0 or Graph::home_of(work, value) == block {
+            true -> none
+            false -> work.improve.outside[value -% work.improve.first_operation] = true
+        }
+    }
+
+    find_outside(change work: Work::Tables) = none {
+        Graph::find_homes(work)
+        Bounded::clear(work.improve.outside)
+        each(work.improve.homes, (_) -> Bounded::append(work.improve.outside, false))
+        each(work.improve.order, (block) -> find_outside_in(work, block))
+    }
+
+    find_outside_in(change work: Work::Tables, block: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            reads = Reading::reads(held.kind)
+
+            when reads.many {
+                true -> for index in 1..held.second {
+                    mark_outside(work, block, work.program.operands[held.first +% index -% 1])
+                }
+                false -> none
+            }
+
+            when reads.first {
+                true -> mark_outside(work, block, held.first)
+                false -> none
+            }
+
+            when reads.second {
+                true -> mark_outside(work, block, held.second)
+                false -> none
+            }
+
+            when reads.third {
+                true -> mark_outside(work, block, held.third)
+                false -> none
+            }
+
+            when held.kind {
+                Merge -> mark_ways(work, held)
+                _ -> none
+            }
+
+            held.next
+        }
+    }
+
+    mark_ways(change work: Work::Tables, held: Program::Operation) = none {
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            from = work.program.operands[place]
+
+            when from {
+                0 -> none
+                _ -> mark_outside(work, from, work.program.operands[place +% 1])
+            }
+        }
+    }
+
+    is_outside(work: Work::Tables, value: u32) = bool {
+        index = value -% work.improve.first_operation
+
+        when index < length(work.improve.outside) {
+            true -> work.improve.outside[index]
+            false -> true
+        }
+    }
+
+    is_test(work: Work::Tables, block: u32) = bool {
+        first = work.program.blocks[block].first
+        end = work.program.operations[work.program.blocks[block].last]
+        starts = work.program.operations[first].kind == Merge
+
+        when starts and end.kind == Branch {
+            true -> none
+            false -> ret false
+        }
+
+        _ = for index in 0..64, reduce at: u32 = first {
+            held = work.program.operations[at]
+            is_small = Folding::is_calculation(held.kind) or is_plain(held.kind)
+
+            when (held.kind == Branch, is_small and index < 64) {
+                (true, _) -> ret index <= 32
+                (false, false) -> ret false
+                (false, true) -> none
+            }
+
+            when is_outside(work, at) or held.device {
+                true -> ret false
+                false -> held.next
+            }
+        }
+
+        false
+    }
+
+    is_plain(kind: Program::OperationKind) = bool {
+        when kind {
+            Merge -> true
+            Known -> true
+            Compare -> true
+            ExtendSign -> true
+            Select -> true
+            _ -> false
+        }
+    }
+
+    thread_block(change work: Work::Tables, block: u32) = bool {
+        held = work.improve.places[Graph::index_of(work, block)]
+        var changed: bool = false
+
+        _ = for _ in 1..held.way_count, reduce at: u32 = held.ways {
+            way = work.improve.ways[at]
+
+            when (way.from != block and goes_to(work, way.from, block) and
+                thread_way(work, block, way.from)) {
+                true -> changed = true
+                false -> none
+            }
+
+            way.next
+        }
+
+        changed
+    }
+
+    goes_to(work: Work::Tables, from: u32, block: u32) = bool {
+        end = work.program.operations[work.program.blocks[from].last]
+
+        when end.kind {
+            Jump -> end.first == block
+            Branch -> end.second == block or end.third == block
+            _ -> false
+        }
+    }
+
+    way_value(work: Work::Tables, held: Program::Operation, from: u32) = u32 {
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+
+            when work.program.operands[place] == from {
+                true -> ret work.program.operands[place +% 1]
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    seen_from(work: Work::Tables, block: u32, value: u32) = u32 {
+        when Graph::home_of(work, value) == block {
+            true -> work.improve.values[value -% work.improve.first_operation]
+            false -> value
+        }
+    }
+
+    follow(change work: Work::Tables, block: u32, from: u32) = u32 {
+        _ = for _ in 0..64, reduce at: u32 = work.program.blocks[block].first {
+            held = work.program.operations[at]
+            index = at -% work.improve.first_operation
+
+            when held.kind {
+                Merge -> work.improve.values[index] = way_value(work, held, from)
+                Branch -> {
+                    condition = seen_from(work, block, held.first)
+
+                    when condition != 0 and Folding::is_number(work, condition) {
+                        true -> ret condition
+                        false -> ret 0
+                    }
+                }
+                _ -> {
+                    given = follow_operation(work, block, held)
+                    work.improve.values[index] = given
+                }
+            }
+
+            held.next
+        }
+
+        0
+    }
+
+    follow_operation(change work: Work::Tables, block: u32, held: Program::Operation) = u32 {
+        reads = Reading::reads(held.kind)
+        var made: Program::Operation = held
+        made.first = seen_from(work, block, held.first)
+
+        when reads.second {
+            true -> made.second = seen_from(work, block, held.second)
+            false -> none
+        }
+
+        when reads.third {
+            true -> made.third = seen_from(work, block, held.third)
+            false -> none
+        }
+
+        is_lost = (made.first == 0 or (reads.second and made.second == 0) or
+            (reads.third and made.third == 0))
+
+        when is_lost {
+            true -> 0
+            false -> Folding::simpler(work, made)
+        }
+    }
+
+    thread_way(change work: Work::Tables, block: u32, from: u32) = bool {
+        for _ in length(work.improve.values)..(length(work.improve.homes) - 1) {
+            Bounded::append(work.improve.values, 0)
+        }
+
+        condition = follow(work, block, from)
+        end = work.program.operations[work.program.blocks[block].last]
+
+        target = when condition {
+            0 -> ret false
+            _ -> when Folding::bits_of(work, condition) {
+                0 -> end.third
+                _ -> end.second
+            }
+        }
+
+        when target == block or not can_enter(work, block, target) {
+            true -> ret false
+            false -> none
+        }
+
+        way = way_out(work, from, block, target)
+        add_ways(work, block, target, way)
+        close_ways(work, block, from)
+
+        true
+    }
+
+    can_enter(work: Work::Tables, block: u32, target: u32) = bool {
+        _ = for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[target].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret true
+            }
+
+            value = way_value(work, held, block)
+
+            when value == 0 or seen_from(work, block, value) == 0 {
+                true -> ret false
+                false -> held.next
+            }
+        }
+
+        false
+    }
+
+    way_out(change work: Work::Tables, from: u32, block: u32, target: u32) = u32 {
+        last = work.program.blocks[from].last
+        end = work.program.operations[last]
+
+        when end.kind {
+            Jump -> {
+                work.program.operations[last].first = target
+
+                ret from
+            }
+            _ -> none
+        }
+
+        var made: Program::Operation = Program::empty
+        made.kind = Jump
+        made.first = target
+        made.node = end.node
+        number = Folding::float(work, made)
+        between = Builder::new_block(work)
+        work.program.blocks[between].first = number
+        work.program.blocks[between].last = number
+
+        when end.second == block {
+            true -> work.program.operations[last].second = between
+            false -> work.program.operations[last].third = between
+        }
+
+        between
+    }
+
+    add_ways(change work: Work::Tables, block: u32, target: u32, way: u32) = none {
+        _ = for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[target].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret
+            }
+
+            value = seen_from(work, block, way_value(work, held, block))
+            first = Copying::open_ways(work, held.second +% 1)
+
+            for index in 1..(held.second *% 2) {
+                operand = work.program.operands[held.first +% index -% 1]
+                work.program.operands[first +% index -% 1] = operand
+            }
+
+            place = first +% (held.second *% 2)
+            work.program.operands[place] = way
+            work.program.operands[place +% 1] = value
+            work.program.operations[at].first = first
+            work.program.operations[at].second = held.second +% 1
+
+            when value < work.improve.first_operation +% length(work.improve.homes) {
+                true -> mark_outside(work, way, value)
+                false -> none
+            }
+
+            held.next
+        }
+    }
+
+    close_ways(change work: Work::Tables, block: u32, from: u32) = none {
+        _ = for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[block].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret
+            }
+
+            for way in 1..held.second {
+                place = held.first +% ((way -% 1) *% 2)
+
+                when work.program.operands[place] == from {
+                    true -> {
+                        work.program.operands[place] = 0
+                        work.program.operands[place +% 1] = 0
+                    }
+                    false -> none
+                }
+            }
+
+            held.next
+        }
+    }
+}

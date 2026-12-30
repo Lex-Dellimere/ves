@@ -1,0 +1,337 @@
+module RISCV::Calls::Functions {
+    use ConstantTime::Spans
+    use ConstantTime::Walk
+    use Image::Image
+    use IR::Program
+    use Kept::Marks
+    use Machine::Registers::Addresses
+    use Machine::Halves::NeededBits
+    use Machine::Registers::Allocation
+    use Machine::Halves::Halves
+    use Machine::Registers::Liveness
+    use Machine::Registers::Needs
+    use Machine::Secrecy::SecretMarks
+    use Machine::Registers::RepeatedEnds
+    use Machine::Registers::Shape
+    use Machine::Registers::Threads
+    use RISCV::Selection::Branches
+    use RISCV::Selection::Calculations
+    use RISCV::Calls::Calls
+    use RISCV::Selection::Encoder
+    use RISCV::Calls::Frame
+    use RISCV::Calls::Helpers
+    use RISCV::Selection::Hints
+    use RISCV::Selection::Instructions
+    use RISCV::Selection::MemoryAccess
+    use RISCV::Selection::Moves
+    use RISCV::Selection::Operands
+    use RISCV::Selection::Pairs
+    use RISCV::Calls::Prologue
+    use RISCV::Selection::Selection
+    use RISCV::Selection::Spares
+    use RISCV::Selection::Units
+    use Work
+
+    reach_of(is_wide: bool) = Addresses::Reach {
+        word: u8 = when is_wide {
+            true -> 8
+            false -> 4
+        }
+
+        Addresses::Reach { forward = 2040, backward = 0, word = word, leaves_bases = false }
+    }
+
+    compile(change work: Work::Tables, function: u32) = none {
+        is_wide = Encoder::is_wide(work)
+
+        when is_wide {
+            true -> none
+            false -> Halves::open(work, function)
+        }
+
+        Shape::read(work, function)
+        Needs::find(work)
+        Addresses::find(work, reach_of(is_wide))
+        Shape::read(work, function)
+        Needs::find(work)
+        SecretMarks::find(work)
+
+        NeededBits::find(
+            work,
+            NeededBits::Rules {
+                shifts_words = is_wide,
+                shifts_by_any = false,
+                compares_words = false,
+            },
+        )
+
+        Selection::find(work)
+        Liveness::find(work)
+        Hints::find(work)
+        Allocation::find(work, Selection::kept, Selection::changed)
+        Frame::lay_out(work)
+        Threads::find(work)
+        start: u32 = length(work.image.code)
+        work.image.functions[function].start = start
+        write_until_settled(work, start)
+
+        work.image.functions[function] = Image::Placed {
+            start = start,
+            size = (length(work.image.code) - start) as u32,
+        }
+
+        work.image.stacks[function] = work.riscv.size +% work.riscv.saved_size
+
+        Walk::inspect(work, function)
+        size = Frame::total(work)
+        each(work.riscv.slot_places, (place) -> Marks::note_place(work, place))
+        Marks::note_frame(work, function, size, length(work.riscv.slot_places) as u32)
+        Helpers::write_new(work)
+
+        when is_wide {
+            true -> none
+            false -> Halves::close(work)
+        }
+    } $ {
+        public
+    }
+
+    write_until_settled(change work: Work::Tables, start: u32) = none {
+        fixups: u32 = length(work.image.fixups)
+        faults: u32 = length(work.image.faults)
+        work.riscv.is_measured = false
+
+        _ = for _ in 1..6, reduce before: u32 = 0 {
+            Bounded::shorten(work.image.code, start)
+            Bounded::shorten(work.image.fixups, fixups)
+            Bounded::shorten(work.image.faults, faults)
+            write(work)
+            end: u32 = length(work.image.code)
+
+            when end == before or length(work.riscv.jumps) == 0 {
+                true -> ret
+                false -> none
+            }
+
+            keep_places(work)
+            end
+        }
+    }
+
+    keep_places(change work: Work::Tables) = none {
+        work.riscv.is_measured = true
+        Bounded::clear(work.riscv.old_jumps)
+        Bounded::clear(work.riscv.old_labels)
+
+        for index in 0..(length(work.riscv.jumps) - 1) {
+            place = work.riscv.jumps[index]
+            Bounded::append(work.riscv.old_jumps, place)
+        }
+
+        for index in 0..(length(work.riscv.labels) - 1) {
+            place = work.riscv.labels[index]
+            Bounded::append(work.riscv.old_labels, place)
+        }
+    }
+
+    write(change work: Work::Tables) = none {
+        Bounded::clear(work.riscv.jumps)
+        Bounded::clear(work.riscv.waiting)
+        Bounded::clear(work.riscv.stubs)
+        Bounded::clear(work.riscv.labels)
+        each(0..work.shape.block_count, (_) -> Bounded::append(work.riscv.labels, 0))
+        work.riscv.returned = false
+        Spans::clear(work)
+        Prologue::open(work)
+        Calls::take_parameters(work)
+
+        for index in 0..(length(work.threads.order) - 1) {
+            block = work.threads.order[index]
+            Branches::place_label(work, Shape::block_index(work, block))
+            Spares::enter(work, block, index == 0)
+            write_block(work, block, Threads::after(work, index))
+        }
+
+        Spans::begin(work, 0)
+        Branches::write_stubs(work)
+        Branches::settle_jumps(work)
+    }
+
+    write_block(change work: Work::Tables, block: u32, next: u32) = none {
+        write_operations(work, block, next)
+        end = work.program.operations[work.program.blocks[block].last]
+
+        when end.kind == Jump and RepeatedEnds::repeats(work, end.first, next) {
+            true -> {
+                Spares::enter(work, end.first, false)
+                write_operations(work, end.first, next)
+            }
+            false -> none
+        }
+    }
+
+    write_operations(change work: Work::Tables, block: u32, next: u32) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            operation = work.program.operations[at]
+
+            when Shape::role_of(work, at) {
+                Plain -> {
+                    Spares::begin(work, at)
+                    Spans::begin(work, at)
+                    Marks::note(work, at)
+                    write_operation(work, at, operation, next)
+                }
+                _ -> none
+            }
+
+            operation.next
+        }
+    }
+
+    write_operation(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        next: u32,
+    ) = none {
+        when operation.kind {
+            Parameter -> none
+            Merge -> none
+            Constant -> keep_number(work, number)
+            StaticAddress -> keep_number(work, number)
+            Compare -> Calculations::compare(work, number, operation)
+            Select -> Calculations::select(work, number, operation)
+            ExtendSign -> Calculations::extend_sign(work, number, operation)
+            Load -> MemoryAccess::load(work, number, operation)
+            Store -> MemoryAccess::store(work, operation)
+            CopyMemory -> MemoryAccess::copy_object(work, operation)
+            ClearMemory -> MemoryAccess::clear_object(work, operation)
+            Call -> Calls::call(work, number, operation)
+            Native -> Calls::native(work, number, operation)
+            Instruction -> Instructions::write(work, number, operation)
+            AtomicAdd -> Instructions::change_shared(work, number, operation)
+            AtomicSwap -> Instructions::change_shared(work, number, operation)
+            FaultWhen -> Branches::fault_when(work, number, operation)
+            Jump -> {
+                home = work.shape.values[Shape::index_of(work, number)].home
+                fill_merges(work, home, operation.first)
+
+                when RepeatedEnds::repeats(work, operation.first, next) {
+                    true -> none
+                    false -> jump_on(work, operation.first, next)
+                }
+            }
+            Branch -> Branches::branch(work, number, operation, next)
+            Return -> give_back(work, operation, next)
+            Unreachable -> Encoder::half(work, 0x9002)
+            HighResult -> none
+            AddCarry -> Pairs::write(work, number, operation)
+            SubtractBorrow -> Pairs::write(work, number, operation)
+            CompareWide -> Pairs::write(work, number, operation)
+            MultiplyHigh -> Pairs::write(work, number, operation)
+            MultiplyHighSigned -> Pairs::write(work, number, operation)
+            ShiftLeftHigh -> Pairs::write(work, number, operation)
+            ShiftRightLow -> Pairs::write(work, number, operation)
+            ShiftRightLowSigned -> Pairs::write(work, number, operation)
+            FloatAdd -> Units::calculate(work, number, operation)
+            FloatSubtract -> Units::calculate(work, number, operation)
+            FloatMultiply -> Units::calculate(work, number, operation)
+            FloatDivide -> Units::calculate(work, number, operation)
+            FloatCompare -> Units::compare(work, number, operation)
+            FloatFromInteger -> Units::from_integer(work, number, operation)
+            FloatToInteger -> Units::to_integer(work, number, operation)
+            FloatResize -> Units::resize(work, number, operation)
+            FloatRoot -> Units::square_root(work, number, operation)
+            _ -> Calculations::write(work, number, operation)
+        }
+    }
+
+    keep_number(change work: Work::Tables, number: u32) = none {
+        to = Calculations::target(work, number)
+        Operands::make(work, number, to)
+        Calculations::keep(work, number, to)
+    }
+
+    jump_on(change work: Work::Tables, target: u32, next: u32) = none {
+        when Threads::is_next(work, target, next) {
+            true -> none
+            false -> Branches::jump(work, Threads::label_of(work, target))
+        }
+    }
+
+    give_back(change work: Work::Tables, operation: Program::Operation, next: u32) = none {
+        when operation.first {
+            0 -> none
+            _ -> Moves::add(work, operation.first, Frame::departure(work, 0))
+        }
+
+        when operation.second {
+            0 -> none
+            _ -> Moves::add(work, operation.second, Frame::departure(work, 1))
+        }
+
+        Moves::run(work)
+        _ = next
+
+        when work.riscv.returned and not Prologue::is_empty(work) {
+            true -> Branches::jump(work, Branches::return_label(work))
+            false -> {
+                Branches::place_label(work, Branches::return_label(work))
+                work.riscv.returned = true
+                Prologue::leave(work)
+            }
+        }
+    }
+
+    fill_merges(change work: Work::Tables, from: u32, target: u32) = none {
+        first = work.program.blocks[target].first
+
+        _ = for _ in 0..1_000_000, reduce at: u32 = first {
+            operation = work.program.operations[at]
+
+            when at != 0 and operation.kind == Merge {
+                true -> none
+                false -> {
+                    Moves::run(work)
+
+                    ret
+                }
+            }
+
+            when Shape::role_of(work, at) {
+                Plain -> fill_merge(work, from, at, operation)
+                _ -> none
+            }
+
+            operation.next
+        }
+    }
+
+    fill_merge(
+        change work: Work::Tables,
+        from: u32,
+        merge: u32,
+        operation: Program::Operation,
+    ) = none {
+        for index in 0..(operation.second - 1) {
+            place = operation.first +% wrap(index *% 2, u32)
+
+            when work.program.operands[place] == from {
+                true -> {
+                    value = work.program.operands[place +% 1]
+                    Moves::add(work, value, Frame::location(work, merge))
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+}

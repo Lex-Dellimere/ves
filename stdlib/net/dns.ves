@@ -1,0 +1,237 @@
+@module """
+Finds the address of a computer by its name (RFC 1035).
+"""
+module Net::DNS {
+    use Net::DNS::Answer
+    use Net::DNS::Name
+    use Net::DNS::Question
+    use Net::IP
+    use Net::IP::Header
+    use Net::IP::Text
+    use Net::UDP
+    use Time
+
+    @type """
+    Idle: nobody has asked. Missing: the network says that no computer has this name. Silent: no
+    server has answered.
+    """
+    type Stage: choice -> u8 {
+        Idle
+        Asking
+        Known
+        Missing
+        Silent
+    } $ {
+        public
+    }
+
+    @type """
+    number and port are other ones for each question. span is how long the address is good, and
+    is_written says that the address stood in the place of the name, so it is always good.
+    """
+    type Finder: record {
+        stage: Stage
+        is_written: bool
+        name: Bounded<u8, 253>
+        address: IP::Address
+        number: u16
+        port: u16
+        asked_at: Time::Moment
+        pause: Time::Span
+        tries: u8
+        known_at: Time::Moment
+        span: Time::Span
+    } $ {
+        public
+    }
+
+    @doc """
+    The port where a server for names listens.
+    """
+    server_port: u16 = 53 $ {
+        public
+    }
+
+    @doc """
+    The ports from which questions go out are those from here on.
+    """
+    first_port: u16 = 0xC000
+
+    @doc """
+    The first pause before a question is asked again, which doubles each time, and how often.
+    """
+    first_pause: Time::Span = 1_000
+
+    most_tries: u8 = 5
+
+    @doc """
+    The longest time that an address is kept, in seconds: a day.
+    """
+    longest: u32 = 86_400
+
+    @function """
+    Forgets the name that is being looked up, and its answer.
+    """
+    clear(change finder: Finder) = none {
+        finder.stage = Idle
+    } $ {
+        public
+    }
+
+    @function """
+    seed has to be a number that nobody can guess. An address in the place of a name is known at
+    once. Gives false for a text that is neither, and leaves the finder as it was.
+    """
+    find(change finder: Finder, name: [u8; ..256], seed: u32) = bool {
+        when Text::read_address(name) {
+            Some(address) -> {
+                finder.address = address
+                finder.is_written = true
+                finder.stage = Known
+
+                ret true
+            }
+            Nothing -> none
+        }
+
+        wanted = Name::remove_last_dot(name)
+
+        when Name::is_name(wanted) and length(wanted) <= Name::most_letters {
+            true -> none
+            false -> ret false
+        }
+
+        Bounded::clear(finder.name)
+        Bounded::append_all(finder.name, wanted)
+        finder.is_written = false
+        finder.stage = Asking
+        finder.number = wrap(seed, u16)
+        finder.port = first_port | wrap(seed >> 16, u16)
+        finder.tries = 0
+        finder.pause = 0
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Gives Nothing when the address is not known or its time is over.
+    """
+    find_address(finder: Finder, now: Time::Moment) = Maybe<IP::Address> {
+        is_good = finder.is_written or not Time::is_over(finder.known_at, now, finder.span)
+
+        when finder.stage == Known and is_good {
+            true -> Some(finder.address)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    A span of 0 is over for good. A longer one would begin again when the clock wraps after 49 days.
+    """
+    forget_old(change finder: Finder, now: Time::Moment) = none {
+        when Time::is_over(finder.known_at, now, finder.span) {
+            true -> finder.span = 0
+            false -> none
+        }
+    }
+
+    @function """
+    Fills a packet with the question for a server, when it is time to ask. Call it often. Room for
+    300 bytes is enough for each name.
+    """
+    transmit(
+        change finder: Finder,
+        change host: IP::Host,
+        server: IP::Address,
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        forget_old(finder, now)
+
+        when finder.stage == Asking and Time::is_over(finder.asked_at, now, finder.pause) {
+            true -> none
+            false -> ret false
+        }
+
+        when finder.tries >= most_tries {
+            true -> {
+                finder.stage = Silent
+
+                ret false
+            }
+            false -> none
+        }
+
+        question = Question::write(finder.name, finder.number)
+        is_sent = UDP::write(host, packet, server, server_port, finder.port, question)
+
+        when is_sent {
+            true -> note_question(finder, now)
+            false -> none
+        }
+
+        is_sent
+    } $ {
+        public
+    }
+
+    note_question(change finder: Finder, now: Time::Moment) = none {
+        finder.pause = first_pause << min([finder.tries, 4])
+        finder.tries = finder.tries +| 1
+        finder.asked_at = now
+    }
+
+    @function """
+    Gives true when the message answers the question, so stage says what is known. A server that has
+    trouble is asked again.
+    """
+    receive(
+        change finder: Finder,
+        server: IP::Address,
+        packet: [u8; ..1500],
+        message: UDP::Message,
+        now: Time::Moment,
+    ) = bool {
+        when finder.stage == Asking and is_for(finder, server, packet, message) {
+            true -> none
+            false -> ret false
+        }
+
+        end = message.first +| message.count
+
+        when Answer::read(finder.name, packet, message.first, end) {
+            Useless -> false
+            NoAddress -> {
+                finder.stage = Missing
+                true
+            }
+            HasAddress(found) -> {
+                finder.address = found.address
+                finder.span = max([min([found.seconds, longest]), 1]) * 1000
+                finder.known_at = now
+                finder.stage = Known
+                true
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_for(
+        finder: Finder,
+        server: IP::Address,
+        packet: [u8; ..1500],
+        message: UDP::Message,
+    ) = bool {
+        is_from = message.from == server and message.from_port == server_port
+        end = message.first +| message.count
+        is_long = message.count >= Answer::front_size and end <= length(packet)
+        number = Header::read_pair(packet, message.first)
+
+        is_from and is_long and message.to_port == finder.port and number == finder.number
+    }
+}

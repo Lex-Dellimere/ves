@@ -1,0 +1,354 @@
+module Thumb::Encoding::Fields {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Thumb::Encoding::Registers
+    use Work
+
+    type Insert: record {
+        word: u32
+        value: u32
+        place: u32
+        count: u32
+        shifted: u32
+        masked: u32
+        cleared: u32
+    } $ {
+        public
+    }
+
+    may_join(work: Work::Tables, value: u32) = bool {
+        held = work.shape.values[Shape::index_of(work, value)]
+
+        (held.role == Plain and held.use_count == 1) or held.role == Joined
+    }
+
+    cleared_field(work: Work::Tables, operand: u32) = u32 {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when held.kind == AndBits and may_join(work, value) {
+            true -> none
+            false -> ret 0
+        }
+
+        when Operands::number_of(work, held.second) {
+            Some(mask) -> Immediates::opposite(mask)
+            Nothing -> 0
+        }
+    }
+
+    insert(work: Work::Tables, held: Program::Operation) = Maybe<Insert> {
+        when held.kind == OrBits and not Patterns::is_cut(held) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when insert_into(work, held.first, held.second) {
+            Some(found) -> Some(found)
+            Nothing -> insert_into(work, held.second, held.first)
+        }
+    } $ {
+        public
+    }
+
+    insert_into(work: Work::Tables, word: u32, value: u32) = Maybe<Insert> {
+        field = cleared_field(work, word)
+        place = lowest_place(field)
+        count = Immediates::low_bits(field >> place as Registers::Bit)
+
+        when field != 0 and count > 0 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        cleared = Shape::source(work, word)
+        outer = Shape::source(work, value)
+        held = work.program.operations[outer]
+
+        by = when Operands::number_of(work, held.second) {
+            Some(number) -> number
+            Nothing -> 32
+        }
+
+        is_shift = (held.kind == ShiftLeft and by == place and may_join(work, outer) and
+            not Patterns::drops_bits(work, held))
+
+        is_scaled = (held.kind == Multiply and Immediates::power_of(by) == place and
+            may_join(work, outer) and not Patterns::is_cut(held))
+
+        inner = when is_shift or is_scaled {
+            true -> Shape::source(work, held.first)
+            false -> outer
+        }
+
+        moved = inner != outer or place == 0
+        mask = work.program.operations[inner]
+
+        is_masked = when Operands::number_of(work, mask.second) {
+            Some(bits_kept) -> mask.kind == AndBits and Immediates::low_bits(bits_kept) == count
+            Nothing -> false
+        }
+
+        when moved and is_masked and may_join(work, inner) {
+            true -> Some(Insert {
+                word = work.program.operations[cleared].first,
+                value = mask.first,
+                place = place,
+                count = count,
+                shifted = outer,
+                masked = inner,
+                cleared = cleared,
+            })
+            false -> Nothing
+        }
+    }
+
+    lowest_place(field: u32) = u32 {
+        for place in 0..31 {
+            turn: Registers::Bit = place as Registers::Bit
+
+            when ((field >> turn) & 1) == 1 {
+                true -> ret turn
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    write_insert(change work: Work::Tables, number: u32, found: Insert) = none {
+        value = Operands::in_register(work, found.value)
+        word = Operands::in_register(work, found.word)
+        target = Operands::target(work, number)
+
+        to = when target == value and word != target {
+            true -> Registers::spare(work)
+            false -> target
+        }
+
+        Encoder::move(work, to, word)
+        Encoder::insert_bits(work, to, value, found.place, found.count)
+        Operands::keep(work, number, to)
+    } $ {
+        public
+    }
+
+    type Turn: record {
+        value: u32
+        by: u32
+        left: u32
+        right: u32
+        register: u32
+    } $ {
+        public
+    }
+
+    rotation(work: Work::Tables, held: Program::Operation) = Maybe<Turn> {
+        when held.kind == OrBits and not Patterns::is_cut(held) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        first = Shape::source(work, held.first)
+        second = Shape::source(work, held.second)
+
+        when work.program.operations[first].kind {
+            ShiftLeft -> rotation_of(work, first, second)
+            ShiftRight -> rotation_of(work, second, first)
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    is_rest(work: Work::Tables, rest: u32, count: u32) = bool {
+        held = work.program.operations[Shape::source(work, rest)]
+
+        is_whole = when Operands::number_of(work, held.first) {
+            Some(whole) -> whole == 32
+            Nothing -> false
+        }
+
+        is_same = Shape::source(work, held.second) == Shape::source(work, count)
+
+        held.kind == Subtract and is_whole and is_same
+    }
+
+    rotation_of(work: Work::Tables, left: u32, right: u32) = Maybe<Turn> {
+        one = work.program.operations[left]
+        two = work.program.operations[right]
+
+        fits = (one.kind == ShiftLeft and two.kind == ShiftRight and one.width == 4 and
+            Shape::source(work, one.first) == Shape::source(work, two.first) and
+            may_join(work, left) and may_join(work, right))
+
+        when fits {
+            true -> none
+            false -> ret Nothing
+        }
+
+        found: Turn = Turn { value = one.first, by = 0, left = left, right = right, register = 0 }
+
+        when (Operands::number_of(work, one.second), Operands::number_of(work, two.second)) {
+            (Some(up), Some(down)) -> when up +% down == 32 and down > 0 and down < 32 {
+                true -> {
+                    var turn: Turn = found
+                    turn.by = down
+                    Some(turn)
+                }
+                false -> Nothing
+            }
+            (Nothing, Nothing) -> {
+                when is_rest(work, two.second, one.second) {
+                    true -> {
+                        var turn: Turn = found
+                        turn.register = two.second
+
+                        ret Some(turn)
+                    }
+                    false -> none
+                }
+
+                when is_rest(work, one.second, two.second) {
+                    true -> {
+                        var turn: Turn = found
+                        turn.register = two.second
+                        Some(turn)
+                    }
+                    false -> Nothing
+                }
+            }
+            _ -> Nothing
+        }
+    }
+
+    type Bytes: record {
+        root: u32
+        from: [u8; 4]
+        good: bool
+    } $ {
+        public
+    }
+
+    plain_bytes(root: u32) = Bytes -> Bytes { root = root, from = [1, 2, 3, 4], good = true }
+
+    no_bytes: Bytes = Bytes { root = 0, from = [0, 0, 0, 0], good = false }
+
+    longest_chain: u32 = 40
+
+    bytes_of(work: Work::Tables, operand: u32, level: u32) = Bytes {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        is_read = level < longest_chain and may_join(work, value)
+
+        when level == 0 or is_read {
+            true -> none
+            false -> ret plain_bytes(value)
+        }
+
+        number = when Operands::number_of(work, held.second) {
+            Some(found) -> found
+            Nothing -> 1
+        }
+
+        when (held.kind, number % 8) {
+            (OrBits, _) -> joined_bytes(work, held, level +| 1)
+            (AndBits, _) -> masked_bytes(bytes_of(work, held.first, level +| 1), number, value)
+            (ShiftLeft, 0) -> when held.width {
+                4 -> moved_bytes(bytes_of(work, held.first, level +| 1), number / 8, true)
+                _ -> plain_bytes(value)
+            }
+            (ShiftRight, 0) -> moved_bytes(
+                bytes_of(work, held.first, level +| 1),
+                number / 8,
+                false,
+            )
+            _ -> plain_bytes(value)
+        }
+    } $ {
+        depth 64
+    }
+
+    joined_bytes(work: Work::Tables, held: Program::Operation, level: u32) = Bytes {
+        one = bytes_of(work, held.first, level)
+        two = bytes_of(work, held.second, level)
+
+        when one.good and two.good and one.root == two.root {
+            true -> none
+            false -> ret no_bytes
+        }
+
+        var whole: Bytes = one
+
+        for index in 0..3 {
+            given = two.from[index]
+
+            when (one.from[index] == 0, given == 0) {
+                (_, true) -> none
+                (true, false) -> whole.from[index] = given
+                (false, false) -> whole.good = false
+            }
+        }
+
+        whole
+    } $ {
+        depth 64
+    }
+
+    masked_bytes(given: Bytes, mask: u32, value: u32) = Bytes {
+        var kept: Bytes = given
+
+        for index in 0..3 {
+            part = (mask >> (index * 8) as Registers::Bit) & 0xFF
+
+            when part {
+                0 -> kept.from[index] = 0
+                0xFF -> none
+                _ -> ret plain_bytes(value)
+            }
+        }
+
+        kept
+    }
+
+    moved_bytes(given: Bytes, by: u32, is_left: bool) = Bytes {
+        var moved: Bytes = given
+
+        for index in 0..3 {
+            place: u32 = index as u32
+
+            source = when is_left {
+                true -> place -% by
+                false -> place +% by
+            }
+
+            moved.from[index] = when source {
+                0..3 -> given.from[source]
+                _ -> 0
+            }
+        }
+
+        moved
+    }
+
+    reversed(work: Work::Tables, number: u32, held: Program::Operation) = Maybe<u32> {
+        when held.kind == OrBits and not Patterns::is_cut(held) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        found = bytes_of(work, number, 0)
+        turns = all(0..3, (index) -> found.from[index] == 4 - index)
+
+        when found.good and turns {
+            true -> Some(found.root)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,207 @@
+module Thumb::Selection::Counters {
+    use IR::Program
+    use IR::Reaching
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Immediates
+    use Work
+
+    find(change work: Work::Tables) = bool {
+        var changed: bool = false
+
+        for block in work.shape.order {
+            end = work.program.blocks[block].last
+
+            when work.program.operations[end].kind == Branch and settle(work, block, end) {
+                true -> changed = true
+                false -> none
+            }
+        }
+
+        changed
+    } $ {
+        public
+    }
+
+    uses_of(work: Work::Tables, value: u32) = u32 {
+        work.shape.values[Shape::index_of(work, value)].use_count
+    }
+
+    settle(change work: Work::Tables, block: u32, end: u32) = bool {
+        test = Shape::source(work, work.program.operations[end].first)
+        held = work.program.operations[test]
+        is_equality = held.condition == Equal or held.condition == NotEqual
+
+        when held.kind == Compare and is_equality and uses_of(work, test) == 1 {
+            true -> none
+            false -> ret false
+        }
+
+        counter = Shape::source(work, held.first)
+        next = next_of(work, counter)
+
+        when next {
+            0 -> ret false
+            _ -> none
+        }
+
+        home = work.shape.values[Shape::index_of(work, next)].home
+        is_ours = home == block and uses_of(work, next) == 1 and not follows(work, test, next)
+
+        when is_ours {
+            true -> none
+            false -> ret false
+        }
+
+        step = work.program.operations[Shape::source(work, work.program.operations[next].second)]
+
+        when step.kind == Constant and step.constant > 0 and step.constant < 256 {
+            true -> none
+            false -> ret false
+        }
+
+        header = work.shape.values[Shape::index_of(work, counter)].home
+        leaves = Reaching::leaves_when_equal(work, work.program.operations[end], held, header)
+        may_pass = leaves and step.constant == 1
+
+        when raise(work, (test, counter, next), step.constant, may_pass) {
+            true -> true
+            false -> sink(work, block, end, counter, next)
+        }
+    }
+
+    next_of(work: Work::Tables, counter: u32) = u32 {
+        held = work.program.operations[counter]
+
+        when held.kind {
+            Merge -> none
+            _ -> ret 0
+        }
+
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+            is_reached = block != 0 and work.shape.places[Shape::block_index(work, block)].reached
+
+            when is_reached {
+                true -> {
+                    value = Shape::source(work, work.program.operands[place +% 1])
+                    sum = work.program.operations[value]
+                    is_step = sum.kind == Add and Shape::source(work, sum.first) == counter
+
+                    when is_step {
+                        true -> ret value
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    follows(work: Work::Tables, test: u32, next: u32) = bool {
+        after = work.program.operations[work.program.operations[next].next]
+        _ = test
+
+        after.kind == AddCarry
+    }
+
+    is_cut(held: Program::Operation) = bool -> held.third == 1 and held.width < 4
+
+    raise(change work: Work::Tables, parts: (u32, u32, u32), step: u64, may_pass: bool) = bool {
+        (test, counter, next) = parts
+        last = Shape::source(work, work.program.operations[test].second)
+        end = work.program.operations[last]
+        held = work.program.operations[counter]
+        wraps = is_cut(work.program.operations[next])
+        stays_below = end.kind == Constant and not held.negative and held.high <= end.constant
+
+        when wraps and not (stays_below and may_pass) {
+            true -> ret false
+            false -> none
+        }
+
+        by = work.program.operations[Shape::source(work, end.second)]
+
+        is_step_less = (end.kind == Subtract and not is_cut(end) and by.kind == Constant and
+            by.constant == step)
+
+        raised: u32 = wrap(end.constant, u32) +% wrap(step, u32)
+
+        fits = when work.settings.is_small {
+            true -> end.kind == Constant and raised <= 0xFF
+            false -> end.kind == Constant and Immediates::fits_compare(raised)
+        }
+
+        when (is_step_less, fits) {
+            (true, _) -> work.program.operations[test].second = end.first
+            (false, true) -> work.program.operations[test].constant = step
+            _ -> ret false
+        }
+
+        work.program.operations[test].first = next
+        work.program.operations[next].third = 0
+        work.program.operations[next].width = 4
+
+        true
+    }
+
+    sink(change work: Work::Tables, block: u32, end: u32, counter: u32, next: u32) = bool {
+        held = work.program.operations[end]
+        way = way_with(work, counter, next)
+        is_arm = way != block and (held.second == way or held.third == way)
+        single = work.shape.places[Shape::block_index(work, way)].way_count == 1
+
+        when is_arm and single {
+            true -> none
+            false -> ret false
+        }
+
+        before = before_of(work, block, next)
+        after = work.program.operations[next].next
+
+        when before {
+            0 -> work.program.blocks[block].first = after
+            _ -> work.program.operations[before].next = after
+        }
+
+        work.program.operations[next].next = work.program.blocks[way].first
+        work.program.blocks[way].first = next
+
+        true
+    }
+
+    way_with(work: Work::Tables, counter: u32, next: u32) = u32 {
+        held = work.program.operations[counter]
+
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            value = work.program.operands[place +% 1]
+
+            when Shape::source(work, value) == next {
+                true -> ret work.program.operands[place]
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    before_of(work: Work::Tables, block: u32, wanted: u32) = u32 {
+        first = work.program.blocks[block].first
+
+        (_, found) = for _ in 1..10_000_000, reduce state: (u32, u32) = (first, 0) {
+            (at, before) = state
+
+            when at == wanted or at == 0 {
+                true -> ret before
+                false -> none
+            }
+
+            (work.program.operations[at].next, at)
+        }
+
+        found
+    }
+}

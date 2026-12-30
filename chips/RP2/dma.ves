@@ -1,0 +1,612 @@
+@module """
+Transfers between memory and devices that run beside the cores. A transfer takes its buffer, and its
+token gives the buffer back. Any channel serves any device in the table. These faults
+have codes of their own: V1004, the device asks for no transfers or its items have another width;
+V1005, DMA can't reach the memory; V1006, the channel still runs; V1007, the bus refused the
+transfer.
+"""
+module DMA {
+    converter_samples: usize = Places::converter +% 12
+    converter_control: usize = Places::converter
+    converter_state: usize = Places::converter +% 8
+
+    @doc """
+    Where each channel's buffer and its size in bytes lie, since the registers of a channel move on.
+    """
+    kept: [u32; 32] $ {
+        zeroed
+    }
+
+    channels: usize = 0x5000_0000
+    seen_interrupts: usize = 0x5000_0400
+    heard_interrupts: usize = 0x5000_0404
+    waiting_interrupts: usize = 0x5000_040C
+    abort_register: usize = DMAShape::abort_register
+
+    @doc """
+    Bits of the control register of a channel: on, the read or the write address moves on, busy, and
+    the three errors.
+    """
+    is_on: usize = 1
+
+    moves_read: usize = 0x10
+    moves_write: usize = DMAShape::moves_write
+    is_busy: usize = DMAShape::is_busy
+    failed: usize = 0xE000_0000
+
+    registers(channel: usize) = usize -> channels +% ((channel & 15) *% 0x40)
+
+    mask(channel: usize) = usize {
+        one: usize = 1
+
+        one << (channel & 15)
+    }
+
+    @function """
+    The channels share a few lines. Each line has registers of its own, 16 bytes apart.
+    """
+    side(channel: usize) = usize -> (channel & DMAShape::line_bits) *% 16
+
+    keep(channel: usize, slot: usize, value: usize) = none {
+        Native::store_word(bits(ref kept, usize) +% ((channel & 15) *% 8) +% (slot *% 4), value)
+    }
+
+    take_memory(channel: usize) = usize {
+        memory = kept_at(channel, 0)
+        keep(channel, 0, 0)
+
+        memory
+    }
+
+    kept_at(channel: usize, slot: usize) = usize {
+        Native::load_word(bits(ref kept, usize) +% ((channel & 15) *% 8) +% (slot *% 4))
+    }
+
+    request_of(device: usize, sends: bool) = Maybe<DMAShape::Request> {
+        when sends and takes_pulses(device) {
+            true -> Some(request_of_pulses(device))
+            false -> find(
+                DMAShape::requests,
+                (request) -> request.data == device and request.sends == sends,
+            )
+        }
+    }
+
+    @doc """
+    The compare values of the first pair of pins with pulses. The pairs lie 20 bytes apart, and each
+    asks at the end of its period, which needs no bit.
+    """
+    first_compare: usize = Places::pulses +% 12
+
+    pulse_pairs: usize = DMAShape::pulse_pairs
+
+    pair_of(device: usize) = usize -> (device -% first_compare) / 20
+
+    takes_pulses(device: usize) = bool {
+        (device -% first_compare) % 20 == 0 and pair_of(device) < pulse_pairs
+    }
+
+    request_of_pulses(device: usize) = DMAShape::Request {
+        DMAShape::Request {
+            data = device,
+            number = DMAShape::first_pulse_request + pair_of(device) % pulse_pairs,
+            sends = true,
+            asks_at = device,
+            asks_with = 0,
+        }
+    }
+
+    @function """
+    Says whether a device asks for transfers in a direction and takes items of a size in bytes. The
+    converter gives 2 bytes. Pulses take 2 bytes for both pins of a pair, or 4 with the compare
+    value of the odd pin in the upper half. Every other device takes 1.
+    """
+    serves(channel: usize, device: usize, sends: bool, item: usize) = bool {
+        fits_item = when takes_pulses(device) {
+            true -> item == 2 or item == 4
+            false -> when device {
+                ^converter_samples -> item == 2
+                _ -> item == 1
+            }
+        }
+
+        when request_of(device, sends) {
+            Some(_) -> channel < DMAShape::open_channels and fits_item
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    is_power(size: usize) = bool -> size != 0 and (size & (size -% 1)) == 0
+
+    @function """
+    Says whether a buffer of count items of a size in bytes suits a channel. The size of a ring is a
+    power of 2 of at most 32 KiB, since the address of a channel wraps there.
+    """
+    suits(item: usize, count: usize, is_ring: bool) = bool {
+        fits_item = item == 1 or item == 2 or item == 4
+        size = item *% count
+        fits_ring = not is_ring or (is_power(size) and size >= 4 and size <= 32_768)
+
+        fits_item and count >= 1 and count <= 0x0FFF_FFFF and fits_ring
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the alignment of a buffer of a size in bytes. A ring must start at a multiple of its size.
+    """
+    align_of(size: usize) = usize {
+        when is_power(size) and size <= 32_768 {
+            true -> size
+            false -> 4
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether DMA reaches an address: RAM and flash.
+    """
+    reaches(address: usize) = bool {
+        address >= 0x1000_0000 and address <= DMAShape::last_memory
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether registers lie on the DMA controller. Its registers appear three times more behind
+    it, for changes of single bits.
+    """
+    controls(address: usize, size: usize) = bool {
+        address < 0x5000_4000 and address +| size > 0x5000_0000
+    } $ {
+        public
+    }
+
+    barrier() = none -> Native::thumb("1111 0011 1011 1111 1000 1111 0100 1111")
+
+    @function """
+    Waits for the last measurement and drops the samples that nobody took, so that a transfer begins
+    with a sample of its own.
+    """
+    empty_converter() = none {
+        for _ in 1..1000 {
+            when Native::load_word(converter_control) & 0x101 {
+                1 -> none
+                _ -> ret drop_samples()
+            }
+        }
+
+        drop_samples()
+    }
+
+    drop_samples() = none {
+        for _ in 1..16 {
+            when Native::load_word(converter_state) & 0x000F_0000 {
+                0 -> ret
+                _ -> {
+                    _ = Native::load_word(converter_samples)
+                }
+            }
+        }
+    }
+
+    let_ask(request: DMAShape::Request, may_ask: bool) = none {
+        when may_ask and request.data == converter_samples {
+            true -> empty_converter()
+            false -> none
+        }
+
+        when request.asks_with {
+            0 -> ret
+            _ -> none
+        }
+
+        held = Native::load_word(request.asks_at)
+
+        Native::store_word(
+            request.asks_at,
+            when may_ask {
+                true -> held | request.asks_with
+                false -> held & (0xFFFF_FFFF ^ request.asks_with)
+            },
+        )
+
+        when request.data {
+            ^converter_samples -> run_converter(may_ask)
+            _ -> none
+        }
+    }
+
+    @function """
+    Lets the converter measure without a pause, or stops it. It gives a sample every 2 microseconds,
+    or at the pace that ADC::set_pace set.
+    """
+    run_converter(goes: bool) = none {
+        held = Native::load_word(converter_control)
+
+        Native::store_word(
+            converter_control,
+            when goes {
+                true -> held | 8
+                false -> held & 0xFFFF_FFF7
+            },
+        )
+    }
+
+    type Move: record {
+        channel: usize
+        memory: usize
+        device: usize
+        count: usize
+        item: usize
+        sends: bool
+        is_ring: bool
+    }
+
+    ring_bits(size: usize) = usize {
+        for step in 1..15 {
+            power: usize = 1 << (step as u32 & 31)
+
+            when power {
+                ^size -> ret step *% DMAShape::ring_step
+                _ -> none
+            }
+        }
+
+        0
+    }
+
+    begin(move: Move) = none {
+        channel = move.channel
+        size = move.item *% move.count
+        Native::need(suits(move.item, move.count, move.is_ring), 1004)
+        Native::need(serves(channel, move.device, move.sends, move.item), 1004)
+        Native::need(reaches(move.memory), 1005)
+        Native::need(not move.is_ring or move.memory % max([size, 1]) == 0, 1005)
+        place = registers(channel)
+        Native::need((Native::load_word(place +% 12) & is_busy) == 0, 1006)
+
+        when request_of(move.device, move.sends) {
+            Some(request) -> {
+                keep(channel, 0, move.memory)
+                keep(channel, 1, size)
+                Native::store_word(seen_interrupts, mask(channel))
+                width: usize = (move.item / 2) *% 4
+                asked: usize = request.number *% DMAShape::request_step
+                shared = is_on | width | (channel *% DMAShape::follower_step) | asked
+                barrier()
+
+                when move.sends {
+                    true -> {
+                        Native::store_word(place, move.memory)
+                        Native::store_word(place +% 4, move.device)
+                    }
+                    false -> {
+                        Native::store_word(place, move.device)
+                        Native::store_word(place +% 4, move.memory)
+                    }
+                }
+
+                start_channel(move, place, shared, size)
+                let_ask(request, true)
+            }
+            Nothing -> none
+        }
+    }
+
+    start_channel(move: Move, place: usize, shared: usize, size: usize) = none {
+        when (move.is_ring, move.sends) {
+            (true, _) -> {
+                heard = heard_interrupts +% side(move.channel)
+                Native::store_word(heard +% 0x2000, mask(move.channel))
+                ring = moves_write | DMAShape::rings_write | ring_bits(size)
+                DMAShape::start_ring(move.channel, place, move.count / 2, shared | ring)
+            }
+            (false, true) -> {
+                Native::store_word(place +% 8, move.count)
+                Native::store_word(place +% 12, shared | moves_read)
+            }
+            (false, false) -> {
+                Native::store_word(place +% 8, move.count)
+                Native::store_word(place +% 12, shared | moves_write)
+            }
+        }
+    }
+
+    @function """
+    Starts a transfer of count items from a device into a buffer.
+    """
+    start(
+        change channel: DMAChannel,
+        take buffer: T,
+        source: addr,
+        count: usize,
+    ) = DMAToken<T> ? count >= 1 and count <= 65_535 and count <= length(buffer) {
+        begin(
+            Move {
+                channel = bits(channel, usize),
+                memory = bits(buffer, usize),
+                device = bits(source, usize),
+                count = count,
+                item = T::size / length(buffer),
+                sends = false,
+                is_ring = false,
+            },
+        )
+
+        Native::forget(buffer)
+
+        Native::handle(bits(channel, usize))
+    } $ {
+        public
+    }
+
+    @function """
+    Starts a transfer of count items from a buffer to a device.
+    """
+    send(
+        change channel: DMAChannel,
+        take buffer: T,
+        target: addr,
+        count: usize,
+    ) = DMAToken<T> ? count >= 1 and count <= 65_535 and count <= length(buffer) {
+        begin(
+            Move {
+                channel = bits(channel, usize),
+                memory = bits(buffer, usize),
+                device = bits(target, usize),
+                count = count,
+                item = T::size / length(buffer),
+                sends = true,
+                is_ring = false,
+            },
+        )
+
+        Native::forget(buffer)
+
+        Native::handle(bits(channel, usize))
+    } $ {
+        public
+    }
+
+    @function """
+    Starts a transfer that fills a buffer again and again, half by half.
+    """
+    circular(change channel: DMAChannel, take buffer: T, source: addr) = DMAToken<T> {
+        count = length(buffer)
+
+        begin(
+            Move {
+                channel = bits(channel, usize),
+                memory = bits(buffer, usize),
+                device = bits(source, usize),
+                count = count,
+                item = T::size / count,
+                sends = false,
+                is_ring = true,
+            },
+        )
+
+        Native::forget(buffer)
+
+        Native::handle(bits(channel, usize))
+    } $ {
+        public
+    }
+
+    state_of(channel: usize) = usize {
+        state = Native::load_word(registers(channel) +% 12)
+        Native::need((state & failed) == 0, 1007)
+
+        state
+    }
+
+    @function """
+    Says whether a transfer has moved its last item. A transfer that the bus refused is a fault with
+    the code V1007.
+    """
+    is_done(token: DMAToken<T>) = bool {
+        (state_of(bits(token, usize)) & is_busy) == 0
+    } $ {
+        public
+    }
+
+    @function """
+    Says how many items a transfer has still to move.
+    """
+    left(token: DMAToken<T>) = usize {
+        Native::load_word(registers(bits(token, usize)) +% 8) & 0x0FFF_FFFF
+    } $ {
+        public
+    }
+
+    quiet_device(channel: usize) = none {
+        place = registers(channel)
+        sends = (Native::load_word(place +% 12) & moves_read) != 0
+
+        device = Native::load_word(
+            when sends {
+                true -> place +% 4
+                false -> place
+            },
+        )
+
+        when request_of(device, sends) {
+            Some(request) -> let_ask(request, false)
+            Nothing -> none
+        }
+
+        when sends and takes_pulses(device) {
+            true -> forget_requests(channel)
+            false -> none
+        }
+
+        quiet_channel(channel)
+    }
+
+    @doc """
+    A channel counts the requests of its device here, up to 63. Any write forgets them.
+    """
+    counted_requests: usize = 0x5000_0800
+
+    @function """
+    Turns a channel away from its device. Pulses ask in each period, whether a transfer runs or not,
+    so the next one would begin with all requests since the last.
+    """
+    forget_requests(channel: usize) = none {
+        Native::store_word(registers(channel) +% 12, 0)
+        Native::store_word(counted_requests +% ((channel & 15) *% 0x40), 63)
+    }
+
+    quiet_channel(channel: usize) = none {
+        heard = heard_interrupts +% side(channel)
+        Native::store_word(heard +% 0x3000, mask(channel))
+        Native::store_word(seen_interrupts, mask(channel))
+        barrier()
+    }
+
+    @function """
+    Gives back the buffer of a transfer that is done. Only a wait calls it, once is_done holds.
+    """
+    finish(take token: DMAToken<T>) = T {
+        channel = bits(token, usize)
+        Native::forget(token)
+        quiet_device(channel)
+
+        Native::handle(take_memory(channel))
+    }
+
+    @function """
+    Turns a channel off and waits until its last item has landed. The channel goes off first, since
+    an abort alone may start it again (erratum E5).
+    """
+    turn_off(channel: usize) = none {
+        control = registers(channel) +% 12
+        DMAShape::stop_ring(channel, registers(channel))
+        Native::store_word(control +% 0x3000, is_on)
+        Native::store_word(abort_register, mask(channel))
+
+        for _ in 1..100_000 {
+            aborts = Native::load_word(abort_register) & mask(channel)
+
+            when aborts | (Native::load_word(control) & is_busy) {
+                0 -> ret
+                _ -> none
+            }
+        }
+
+        Native::need(false, 1006)
+    }
+
+    @function """
+    Stops a transfer and gives back its buffer once the channel is idle. A channel that does not
+    stop keeps the buffer, and that is a fault with the code V1006.
+    """
+    abort(take token: DMAToken<T>) = T {
+        channel = bits(token, usize)
+        turn_off(channel)
+        Native::forget(token)
+        quiet_device(channel)
+
+        Native::handle(take_memory(channel))
+    } $ {
+        public
+    }
+
+    @function """
+    Stops a transfer and gives back its buffer with the number of items that moved. Bytes behind
+    that number are old. A ring counts from the start of its present round. A channel that does not
+    stop is a fault with the code V1006.
+    """
+    halt(take token: DMAToken<T>) = (T, usize) {
+        channel = bits(token, usize)
+        turn_off(channel)
+        place = registers(channel)
+        control = Native::load_word(place +% 12)
+
+        reached = Native::load_word(
+            when control & moves_read {
+                0 -> place +% 4
+                _ -> place
+            },
+        )
+
+        moved = (reached -% kept_at(channel, 0)) >> ((control >> 2) & 3)
+        Native::forget(token)
+        quiet_device(channel)
+
+        (Native::handle(take_memory(channel)), moved)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the address of the buffer that the token of a channel holds, or 0 when there is none.
+    """
+    held(channel: DMAChannel) = usize {
+        kept_at(bits(channel, usize), 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Stops whatever a channel does. The buffer of its transfer is lost to the program, so only the
+    restart of a reactor calls it. It gives the address of that buffer, or 0 when no token held one.
+    """
+    stop(change channel: DMAChannel) = usize {
+        turn_off(bits(channel, usize))
+        quiet_device(bits(channel, usize))
+
+        take_memory(bits(channel, usize))
+    }
+
+    @function """
+    Stops all channels, since the memory they write to is about to belong to another program.
+    Only Boot::jump calls it. They all go off before the first is aborted, so none starts
+    another one. A channel that does not stop is a fault with the code V1006.
+    """
+    stop_every_channel() = none {
+        last: usize = DMAShape::all_channels - 1
+        each(0..last, (channel) -> Native::store_word(registers(channel) +% 0x300C, is_on))
+
+        for channel in 0..last {
+            turn_off(channel)
+            quiet_channel(channel)
+        }
+    }
+
+    @function """
+    Gives the interrupt line of a channel. Channels whose numbers are 4 apart share one, and on the
+    RP2040 those that are 2 apart.
+    """
+    interrupt_line(channel: DMAChannel) = u32 {
+        Lines::dma0 + (bits(channel, usize) & DMAShape::line_bits)
+    } $ {
+        public
+    }
+
+    @function """
+    Reads and clears the interrupt of a ring. Bit 0 says that the first half of the buffer is full,
+    and bit 1 that the second is. The place where the channel writes next tells them apart.
+    """
+    take_flags(channel: DMAChannel) = u32 {
+        number = bits(channel, usize)
+        waiting = Native::load_word(waiting_interrupts +% side(number)) & mask(number)
+        _ = state_of(number)
+
+        when waiting {
+            0 -> ret 0
+            _ -> Native::store_word(seen_interrupts, waiting)
+        }
+
+        written = Native::load_word(registers(number) +% 4) -% kept_at(number, 0)
+
+        when written >= kept_at(number, 1) / 2 {
+            true -> 1
+            false -> 2
+        }
+    }
+}

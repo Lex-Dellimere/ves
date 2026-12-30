@@ -1,0 +1,345 @@
+module Arm64::Plans::SumPlans {
+    use Arm64::Plans::AddressPlans
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Immediates
+    use Arm64::Selection::Operands
+    use Arm64::Plans::SecondOperands
+    use Arm64::Selection::State
+    use Arm64::Plans::Uses
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    plan(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        result = Uses::outcome(work, number, operation)
+        is_sum = operation.kind == Add
+
+        (first, second) = when is_sum {
+            true -> SecondOperands::in_order(work, operation)
+            false -> (operation.first, operation.second)
+        }
+
+        when Operands::number_of(work, second) {
+            Some(value) -> {
+                step = signed(is_sum, value)
+
+                when with_inner(work, number, first, step, result) {
+                    true -> ret
+                    false -> none
+                }
+
+                when with_number(work, number, first, step, result) {
+                    true -> ret
+                    false -> none
+                }
+            }
+            Nothing -> none
+        }
+
+        when with_product(work, number, first, second, is_sum, result) {
+            true -> ret
+            false -> none
+        }
+
+        when is_sum and with_product(work, number, second, first, is_sum, result) {
+            true -> ret
+            false -> none
+        }
+
+        when with_second(work, number, first, second, is_sum, result) {
+            true -> ret
+            false -> none
+        }
+
+        when is_sum and with_second(work, number, second, first, is_sum, result) {
+            true -> ret
+            false -> none
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.code = Encoder::code(plain_code(is_sum), result.is_wide)
+        plan.after = result.after
+        plan.first = Uses::need(work, first, result.inner)
+        plan.second = Uses::need(work, second, result.inner)
+        Uses::set_plan(work, number, plan)
+    } $ {
+        public
+    }
+
+    plain_code(is_sum: bool) = Encoder::Code {
+        when is_sum {
+            true -> Add
+            false -> Subtract
+        }
+    }
+
+    signed(is_sum: bool, value: u64) = u64 {
+        when is_sum {
+            true -> value
+            false -> 0 -% value
+        }
+    }
+
+    has_range(held: Program::Operation, bits: u32) = bool {
+        not held.negative and held.high <= Immediates::ones(bits)
+    }
+
+    with_inner(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        step: u64,
+        result: Uses::Outcome,
+    ) = bool {
+        value = Shape::source(work, first)
+        inner = work.program.operations[value]
+        is_sum = inner.kind == Add
+
+        when is_sum or inner.kind == Subtract {
+            true -> none
+            false -> ret false
+        }
+
+        base = when Operands::number_of(work, inner.second) {
+            Some(more) -> signed(is_sum, more)
+            Nothing -> ret false
+        }
+
+        total = (base +% step) & Immediates::ones(result.inner)
+        is_exact = Uses::exact_bits(work, inner) >= result.inner
+
+        when is_exact and Uses::reads(work, inner.first, result.inner) {
+            true -> none
+            false -> ret false
+        }
+
+        held = work.program.operations[inner.first]
+        is_clean = result.after == 0 or has_range(held, result.exact)
+        fits_word = result.is_wide or result.need <= 32 or has_range(held, 32)
+
+        when total == 0 and is_clean and fits_word {
+            true -> ret Uses::pass_to(work, number, value, inner.first)
+            false -> none
+        }
+
+        when Uses::is_single(work, value) {
+            true -> none
+            false -> ret false
+        }
+
+        Uses::count_again(work, inner.first)
+        made = with_number(work, number, inner.first, base +% step, result)
+
+        when made {
+            true -> Uses::absorb(work, value)
+            false -> Uses::absorb(work, inner.first)
+        }
+
+        made
+    }
+
+    with_number(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        value: u64,
+        result: Uses::Outcome,
+    ) = bool {
+        base = Operands::operation(work, first)
+        is_place = base.kind == FrameAddress or base.kind == StaticAddress
+
+        when base.kind {
+            Constant -> ret false
+            _ -> none
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.after = result.after
+
+        when is_place and value < AddressPlans::most_beside_static {
+            true -> {
+                plan.form = when base.kind {
+                    FrameAddress -> FrameSum
+                    _ -> StaticSum
+                }
+
+                plan.number = value
+                plan.first = Uses::need(work, first, 64)
+                Uses::set_plan(work, number, plan)
+
+                ret true
+            }
+            false -> none
+        }
+
+        mask: u64 = when result.is_wide {
+            true -> Immediates::all_ones
+            false -> 0xFFFF_FFFF
+        }
+
+        more = value & mask
+        less = (0 -% value) & mask
+
+        chosen: (Encoder::Code, u32) = when Immediates::sum_field(more) {
+            Some(found) -> (AddNumber, found)
+            Nothing -> when Immediates::sum_field(less) {
+                Some(found) -> (SubtractNumber, found)
+                Nothing -> ret false
+            }
+        }
+
+        (kind, field) = chosen
+
+        plan.form = Calculate
+        plan.code = Encoder::code(kind, result.is_wide) | field
+        plan.first = Uses::need(work, first, result.inner)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    with_product(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        second: u32,
+        is_sum: bool,
+        result: Uses::Outcome,
+    ) = bool {
+        value = Shape::source(work, second)
+        product = work.program.operations[value]
+
+        when product.kind {
+            Multiply -> none
+            _ -> ret false
+        }
+
+        fits = (Uses::may_absorb(work, value, number) and
+            SecondOperands::left_step(work, product) == 0 and
+            Uses::exact_bits(work, product) >= result.inner)
+
+        (left, right) = SecondOperands::in_order(work, product)
+        read = bits_multiplied(work, result, left, right)
+
+        when fits and Uses::reads(work, left, read) and Uses::reads(work, right, read) {
+            true -> none
+            false -> ret false
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.after = result.after
+        plan.code = product_code(work, is_sum, result.is_wide, left, right)
+        plan.first = Uses::need_inside(work, left, read)
+        plan.second = Uses::need_inside(work, right, read)
+        plan.third = Uses::need(work, first, result.inner)
+        Uses::absorb(work, value)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    bits_multiplied(work: Work::Tables, result: Uses::Outcome, left: u32, right: u32) = u32 {
+        one = work.program.operations[left]
+        two = work.program.operations[right]
+        is_low = Uses::fits_low(one) and Uses::fits_low(two)
+        is_low_signed = Uses::fits_low_signed(one) and Uses::fits_low_signed(two)
+
+        when result.is_wide and (is_low or is_low_signed) {
+            true -> 32
+            false -> result.inner
+        }
+    }
+
+    product_code(work: Work::Tables, is_sum: bool, is_wide: bool, left: u32, right: u32) = u32 {
+        one = work.program.operations[left]
+        two = work.program.operations[right]
+        is_low = Uses::fits_low(one) and Uses::fits_low(two)
+        is_low_signed = Uses::fits_low_signed(one) and Uses::fits_low_signed(two)
+
+        when (is_wide and is_low, is_wide and is_low_signed, is_sum) {
+            (true, _, true) -> Encoder::long_code(MultiplyAddLongUnsigned)
+            (true, _, false) -> Encoder::long_code(MultiplySubtractLongUnsigned)
+            (false, true, true) -> Encoder::long_code(MultiplyAddLong)
+            (false, true, false) -> Encoder::long_code(MultiplySubtractLong)
+            (false, false, true) -> Encoder::code(MultiplyAdd, is_wide)
+            (false, false, false) -> Encoder::code(MultiplySubtract, is_wide)
+        }
+    } $ {
+        public
+    }
+
+    with_second(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        second: u32,
+        is_sum: bool,
+        result: Uses::Outcome,
+    ) = bool {
+        found = when SecondOperands::shifted(work, second, number, result.inner) {
+            Some(shifted) -> shifted
+            Nothing -> when Operands::is_number(work, first) {
+                true -> ret false
+                false -> when SecondOperands::extended(work, second, number, result.inner) {
+                    Some(extended) -> extended
+                    Nothing -> ret false
+                }
+            }
+        }
+
+        kind: Encoder::Code = when (found.is_extended, is_sum) {
+            (true, true) -> AddExtended
+            (true, false) -> SubtractExtended
+            (false, true) -> Add
+            (false, false) -> Subtract
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.after = result.after
+        plan.code = Encoder::code(kind, result.is_wide) | found.extra
+        plan.second = SecondOperands::fold(work, second, found)
+        plan.first = Uses::need(work, first, result.inner)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    plan_product(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        result = Uses::outcome(work, number, operation)
+        (left, right) = SecondOperands::in_order(work, operation)
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.after = result.after
+
+        factor = when Operands::number_of(work, right) {
+            Some(value) -> value
+            Nothing -> 0
+        }
+
+        odd = factor -% 1
+        by = Immediates::power_of(odd)
+
+        when factor > 2 and by >= 1 and by < Encoder::width_of(result.is_wide) {
+            true -> {
+                plan.code = Encoder::code(Add, result.is_wide) | Encoder::shifted(LeftShift, by)
+                plan.first = Uses::need(work, left, result.inner)
+                plan.second = Uses::need_inside(work, left, result.inner)
+                Uses::set_plan(work, number, plan)
+
+                ret
+            }
+            false -> none
+        }
+
+        plain = product_code(work, true, result.is_wide, left, right)
+        plan.code = plain | Encoder::third_register(Encoder::zero)
+        plan.first = Uses::need(work, left, result.inner)
+        plan.second = Uses::need(work, right, result.inner)
+        Uses::set_plan(work, number, plan)
+    } $ {
+        public
+    }
+}

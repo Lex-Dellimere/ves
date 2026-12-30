@@ -1,0 +1,512 @@
+module Figures::Timing::Deadlines {
+    use Check::Reactions::Overruns
+    use Figures::Timing::Arrivals
+    use Figures::Counting::Blocks
+    use Figures::Pages::Finding
+    use Figures::Counting::Holds
+    use Figures::Counting::Response
+    use Figures::Counting::ResponseTable
+    use Figures::Timing::Windows
+    use Source::Tree
+    use Work
+
+    most_cycles: u64 = 0xFFFF_FFFF_FFFF
+
+    bound(change work: Work::Tables, function: u32, claim: u32, limit: u64) = u32 {
+        Response::prepare(work)
+        first: u32 = length(work.figures.response.parts)
+        work.figures.response.first_part = first
+        work.figures.response.passed = 0
+
+        lack = when work.figures.response.lack.kind {
+            NoLack -> find_way(work, function)
+            _ -> work.figures.response.lack
+        }
+
+        when lack.kind == NoLack or lack.kind == NoCatchingUp {
+            true -> none
+            false -> Bounded::shorten(work.figures.response.parts, first)
+        }
+
+        count: u32 = length(work.figures.response.parts) -| first
+
+        passed: u64 = when lack.kind {
+            NoLack -> work.figures.response.passed
+            _ -> 0
+        }
+
+        total = Windows::sum_from(work, first) -| passed
+
+        Bounded::append(
+            work.figures.response.results,
+            ResponseTable::Result {
+                function = function,
+                claim = claim,
+                limit = limit,
+                bound = total,
+                first_part = first,
+                part_count = count,
+                passed = passed,
+                rests_on_test = has_sign(work, first, UntestedSign),
+                reads_counter = has_sign(work, first, CounterSign),
+                skips_fault = has_sign(work, first, FaultSign),
+                lack = lack,
+            },
+        )
+
+        length(work.figures.response.results) as u32
+    } $ {
+        public
+    }
+
+    type Sign: choice -> u8 {
+        UntestedSign
+        CounterSign
+        FaultSign
+    }
+
+    has_sign(work: Work::Tables, first: u32, sign: Sign) = bool {
+        any(
+            first..(length(work.figures.response.parts) - 1),
+            (index) -> shows(work, work.figures.response.parts[index].function, sign),
+        )
+    }
+
+    shows(work: Work::Tables, function: u32, sign: Sign) = bool {
+        held = work.figures.list[function]
+
+        is_shown = when sign {
+            UntestedSign -> held.rests_on_test
+            CounterSign -> held.reads_counter
+            FaultSign -> held.skips_fault
+        }
+
+        is_shown and function != 0
+    }
+
+    lacking(kind: ResponseTable::LackKind, function: u32) = ResponseTable::Lack {
+        ResponseTable::Lack { kind = kind, function = function }
+    }
+
+    find_way(change work: Work::Tables, function: u32) = ResponseTable::Lack {
+        writes = Finding::named(work, "Flash", "program")
+        erases = Finding::named(work, "Flash", "erase")
+
+        for writer in [writes, erases] {
+            when writer != 0 and work.program.functions[writer].is_reached {
+                true -> ret lacking(FlashStops, writer)
+                false -> none
+            }
+        }
+
+        by_itself = Holds::by_itself(work)
+
+        when by_itself {
+            0 -> none
+            _ -> ret lacking(OwnHold, by_itself)
+        }
+
+        node = work.program.functions[function].node
+
+        for index in 1..length(work.reactions) {
+            when work.reactions[index -% 1].node == node {
+                true -> ret bound_reaction(work, index -% 1, function)
+                false -> none
+            }
+        }
+
+        for index in 1..length(work.figures.response.handlers) {
+            handler = work.figures.response.handlers[index -% 1]
+            is_own = handler.function == function
+
+            when is_own or Finding::has_call(work, handler.function, function) {
+                true -> ret bound_line(work, index as u32, function)
+                false -> none
+            }
+        }
+
+        lacking(NoWay, function)
+    }
+
+    bound_reaction(change work: Work::Tables, index: usize, function: u32) = ResponseTable::Lack {
+        reaction = work.reactions[index]
+
+        when (reaction.trigger, reaction.is_raised) {
+            (^Tree::on_start, _) -> lacking(NoTrigger, function)
+            (^Tree::on_every, false) -> bound_thread(work, index)
+            (^Tree::on_input, false) -> bound_thread(work, index)
+            (^Tree::on_every, true) -> bound_alarm(work, index)
+            (^Tree::on_input, true) -> bound_urgent_input(work, index)
+            _ -> when work.figures.response.turns[index].handler {
+                0 -> lacking(NoWay, function)
+                handler -> bound_line(work, handler, function)
+            }
+        }
+    }
+
+    part(kind: ResponseTable::PartKind, function: u32, cost: u64) = ResponseTable::Part {
+        ResponseTable::Part { kind = kind, function = function, runs = 1, cost = cost }
+    }
+
+    view_of(level: u32, first: ResponseTable::Part) = ResponseTable::View {
+        ResponseTable::View {
+            level = level,
+            first = first,
+            own = 0,
+            latest = ResponseTable::any_time,
+            is_carried = false,
+            follows_start = level < ResponseTable::thread_level,
+        }
+    }
+
+    solve(change work: Work::Tables, view: ResponseTable::View) = ResponseTable::Lack {
+        lack = lack_in(work, view)
+
+        when lack.kind {
+            NoLack -> none
+            _ -> ret lack
+        }
+
+        when Windows::solve(work, view, most_cycles) {
+            0 -> {
+                Bounded::shorten(work.figures.response.parts, work.figures.response.first_part)
+                Windows::fill(work, view, work.figures.timing.speed)
+                lacking(NoCatchingUp, 0)
+            }
+            _ -> ResponseTable::no_lack
+        }
+    }
+
+    lack_in(work: Work::Tables, view: ResponseTable::View) = ResponseTable::Lack {
+        when view.first.cost >= Blocks::endless {
+            true -> ret lacking(NoTime, view.first.function)
+            false -> none
+        }
+
+        for index in 1..length(work.figures.response.handlers) {
+            handler = work.figures.response.handlers[index -% 1]
+            lack = lack_of(work, handler, view.own == index)
+
+            when handler.level <= view.level and lack.kind != NoLack {
+                true -> ret lack
+                false -> none
+            }
+        }
+
+        when view.level >= ResponseTable::thread_level {
+            true -> lack_in_schedule(work)
+            false -> ResponseTable::no_lack
+        }
+    }
+
+    lack_of(
+        work: Work::Tables,
+        handler: ResponseTable::Handler,
+        is_own: bool,
+    ) = ResponseTable::Lack {
+        is_line = handler.kind == LineHandler
+
+        when is_line and handler.gap == 0 and not is_own {
+            true -> ret lacking(NoGap, handler.function)
+            false -> none
+        }
+
+        is_open = handler.most >= Blocks::endless or handler.short >= Blocks::endless
+
+        when is_open {
+            true -> ret lacking(NoTime, handler.function)
+            false -> none
+        }
+
+        for index in 1..length(work.reactions) {
+            turn = work.figures.response.turns[index -% 1]
+            is_raised = work.reactions[index -% 1].is_raised and turn.handler != 0
+            is_here = is_raised and is_same(work, turn.handler, handler)
+
+            when is_here and turn.cost >= Blocks::endless {
+                true -> ret lacking(NoTime, work.reactions[index -% 1].function)
+                false -> none
+            }
+        }
+
+        ResponseTable::no_lack
+    }
+
+    is_same(work: Work::Tables, number: u32, handler: ResponseTable::Handler) = bool {
+        work.figures.response.handlers[number -% 1].function == handler.function
+    }
+
+    lack_in_schedule(work: Work::Tables) = ResponseTable::Lack {
+        schedule = work.figures.response.schedule
+
+        when schedule.lack.kind {
+            NoLack -> none
+            _ -> ret schedule.lack
+        }
+
+        for index in 1..length(work.reactions) {
+            reaction = work.reactions[index -% 1]
+            turn = work.figures.response.turns[index -% 1]
+            is_raised = reaction.is_raised
+            is_thread = reaction.level == 0 and reaction.trigger != Tree::on_start
+            has_way = is_thread or turn.handler != 0 or reaction.trigger == Tree::on_start
+
+            when (has_way, is_thread and not is_raised and turn.cost >= Blocks::endless) {
+                (false, _) -> ret lacking(NoWay, reaction.function)
+                (true, true) -> ret lacking(NoTime, reaction.function)
+                _ -> none
+            }
+        }
+
+        when schedule.idle >= Blocks::endless or schedule.pass >= Blocks::endless {
+            true -> lacking(NoTime, work.schedule)
+            false -> ResponseTable::no_lack
+        }
+    }
+
+    bound_thread(change work: Work::Tables, index: usize) = ResponseTable::Lack {
+        schedule = work.figures.response.schedule
+        reaction = work.reactions[index]
+        is_input = reaction.trigger == Tree::on_input and reaction.port != 0
+        thread = ResponseTable::thread_level
+        lack = try_triggers(work, view_of(thread, part(WakingPart, work.schedule, schedule.idle)))
+
+        when lack.kind {
+            NoLack -> none
+            _ -> ret lack
+        }
+
+        start = when is_input and Arrivals::is_started(work, reaction.port -% 1) {
+            true -> schedule.start
+            false -> schedule.after_start
+        }
+
+        var starting: ResponseTable::View = view_of(
+            thread,
+            part(StartPart, slowest_start(work), start),
+        )
+
+        starting.follows_start = true
+
+        try_triggers(work, starting)
+    }
+
+    most_triggers: u32 = 2000
+
+    try_triggers(change work: Work::Tables, given: ResponseTable::View) = ResponseTable::Lack {
+        first = work.figures.response.first_part
+        middle: u32 = length(work.figures.response.parts)
+        lack = solve(work, given)
+
+        when lack.kind {
+            NoLack -> none
+            _ -> ret lack
+        }
+
+        whole = Windows::sum_from(work, middle)
+        Bounded::shorten(work.figures.response.parts, middle)
+        var view: ResponseTable::View = given
+
+        _ = for _ in 1..most_triggers, reduce trigger: u64 = 0 {
+            view.latest = trigger
+            end: u32 = length(work.figures.response.parts)
+            _ = solve(work, view)
+            keep_longer(work, first, end, trigger)
+            next = Arrivals::next_due(work, trigger)
+
+            when next > whole {
+                true -> ret ResponseTable::no_lack
+                false -> next
+            }
+        }
+
+        last: u32 = length(work.figures.response.parts)
+        _ = solve(work, given)
+        keep_longer(work, first, last, 0)
+
+        ResponseTable::no_lack
+    }
+
+    keep_longer(change work: Work::Tables, first: u32, middle: u32, passed: u64) = none {
+        both = Windows::sum_from(work, first)
+        later = Windows::sum_from(work, middle)
+        longest: u64 = (both -| later) -| work.figures.response.passed
+
+        when middle == first or later -| passed > longest {
+            true -> work.figures.response.passed = passed
+            false -> {
+                Bounded::shorten(work.figures.response.parts, middle)
+
+                ret
+            }
+        }
+
+        count = length(work.figures.response.parts) -| middle
+
+        for place in 1..count {
+            held = work.figures.response.parts[(middle +% place) -% 1]
+            work.figures.response.parts[(first +% place) -% 1] = held
+        }
+
+        Bounded::shorten(work.figures.response.parts, first + count)
+    }
+
+    hold_for(change work: Work::Tables, level: u32, at_start: u64) = ResponseTable::Part {
+        held = Holds::longest(work, level)
+        entry = work.figures.response.entry
+
+        when at_start > held.cost {
+            true -> part(StartPart, slowest_start(work), at_start +| entry)
+            false -> part(HoldPart, held.function, held.cost +| entry)
+        }
+    }
+
+    slowest_start(work: Work::Tables) = u32 {
+        for reaction in work.reactions {
+            is_known = work.figures.list[reaction.function].cycles_doubt == NoDoubt
+
+            when reaction.trigger == Tree::on_start and not is_known {
+                true -> ret reaction.function
+                false -> none
+            }
+        }
+
+        work.schedule
+    }
+
+    bound_line(change work: Work::Tables, number: u32, function: u32) = ResponseTable::Lack {
+        lack = work.figures.response.schedule.lack
+
+        when lack.kind {
+            NoLack -> none
+            _ -> ret lack
+        }
+
+        handler = work.figures.response.handlers[number -% 1]
+        first: u32 = length(work.figures.response.parts)
+        held = hold_for(work, handler.level, work.figures.response.schedule.start)
+        var view: ResponseTable::View = view_of(handler.level, held)
+
+        when handler.gap {
+            0 -> {
+                view.own = number
+                view.is_carried = true
+            }
+            _ -> none
+        }
+
+        found = solve(work, view)
+        claims = work.program.functions[function].claims
+        is_dropped = Overruns::of_claims(work, claims) == DropsNew
+
+        when found.kind == NoLack and handler.gap != 0 and not is_dropped {
+            true -> add_gap(work, first, handler)
+            false -> none
+        }
+
+        found
+    }
+
+    add_gap(change work: Work::Tables, first: u32, handler: ResponseTable::Handler) = none {
+        for place in first..(length(work.figures.response.parts) - 1) {
+            runs = work.figures.response.parts[place].runs
+            work.figures.response.parts[place].runs = runs *| 2
+        }
+
+        near = Finding::cycles_in(work, 21_000)
+        Windows::add_part(work, GapPart, handler.function, 1, handler.gap +| 1)
+        Windows::add_part(work, LatePart, 0, 1, near +| work.figures.response.late)
+    }
+
+    bound_alarm(change work: Work::Tables, index: usize) = ResponseTable::Lack {
+        lack = work.figures.response.schedule.lack
+
+        when lack.kind {
+            NoLack -> none
+            _ -> ret lack
+        }
+
+        level = Arrivals::level_of(work, index)
+        at_start = work.figures.response.schedule.after_clock -| Arrivals::period_of(work, index)
+        found = solve(work, view_of(level, hold_for(work, level, at_start)))
+
+        when found.kind {
+            NoLack -> Windows::add_part(work, LatePart, 0, 1, work.figures.response.late)
+            _ -> none
+        }
+
+        found
+    }
+
+    bound_urgent_input(change work: Work::Tables, index: usize) = ResponseTable::Lack {
+        lack = work.figures.response.schedule.lack
+
+        when lack.kind {
+            NoLack -> none
+            _ -> ret lack
+        }
+
+        level = Arrivals::level_of(work, index)
+        at_start = work.figures.response.schedule.start
+        found = solve(work, view_of(level, hold_for(work, level, at_start)))
+
+        when found.kind {
+            NoLack -> add_senders(work, index, level)
+            _ -> found
+        }
+    }
+
+    add_senders(change work: Work::Tables, index: usize, level: u32) = ResponseTable::Lack {
+        port = work.reactions[index].port
+        first: u32 = length(work.figures.response.parts)
+
+        for sender in 1..length(work.reactions) {
+            sender_level = Arrivals::level_of(work, sender -% 1)
+            is_sender = port != 0 and Arrivals::feeds(work, sender -% 1, port -% 1)
+
+            when is_sender and sender_level > level {
+                true -> {
+                    middle: u32 = length(work.figures.response.parts)
+                    lack = solve(work, view_of_sender(work, sender -% 1, sender_level))
+
+                    when lack.kind {
+                        NoLack -> keep_longer(work, first, middle, 0)
+                        _ -> ret lack
+                    }
+                }
+                false -> none
+            }
+        }
+
+        ResponseTable::no_lack
+    }
+
+    lowest_handler: u32 = 15
+
+    view_of_sender(work: Work::Tables, index: usize, level: u32) = ResponseTable::View {
+        turn = work.figures.response.turns[index]
+        function = work.reactions[index].function
+
+        cost = when work.reactions[index].trigger {
+            ^Tree::on_start -> work.figures.response.schedule.start
+            _ -> when turn.handler {
+                0 -> turn.cost
+                _ -> 0
+            }
+        }
+
+        var view: ResponseTable::View = view_of(
+            min([level, lowest_handler]),
+            part(SendPart, function, cost),
+        )
+
+        view.is_carried = true
+
+        view.own = when work.reactions[index].is_raised {
+            true -> 0
+            false -> turn.handler
+        }
+
+        view
+    }
+}

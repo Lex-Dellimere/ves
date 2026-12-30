@@ -1,0 +1,422 @@
+use Dice
+use Link
+use Readings
+use Readings::Kept
+
+pace: Link::Pace = Link::Pace { patience = 30, longest = 200, idle = 300 }
+
+type Slot: record {
+    is_used: bool
+    due: u32
+    bytes: Bounded<u8, 96>
+}
+
+@type """
+How far a reading came. GivenUp is one that made room for newer ones.
+"""
+type Progress: choice -> u8 {
+    CutOff
+    Written
+    GivenUp
+}
+
+@type """
+A board that measures, side 0, and a computer that writes the readings into a file, side 1, over a
+line that loses, damages and repeats frames. The flash and the file outlive a start of their side.
+"""
+type World: record {
+    ends: [Link::End<96, 4>; 2]
+    store: Kept::Store<6>
+    taker: Readings::Taker<6>
+    values: [u32; 16384]
+    progress: [Progress; 16384]
+    slots: [[Slot; 32]; 2]
+    runs: [u16; 2]
+    now: u32
+    newest: u32
+    has_file: bool
+    filed: u32
+    lines: u32
+    mark: u32
+    is_away: bool
+    is_calm: bool
+    lose: u32
+    damage: u32
+    repeat: u32
+    delay: u32
+    restart: u32
+    measures: u32
+    wrong: u32
+    out_of_order: u32
+    missing: u32
+    written: u32
+    starts: u32
+    cuts: u32
+}
+
+var world_memory: World $ {
+    zeroed
+}
+
+happens(world: World, change dice: Dice::Source, chance: u32) = bool {
+    Dice::take_below(dice, 10_000) < chance and not world.is_calm
+}
+
+place_of(number: u32) = usize -> (number % 16384) as usize
+
+make_bytes(value: u32) = [u8; 6] {
+    map(0..5, (index) -> wrap(value >> ((index * 8) % 32), u8) ^ wrap(index, u8))
+}
+
+start_board(change world: World, change space: Region) = none {
+    world.runs[0] = world.runs[0] +% 1
+    Link::open(world.ends[0], 1, max([world.runs[0], 1]), pace, world.now)
+    _ = Kept::open(world.store, space, 500 +% (world.runs[0] as u32), 400)
+}
+
+start_computer(change world: World) = none {
+    world.runs[1] = world.runs[1] +% 1
+    Link::open(world.ends[1], 2, max([world.runs[1], 1]), pace, world.now)
+
+    when world.has_file {
+        true -> Readings::resume(world.taker, world.mark, world.filed)
+        false -> Readings::clear(world.taker)
+    }
+}
+
+@function """
+Adds one reading. The power may go in the middle of it, and then the board starts again.
+"""
+measure(change world: World, change space: Region, change dice: Dice::Source) = none {
+    first = world.store.first
+    number = world.store.end
+    value = Dice::take_next(dice)
+
+    when Kept::add(world.store, space, make_bytes(value)) {
+        true -> {
+            world.newest = world.store.end -% 1
+            world.values[place_of(world.newest)] = value
+            world.progress[place_of(world.newest)] = Written
+            world.written = world.written +% 1
+        }
+        false -> when world.store.end {
+            ^number -> none
+            end -> {
+                world.values[place_of(end -% 1)] = value
+                world.progress[place_of(end -% 1)] = CutOff
+            }
+        }
+    }
+
+    for count in 1..(world.store.first -% first) {
+        world.progress[place_of(first +% count -% 1)] = GivenUp
+    }
+
+    when Flash::is_cut() {
+        true -> {
+            world.cuts = world.cuts +% 1
+            Flash::power_on(Dice::take_next(dice))
+            start_board(world, space)
+        }
+        false -> none
+    }
+}
+
+@function """
+A number between two lines of the file may only be missing when its reading was cut off or given up.
+"""
+look_at_gap(change world: World, from: u32, gap: u32) = none {
+    when gap < 16384 {
+        true -> for count in 1..gap {
+            lost = from +% count -% 1
+            is_held = lost -% world.store.first < world.store.end -% world.store.first
+
+            when is_held and world.progress[place_of(lost)] == Written {
+                true -> world.missing = world.missing +% 1
+                false -> none
+            }
+        }
+        false -> world.out_of_order = world.out_of_order +% 1
+    }
+}
+
+@function """
+Writes a reading into the file, and compares it with what was measured.
+"""
+write_down(change world: World, reading: Readings::Reading<6>) = none {
+    number = reading.number
+    value = world.values[place_of(number)]
+    is_same = all(zip(reading.bytes, make_bytes(value)), ((left, right)) -> left == right)
+
+    when is_same {
+        true -> none
+        false -> world.wrong = world.wrong +% 1
+    }
+
+    is_first = not world.has_file or world.mark != world.taker.mark
+
+    from: u32 = when is_first {
+        true -> number
+        false -> world.filed +% 1
+    }
+
+    look_at_gap(world, from, number -% from)
+    world.has_file = true
+    world.mark = world.taker.mark
+    world.filed = number
+    world.lines = world.lines +% 1
+}
+
+post(change slots: [Slot; 32], due: u32, line: Bounded<u8, 96>) = none {
+    for place in 0..31 {
+        when slots[place].is_used {
+            true -> none
+            false -> {
+                slots[place] = Slot { is_used = true, due = due, bytes = line }
+
+                ret
+            }
+        }
+    }
+}
+
+transmit(change world: World, change dice: Dice::Source, side: usize) = none ? side <= 1 {
+    var line: Bounded<u8, 96> = Bounded()
+    now = world.now
+
+    when Link::transmit(world.ends[side], now, line) {
+        true -> none
+        false -> ret
+    }
+
+    when happens(world, dice, world.damage) {
+        true -> {
+            at: usize = Dice::take_below(dice, 96) % 96
+
+            when at < length(line) {
+                true -> line[at] = line[at] ^ (wrap(Dice::take_next(dice), u8) | 1)
+                false -> none
+            }
+        }
+        false -> none
+    }
+
+    due = now +% world.delay
+
+    when happens(world, dice, world.lose) {
+        true -> none
+        false -> post(world.slots[side], due, line)
+    }
+
+    when happens(world, dice, world.repeat) {
+        true -> post(world.slots[side], due, line)
+        false -> none
+    }
+}
+
+@function """
+Gives a side what the other one sent, and lets it act on each message.
+"""
+receive(change world: World, change dice: Dice::Source, side: usize) = none ? side <= 1 {
+    now = world.now
+
+    for place in 0..31 {
+        slot = world.slots[1 - side][place]
+
+        when slot.is_used and now -% slot.due < 0x8000_0000 {
+            true -> world.slots[1 - side][place].is_used = false
+            false -> none
+        }
+
+        is_heard = side == 0 or not world.is_away
+
+        when slot.is_used and is_heard and now -% slot.due < 0x8000_0000 {
+            true -> for byte in slot.bytes {
+                when Link::receive(world.ends[side], byte, now) {
+                    Message -> hear(world, dice, side)
+                    Opened(_) -> when side {
+                        0 -> Kept::renew(world.store)
+                        1 -> none
+                    }
+                    _ -> none
+                }
+            }
+            false -> none
+        }
+    }
+}
+
+hear(change world: World, change dice: Dice::Source, side: usize) = none ? side <= 1 {
+    when side {
+        0 -> {
+            _ = Kept::hear(world.store, world.ends[0].arrived.message)
+
+            ret
+        }
+        1 -> none
+    }
+
+    _ = Readings::hear_store(world.taker, world.ends[1].arrived.message)
+
+    for _ in 1..20 {
+        when Readings::read_next(world.taker, world.ends[1].arrived.message) {
+            Some(reading) -> write_down(world, reading)
+            Nothing -> ret
+        }
+
+        when happens(world, dice, world.restart) {
+            true -> {
+                world.starts = world.starts +% 1
+                start_computer(world)
+
+                ret
+            }
+            false -> none
+        }
+    }
+}
+
+run_board(change world: World) = none {
+    var message: Bounded<u8, 89> = Bounded()
+    now = world.now
+
+    when Link::is_open(world.ends[0]) and Link::has_room(world.ends[0]) {
+        true -> when Kept::transmit(world.store, message, now) {
+            true -> {
+                _ = Link::send(world.ends[0], message)
+            }
+            false -> none
+        }
+        false -> none
+    }
+}
+
+run_computer(change world: World) = none {
+    var answer: Bounded<u8, 89> = Bounded()
+
+    when Link::has_room(world.ends[1]) and Readings::reply(world.taker, answer) {
+        true -> {
+            _ = Link::send(world.ends[1], answer)
+        }
+        false -> none
+    }
+}
+
+step(change world: World, change space: Region, change dice: Dice::Source) = none {
+    world.now = world.now +% 1
+
+    when happens(world, dice, world.restart) {
+        true -> {
+            world.starts = world.starts +% 1
+
+            when Dice::take_below(dice, 3) {
+                0 -> start_board(world, space)
+                1 -> start_computer(world)
+                _ -> world.is_away = not world.is_away
+            }
+        }
+        false -> none
+    }
+
+    when happens(world, dice, world.measures) {
+        true -> measure(world, space, dice)
+        false -> none
+    }
+
+    receive(world, dice, 0)
+    receive(world, dice, 1)
+    run_board(world)
+    transmit(world, dice, 0)
+
+    when world.is_away {
+        true -> none
+        false -> {
+            run_computer(world)
+            transmit(world, dice, 1)
+        }
+    }
+}
+
+is_done(world: World) = bool {
+    is_filed = world.filed -% world.newest < 1000 and world.has_file
+
+    (is_filed or world.written == 0) and Kept::count_waiting(world.store) == 0
+}
+
+@function """
+Some thousand milliseconds in which each kind of trouble comes with a chance of its own.
+"""
+bring_trouble(change world: World, change space: Region, change dice: Dice::Source) = none {
+    world.lose = Dice::take_below(dice, 3000)
+    world.damage = Dice::take_below(dice, 1500)
+    world.repeat = Dice::take_below(dice, 1500)
+    world.delay = Dice::take_below(dice, 20)
+    world.restart = Dice::take_below(dice, 60)
+    world.measures = Dice::take_below(dice, 5000)
+    world.is_calm = false
+
+    for part in 1..4 {
+        Flash::cut_after((Dice::take_below(dice, 1500) +| part) as usize)
+        each(1..Dice::take_below(dice, 3000), (_) -> step(world, space, dice))
+    }
+
+    Flash::cut_after(0)
+}
+
+@function """
+Lets the line rest for 3 seconds at least, and until the file has all readings, up to 9 seconds.
+"""
+calm_down(change world: World, change space: Region, change dice: Dice::Source) = none {
+    world.is_calm = true
+    world.is_away = false
+
+    for count in 1..9000 {
+        when count < 3000 or not is_done(world) {
+            true -> step(world, space, dice)
+            false -> none
+        }
+    }
+}
+
+show_results(change out: Stdout, world: World, late: u32) = none {
+    Claims::claim(out, "the file gets every reading that is there ", late == 0)
+    Claims::claim(out, "none is missing without a reason ", world.missing == 0)
+    Claims::claim(out, "none is wrong ", world.wrong == 0)
+    Claims::claim(out, "none comes twice or out of order ", world.out_of_order == 0)
+    is_tried = world.cuts > 40 and world.starts > 500 and world.lines > 60_000
+
+    Claims::claim(out, "all tried ", is_tried)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns space: Region = flash
+    owns world: World = world_memory
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 3 }
+        var late: u32 = 0
+        start_board(world, space)
+        start_computer(world)
+
+        for round in 1..60 {
+            bring_trouble(world, space, dice)
+
+            when round % 6 {
+                0 -> each(1..6000, (_) -> measure(world, space, dice))
+                _ -> none
+            }
+
+            calm_down(world, space, dice)
+
+            when is_done(world) {
+                true -> none
+                false -> late = late +% 1
+            }
+        }
+
+        show_results(out, world, late)
+
+        Linux::exit(0)
+    }
+}

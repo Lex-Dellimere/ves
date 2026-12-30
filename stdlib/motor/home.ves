@@ -1,0 +1,270 @@
+@module """
+Finds the home place of a stepper motor with a switch at the lower end of its way. The switch is
+closed at rest and opens when something presses it, so a broken wire looks like a pressed one.
+"""
+module Motor::Home {
+    use Motor::Ramp
+    use Motor::Stepper
+
+    @type """
+    In steps.
+    """
+    type Way: i32 ? 1..500_000_000 $ {
+        public
+    }
+
+    @type """
+    longest is more than the whole way of the motor, and away surely frees the switch again. The
+    search is fast at first and then slow, and gain is the one of the ramp. Two visits have to find
+    the switch within a sixteenth of away.
+    """
+    type Settings: record {
+        longest: Way
+        away: Way
+        fast: Ramp::Speed
+        slow: Ramp::Speed
+        gain: Ramp::Gain
+    } $ {
+        public
+    }
+
+    @type """
+    NoSwitch means that nothing pressed the switch on the longest way, StuckSwitch that it stays
+    pressed although the motor has moved away, and NoisySwitch that two visits found it at two
+    places.
+    """
+    type Trouble: choice -> u8 {
+        NoSwitch
+        StuckSwitch
+        NoisySwitch
+    } $ {
+        public
+    }
+
+    @type """
+    How far the search for the switch has come.
+    """
+    type Stage: choice -> u8 {
+        Listening
+        Searching
+        Stopping
+        BackingOff
+        Approaching
+        Ending
+        Found
+        Failed
+    } $ {
+        public
+    }
+
+    @type """
+    A reading counts once it came eight times in a row. since is where the motor was at the first of
+    them.
+    """
+    type Switch: record {
+        last: bool
+        alike: u8 ? 0..8
+        since: Ramp::Place
+        is_pressed: bool
+        pressed_at: Ramp::Place
+    }
+
+    @type """
+    seen is where the visit before found the switch, and was_known whether the place was known
+    before this search. lost is how many steps the motor had missed since the last one.
+    """
+    type Home: record {
+        settings: Settings
+        stage: Stage
+        switch: Switch
+        seen: Maybe<Ramp::Place>
+        was_known: bool
+        trouble: Maybe<Trouble>
+        lost: Maybe<i32>
+    } $ {
+        public
+    }
+
+    enough: u8 = 8
+
+    @function """
+    Begin with a motor that rests. A new search finds lost steps as well.
+    """
+    make_search(settings: Settings) = Home {
+        Home {
+            settings = settings,
+            stage = Listening,
+            switch = Switch {
+                last = false,
+                alike = 0,
+                since = 0,
+                is_pressed = false,
+                pressed_at = 0,
+            },
+            seen = Nothing,
+            was_known = false,
+            trouble = Nothing,
+            lost = Nothing,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Call it about once a millisecond with what the switch says, until the stage is Found or Failed.
+    Ramp::go_to does nothing meanwhile, and after a search that failed.
+    """
+    search(change home: Home, change stepper: Stepper::Stepper, is_pressed: bool) = none {
+        listen(home.switch, is_pressed, Stepper::find_place(stepper))
+
+        when home.stage {
+            Listening -> begin(home, stepper)
+            Searching -> watch_for_press(home, stepper, Stopping)
+            Stopping -> stop_first(home, stepper)
+            BackingOff -> look_behind(home, stepper)
+            Approaching -> watch_for_press(home, stepper, Ending)
+            Ending -> compare_visits(home, stepper)
+            Found -> none
+            Failed -> none
+        }
+    } $ {
+        public
+    }
+
+    listen(change switch: Switch, reading: bool, place: Ramp::Place) = none {
+        when switch.alike > 0 and reading == switch.last {
+            true -> switch.alike = min([switch.alike, enough - 1]) + 1
+            false -> {
+                switch.last = reading
+                switch.alike = 1
+                switch.since = place
+            }
+        }
+
+        when switch.alike == enough and switch.is_pressed != reading {
+            true -> {
+                switch.is_pressed = reading
+                switch.pressed_at = switch.since
+            }
+            false -> none
+        }
+    }
+
+    begin(change home: Home, change stepper: Stepper::Stepper) = none {
+        when home.switch.alike {
+            ^enough -> Ramp::set_fastest(stepper.ramp, home.settings.fast, home.settings.gain)
+            _ -> ret
+        }
+
+        home.was_known = stepper.ramp.is_known
+        Ramp::forget_place(stepper.ramp)
+
+        when home.switch.is_pressed {
+            true -> back_off(home, stepper, home.settings.away * 2)
+            false -> {
+                home.stage = Searching
+                Ramp::move_by(stepper.ramp, 0 - home.settings.longest)
+            }
+        }
+    }
+
+    watch_for_press(change home: Home, change stepper: Stepper::Stepper, next: Stage) = none {
+        when home.switch.is_pressed {
+            true -> {
+                home.stage = next
+                Ramp::halt(stepper.ramp)
+
+                ret
+            }
+            false -> none
+        }
+
+        when Stepper::is_resting(stepper) {
+            true -> fail(home, NoSwitch)
+            false -> none
+        }
+    }
+
+    fail(change home: Home, trouble: Trouble) = none {
+        home.stage = Failed
+        home.trouble = Some(trouble)
+    }
+
+    @function """
+    The motor stands behind the switch, since it needed its ramp to stop.
+    """
+    stop_first(change home: Home, change stepper: Stepper::Stepper) = none {
+        when Stepper::is_resting(stepper) {
+            true -> {
+                home.seen = Some(home.switch.pressed_at)
+                behind: i64 = (home.switch.pressed_at as i64) - stepper.ramp.place
+                back_off(home, stepper, clamp(behind + home.settings.away, Ramp::Place))
+            }
+            false -> none
+        }
+    }
+
+    back_off(change home: Home, change stepper: Stepper::Stepper, steps: Ramp::Place) = none {
+        home.stage = BackingOff
+        Ramp::move_by(stepper.ramp, steps)
+    }
+
+    look_behind(change home: Home, change stepper: Stepper::Stepper) = none {
+        when Stepper::is_resting(stepper) and home.switch.alike == enough {
+            true -> none
+            false -> ret
+        }
+
+        when home.switch.is_pressed {
+            true -> fail(home, StuckSwitch)
+            false -> {
+                home.stage = Approaching
+                Ramp::set_fastest(stepper.ramp, home.settings.slow, home.settings.gain)
+                Ramp::move_by(stepper.ramp, clamp((home.settings.away as i64) * -4, Ramp::Place))
+            }
+        }
+    }
+
+    @function """
+    A motor that stood on its switch at the start has been there only once so far.
+    """
+    compare_visits(change home: Home, change stepper: Stepper::Stepper) = none {
+        when Stepper::is_resting(stepper) {
+            true -> none
+            false -> ret
+        }
+
+        seen = when home.seen {
+            Some(seen) -> seen
+            Nothing -> {
+                home.seen = Some(home.switch.pressed_at)
+                back_off(home, stepper, home.settings.away)
+
+                ret
+            }
+        }
+
+        apart: i64 = (home.switch.pressed_at as i64) - seen
+        room: i64 = home.settings.away / 16
+
+        when apart <= room and apart >= 0 - room {
+            true -> settle(home, stepper)
+            false -> fail(home, NoisySwitch)
+        }
+    }
+
+    @function """
+    The place where the switch opened becomes 0.
+    """
+    settle(change home: Home, change stepper: Stepper::Stepper) = none {
+        home.lost = when home.was_known {
+            true -> Some(home.switch.pressed_at)
+            false -> Nothing
+        }
+
+        behind: i64 = (stepper.ramp.place as i64) - home.switch.pressed_at
+        Ramp::stand_at(stepper.ramp, clamp(behind, Ramp::Place))
+        Ramp::set_fastest(stepper.ramp, home.settings.fast, home.settings.gain)
+        home.stage = Found
+    }
+}

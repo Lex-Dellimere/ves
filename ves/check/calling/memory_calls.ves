@@ -1,0 +1,526 @@
+module Check::Calling::MemoryCalls {
+    use Check::Typing::AnyBits
+    use Check::Calling::Applying
+    use Check::Memory::Barriers
+    use Check::Calling::BoundedCalls
+    use Check::Looping::Changes
+    use Check::Evaluation::Expressions
+    use Check::Memory::Fences
+    use Check::Typing::Fitting
+    use Check::Calling::Functions
+    use Check::States::InnerMarks
+    use Check::Calling::LibraryCalls
+    use Check::Naming::Lookup
+    use Check::Naming::Names
+    use Check::Layouts::OutsideBits
+    use Check::Looping::Places
+    use Check::Choices::RowGuards
+    use Check::Naming::Sealing
+    use Check::Evaluation::Statements
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Typing::Wanted
+    use Check::Memory::KnownPlaces
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use Kept::Origins
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    call(change work: Work::Tables, node: u32, item: Tree::Node, expected: u32) = Terms::Term {
+        needed: u32 = when item.word {
+            ^Words::word_read -> 2
+            ^Words::word_read_array -> 2
+            ^Words::word_read_at -> 3
+            ^Words::word_read_bytes -> 3
+            ^Words::word_write -> 3
+            ^Words::word_view -> 4
+            ^Words::word_write_all -> 3
+            ^Words::word_fence -> 1
+            _ -> 0
+        }
+
+        when needed {
+            0 -> {
+                Lookup::unknown(work, node, item.word)
+
+                ret Terms::broken
+            }
+            _ -> none
+        }
+
+        when LibraryCalls::has_arguments(work, node, item, needed) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        mark: u32 = length(work.terms)
+
+        for index in 0..min([needed - 1, 1]) {
+            given = Tree::child(work.tree, item, index)
+
+            var term: Terms::Term = when index {
+                0 -> Expressions::place(work, given)
+                _ -> Expressions::fitted(work, given, Types::address)
+            }
+
+            term.node = given
+            Bounded::append(work.terms, term)
+
+            when term.form {
+                BrokenTerm -> {
+                    Bounded::shorten(work.terms, mark)
+
+                    ret term
+                }
+                _ -> none
+            }
+        }
+
+        result = when item.word {
+            ^Words::word_view -> lend(work, node, item, mark, expected)
+            ^Words::word_write -> write(work, node, item, mark)
+            ^Words::word_write_all -> write_all(work, node, item, mark)
+            ^Words::word_fence -> fence(work, mark)
+            ^Words::word_read_bytes -> read_bytes(work, node, item, mark)
+            ^Words::word_read_at -> read_at(work, node, item, mark, expected)
+            _ -> read(work, node, mark, expected)
+        }
+
+        Bounded::shorten(work.terms, mark)
+
+        result
+    } $ {
+        public
+        depth 8
+    }
+
+    add_number(change work: Work::Tables, node: u32, value: u32) = none {
+        var term: Terms::Term = Terms::value_of(Types::size_type, value)
+        term.node = node
+        Bounded::append(work.terms, term)
+    }
+
+    keep_inside(change work: Work::Tables, node: u32, word: u32, mark: u32) = none {
+        is_own = Origins::is_of_program(work, node)
+        work.image.reads_memory = work.image.reads_memory or is_own
+        answer = LibraryCalls::call_library(work, node, Words::name_memory, word, mark)
+
+        when answer.form {
+            ValueTerm -> {
+                fails = Builder::opposite(work, answer.value)
+                Builder::fault_when(work, fails, 906)
+            }
+            _ -> none
+        }
+    }
+
+    one_place(change work: Work::Tables, node: u32, mark: u32, kind: u32, word: u32) = Terms::Term {
+        entry = work.types.list[kind]
+        address = work.terms[mark + 1].value
+        KnownPlaces::inspect(work, mark, entry.size)
+        add_number(work, node, Builder::number(work, entry.size))
+        add_number(work, node, Builder::number(work, entry.align))
+        keep_inside(work, node, word, mark)
+
+        Terms::place_of(kind, address, 0, 0, true)
+    }
+
+    may_lie_raw(change work: Work::Tables, node: u32, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        holds_address = (entry.form == AddressForm or entry.form == HandleForm or
+            entry.form == ViewForm or entry.form == FunctionForm)
+
+        when kind == 0 or entry.form == ExactForm {
+            true -> {
+                Report::simple(
+                    work,
+                    506,
+                    node,
+                    "raw memory has no type, so the name it goes to writes one",
+                )
+
+                ret false
+            }
+            false -> none
+        }
+
+        when Sealing::may_come_from_bytes(work, work.scope.module_number, kind, node) {
+            true -> none
+            false -> ret false
+        }
+
+        when entry.size == 0 or entry.linear or holds_address {
+            true -> {
+                Report::simple(work, 510, node, "a value of this type can't come from raw memory")
+                false
+            }
+            false -> true
+        }
+    }
+
+    may_lie_open(change work: Work::Tables, node: u32, kind: u32) = bool {
+        when InnerMarks::within(work, kind) & Types::mark_secret {
+            0 -> true
+            _ -> {
+                Report::start(work, 1102, node)
+                Report::add(work, "this holds a secret, and raw memory keeps no mark of it")
+                Report::end_title(work)
+                Helps::say(work, "a var keeps the secret, and its mark with it")
+                Helps::say(work, "declassify makes it a plain value, and ves report lists the line")
+                Report::finish(work)
+                false
+            }
+        }
+    }
+
+    marked(change work: Work::Tables, kind: u32) = u32 {
+        marks: u8 = work.types.list[kind].marks | Types::mark_untrusted
+
+        Types::with_marks(work.types, kind, marks)
+    }
+
+    may_be_read(change work: Work::Tables, node: u32, kind: u32) = bool {
+        when may_lie_raw(work, node, kind) {
+            true -> none
+            false -> ret false
+        }
+
+        takes_any = AnyBits::refusing(work, kind) == 0
+
+        when takes_any or OutsideBits::can_test(work, kind) {
+            true -> true
+            false -> {
+                OutsideBits::refuse(work, node, kind, "raw memory")
+                false
+            }
+        }
+    }
+
+    tested(change work: Work::Tables, from: Terms::Term) = Terms::Term {
+        entry = work.types.list[from.kind]
+        kind = marked(work, from.kind)
+
+        when entry.scalar {
+            true -> {
+                value = Places::load_tested(work, from, 906)
+                var term: Terms::Term = Terms::value_of(kind, value)
+                term.scale = entry.scale
+
+                ret term
+            }
+            false -> none
+        }
+
+        place = Places::new_place(work, kind)
+        Places::copy_into(work, place, from, entry.size)
+        OutsideBits::whole(work, place, 906)
+
+        place
+    }
+
+    taken(change work: Work::Tables, from: Terms::Term) = Terms::Term {
+        entry = work.types.list[from.kind]
+        kind = marked(work, from.kind)
+
+        when AnyBits::refusing(work, from.kind) {
+            0 -> none
+            _ -> ret tested(work, from)
+        }
+
+        when entry.scalar {
+            true -> {
+                value = Places::load(work, from)
+                var term: Terms::Term = Terms::value_of(kind, value)
+                term.scale = entry.scale
+                term
+            }
+            false -> {
+                place = Places::new_place(work, kind)
+                Places::copy_into(work, place, from, entry.size)
+                place
+            }
+        }
+    }
+
+    read(change work: Work::Tables, node: u32, mark: u32, expected: u32) = Terms::Term {
+        when may_be_read(work, node, expected) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        from = one_place(work, node, mark, expected, Words::word_holds)
+
+        taken(work, from)
+    }
+
+    read_at(
+        change work: Work::Tables,
+        node: u32,
+        item: Tree::Node,
+        mark: u32,
+        expected: u32,
+    ) = Terms::Term {
+        when may_be_read(work, node, expected) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        given = Tree::child(work.tree, item, 2)
+        index = Expressions::fitted(work, given, Types::size_type)
+
+        when index.form {
+            ValueTerm -> none
+            _ -> ret index
+        }
+
+        first = many_places(work, node, mark, expected, index.value, Words::word_holds_item)
+
+        taken(work, Places::item(work, first, expected, index.value))
+    }
+
+    many_places(
+        change work: Work::Tables,
+        node: u32,
+        mark: u32,
+        kind: u32,
+        count: u32,
+        word: u32,
+    ) = Terms::Term {
+        entry = work.types.list[kind]
+        address = work.terms[mark + 1].value
+        KnownPlaces::inspect(work, mark, entry.size)
+        add_number(work, node, count)
+        add_number(work, node, Builder::number(work, entry.size))
+        add_number(work, node, Builder::number(work, entry.align))
+        keep_inside(work, node, word, mark)
+
+        Terms::place_of(kind, address, 0, 0, true)
+    }
+
+    read_bytes(change work: Work::Tables, node: u32, item: Tree::Node, mark: u32) = Terms::Term {
+        given = Tree::child(work.tree, item, 2)
+        size = Expressions::fitted(work, given, Types::size_type)
+
+        when size.form {
+            ValueTerm -> none
+            _ -> ret size
+        }
+
+        when Builder::is_constant(work, size.value) {
+            true -> {
+                count = Builder::low(work, size.value).low
+                kind = Types::make_list(work.types, ArrayForm, Types::unsigned_8, count)
+                from = one_place(work, node, mark, kind, Words::word_holds)
+                taken(work, from)
+            }
+            false -> {
+                Report::simple(work, 201, given, "this size is not a number known at build time")
+                Terms::broken
+            }
+        }
+    }
+
+    may_change_region(change work: Work::Tables, region: Terms::Term) = bool {
+        when region.changes {
+            true -> not RowGuards::refuses_change(work, region.node, region)
+            false -> {
+                Statements::refuse_change(work, region.node)
+                false
+            }
+        }
+    }
+
+    fence(change work: Work::Tables, mark: u32) = Terms::Term {
+        region = work.terms[mark]
+
+        when may_change_region(work, region) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        Places::forget_all(work)
+        Fences::add(work)
+
+        Terms::nothing
+    }
+
+    items_of(change work: Work::Tables, given: u32) = Terms::Term {
+        list = Expressions::base_of(work, given)
+
+        when list.form {
+            BrokenTerm -> ret list
+            NeverTerm -> ret list
+            _ -> none
+        }
+
+        when Types::is_list(work.types, list.kind) and list.form != ValueTerm {
+            true -> none
+            false -> {
+                Report::simple(work, 510, given, "write_all takes a list")
+
+                ret Terms::broken
+            }
+        }
+
+        item = work.types.list[list.kind].item
+        wanted = Types::make_list(work.types, ViewForm, item, BoundedCalls::longest_list)
+
+        Fitting::fit(work, list, wanted, given)
+    }
+
+    write_all(change work: Work::Tables, node: u32, item: Tree::Node, mark: u32) = Terms::Term {
+        region = work.terms[mark]
+
+        when may_change_region(work, region) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        items = items_of(work, Tree::child(work.tree, item, 2))
+
+        when items.form {
+            ViewTerm -> none
+            _ -> ret items
+        }
+
+        inner = work.types.list[items.kind].item
+
+        when may_lie_raw(work, node, inner) and may_lie_open(work, node, inner) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        count = Fitting::count_of(work, items)
+        first = many_places(work, node, mark, inner, count, Words::word_may_change_items)
+        Places::forget_all(work)
+        Barriers::note_raw(work)
+        to = Terms::value_of(Types::size_type, first.value)
+        from = Terms::value_of(Types::size_type, items.value)
+        BoundedCalls::call_prelude(work, node, Words::word_copy_items, [to, from, items])
+
+        Terms::nothing
+    }
+
+    write(change work: Work::Tables, node: u32, item: Tree::Node, mark: u32) = Terms::Term {
+        region = work.terms[mark]
+
+        when may_change_region(work, region) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        given = Expressions::value(work, Tree::child(work.tree, item, 2), 0)
+
+        when given.form {
+            BrokenTerm -> ret given
+            _ -> none
+        }
+
+        when may_lie_raw(work, node, given.kind) and may_lie_open(work, node, given.kind) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        to = one_place(work, node, mark, given.kind, Words::word_may_change)
+        Places::forget_all(work)
+        Barriers::note_raw(work)
+
+        when given.form {
+            ValueTerm -> Places::store(work, to, given.value)
+            _ -> Places::copy_into(work, to, given, work.types.list[given.kind].size)
+        }
+
+        Terms::nothing
+    }
+
+    item_kind(change work: Work::Tables, function: u32) = u32 {
+        given = work.tree.nodes[function]
+        home = work.scope.module_number
+
+        number = when given.kind {
+            NameNode -> Lookup::find(work, home, given.word)
+            MemberNode -> Lookup::find_member(work, home, given.first, given.word)
+            _ -> 0
+        }
+
+        when work.names.list[number].kind == FunctionName {
+            true -> none
+            false -> ret Types::unsigned_8
+        }
+
+        index = Functions::signature(work, number)
+        held = work.signatures.list[index]
+
+        when held.is_open or held.count == 0 {
+            true -> ret Types::unsigned_8
+            false -> none
+        }
+
+        entry = work.types.list[Functions::parameter_kind(work, index, 0)]
+
+        when entry.form == ViewForm {
+            true -> Types::plain_of(work.types, entry.item)
+            false -> Types::unsigned_8
+        }
+    }
+
+    lend(
+        change work: Work::Tables,
+        node: u32,
+        item: Tree::Node,
+        mark: u32,
+        expected: u32,
+    ) = Terms::Term {
+        count = Expressions::fitted(work, Tree::child(work.tree, item, 2), Types::size_type)
+
+        when count.form {
+            ValueTerm -> none
+            _ -> ret count
+        }
+
+        function = Tree::child(work.tree, item, 3)
+        inner = item_kind(work, function)
+
+        when may_lie_raw(work, function, inner) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        when AnyBits::refusing(work, inner) {
+            0 -> none
+            _ -> {
+                OutsideBits::refuse(work, function, inner, "raw memory")
+
+                ret Terms::broken
+            }
+        }
+
+        most = Builder::high(work, count.value).low
+        first = many_places(work, node, mark, inner, count.value, Words::word_holds_items)
+        kind = Types::make_list(work.types, ViewForm, marked(work, inner), most)
+        lent: u32 = length(work.terms)
+        var view: Terms::Term = Terms::view_of(kind, first.value, count.value, 0)
+        view.node = node
+        Bounded::append(work.terms, view)
+        given = Applying::given_function(work, function)
+        region = work.terms[mark]
+
+        when Changes::written_names(work, given, Changes::target_of(work, region)) {
+            true -> {
+                Report::start(work, 523, function)
+                Report::source(work, Tree::child(work.tree, item, 0))
+                Report::add(work, " is lent to this call, and the function in it uses it too")
+                Report::finish(work)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        Applying::apply(work, node, given, lent, Wanted::value(expected))
+    }
+}

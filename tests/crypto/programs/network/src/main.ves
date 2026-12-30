@@ -1,0 +1,181 @@
+use Crypto::MACsec
+use Crypto::Secrets
+use Questions
+
+read_byte(field: Bounded<u8, 65536>, place: usize) = u8 {
+    when place < length(field) {
+        true -> field[place]
+        false -> 0
+    }
+}
+
+read_number(field: Bounded<u8, 65536>, place: usize) = u64 {
+    reduce(0..7, 0, (number, index) -> (number << 8) | read_byte(field, place +% index))
+}
+
+read_key(field: Bounded<u8, 65536>, blank: [u8; key_size]) = Secrets::Held<u8, key_size> {
+    Secrets::Held { items = map(0..(key_size - 1), (at) -> read_byte(field, at)) }
+}
+
+fill_frame(
+    change frame: Bounded<u8, 16384>,
+    field: Bounded<u8, 65536>,
+    first: usize,
+    count: usize,
+) = none ? count <= 65536 {
+    Bounded::clear(frame)
+
+    for index in 0..(count - 1) {
+        when length(frame) < 16384 {
+            true -> Bounded::append(frame, read_byte(field, first +% index))
+            false -> none
+        }
+    }
+}
+
+send(
+    change frame: Bounded<u8, 16384>,
+    take sender: MACsec::Sender<key_size>,
+    hides: bool,
+    skips: bool,
+) = bool {
+    when skips or MACsec::prepare(sender, (_) -> true) {
+        true -> none
+        false -> ret false
+    }
+
+    when hides {
+        true -> MACsec::seal(sender, frame)
+        false -> MACsec::sign(sender, frame)
+    }
+}
+
+send_frame(
+    change question: Questions::Question,
+    change frame: Bounded<u8, 16384>,
+    blank: [u8; key_size],
+) = none ? key_size == 16 or key_size == 32 {
+    key = read_key(question.first, blank)
+    channel: MACsec::Channel = map(0..7, (at) -> read_byte(question.second, at))
+    association = read_byte(question.second, 8) & 3
+    hides = read_byte(question.second, 9) == 1
+    skips = read_byte(question.second, 10) == 1
+    stored = read_number(question.third, 0)
+    fill_frame(frame, question.fourth, 0, length(question.fourth))
+
+    good = when stored {
+        0 -> send(frame, MACsec::open_sender(channel, association, key.items, 10), hides, skips)
+        _ -> when MACsec::reopen_sender(channel, association, key.items, 10, stored) {
+            Some(sender) -> send(frame, sender, hides, skips)
+            Nothing -> false
+        }
+    }
+
+    Bounded::append(question.sixth, bits(good, u8))
+
+    each(frame, (byte) -> Bounded::append(question.sixth, byte))
+}
+
+add_opened(
+    change given: Bounded<u8, 65536>,
+    found: Maybe<MACsec::Data>,
+    frame: Bounded<u8, 16384>,
+) = none {
+    when found {
+        Some(data) -> {
+            Bounded::append(given, data.first)
+            Bounded::append(given, wrap(data.size >> 8, u8))
+            Bounded::append(given, wrap(data.size, u8))
+        }
+        Nothing -> Bounded::append(given, 0)
+    }
+
+    each(frame, (byte) -> Bounded::append(given, byte))
+}
+
+take_frames(
+    change question: Questions::Question,
+    change frame: Bounded<u8, 16384>,
+    blank: [u8; key_size],
+) = none ? key_size == 16 or key_size == 32 {
+    key = read_key(question.first, blank)
+    channel: MACsec::Channel = map(0..7, (at) -> read_byte(question.second, at))
+    association = read_byte(question.second, 8) & 3
+    last = clamp(read_number(question.third, 0), u32)
+    var receiver = MACsec::open_receiver(channel, association, key.items, last)
+
+    _ = for _ in 1..10_000, reduce place: usize = 0 {
+        when place +% 1 < length(question.fourth) {
+            true -> none
+            false -> ret
+        }
+
+        high: usize = read_byte(question.fourth, place)
+        low: usize = read_byte(question.fourth, place +% 1)
+        count: usize = (high << 8) | low
+        fill_frame(frame, question.fourth, place +% 2, count)
+        found = MACsec::open(receiver, frame)
+        add_opened(question.sixth, found, frame)
+
+        (place +% 2) +% count
+    }
+}
+
+find_association(change question: Questions::Question, change frame: Bounded<u8, 16384>) = none {
+    fill_frame(frame, question.fourth, 0, length(question.fourth))
+
+    when MACsec::read_association(frame) {
+        Some(association) -> Bounded::append(question.sixth, association)
+        Nothing -> Bounded::append(question.sixth, 0xFF)
+    }
+}
+
+short: [u8; 16] = map(0..15, (_) -> 0)
+
+long: [u8; 32] = map(0..31, (_) -> 0)
+
+solve(
+    change question: Questions::Question,
+    change out: Stdout,
+    change frame: Bounded<u8, 16384>,
+) = none {
+    when (question.work, length(question.first)) {
+        (1, 16) -> send_frame(question, frame, short)
+        (1, 32) -> send_frame(question, frame, long)
+        (2, 16) -> take_frames(question, frame, short)
+        (2, 32) -> take_frames(question, frame, long)
+        (3, _) -> find_association(question, frame)
+        _ -> Linux::exit(2)
+    }
+
+    Questions::answer(out, question.sixth)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+    var frame: Bounded<u8, 16384> = Bounded()
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> solve(question, out, frame)
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

@@ -1,0 +1,203 @@
+@module """
+Sends the fields of a record that have moved, each with a bit in front that says so.
+"""
+module Telemetry::Changes {
+    use Telemetry::BitReader
+    use Telemetry::BitWriter
+    use Telemetry::Width
+    use Time
+
+    @type """
+    When a field goes out again: once shortest has passed and it is step away from what was sent,
+    or once longest has passed. A longest of 0 sends only what has moved.
+    """
+    type Rule: record {
+        step: u64
+        shortest: Time::Span
+        longest: Time::Span
+    } $ {
+        public
+    }
+
+    @type """
+    The newest number of a field and the one that was sent last. Each counts from the lowest value
+    of its type, and size is how many bits it takes.
+    """
+    type Field: record {
+        number: u64
+        sent: u64
+        sent_at: Time::Moment
+        size: Width::Bits
+        has_sent: bool
+        is_due: bool
+    } $ {
+        public
+    }
+
+    @type """
+    A record of up to 32 fields. place counts them while a generated function goes through them.
+    Zeroed memory sends each field as soon as it moves.
+    """
+    type Changes<count: usize>: record {
+        rules: [Rule; count]
+        fields: [Field; count]
+        place: usize
+    } $ {
+        public
+    }
+
+    @type """
+    A bit for each field, the lowest one for the first.
+    """
+    type Seen: u32 $ {
+        public
+    }
+
+    @function """
+    A record that has never been sent.
+    """
+    make_changes(rules: [Rule; count]) = Changes<count> ? count > 0 {
+        nothing = Field {
+            number = 0,
+            sent = 0,
+            sent_at = 0,
+            size = 0,
+            has_sent = false,
+            is_due = false,
+        }
+
+        Changes { rules = rules, fields = map(0..(count - 1), (_) -> nothing), place = 0 }
+    } $ {
+        public
+    }
+
+    @function """
+    Lets every field go out again, as for somebody who begins to listen.
+    """
+    send_again(change changes: Changes<count>) = none ? count > 0 {
+        for index in 0..(count - 1) {
+            changes.fields[index].has_sent = false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a field waits to go out.
+    """
+    has_due(changes: Changes<count>) = bool {
+        any(changes.fields, (field) -> field.is_due)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins again with the first field. Call it before the fields of a message are given.
+    """
+    begin(change changes: Changes<count>) = none {
+        changes.place = 0
+    } $ {
+        public
+    }
+
+    @function """
+    Notes the value of the field at place and whether it is due, and goes on to the next one.
+    """
+    look_at(change changes: Changes<count>, value: T, now: Time::Moment) = none {
+        place = changes.place
+
+        when place < count {
+            true -> none
+            false -> ret
+        }
+
+        number = ValueNumber::number_of(value)
+        changes.fields[place].number = number
+        changes.fields[place].size = Width::find_width(value)
+        changes.fields[place].is_due = is_due(changes.fields[place], changes.rules[place], now)
+        changes.place = place +% 1
+    } $ {
+        public
+    }
+
+    is_due(field: Field, rule: Rule, now: Time::Moment) = bool {
+        when field.has_sent {
+            true -> none
+            false -> ret true
+        }
+
+        distance = max([field.number, field.sent]) -| min([field.number, field.sent])
+        has_moved = distance >= max([rule.step, 1])
+        may_send = Time::is_over(field.sent_at, now, rule.shortest)
+        is_quiet = rule.longest != 0 and Time::is_over(field.sent_at, now, rule.longest)
+
+        is_quiet or (has_moved and may_send)
+    }
+
+    @function """
+    Writes a bit for each field, and those that are due. One that has no room stays due.
+    """
+    write(
+        change writer: BitWriter::Writer<room>,
+        change changes: Changes<count>,
+        now: Time::Moment,
+    ) = none ? count > 0 {
+        for index in 0..(count - 1) {
+            field = changes.fields[index]
+            bits_left = count -% index
+            bits_needed = (field.size as usize) +| bits_left
+            goes_out = field.is_due and BitWriter::has_room_for(writer, bits_needed)
+            BitWriter::write(writer, goes_out)
+
+            when goes_out {
+                true -> {
+                    BitWriter::write_bits(writer, field.number, field.size)
+                    note_sent(changes, index, now)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_sent(change changes: Changes<count>, index: usize, now: Time::Moment) = none {
+        when index < count {
+            true -> {
+                changes.fields[index].sent = changes.fields[index].number
+                changes.fields[index].sent_at = now
+                changes.fields[index].has_sent = true
+                changes.fields[index].is_due = false
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Reads one field into value when it was sent, and adds its bit to seen. Then bit is the one of
+    the next field.
+    """
+    read_next(
+        change reader: BitReader::Reader<room>,
+        change seen: Seen,
+        change bit: Seen,
+        change value: T,
+    ) = none {
+        var is_there: bool = false
+        BitReader::read(reader, is_there)
+
+        when is_there {
+            true -> BitReader::read(reader, value)
+            false -> none
+        }
+
+        when is_there and not reader.is_wrong {
+            true -> seen = seen | bit
+            false -> none
+        }
+
+        bit = bit << 1
+    } $ {
+        public
+    }
+}

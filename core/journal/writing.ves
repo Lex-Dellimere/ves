@@ -1,0 +1,719 @@
+@module """
+The log that all journals of a region share: how a record is written, how the log goes on in
+another sector, and how a sector is erased and taken into use again.
+"""
+module Journal::Writing {
+    use Journal
+    use Journal::Format
+    use Journal::Places
+    use Journal::Records
+
+    @type """
+    A place in a sector.
+    """
+    type Spot: record {
+        sector: usize
+        place: usize
+    } $ {
+        public
+    }
+
+    @type """
+    What is known of one journal. newest is its last record, and readable the last one that this
+    program can read, whose search is closed once it is known. It is told when a record after the
+    last one says which value this program was given. A journal is settled when its last
+    record has a seal and no half written place comes after it. own_version is the version that this
+    program writes.
+    """
+    type Entry: record {
+        newest: Spot
+        readable: Spot
+        version: u16
+        own_version: u16
+        told_version: u16
+        state: u8
+        is_found: bool
+        is_readable: bool
+        is_told: bool
+        is_closed: bool
+        is_settled: bool
+        is_harmed: bool
+    } $ {
+        public
+    }
+
+    @type """
+    The state of a region with s sectors, n journals and w words in a place. current is the complete
+    sector of the highest generation, or s when there is none. start is the start in which the
+    region was read.
+    """
+    type Log<s: usize, n: usize, w: usize>: record {
+        sectors: [Places::Sector; s]
+        entries: [Entry; n]
+        current: usize
+        is_open: bool
+        has_remains: bool
+        start: u16
+    } $ {
+        public
+    }
+
+    @type """
+    How a longer piece of work ended. Again asks for another look at the flash, because a doubtful
+    place read differently the second time.
+    """
+    type Step: choice -> u8 {
+        Settled
+        Again
+        Stuck
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the region was read since the program started.
+    """
+    is_ready(log: Log<s, n, w>) = bool {
+        log.is_open and log.start == Flash::start_number()
+    } $ {
+        public
+    }
+
+    @function """
+    Notes that the region was read in this start.
+    """
+    note_open(change log: Log<s, n, w>) = none {
+        log.is_open = true
+        log.start = Flash::start_number()
+    } $ {
+        public
+    }
+
+    @function """
+    The places left in a sector, or 0 when it takes no records.
+    """
+    places_left(log: Log<s, n, w>, plan: Places::Plan, number: usize) = usize {
+        when number < s {
+            true -> {
+                sector = log.sectors[number]
+
+                when sector.is_open {
+                    true -> Format::places(plan.sector_size, sector.place_size) -| sector.used
+                    false -> 0
+                }
+            }
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the last record of a journal is one that this program can't read.
+    """
+    has_unread(entry: Entry) = bool {
+        entry.is_found and not (entry.is_readable and entry.readable == entry.newest)
+    } $ {
+        public
+    }
+
+    @function """
+    The places that no commit takes. A start after a loss of power may need two for each journal:
+    one for its last record, and one before it for the value that an older program was given.
+    """
+    spare_places(log: Log<s, n, w>) = usize {
+        _ = log.current
+
+        2 * n
+    }
+
+    @function """
+    Says whether copies stand in a sector after the current one. Their end may read as whole in a
+    later start, and then that sector counts. So the current one takes no new value any more.
+    """
+    is_passed_on(log: Log<s, n, w>) = bool {
+        number = log.current
+
+        when number < s {
+            true -> {
+                own = log.sectors[number].generation
+                any(log.sectors, (sector) -> sector.generation > own and sector.used > 0)
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the current sector takes one more value.
+    """
+    takes_values(log: Log<s, n, w>, plan: Places::Plan) = bool {
+        places_left(log, plan, log.current) > spare_places(log) and not is_passed_on(log)
+    } $ {
+        public
+    }
+
+    @function """
+    The bytes of a place in the next sector. A record that this program can't read may be longer
+    than its own, and then its copy keeps the size of its place, unless too few of them fit a
+    sector.
+    """
+    wanted_size(log: Log<s, n, w>, plan: Places::Plan) = usize {
+        longest = for index in 0..(n - 1), reduce most: usize = w *% 4 {
+            entry = log.entries[index]
+            sector = entry.newest.sector
+
+            when has_unread(entry) and sector < s {
+                true -> max([most, log.sectors[sector].place_size])
+                false -> most
+            }
+        }
+
+        when Format::places(plan.sector_size, longest) >= (2 *% spare_places(log)) +% 2 {
+            true -> longest
+            false -> w *% 4
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The highest generation of a sector that holds records. Its copies may count in a later start,
+    even when this one finds no end, so nothing new may go into a sector below it.
+    """
+    latest_in_use(log: Log<s, n, w>) = u32 {
+        for sector in log.sectors, reduce highest: u32 = 0 as u32 {
+            when sector.used > 0 and sector.generation > highest {
+                true -> sector.generation
+                false -> highest
+            }
+        }
+    }
+
+    @function """
+    The sector the log goes on in after the current one, or s when none stands ready. It may hold
+    copies already, when the power went while they were made.
+    """
+    next_sector(log: Log<s, n, w>, plan: Places::Plan) = usize {
+        above: u32 = when log.current < s {
+            true -> log.sectors[log.current].generation
+            false -> 0
+        }
+
+        latest = latest_in_use(log)
+        needed = (2 *% spare_places(log)) +% 2
+        size = wanted_size(log, plan)
+
+        for index in 0..(s - 1) {
+            sector = log.sectors[index]
+            is_after = sector.generation > above and sector.generation >= latest
+            is_later = is_after and sector.copies == Unfinished
+            is_large = sector.place_size >= size and places_left(log, plan, index) >= needed
+
+            when is_later and is_large {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        s
+    } $ {
+        public
+    }
+
+    @function """
+    The place of a record. Its size is 0 when no sector of the region holds it.
+    """
+    place_at(log: Log<s, n, w>, plan: Places::Plan, spot: Spot) = Records::Place {
+        when spot.sector < s {
+            true -> none
+            false -> ret Records::Place {
+                address = plan.start,
+                size = 0,
+                generation = 0,
+                number = 0,
+            }
+        }
+
+        sector = log.sectors[spot.sector]
+
+        Records::Place {
+            address = Places::place_start(plan, spot.sector, sector.place_size, spot.place),
+            size = sector.place_size,
+            generation = sector.generation,
+            number = spot.place,
+        }
+    }
+
+    @doc """
+    How many places a record may try, when places were spoiled or the flash is worn.
+    """
+    most_tries: usize = 4
+
+    @function """
+    Takes the next blank place of a sector.
+    """
+    take_place(change log: Log<s, n, w>, plan: Places::Plan, number: usize) = Maybe<Spot> {
+        for _ in 1..most_tries {
+            when places_left(log, plan, number) > 0 and number < s {
+                true -> none
+                false -> ret Nothing
+            }
+
+            spot = Spot { sector = number, place = log.sectors[number].used }
+            log.sectors[number].used = spot.place +% 1
+            place = place_at(log, plan, spot)
+
+            when Places::are_blank(place.address, place.size / 4) {
+                true -> ret Some(spot)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    @function """
+    Writes a record into a sector. Its label and fields stand in words, up to end.
+    """
+    append(
+        change log: Log<s, n, w>,
+        plan: Places::Plan,
+        number: usize,
+        words: [u32; ..1024],
+        end: usize,
+    ) = Maybe<Spot> {
+        for _ in 1..most_tries {
+            spot = when take_place(log, plan, number) {
+                Some(taken) -> taken
+                Nothing -> ret Nothing
+            }
+
+            when Records::write(place_at(log, plan, spot), words, end) {
+                true -> ret Some(spot)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    @function """
+    Copies the record at from into a sector, under another label, and puts the new place there. A
+    record that fits the places of this program goes through memory, so that none is spoiled when
+    the record reads differently this time.
+    """
+    append_copy(
+        change log: Log<s, n, w>,
+        plan: Places::Plan,
+        number: usize,
+        change from: Spot,
+        label: Format::Label,
+    ) = Step {
+        source = place_at(log, plan, from)
+        var words: [u32; w] = map(1..w, (_) -> 0 as u32)
+
+        when Records::fits(source, w) {
+            true -> none
+            false -> ret append_long(log, plan, number, from, label)
+        }
+
+        when fetch(log, plan, from, words) {
+            true -> Format::write_label(words, label)
+            false -> ret Again
+        }
+
+        when append(log, plan, number, words, w -| (Format::unit_words +% 1)) {
+            Some(spot) -> {
+                from = spot
+                Settled
+            }
+            Nothing -> Stuck
+        }
+    }
+
+    append_long(
+        change log: Log<s, n, w>,
+        plan: Places::Plan,
+        number: usize,
+        change from: Spot,
+        label: Format::Label,
+    ) = Step {
+        for _ in 1..most_tries {
+            spot = when take_place(log, plan, number) {
+                Some(taken) -> taken
+                Nothing -> ret Stuck
+            }
+
+            source = place_at(log, plan, from)
+
+            when Records::copy_record(source, place_at(log, plan, spot), label) {
+                Done -> {
+                    from = spot
+
+                    ret Settled
+                }
+                Refused -> none
+                Unsure -> ret Again
+            }
+        }
+
+        Stuck
+    }
+
+    @function """
+    Writes a record of a journal into the current sector. Gives false when the flash refused it.
+    """
+    store(change log: Log<s, n, w>, plan: Places::Plan, owner: usize, words: [u32; w]) = bool {
+        when owner < n {
+            true -> none
+            false -> ret false
+        }
+
+        number = log.current
+
+        spot = when append(log, plan, number, words, w -| (Format::unit_words +% 1)) {
+            Some(written) -> written
+            Nothing -> ret false
+        }
+
+        label = Format::read_label(words)
+        own_version = log.entries[owner].own_version
+
+        log.entries[owner] = Entry {
+            newest = spot,
+            readable = spot,
+            version = label.version,
+            own_version = own_version,
+            told_version = 0,
+            state = label.state,
+            is_found = true,
+            is_readable = true,
+            is_told = false,
+            is_closed = true,
+            is_settled = true,
+            is_harmed = false,
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Copies a record into words. Gives false when it does not read as whole any more.
+    """
+    fetch(log: Log<s, n, w>, plan: Places::Plan, spot: Spot, change words: [u32; ..1024]) = bool {
+        when spot.sector < s {
+            true -> none
+            false -> ret false
+        }
+
+        place = place_at(log, plan, spot)
+        look = Places::load(place.address, place.size, place.generation, place.number, words)
+
+        look == Whole or look == Sealed
+    } $ {
+        public
+    }
+
+    label_at(log: Log<s, n, w>, plan: Places::Plan, spot: Spot) = Maybe<Format::Label> {
+        var words: [u32; Format::label_end] = map(1..Format::label_end, (_) -> 0 as u32)
+
+        when fetch(log, plan, spot, words) {
+            true -> Some(Format::read_label(words))
+            false -> Nothing
+        }
+    }
+
+    @function """
+    Copies the last record of a journal into a sector and notes in entry where it went. When this
+    program can't read that record, the value that it was given goes before it. So a record that
+    stood between the two, which a cut left half written, stays without effect when it reads as
+    whole one day.
+    """
+    carry(
+        change log: Log<s, n, w>,
+        plan: Places::Plan,
+        number: usize,
+        is_copy: bool,
+        change entry: Entry,
+    ) = Step {
+        is_unread = has_unread(entry)
+
+        when is_unread {
+            true -> when carry_behind(log, plan, number, is_copy, entry) {
+                Settled -> none
+                step -> ret step
+            }
+            false -> none
+        }
+
+        var label: Format::Label = when label_at(log, plan, entry.newest) {
+            Some(held) -> held
+            Nothing -> ret Again
+        }
+
+        label.is_copy = is_copy
+
+        when entry.is_harmed and label.state == Format::is_kept {
+            true -> label.state = Format::is_older
+            false -> none
+        }
+
+        var spot: Spot = entry.newest
+
+        when append_copy(log, plan, number, spot, label) {
+            Settled -> none
+            step -> ret step
+        }
+
+        entry.newest = spot
+        entry.state = label.state
+        entry.is_settled = true
+        entry.is_harmed = false
+
+        when is_unread {
+            true -> none
+            false -> entry.readable = spot
+        }
+
+        Settled
+    } $ {
+        public
+    }
+
+    @function """
+    Writes the value that this program was given behind a record that it can't read.
+    """
+    carry_behind(
+        change log: Log<s, n, w>,
+        plan: Places::Plan,
+        number: usize,
+        is_copy: bool,
+        change entry: Entry,
+    ) = Step {
+        var spot: Spot = when entry.is_readable {
+            true -> entry.readable
+            false -> entry.newest
+        }
+
+        var label: Format::Label = when label_at(log, plan, spot) {
+            Some(held) -> held
+            Nothing -> ret Again
+        }
+
+        label.is_copy = is_copy
+        label.state = Format::is_behind
+
+        when entry.is_readable {
+            true -> none
+            false -> {
+                label.version = entry.own_version
+                label.shape = Format::no_shape
+                label.state = Format::is_absent
+            }
+        }
+
+        step = append_copy(log, plan, number, spot, label)
+
+        when step {
+            Settled -> entry.readable = spot
+            _ -> none
+        }
+
+        step
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the end of the copies in the current sector certain, when it reads as whole and has no
+    seal. A second write of the same words finishes what a cut left half done.
+    """
+    confirm_copies(change log: Log<s, n, w>, plan: Places::Plan) = bool {
+        when Flash::repeats {
+            true -> seal_again(log, plan, log.current)
+            false -> end_copies(log, plan, log.current)
+        }
+    } $ {
+        public
+    }
+
+    seal_again(change log: Log<s, n, w>, plan: Places::Plan, number: usize) = bool {
+        when number < s {
+            true -> none
+            false -> ret false
+        }
+
+        for back in 1..log.sectors[number].used {
+            spot = Spot { sector = number, place = log.sectors[number].used -% back }
+            var words: [u32; Format::label_end] = map(1..Format::label_end, (_) -> 0 as u32)
+            is_whole = fetch(log, plan, spot, words)
+
+            when is_whole and Format::read_label(words).state == Format::is_ending {
+                true -> {
+                    place = place_at(log, plan, spot)
+                    is_done = Records::write(place, words, Format::label_end)
+
+                    when is_done {
+                        true -> log.sectors[number].copies = Complete
+                        false -> none
+                    }
+
+                    ret is_done
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Writes the record that ends the copies in a sector.
+    """
+    end_copies(change log: Log<s, n, w>, plan: Places::Plan, number: usize) = bool {
+        var words: [u32; Format::label_end] = map(1..Format::label_end, (_) -> 0 as u32)
+
+        label = Format::Label {
+            name = 0,
+            version = 0,
+            shape = 0,
+            state = Format::is_ending,
+            is_copy = false,
+        }
+
+        Format::write_label(words, label)
+
+        when append(log, plan, number, words, Format::label_end) {
+            Some(_) -> none
+            Nothing -> ret false
+        }
+
+        when number < s {
+            true -> log.sectors[number].copies = Complete
+            false -> none
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on in another sector. It takes copies of the last record of every journal first and then
+    the record that ends them. Until that one is sealed the current sector keeps its part.
+    """
+    enter(change log: Log<s, n, w>, plan: Places::Plan, number: usize) = Step {
+        when number < s {
+            true -> none
+            false -> ret Stuck
+        }
+
+        var entries: [Entry; n] = log.entries
+
+        for index in 0..(n - 1) {
+            var entry: Entry = entries[index]
+
+            when entry.is_found {
+                true -> when carry(log, plan, number, true, entry) {
+                    Settled -> entries[index] = entry
+                    step -> ret step
+                }
+                false -> none
+            }
+        }
+
+        when end_copies(log, plan, number) {
+            true -> {
+                log.entries = entries
+                log.current = number
+                Settled
+            }
+            false -> Stuck
+        }
+    } $ {
+        public
+    }
+
+    is_same(log: Log<s, n, w>, plan: Places::Plan, entry: Entry, words: [u32; w]) = bool {
+        when entry.is_found and entry.is_settled {
+            true -> none
+            false -> ret false
+        }
+
+        address = place_at(log, plan, entry.newest).address
+
+        for index in Format::unit_words..(w -| (Format::unit_words +% 2)) {
+            counted: u32 = when index == Format::unit_words + 1 {
+                true -> Format::label_bits
+                false -> 0xFFFF_FFFF
+            }
+
+            stored = Flash::read(address +% (index *% 4)) & counted
+
+            when index < w and stored == (words[index] & counted) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    @doc """
+    How many sectors a commit may try, when places at the end of one were spoiled by cuts.
+    """
+    most_sectors: usize = 2
+
+    @function """
+    Keeps a new value of a journal, whose label and fields stand in words. A value that equals the
+    last one is not written again. Room for a start after a loss of power stays free.
+    """
+    commit(
+        change log: Log<s, n, w>,
+        plan: Places::Plan,
+        owner: usize,
+        words: [u32; w],
+    ) = Journal::Commit {
+        when is_ready(log) and owner < n {
+            true -> none
+            false -> ret Failed
+        }
+
+        when is_same(log, plan, log.entries[owner], words) {
+            true -> ret Kept
+            false -> none
+        }
+
+        for _ in 1..most_sectors {
+            when takes_values(log, plan) {
+                true -> none
+                false -> {
+                    next = next_sector(log, plan)
+
+                    when next < s {
+                        true -> none
+                        false -> ret Full
+                    }
+
+                    when enter(log, plan, next) {
+                        Settled -> none
+                        _ -> ret Failed
+                    }
+                }
+            }
+
+            when store(log, plan, owner, words) {
+                true -> ret Kept
+                false -> none
+            }
+        }
+
+        Failed
+    } $ {
+        public
+    }
+}

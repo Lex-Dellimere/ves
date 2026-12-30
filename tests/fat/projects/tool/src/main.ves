@@ -1,0 +1,321 @@
+use Answers
+use Checksum
+use Command
+use Disk
+use FAT
+use FAT::Formatting
+use Text
+
+disk_memory: Disk::Disk $ {
+    zeroed
+}
+
+volume_memory: FAT::Volume $ {
+    zeroed
+}
+
+@doc """
+Takes an image and does to its volume what the lines on standard input say. Then it writes the image
+back, when a second path is given.
+"""
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    owns disk: Disk::Disk = disk_memory
+    owns volume: FAT::Volume = volume_memory
+    owns places: Files = files
+    owns given: Arguments = arguments
+
+    on start {
+        var path: Bounded<u8, 512> = Bounded()
+        _ = Linux::argument(given, 1, path)
+        _ = Linux::read_file(places, path, disk.bytes) or Linux::exit(2)
+
+        for _ in 1..1_000_000 {
+            var line: Bounded<u8, 512> = Bounded()
+
+            when Linux::read_line(source, line) {
+                Ended -> ret leave(out, disk, places, given)
+                _ -> obey(out, source, disk, volume, line)
+            }
+        }
+    }
+}
+
+leave(change out: Stdout, disk: Disk::Disk, places: Files, given: Arguments) = none {
+    var line: Bounded<u8, 512> = Bounded("blocks ")
+    Text::add_u64(line, disk.reads)
+    Text::add(line, " ")
+    Text::add_u64(line, disk.writes)
+    say(out, line)
+
+    var path: Bounded<u8, 512> = Bounded()
+
+    when Linux::argument(given, 2, path) {
+        true -> {
+            _ = Linux::write_file(places, path, disk.bytes, false) or Linux::exit(3)
+        }
+        false -> none
+    }
+
+    Linux::exit(0)
+}
+
+say(change out: Stdout, words: [u8; ..2048]) = none {
+    Linux::write_bytes(out, words)
+    Linux::write(out, 0x0A)
+}
+
+obey(
+    change out: Stdout,
+    change source: Stdin,
+    change disk: Disk::Disk,
+    change volume: FAT::Volume,
+    line: [u8; ..512],
+) = none {
+    when Command::find(line) {
+        Mount -> {
+            FAT::mount(volume, Disk::count_blocks(disk))
+            tell(out, line, Disk::finish(disk, volume, out, source))
+        }
+        Format -> {
+            Formatting::begin(volume, Disk::count_blocks(disk), find_form(line))
+            tell(out, line, Disk::finish_format(disk, volume))
+        }
+        Append -> tell(out, line, append(out, source, disk, volume, line))
+        Read -> read(out, source, disk, volume, line)
+        List -> list(out, source, disk, volume, line)
+        MeasureFree -> measure_free(out, source, disk, volume)
+        SetTime -> FAT::set_time(volume, clamp(Command::number_at(line, 1), Date::Seconds))
+        StartCard -> start_card(out, source, disk, line)
+        CutPower -> disk.cut_at = disk.writes +| Command::number_at(line, 1)
+        Unknown -> say(out, "no such command")
+    }
+}
+
+find_form(line: [u8; ..512]) = Formatting::Form {
+    when Command::number_at(line, 1) {
+        16 -> As16
+        32 -> As32
+        _ -> BySize
+    }
+}
+
+measure_free(
+    change out: Stdout,
+    change source: Stdin,
+    change disk: Disk::Disk,
+    change volume: FAT::Volume,
+) = none {
+    FAT::measure_free(volume)
+    answer = Disk::finish(disk, volume, out, source)
+
+    var said: Bounded<u8, 512> = Bounded("free ")
+    Text::add_u64(said, FAT::count_free_bytes(volume))
+    tell(out, said, answer)
+}
+
+@function """
+start HERTZ wakes the card behind the wire, which all that comes later goes to.
+"""
+start_card(
+    change out: Stdout,
+    change source: Stdin,
+    change disk: Disk::Disk,
+    line: [u8; ..512],
+) = none {
+    var said: Bounded<u8, 512> = Bounded("start ")
+
+    Text::add(
+        said,
+        when Disk::start_card(disk, out, source, Command::number_at(line, 1)) {
+            Finished -> "Finished"
+            NoCard -> "NoCard"
+            Damaged -> "Damaged"
+            TooSlow -> "TooSlow"
+            Refused -> "Refused"
+            Unfit -> "Unfit"
+            Locked -> "Locked"
+            Unready -> "Unready"
+        },
+    )
+
+    Text::add(said, " ")
+    Text::add_u64(said, disk.card.blocks)
+    say(out, said)
+}
+
+tell(change out: Stdout, words: [u8; ..512], answer: FAT::Answer) = none {
+    var line: Bounded<u8, 600> = Bounded()
+    Text::add(line, words)
+    Text::add(line, ": ")
+    Text::add(line, Answers::name(answer))
+    say(out, line)
+}
+
+@function """
+Gives the byte at a place of an endless list, which a test makes in the same way.
+"""
+make_byte(seed: u32, place: u32) = u8 -> wrap(((seed +% place) *% 2_654_435_761) >> 13, u8)
+
+make_piece(seed: u32, first: u32, count: u32) = Bounded<u8, 512> {
+    var bytes: Bounded<u8, 512> = Bounded()
+
+    for index in 1..min([count, 512]) {
+        when length(bytes) < 512 {
+            true -> Bounded::append(bytes, make_byte(seed, first +% index -% 1))
+            false -> none
+        }
+    }
+
+    bytes
+}
+
+@function """
+append COUNT SEED PIECE PATH puts bytes behind a file, PIECE at a time, up to the first trouble.
+"""
+append(
+    change out: Stdout,
+    change source: Stdin,
+    change disk: Disk::Disk,
+    change volume: FAT::Volume,
+    line: [u8; ..512],
+) = FAT::Answer {
+    count = Command::number_at(line, 1)
+    seed = Command::number_at(line, 2)
+    piece = min([max([Command::number_at(line, 3), 1]), 512])
+
+    FAT::open(volume, Command::find_rest(line, 4), ToAppend)
+
+    when Disk::finish(disk, volume, out, source) {
+        Finished -> none
+        answer -> ret answer
+    }
+
+    var done: u32 = 0
+
+    for _ in 1..(count / piece + 1) {
+        bytes = make_piece(seed, done, min([piece, count -| done]))
+        FAT::append(volume, bytes)
+        done = done +| wrap(length(bytes), u32)
+
+        when Disk::finish(disk, volume, out, source) {
+            Finished -> none
+            NoRoom -> {
+                FAT::close(volume)
+                _ = Disk::finish(disk, volume, out, source)
+
+                ret NoRoom
+            }
+            answer -> ret answer
+        }
+    }
+
+    FAT::close(volume)
+
+    Disk::finish(disk, volume, out, source)
+}
+
+@function """
+read PATH gives the size of a file and the sum of its bytes.
+"""
+read(
+    change out: Stdout,
+    change source: Stdin,
+    change disk: Disk::Disk,
+    change volume: FAT::Volume,
+    line: [u8; ..512],
+) = none {
+    FAT::open(volume, Command::find_rest(line, 1), ToRead)
+
+    when Disk::finish(disk, volume, out, source) {
+        Finished -> none
+        answer -> ret tell(out, line, answer)
+    }
+
+    var sum: u32 = 0
+    var size: u64 = 0
+
+    for _ in 1..10_000_000 {
+        FAT::read(volume)
+
+        when Disk::finish(disk, volume, out, source) {
+            Finished -> {
+                sum = Checksum::crc32(join_sum(sum, volume.text))
+                size = size +| length(volume.text)
+            }
+            AtEnd -> {
+                var said: Bounded<u8, 512> = Bounded()
+                Text::add(said, line)
+                Text::add(said, " ")
+                Text::add_u64(said, size)
+                Text::add(said, " ")
+                Text::add_u64(said, sum)
+                FAT::close(volume)
+
+                ret tell(out, said, Disk::finish(disk, volume, out, source))
+            }
+            answer -> ret tell(out, line, answer)
+        }
+    }
+}
+
+join_sum(sum: u32, bytes: [u8; ..512]) = Bounded<u8, 516> {
+    var list: Bounded<u8, 516> = Bounded()
+    Text::add(list, [wrap(sum, u8), wrap(sum >> 8, u8), wrap(sum >> 16, u8), wrap(sum >> 24, u8)])
+    Text::add(list, bytes)
+
+    list
+}
+
+@function """
+list PATH writes a line for each name in a folder.
+"""
+list(
+    change out: Stdout,
+    change source: Stdin,
+    change disk: Disk::Disk,
+    change volume: FAT::Volume,
+    line: [u8; ..512],
+) = none {
+    FAT::list(volume, Command::find_rest(line, 1))
+
+    when Disk::finish(disk, volume, out, source) {
+        Finished -> none
+        answer -> ret tell(out, line, answer)
+    }
+
+    for _ in 1..100_000 {
+        FAT::read_name(volume)
+
+        when Disk::finish(disk, volume, out, source) {
+            Finished -> show_name(out, volume)
+            answer -> ret tell(out, line, answer)
+        }
+    }
+}
+
+show_name(change out: Stdout, volume: FAT::Volume) = none {
+    var said: Bounded<u8, 512> = Bounded("name ")
+
+    Text::add(
+        said,
+        when volume.found.is_folder {
+            true -> "folder "
+            false -> "file "
+        },
+    )
+
+    Text::add_u64(said, volume.found.size)
+    Text::add(said, " ")
+
+    seconds: u32 = when volume.found.changed {
+        Some(seconds) -> seconds
+        Nothing -> 0
+    }
+
+    Text::add_u64(said, seconds)
+    Text::add(said, " ")
+    Text::add(said, volume.text)
+    say(out, said)
+}

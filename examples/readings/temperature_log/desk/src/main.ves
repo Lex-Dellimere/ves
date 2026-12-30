@@ -1,0 +1,246 @@
+use Line
+use Link
+use Measurement
+use Readings
+use Text::NumberText
+use Time
+
+pace: Link::Pace = Link::Pace { patience = 20, longest = 200, idle = 500 }
+
+var end_memory: Link::End<128, 4> $ {
+    zeroed
+}
+
+var taker_memory: Readings::Taker<12> $ {
+    zeroed
+}
+
+@function """
+The number that stands in a line before the comma with this count, or Nothing.
+"""
+read_field(line: [u8; ..256], wanted: u32) = Maybe<u32> {
+    var digits: Bounded<u8, 10> = Bounded()
+    var commas: u32 = 0
+
+    for letter in line {
+        when (letter == 0x2C, commas == wanted) {
+            (true, true) -> ret read_number(digits)
+            (true, false) -> commas = commas +| 1
+            (false, true) -> when length(digits) < 10 {
+                true -> Bounded::append(digits, letter)
+                false -> ret Nothing
+            }
+            (false, false) -> none
+        }
+    }
+
+    Nothing
+}
+
+read_number(digits: Bounded<u8, 10>) = Maybe<u32> {
+    when NumberText::to_u64(digits) {
+        Some(number) -> when number <= 0xFFFF_FFFF {
+            true -> Some(wrap(number, u32))
+            false -> Nothing
+        }
+        Nothing -> Nothing
+    }
+}
+
+type Part: usize ? 0..1
+
+@function """
+The milliseconds of the local time since the start of 1970, from the seconds and the zone that
+date +%s%z writes, such as 1798002306+1100.
+"""
+read_local_time(text: Bounded<u8, 32>) = Maybe<u64> {
+    var numbers: [u64; 2] = [0, 0]
+    var part: Part = 0
+    var is_west: bool = false
+
+    for letter in text {
+        when letter {
+            0x30..0x39 -> numbers[part] = numbers[part] *| 10 +| (letter -| 0x30)
+            0x2B -> part = 1
+            0x2D -> {
+                part = 1
+                is_west = true
+            }
+            _ -> ret Nothing
+        }
+    }
+
+    hours: u64 = numbers[1] / 100
+    minutes = hours *| 60 +| numbers[1] % 100
+
+    seconds = when is_west {
+        true -> numbers[0] -| minutes *| 60
+        false -> numbers[0] +| minutes *| 60
+    }
+
+    when part {
+        0 -> Nothing
+        1 -> Some(seconds *| 1000)
+    }
+}
+
+@type """
+What the computer knows of the time. local is the local time when the program began at begun, and
+the board began its present start at began. Both count milliseconds.
+"""
+type Clock: record {
+    local: Maybe<u64>
+    begun: u64
+    start: u16
+    began: Maybe<u64>
+}
+
+var clock_memory: Clock $ {
+    zeroed
+}
+
+@function """
+Takes the word of the board on how long its start is ago.
+"""
+set_clock(change clock: Clock, message: Bounded<u8, 128>, milliseconds: u64) = none {
+    told = when Measurement::Bytes::view(message) {
+        Ok(told) -> told
+        Bad(_) -> ret
+    }
+
+    when clock.local {
+        Some(local) -> {
+            now = local +| (milliseconds -| clock.begun)
+            clock.start = told.start
+            clock.began = Some(now -| told.milliseconds)
+        }
+        Nothing -> none
+    }
+}
+
+@doc """
+Takes the measurements of a board on standard input and output, and writes a line for each to
+standard error. The first argument is the last line of an earlier run, and the program goes on
+behind it. The second is what date +%s%z writes, and gives the lines their time.
+"""
+reactor Desk {
+    owns line_in: Stdin = stdin
+    owns line_out: Stdout = stdout
+    owns table: Stdout = stderr
+    owns given: Arguments = arguments
+    owns end: Link::End<128, 4> = end_memory
+    owns taker: Readings::Taker<12> = taker_memory
+    owns clock: Clock = clock_memory
+    var heard_at: Time::Moment = 0
+    var is_silent: bool = false
+
+    on start {
+        time = Linux::time_now()
+        heard_at = wrap(time / 1_000_000, u32)
+        Link::open(end, 1, max([wrap(time >> 10, u16), 1]), pace, heard_at)
+        var last: Bounded<u8, 256> = Bounded()
+        _ = Linux::argument(given, 1, last)
+
+        when (read_field(last, 1), read_field(last, 2)) {
+            (Some(store), Some(number)) -> Readings::resume(taker, store, number)
+            _ -> Readings::clear(taker)
+        }
+
+        var date: Bounded<u8, 32> = Bounded()
+        _ = Linux::argument(given, 2, date)
+        clock.local = read_local_time(date)
+        clock.begun = time / 1_000_000
+    }
+
+    on every 1ms {
+        milliseconds: u64 = Linux::time_now() / 1_000_000
+        now = wrap(milliseconds, u32)
+        var bytes: Bounded<u8, 512> = Bounded()
+
+        when Linux::read_input(line_in, bytes) {
+            0 -> none
+            _ -> {
+                heard_at = now
+                is_silent = false
+            }
+        }
+
+        when not is_silent and Time::is_over(heard_at, now, 3000) {
+            true -> {
+                is_silent = true
+                Linux::write_bytes(table, "# the board is silent\n")
+            }
+            false -> none
+        }
+
+        for byte in bytes {
+            when Link::receive(end, byte, now) {
+                Opened(_) -> clock.began = Nothing
+                Update -> set_clock(clock, end.arrived.message, milliseconds)
+                Message -> take_all(taker, clock, table, end.arrived.message)
+                NoNews -> none
+            }
+        }
+
+        var answer: Bounded<u8, 121> = Bounded()
+
+        when Link::has_room(end) and Readings::reply(taker, answer) {
+            true -> {
+                _ = Link::send(end, answer)
+            }
+            false -> none
+        }
+
+        var line: Bounded<u8, 128> = Bounded()
+
+        when Link::transmit(end, now, line) {
+            true -> Linux::write_bytes(line_out, line)
+            false -> none
+        }
+    }
+}
+
+@function """
+Writes the measurements of a message. When the program knows the time and the board has not told its
+own yet, the message is left, and the board sends it again.
+"""
+take_all(
+    change taker: Readings::Taker<12>,
+    clock: Clock,
+    change table: Stdout,
+    change message: Bounded<u8, 128>,
+) = none {
+    when (clock.local, clock.began) {
+        (Some(_), Nothing) -> ret
+        _ -> none
+    }
+
+    when Readings::hear_store(taker, message) {
+        NewReadings -> none
+        OtherSize(_) -> {
+            Linux::write_bytes(table, "# the board runs another program\n")
+
+            ret
+        }
+        _ -> ret
+    }
+
+    for _ in 1..10 {
+        when Readings::read_next(taker, message) {
+            Some(reading) -> {
+                is_present = when Measurement::Bytes::view(reading.bytes) {
+                    Ok(held) -> held.start == clock.start
+                    Bad(_) -> false
+                }
+
+                began = when is_present {
+                    true -> clock.began
+                    false -> Nothing
+                }
+
+                Linux::write_bytes(table, Line::write_text(taker.mark, reading, began))
+            }
+            Nothing -> ret
+        }
+    }
+}

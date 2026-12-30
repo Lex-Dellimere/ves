@@ -1,0 +1,267 @@
+@module """
+Writes and erases the flash of the chip, at a supply of 2.7 V or more. The processor stands still
+meanwhile when its code lies in flash: up to 100 microseconds for a word and 2 seconds for a sector.
+"""
+module Flash {
+    @type """
+    Sectors of one size that follow each other. longest_erase is the time that the data sheet gives
+    for one of them at most, in milliseconds.
+    """
+    type Run: record {
+        count: usize
+        size: usize
+        longest_erase: u32
+    } $ {
+        public
+    }
+
+    start: usize = 0x0800_0000 $ {
+        public
+    }
+
+    runs: [Run; 3] = [
+        Run { count = 4, size = 16KiB, longest_erase = 500 },
+        Run { count = 1, size = 64KiB, longest_erase = 1100 },
+        Run { count = 7, size = 128KiB, longest_erase = 2000 },
+    ] $ {
+        public
+    }
+
+    @doc """
+    The bytes that one write programs.
+    """
+    unit: usize = 4 $ {
+        public
+    }
+
+    @doc """
+    Whether a unit takes the same words a second time, which finishes a write that a cut left half
+    done.
+    """
+    repeats: bool = true $ {
+        public
+    }
+
+    @function """
+    Which start this is, for a program that lives through several. A chip starts a program afresh.
+    """
+    start_number() = u16 {
+        0
+    } $ {
+        public
+    }
+
+    @doc """
+    How many erases a sector stands.
+    """
+    endurance: u32 = 10_000 $ {
+        public
+    }
+
+    access: usize = 0x4002_3C00
+    key: usize = 0x4002_3C04
+    status: usize = 0x4002_3C0C
+    control: usize = 0x4002_3C10
+
+    first_key: usize = 0x4567_0123
+    second_key: usize = 0xCDEF_89AB
+    programs: usize = 0x201
+    erases: usize = 0x202
+    begins: usize = 0x1_0000
+    is_locked: usize = 0x8000_0000
+    is_busy: usize = 0x1_0000
+    all_errors: usize = 0xF2
+    data_cache: usize = 0x400
+    empties_data_cache: usize = 0x1000
+
+    barrier() = none -> Native::thumb("1111 0011 1011 1111 1000 1111 0100 1111")
+
+    @function """
+    Holds interrupts back and gives 1 when they were held back before. The journal of another reactor
+    may write from an interrupt, and the keys and the control register take one step at a time.
+    """
+    hold_back() = u32 {
+        before: u32 = Native::thumb("1111 0011 1110 1111 1000 dddd 0001 0000")
+        Native::thumb("1011 0110 0111 0010")
+
+        before
+    }
+
+    let_through(before: u32) = none {
+        when before {
+            0 -> Native::thumb("1011 0110 0110 0010")
+            _ -> none
+        }
+    }
+
+    @function """
+    Waits until the flash has done its work, and says whether it did it without an error.
+    """
+    finish_work() = bool {
+        for _ in 1..400_000_000 {
+            state = Native::load_word(status)
+
+            when state & is_busy {
+                0 -> ret (state & all_errors) == 0
+                _ -> none
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Empties the data cache, so that the next read comes from the flash.
+    """
+    empty_cache() = none {
+        held = Native::load_word(access)
+
+        when held & data_cache {
+            0 -> none
+            _ -> {
+                closed = held & (0xFFFF_FFFF ^ data_cache)
+                Native::store_word(access, closed)
+                Native::store_word(access, closed | empties_data_cache)
+                Native::store_word(access, closed)
+                Native::store_word(access, held)
+            }
+        }
+    }
+
+    unlock() = bool {
+        _ = finish_work()
+
+        when Native::load_word(control) & is_locked {
+            0 -> none
+            _ -> {
+                Native::store_word(key, first_key)
+                Native::store_word(key, second_key)
+            }
+        }
+
+        Native::store_word(status, all_errors)
+
+        (Native::load_word(control) & is_locked) == 0
+    }
+
+    lock() = none {
+        Native::store_word(control, is_locked)
+        barrier()
+        empty_cache()
+    }
+
+    @function """
+    Reads a word.
+    """
+    read(address: usize) = u32 {
+        wrap(Native::load_word(address), u32)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes one unit with the words from first on. Gives false when the flash did not take it.
+    """
+    program(address: usize, list: [u32; ..1024], first: usize) = bool {
+        when first < length(list) {
+            true -> none
+            false -> ret false
+        }
+
+        _ = finish_work()
+        before = hold_back()
+        is_open = unlock()
+
+        when is_open {
+            true -> {
+                Native::store_word(control, programs)
+                Native::store_word(address, list[first])
+                barrier()
+            }
+            false -> none
+        }
+
+        let_through(before)
+        is_done = finish_work() and is_open
+        lock()
+
+        is_done
+    }
+
+    @function """
+    Writes a whole page of 256 bytes. Gives false when the flash did not take it.
+    """
+    program_page(address: usize, list: [u32; 64]) = bool {
+        for index in 0..(256 / unit - 1) {
+            when program(address +% (index *% unit), list, index *% (unit / 4)) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    @function """
+    Says whether a write stays inside a region that the program does not run from.
+    """
+    may_change(region: Region, address: usize, size: usize) = bool {
+        code = Native::code_start()
+        runs_there = code >= region.start and code -% region.start < region.size
+
+        not runs_there and Memory::may_change(region, bits(address, addr), size, 4)
+    } $ {
+        public
+    }
+
+    @function """
+    The number of the sector that starts at an address, or 12 when none does.
+    """
+    sector_at(address: usize) = usize {
+        distance = address -% start
+
+        when distance {
+            0 -> 0
+            0x4000 -> 1
+            0x8000 -> 2
+            0xC000 -> 3
+            0x1_0000 -> 4
+            0x2_0000..0xE_0000 -> when distance % 0x2_0000 {
+                0 -> 4 +% (distance / 0x2_0000)
+                _ -> 12
+            }
+            _ -> 12
+        }
+    }
+
+    @function """
+    Erases the sector that starts at an address. Gives false when the flash did not erase.
+    """
+    erase(address: usize) = bool {
+        number = sector_at(address)
+
+        when number < 12 {
+            true -> none
+            false -> ret false
+        }
+
+        _ = finish_work()
+        before = hold_back()
+        is_open = unlock()
+
+        when is_open {
+            true -> {
+                Native::store_word(control, erases | (number << 3))
+                Native::store_word(control, erases | (number << 3) | begins)
+                barrier()
+            }
+            false -> none
+        }
+
+        let_through(before)
+        is_done = finish_work() and is_open
+        lock()
+
+        is_done
+    }
+}

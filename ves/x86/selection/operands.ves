@@ -1,0 +1,221 @@
+module X86::Selection::Operands {
+    use Base::Wide
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+    use X86::Selection::Encoder
+    use X86::Calls::Frame
+
+    fits_unsigned(work: Work::Tables, value: u32) = bool {
+        held = work.program.operations[Shape::source(work, value)]
+
+        not held.negative and held.high <= 0xFFFF_FFFF
+    } $ {
+        public
+    }
+
+    fits_signed(work: Work::Tables, value: u32) = bool {
+        held = work.program.operations[Shape::source(work, value)]
+
+        when held.negative {
+            true -> held.low >= 0xFFFF_FFFF_8000_0000 and is_small(held.high)
+            false -> held.high <= 0x7FFF_FFFF
+        }
+    } $ {
+        public
+    }
+
+    is_small(high: u64) = bool -> high <= 0x7FFF_FFFF or high >= 0xFFFF_FFFF_8000_0000
+
+    number_of(work: Work::Tables, value: u32, is_wide: bool) = Maybe<u32> {
+        held = work.program.operations[Shape::source(work, value)]
+        fits = is_small(held.constant) or (not is_wide and held.constant <= 0xFFFF_FFFF)
+
+        when held.kind == Constant and fits {
+            true -> Some(wrap(held.constant, u32))
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    whole_number(work: Work::Tables, value: u32) = Maybe<u64> {
+        held = work.program.operations[Shape::source(work, value)]
+
+        when held.kind == Constant {
+            true -> Some(held.constant)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    make(change work: Work::Tables, value: u32, register: u8) = none {
+        held = work.program.operations[value]
+
+        when held.kind {
+            StaticAddress -> Encoder::load_static(work, register, wrap(held.constant, u32))
+            FrameAddress -> {
+                place = Frame::at(work, Frame::slot_distance(work, held.constant))
+                Encoder::instruction(work, 0x8D, true, register, place, false)
+            }
+            _ -> when held.constant == 0 and work.frame.keeps_flags {
+                true -> {
+                    Encoder::instruction(
+                        work,
+                        0xC7,
+                        false,
+                        0,
+                        Encoder::in_register(register),
+                        false,
+                    )
+
+                    Encoder::word_32(work, 0)
+                }
+                false -> Encoder::load_number(work, register, held.constant)
+            }
+        }
+    } $ {
+        public
+    }
+
+    in_register(change work: Work::Tables, operand: u32, spare: u8) = u8 {
+        place = source(work, operand, spare)
+
+        when place.is_memory {
+            true -> {
+                is_wide = not fits_unsigned(work, operand)
+                Encoder::instruction(work, 0x8B, is_wide, spare, place, false)
+                spare
+            }
+            false -> place.register
+        }
+    } $ {
+        public
+    }
+
+    source(change work: Work::Tables, operand: u32, spare: u8) = Encoder::Operand {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> Frame::location(work, value)
+            _ -> {
+                make(work, value, spare)
+                Encoder::in_register(spare)
+            }
+        }
+    } $ {
+        public
+    }
+
+    address(
+        change work: Work::Tables,
+        operand: u32,
+        distance: u64,
+        base_spare: u8,
+        index_spare: u8,
+    ) = Encoder::Operand {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> none
+            _ -> ret based(work, value, distance, base_spare)
+        }
+
+        sum = work.program.operations[value]
+        right = Shape::source(work, sum.second)
+        held = work.program.operations[right]
+
+        when held.kind == Constant {
+            true -> ret based(work, sum.first, distance +% held.constant, base_spare)
+            false -> none
+        }
+
+        sum_place(work, sum, distance, (base_spare, index_spare))
+    } $ {
+        public
+    }
+
+    sum_place(
+        change work: Work::Tables,
+        sum: Program::Operation,
+        distance: u64,
+        spares: (u8, u8),
+    ) = Encoder::Operand {
+        (base_spare, index_spare) = spares
+        right = Shape::source(work, sum.second)
+        held = work.program.operations[right]
+        var place: Encoder::Operand = based(work, sum.first, distance, base_spare)
+
+        when Shape::role_of(work, right) {
+            Joined -> {
+                place.index = in_register(work, held.first, index_spare)
+                by = work.program.operations[Shape::source(work, held.second)].constant
+                place.scale = clamp(by, u8)
+            }
+            _ -> place.index = in_register(work, right, index_spare)
+        }
+
+        place
+    } $ {
+        public
+    }
+
+    base_place(change work: Work::Tables, operand: u32, spare: u8) = Encoder::Operand {
+        based(work, operand, 0, spare)
+    } $ {
+        public
+    }
+
+    based(change work: Work::Tables, operand: u32, distance: u64, spare: u8) = Encoder::Operand {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        is_near = distance < 0x4000_0000
+
+        when (held.kind, is_near) {
+            (FrameAddress, true) -> {
+                slot = Frame::slot_distance(work, held.constant)
+                Frame::at(work, slot +% wrap(distance, u32))
+            }
+            (StaticAddress, true) -> {
+                var place: Encoder::Operand = Encoder::in_memory(
+                    Encoder::no_register,
+                    wrap(distance, u32),
+                )
+
+                place.static_number = wrap(held.constant, u32)
+                place
+            }
+            _ -> when is_near {
+                true -> {
+                    base = in_register(work, value, spare)
+                    Encoder::in_memory(base, wrap(distance, u32))
+                }
+                false -> far(work, value, distance, spare)
+            }
+        }
+    }
+
+    far(change work: Work::Tables, value: u32, distance: u64, spare: u8) = Encoder::Operand {
+        Encoder::load_number(work, spare, distance)
+
+        when Shape::role_of(work, value) {
+            Plain -> {
+                place = Frame::location(work, value)
+                Encoder::instruction(work, 0x03, true, spare, place, false)
+            }
+            _ -> {
+                Encoder::push(work, Encoder::rdx)
+                work.frame.pushed = work.frame.pushed +% 8
+                make(work, value, Encoder::rdx)
+                sum = Encoder::in_register(Encoder::rdx)
+                Encoder::instruction(work, 0x03, true, spare, sum, false)
+                work.frame.pushed = work.frame.pushed -% 8
+                Encoder::pop(work, Encoder::rdx)
+            }
+        }
+
+        Encoder::in_memory(spare, 0)
+    }
+}

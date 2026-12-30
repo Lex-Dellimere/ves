@@ -1,0 +1,219 @@
+module Thumb::Selection::Narrowing {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Work
+
+    drop_wraps(change work: Work::Tables) = bool {
+        for index in 1..length(work.shape.values), reduce has_changed: bool = false {
+            number = work.shape.first +% wrap(index -% 1, u32)
+            held = work.program.operations[number]
+            is_plain = work.shape.values[index -% 1].role == Plain
+
+            when is_plain and changes_nothing(work, held) {
+                true -> {
+                    source = Shape::source(work, held.first)
+                    work.program.operations[number].kind = Known
+
+                    work.program.operations[number].constant = when opens(work, held.first) {
+                        true -> 1
+                        false -> 0
+                    }
+
+                    work.program.operations[number].first = source
+                    work.program.operations[number].second = source
+
+                    true
+                }
+                false -> has_changed
+            }
+        }
+    } $ {
+        public
+    }
+
+    opens(work: Work::Tables, operand: u32) = bool {
+        _ = for _ in 1..10_000_000, reduce at: u32 = operand {
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Known) or ret false
+            _ = held.constant != 1 or ret true
+
+            held.first
+        }
+
+        false
+    }
+
+    changes_nothing(work: Work::Tables, held: Program::Operation) = bool {
+        when held.kind {
+            AndBits -> when Operands::number_of(work, held.second) {
+                Some(mask) -> mask == 0xFFFF_FFFF
+                Nothing -> false
+            }
+            ExtendSign -> held.constant == 0 or held.constant >= 32
+            _ -> false
+        }
+    }
+
+    find(change work: Work::Tables) = none {
+        for index in 1..length(work.shape.values) {
+            number = work.shape.first +% wrap(index -% 1, u32)
+            held = work.program.operations[number]
+            is_store = held.kind == Store and held.width < 4
+
+            when is_store and work.shape.values[index -% 1].role == Plain {
+                true -> {
+                    value = shed(work, held.second, held.width, true, 0)
+                    work.program.operations[number].second = value
+                }
+                false -> none
+            }
+
+            shed_masked(work, number, held)
+        }
+    } $ {
+        public
+    }
+
+    shed_masked(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        mask: u32 = when Operands::number_of(work, held.second) {
+            Some(value) -> value
+            Nothing -> 0
+        }
+
+        width: u8 = when mask {
+            1..0xFF -> 1
+            0x100..0xFFFF -> 2
+            _ -> 4
+        }
+
+        role = work.shape.values[Shape::index_of(work, number)].role
+
+        when held.kind == AndBits and role == Plain and width < 4 {
+            true -> {
+                value = shed(work, held.first, width, true, 0)
+                work.program.operations[number].first = value
+            }
+            false -> none
+        }
+    }
+
+    mask_of(width: u8) = u32 {
+        when width {
+            1 -> 0xFF
+            2 -> 0xFFFF
+            _ -> 0xFFFF_FFFF
+        }
+    }
+
+    longest_chain: u32 = 40
+
+    shed(change work: Work::Tables, operand: u32, width: u8, is_alone: bool, level: u32) = u32 {
+        when level >= longest_chain {
+            true -> ret operand
+            false -> none
+        }
+
+        _ = not opens(work, operand) or ret operand
+        value = Shape::source(work, operand)
+        is_last = is_alone and work.shape.values[Shape::index_of(work, value)].use_count == 1
+        held = work.program.operations[value]
+
+        when held.kind {
+            AndBits -> when Operands::number_of(work, held.second) {
+                Some(mask) -> when (mask & mask_of(width)) == mask_of(width) {
+                    true -> ret look_through(work, held.first, width, is_last, level +| 1)
+                    false -> none
+                }
+                Nothing -> none
+            }
+            ExtendSign -> when held.constant >= (width as u64) *% 8 {
+                true -> ret look_through(work, held.first, width, is_last, level +| 1)
+                false -> none
+            }
+            _ -> none
+        }
+
+        when is_last {
+            true -> shed_cut(work, value, width, level +| 1)
+            false -> none
+        }
+
+        value
+    } $ {
+        depth 64
+    }
+
+    look_through(
+        change work: Work::Tables,
+        operand: u32,
+        width: u8,
+        is_last: bool,
+        level: u32,
+    ) = u32 {
+        when is_last {
+            true -> none
+            false -> {
+                index = Shape::index_of(work, Shape::source(work, operand))
+                count = work.shape.values[index].use_count
+                work.shape.values[index].use_count = count +% 1
+            }
+        }
+
+        shed(work, operand, width, is_last, level)
+    } $ {
+        depth 64
+    }
+
+    keeps_low_bits(kind: Program::OperationKind) = bool {
+        when kind {
+            Add -> true
+            Subtract -> true
+            Multiply -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            _ -> false
+        }
+    }
+
+    widen(change work: Work::Tables, value: u32) = none {
+        work.program.operations[value].width = 4
+        work.program.operations[value].negative = false
+        work.program.operations[value].low = 0
+        work.program.operations[value].high = 0xFFFF_FFFF
+    }
+
+    shed_cut(change work: Work::Tables, value: u32, width: u8, level: u32) = none {
+        held = work.program.operations[value]
+        high = Patterns::high_product(work, value)
+        is_long = high != 0 and Shape::role_of(work, high) != Dropped
+
+        when held.width >= width and not is_long {
+            true -> none
+            false -> ret
+        }
+
+        when held.kind {
+            ShiftLeft -> {
+                widen(work, value)
+                first = shed(work, held.first, width, true, level)
+                work.program.operations[value].first = first
+            }
+            _ -> when keeps_low_bits(held.kind) {
+                true -> {
+                    work.program.operations[value].third = 0
+                    widen(work, value)
+                    first = shed(work, held.first, width, true, level)
+                    second = shed(work, held.second, width, true, level)
+                    work.program.operations[value].first = first
+                    work.program.operations[value].second = second
+                }
+                false -> none
+            }
+        }
+    } $ {
+        depth 64
+    }
+}

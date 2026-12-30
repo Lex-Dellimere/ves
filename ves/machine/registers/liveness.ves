@@ -1,0 +1,270 @@
+module Machine::Registers::Liveness {
+    use IR::Program
+    use Machine::Registers::Families
+    use Machine::Registers::SecondReturns
+    use Machine::Registers::Shape
+    use Work
+
+    find(change work: Work::Tables) = none {
+        find_depths(work)
+        Families::prepare(work)
+        Bounded::clear(work.shape.links)
+        Bounded::clear(work.shape.deaths)
+        Bounded::append(work.shape.links, Shape::Link { value = 0, next = 0 })
+        each(0..(work.shape.count +% 3), (_) -> Bounded::append(work.shape.deaths, 0))
+
+        for index in 1..length(work.shape.values) {
+            when work.shape.values[index -% 1].role {
+                Plain -> find_life(work, wrap(index -% 1, u32))
+                _ -> none
+            }
+        }
+
+        SecondReturns::hold_values(work)
+    } $ {
+        public
+    }
+
+    find_depths(change work: Work::Tables) = none {
+        for number in 0..(length(work.shape.order) - 1) {
+            block = work.shape.order[number]
+            held = work.shape.places[Shape::block_index(work, block)]
+
+            _ = for _ in 1..held.way_count, reduce at: u32 = held.ways {
+                way = work.shape.ways[at]
+                from = work.shape.places[Shape::block_index(work, way.from)]
+
+                when from.first >= held.first {
+                    true -> deepen(work, held.first, from.first)
+                    false -> none
+                }
+
+                way.next
+            }
+        }
+    }
+
+    deepen(change work: Work::Tables, first: u32, last: u32) = none {
+        for index in 0..(length(work.shape.places) - 1) {
+            held = work.shape.places[index]
+
+            when held.reached and held.first >= first and held.first <= last {
+                true -> work.shape.places[index].depth = held.depth +| 1
+                false -> none
+            }
+        }
+    }
+
+    weight_of(depth: u32) = u32 {
+        when depth {
+            0 -> 1
+            1 -> 8
+            2 -> 64
+            _ -> 512
+        }
+    } $ {
+        public
+    }
+
+    way_mark: u32 = 0x8000_0000 $ {
+        public
+    }
+
+    find_life(change work: Work::Tables, index: u32) = none {
+        held = work.shape.values[index]
+        kind = work.program.operations[work.shape.first +% index].kind
+
+        home = Shape::block_index(
+            work,
+            when kind {
+                Parameter -> work.shape.order[0]
+                _ -> held.home
+            },
+        )
+
+        place = work.shape.places[home]
+
+        start: u32 = when kind {
+            Parameter -> 0
+            Merge -> place.first
+            _ -> held.place +% 1
+        }
+
+        when kind {
+            Merge -> Families::read_merge(work, work.shape.first +% index)
+            _ -> none
+        }
+
+        work.shape.values[index].start = start
+        work.shape.values[index].end = start
+        work.shape.values[index].weight = weight_of(place.depth)
+        work.shape.stamp = work.shape.stamp +% 1
+        Bounded::clear(work.shape.pending)
+        Bounded::clear(work.shape.touched)
+        read_uses(work, index, held.uses, home)
+        walk_up(work, home)
+        each(work.shape.touched, (block) -> keep_life(work, index, block, home))
+    }
+
+    touch(change work: Work::Tables, block: u32) = none {
+        held = work.shape.places[block]
+        stamp = work.shape.stamp
+
+        when held.entered == stamp or held.left == stamp or held.read == stamp {
+            true -> none
+            false -> Bounded::append(work.shape.touched, block)
+        }
+    }
+
+    read_uses(change work: Work::Tables, index: u32, first: u32, home: u32) = none {
+        _ = for _ in 0..100_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            use_at = work.shape.uses[at]
+            read_use(work, index, use_at.user, home)
+            use_at.next
+        }
+    }
+
+    read_use(change work: Work::Tables, index: u32, user: u32, home: u32) = none {
+        is_way = user >= way_mark
+
+        reader = when is_way {
+            true -> 0
+            false -> Shape::index_of(work, user)
+        }
+
+        block = Shape::block_index(
+            work,
+            when is_way {
+                true -> user -% way_mark
+                false -> work.shape.values[reader].home
+            },
+        )
+
+        held = work.shape.places[block]
+
+        place = when is_way {
+            true -> held.last
+            false -> work.shape.values[reader].place
+        }
+
+        touch(work, block)
+
+        last = when held.read == work.shape.stamp {
+            true -> max([held.last_read, place])
+            false -> place
+        }
+
+        work.shape.places[block].read = work.shape.stamp
+        work.shape.places[block].last_read = last
+        weight = work.shape.values[index].weight
+        work.shape.values[index].weight = weight +| weight_of(held.depth)
+
+        when block == home {
+            true -> none
+            false -> arrive(work, block)
+        }
+    }
+
+    arrive(change work: Work::Tables, block: u32) = none {
+        when work.shape.places[block].entered == work.shape.stamp {
+            true -> none
+            false -> {
+                touch(work, block)
+                work.shape.places[block].entered = work.shape.stamp
+                Bounded::append(work.shape.pending, block)
+            }
+        }
+    }
+
+    walk_up(change work: Work::Tables, home: u32) = none {
+        for _ in 1..100_000_000 {
+            count = length(work.shape.pending)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            block = work.shape.pending[count - 1]
+            Bounded::shorten(work.shape.pending, count - 1)
+            held = work.shape.places[block]
+
+            _ = for _ in 1..held.way_count, reduce at: u32 = held.ways {
+                way = work.shape.ways[at]
+                from = Shape::block_index(work, way.from)
+                touch(work, from)
+                work.shape.places[from].left = work.shape.stamp
+
+                when from == home {
+                    true -> none
+                    false -> arrive(work, from)
+                }
+
+                way.next
+            }
+        }
+    }
+
+    add_link(change work: Work::Tables, index: u32, next: u32) = u32 {
+        number: u32 = length(work.shape.links)
+        Bounded::append(work.shape.links, Shape::Link { value = index, next = next })
+
+        number
+    }
+
+    keep_life(change work: Work::Tables, index: u32, block: u32, home: u32) = none {
+        held = work.shape.places[block]
+        value = work.shape.values[index]
+
+        from = when held.entered == work.shape.stamp {
+            true -> {
+                work.shape.places[block].arrivals = add_link(work, index, held.arrivals)
+                held.first
+            }
+            false -> value.start
+        }
+
+        to = when held.left == work.shape.stamp {
+            true -> held.last +% 1
+            false -> {
+                place: u32 = held.last_read / 2
+                work.shape.deaths[place] = add_link(work, index, work.shape.deaths[place])
+                held.last_read
+            }
+        }
+
+        work.shape.values[index].start = min([value.start, from])
+        work.shape.values[index].end = max([value.end, to])
+
+        when not value.crosses_call and has_call(work, from, to) {
+            true -> work.shape.values[index].crosses_call = true
+            false -> none
+        }
+
+        _ = home
+    }
+
+    has_call(work: Work::Tables, from: u32, to: u32) = bool {
+        count: u32 = length(work.shape.calls)
+
+        (next, _) = for _ in 1..40, reduce ends: (u32, u32) = (0, count) {
+            (low, high) = ends
+            middle: u32 = (low + high) / 2
+
+            when low < high {
+                true -> when work.shape.calls[middle] >= from {
+                    true -> (low, middle)
+                    false -> (middle +% 1, high)
+                }
+                false -> ends
+            }
+        }
+
+        next < count and work.shape.calls[next] < to
+    }
+}

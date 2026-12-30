@@ -1,0 +1,443 @@
+@module """
+What a program without an operating system needs around it on RISC-V and x86-64: its log, its clock,
+its interrupts, and what happens when a check fails. The modules LogPort, ChipStart, CoreLocal,
+LineController and StatusLight hold what differs from chip to chip, and FaultWords, InterruptCauses
+and StackGuard what differs from core to core.
+"""
+module Bare {
+    use ChipStart
+    use CoreLevels
+    use CrashRecord
+    use Faults
+    use Alarms
+    use FaultWords
+    use Gaps
+    use InterruptCauses
+    use LineController
+    use LogPort
+    use SafePins
+    use StatusLight
+    use Ticks
+
+    log_byte(byte: u8) = none -> LogPort::write_byte(byte)
+
+    @function """
+    Writes a text to the log.
+    """
+    log_text(message: [u8; ..4096]) = none {
+        each(message, (byte) -> log_byte(byte))
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the line of the log.
+    """
+    log_line() = none {
+        log_byte(0x0A)
+    } $ {
+        public
+    }
+
+    type Digit: u8 ? 0..9
+
+    @function """
+    A tenth of a number and its last digit, by divisions of 32 bits, which the processor has.
+    """
+    tenth(value: u64) = (u64, Digit) {
+        high: u32 = wrap(value >> 32, u32)
+        low: u32 = wrap(value, u32)
+        middle: u32 = ((high % 10) * 0x1_0000) + (low >> 16)
+        last: u32 = ((middle % 10) * 0x1_0000) + (low & 0xFFFF)
+        lower: u32 = ((middle / 10) * 0x1_0000) + (last / 10)
+        whole = ((high / 10) as u64) << 32
+
+        (whole | lower, (last % 10) as Digit)
+    }
+
+    @function """
+    Writes a number to the log in base 10.
+    """
+    log_unsigned(value: u64) = none {
+        var digits: [u8; 20] = map(0..19, (_) -> 0x30 as u8)
+
+        _ = for index in 0..19, reduce rest: u64 = value {
+            place: usize = 19 -| index
+            (next, digit) = tenth(rest)
+            digits[place] = 0x30 + digit
+
+            when next {
+                0 -> {
+                    each(place..19, (at) -> log_byte(digits[at]))
+
+                    ret
+                }
+                _ -> next
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a number to the log in base 10, with a sign when it lies below 0.
+    """
+    log_signed(value: i64) = none {
+        when value < 0 {
+            true -> {
+                log_byte(0x2D)
+                log_unsigned(0 -% wrap(value, u64))
+            }
+            false -> log_unsigned(wrap(value, u64))
+        }
+    } $ {
+        public
+    }
+
+    log_address(address: usize) = none {
+        for index in 0..7 {
+            shift: u32 = (7 - index) * 4
+            digit = (address >> shift) & 15
+
+            log_byte(
+                when digit {
+                    0..9 -> (0x30 + digit) as u8
+                    _ -> (0x57 + digit) as u8
+                },
+            )
+        }
+
+        log_line()
+    }
+
+    news: usize $ {
+        zeroed
+    }
+
+    @function """
+    Starts the clock behind time_now. The build calls it before the first reaction of a program that
+    asks for the time.
+    """
+    start_clock() = none -> Ticks::start()
+
+    @function """
+    Runs on each interrupt of the clock.
+    """
+    count_tick() = none -> Ticks::count()
+
+    @function """
+    Runs in place of count_tick in a program with a gap or a timer above an interrupt.
+    """
+    count_and_look() = none {
+        Ticks::count()
+        Gaps::end_due()
+        Alarms::look()
+    }
+
+    @function """
+    Gives the time since the start, in nanoseconds.
+    """
+    time_now() = u64 {
+        Ticks::now()
+    } $ {
+        public
+    }
+
+    @function """
+    Tells once whether an interrupt has told of work since the last call.
+    """
+    has_news() = bool {
+        place = bits(ref news, usize)
+        found = Native::load_word(place) != 0
+        Native::store_word(place, 0)
+
+        found
+    }
+
+    @function """
+    Tells the scheduler that an interrupt ran, so it looks for work before it sleeps.
+    """
+    tell() = none -> Native::store_word(bits(ref news, usize), 1)
+
+    @function """
+    Holds back every interrupt whose priority number is level or larger, and gives what leave needs
+    to let them through again. Level 0 holds back all of them.
+    """
+    enter(level: usize) = usize {
+        when level {
+            0 -> (Native::hold_interrupts() *% 2) +% 1
+            _ -> {
+                before = CoreLevels::level()
+
+                when level < before {
+                    true -> CoreLevels::set_level(level)
+                    false -> none
+                }
+
+                before *% 2
+            }
+        }
+    }
+
+    @function """
+    Ends what enter began.
+    """
+    leave(state: usize) = none {
+        when state % 2 {
+            0 -> CoreLevels::lower(state / 2)
+            _ -> {
+                _ = Native::let_interrupts(state / 2)
+            }
+        }
+    }
+
+    @function """
+    Sleeps until a time that time_now gives, or until an interrupt has told of work.
+    """
+    wait_until(time: u64) = none {
+        for _ in 1..4_000_000_000 {
+            when rest_until(time) or time_now() >= time {
+                true -> ret
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Sleeps until a time or until an interrupt. The schedule sleeps here.
+    """
+    sleep_until(time: u64) = none {
+        _ = rest_until(time)
+    }
+
+    @function """
+    Sleeps once: until a time, until an interrupt, or not at all when an interrupt has told of work.
+    Tells whether one had.
+    """
+    rest_until(time: u64) = bool {
+        held = Native::hold_interrupts()
+        is_told = has_news()
+
+        when is_told or not Ticks::wake_at(time) {
+            true -> none
+            false -> {
+                _ = Native::wait_for_interrupt()
+            }
+        }
+
+        _ = Native::let_interrupts(held)
+
+        is_told
+    }
+
+    @function """
+    Sleeps until an interrupt.
+    """
+    wait_for_ever() = none {
+        held = Native::hold_interrupts()
+
+        when has_news() {
+            true -> none
+            false -> {
+                _ = Native::wait_for_interrupt()
+            }
+        }
+
+        _ = Native::let_interrupts(held)
+    }
+
+    @function """
+    Turns an interrupt line on. The build calls it for each line a program uses. Its level lies in
+    the table of handlers.
+    """
+    open_interrupt(line: usize, priority: usize) = none {
+        _ = priority
+        LineController::open(line)
+    }
+
+    @function """
+    Runs on each interrupt, with all others held.
+    """
+    take_interrupt(cause: usize) = none -> InterruptCauses::answer(cause)
+
+    @function """
+    Puts the core in a known state before the first reaction. lowest is the first address of the
+    region that holds the stack.
+    """
+    prepare_core(lowest: usize) = none {
+        StackGuard::protect(lowest)
+        ChipStart::run()
+        InterruptCauses::turn_on_lines()
+        LogPort::prepare()
+    }
+
+    @doc """
+    How many words the entry of a fault saves.
+    """
+    saved_words: usize = 8
+
+    @doc """
+    Where keep_place notes the level and the handler that was active, in words.
+    """
+    kept_level: usize = 14
+
+    kept_handler: usize = 15
+
+    kept_word(place: usize, index: usize) = usize {
+        Native::load_word(place +% index *% CoreLevels::word)
+    }
+
+    is_same_handler(place: usize) = bool {
+        place != 0 and kept_word(place, kept_handler) == CoreLevels::active()
+    }
+
+    is_whole(place: usize, end: usize) = bool {
+        place >= end and kept_word(place, FaultWords::kept_stack) >= end
+    }
+
+    fault_depth_place() = usize -> Native::core_state() +% 2 *% CoreLevels::word
+
+    @function """
+    Counts a fault that comes while another one is handled. The second one ends the program without
+    another look at the record, and a third one stops the core.
+    """
+    stop_nested_fault() = none {
+        depth = Native::load_word(fault_depth_place())
+        Native::store_word(fault_depth_place(), depth +% 1)
+
+        when depth {
+            0 -> none
+            1 -> {
+                log_text("a fault came while another one was handled\n")
+                end_by_policy()
+            }
+            _ -> Native::exit(1)
+        }
+    }
+
+    @function """
+    Runs on a fault of the core, on a stack of its own. frame_start is where the entry saved what
+    the core tells of it. A fault inside a reaction starts the reactor again. Anything else follows
+    build.ves.
+    """
+    take_exception(frame_start: usize) = none {
+        FaultWords::take_first(frame_start)
+        stop_nested_fault()
+        end = frame_start +% saved_words *% CoreLevels::word
+
+        stack = FaultWords::in_frame(frame_start, FaultWords::saved_stack)
+
+        when stack >= end -% FaultWords::fault_stack_size {
+            true -> none
+            false -> {
+                CrashRecord::keep(CrashRecord::stack_end, 0)
+                log_text("the stack ran over the end of memory\n")
+                end_by_policy()
+            }
+        }
+
+        CrashRecord::keep(CrashRecord::core_fault, frame_start)
+        log_text("the core stopped at 0x")
+        log_address(FaultWords::in_frame(frame_start, FaultWords::saved_address))
+        place = Faults::kept()
+
+        when is_whole(place, end) and is_same_handler(place) {
+            true -> {
+                Native::store_word(fault_depth_place(), 0)
+                CoreLevels::lower(kept_word(place, kept_level))
+                Native::restart_from_fault(place, 0)
+            }
+            false -> none
+        }
+
+        end_by_policy()
+    }
+
+    @function """
+    Ends the program: no interrupt runs from here on, the pins and the devices of every reactor go
+    to their safe state, and an emulator gets the exit code. On a board alone the core sleeps.
+    """
+    exit(code: u8) = never {
+        end_reactors()
+        finish(code)
+    } $ {
+        public
+    }
+
+    end_reactors() = none {
+        _ = Native::hold_interrupts()
+        SafePins::make_safe()
+    }
+
+    finish(code: u8) = never {
+        LogPort::end_run(code)
+
+        when code {
+            0 -> none
+            _ -> StatusLight::stop(1)
+        }
+
+        InterruptCauses::turn_all_off()
+        LineController::prepare()
+        CoreLevels::forget_all()
+
+        when LogPort::vector {
+            0 -> none
+            _ -> leave_log_on(LogPort::vector -| 16)
+        }
+
+        Native::exit(code)
+    }
+
+    @function """
+    Lets the last lines of the log leave after the end of the program: the line of its port is the
+    only one that still wakes the core.
+    """
+    leave_log_on(line: usize) = none {
+        LineController::open(line)
+        InterruptCauses::turn_on_lines()
+        _ = Native::let_interrupts(8)
+    }
+
+    @function """
+    Handles a failed check: it logs the address behind the check, which the section .ves.faults of
+    the program gives a line, and then goes back to the reaction that runs or follows build.ves. A
+    check that fails in a raw interrupt never goes back into the reaction that it interrupted.
+    """
+    report_fault() = never {
+        address = Native::caller()
+        CrashRecord::keep(CrashRecord::failed_check, address)
+        log_text("a check failed at 0x")
+        log_address(address)
+        place = Faults::kept()
+
+        when is_same_handler(place) {
+            true -> {
+                CoreLevels::lower(kept_word(place, kept_level))
+                Faults::return_to_reaction()
+            }
+            false -> none
+        }
+
+        end_by_policy()
+    }
+
+    @function """
+    Resets the board or ends the run after a fault that no restart follows, as build.ves says. No
+    interrupt runs from here on, so no reaction drives a pin again.
+    """
+    end_by_policy() = never {
+        end_reactors()
+
+        when Native::resets_board() {
+            true -> {
+                LogPort::flush()
+                ChipStart::reset()
+                Native::exit(1)
+            }
+            false -> finish(1)
+        }
+    } $ {
+        public
+    }
+}

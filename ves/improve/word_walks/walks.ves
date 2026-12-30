@@ -1,0 +1,234 @@
+module Improve::WordWalks::Walks {
+    use Improve::Rounds::EndCounters
+    use Improve::Rounds::EndTests
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Flow::Lines
+    use Improve::Flow::State
+    use Improve::Rounds::Threading
+    use Improve::WordWalks::WalkParts
+    use Improve::WordWalks::WalkUses
+    use IR::Program
+    use Machine::Registers::Backend
+    use Work
+
+    most_walks: usize = 4
+
+    run(change work: Work::Tables, header: u32, front: u32, has_calls: bool) = none {
+        latch = latch_of(work, header, front)
+        _ = (latch != 0 and not work.settings.keeps_values) or ret
+
+        _ = for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[header].first {
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Merge) or ret
+            step = step_of(work, at, latch, header)
+
+            when step {
+                0 -> none
+                _ -> settle(
+                    work,
+                    WalkUses::Counter {
+                        header = header,
+                        front = front,
+                        latch = latch,
+                        value = at,
+                        step = step,
+                    },
+                    has_calls,
+                )
+            }
+
+            held.next
+        }
+    } $ {
+        public
+    }
+
+    settle(change work: Work::Tables, counter: WalkUses::Counter, has_calls: bool) = none {
+        when Backend::drops_counters(work) or Backend::counts_to_zero(work) {
+            true -> EndTests::settle(work, counter)
+            false -> none
+        }
+
+        when not has_calls and EndCounters::run(work, counter) {
+            true -> none
+            false -> walk(work, counter, has_calls)
+        }
+    }
+
+    latch_of(work: Work::Tables, header: u32, front: u32) = u32 {
+        held = work.improve.places[Graph::index_of(work, header)]
+        _ = held.way_count == 2 or ret 0
+        first = work.improve.ways[held.ways]
+        second = work.improve.ways[first.next]
+
+        when first.from == front {
+            true -> second.from
+            false -> first.from
+        }
+    }
+
+    step_of(work: Work::Tables, counter: u32, latch: u32, header: u32) = u32 {
+        held = work.program.operations[counter]
+        next = Folding::plain_source(work, Threading::way_value(work, held, latch))
+        _ = (next != 0 and not Lines::is_pointer(work, held)) or ret 0
+        made = work.program.operations[next]
+        is_sum = made.kind == Add and Folding::is_number(work, made.second)
+        _ = (is_sum and Lines::is_exact(work, made)) or ret 0
+        is_ours = Folding::plain_source(work, made.first) == counter
+        fits = Lines::fits_address(work, counter) and Lines::fits_address(work, next)
+
+        when is_ours and fits and Lines::is_inside(work, next, header) {
+            true -> next
+            false -> 0
+        }
+    }
+
+    walk(change work: Work::Tables, counter: WalkUses::Counter, has_calls: bool) = none {
+        Bounded::clear(work.improve.walks)
+        each(work.improve.order, (block) -> gather(work, counter, block))
+        _ = length(work.improve.walks) > 0 or ret
+
+        test = when Backend::drops_counters(work) {
+            true -> WalkUses::only_test(work, counter)
+            false -> 0
+        }
+
+        _ = test != 0 or not has_calls or ret
+
+        for index in 0..(length(work.improve.walks) - 1) {
+            scale = work.improve.walks[index].line.scale
+
+            when test != 0 or Backend::is_worth_walking(work, scale) {
+                true -> open(work, counter, index, test)
+                false -> none
+            }
+        }
+
+        each(work.improve.order, (block) -> use_walks(work, counter, block))
+
+        when test {
+            0 -> none
+            _ -> move_test(work, counter, test)
+        }
+    }
+
+    gather(change work: Work::Tables, counter: WalkUses::Counter, block: u32) = none {
+        _ = WalkUses::is_ours(work, counter, block) or ret
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            held = work.program.operations[at]
+
+            when WalkUses::place_of(work, counter, held) {
+                Some((base, line)) -> note(work, base, line)
+                Nothing -> none
+            }
+
+            held.next
+        }
+    }
+
+    is_before(one: u64, two: u64) = bool {
+        half: u64 = 0x8000_0000_0000_0000
+
+        (one ^ half) < (two ^ half)
+    }
+
+    note(change work: Work::Tables, base: u32, line: Lines::Line) = none {
+        when WalkUses::walk_of(work, base, line) {
+            Some(index) -> when is_before(line.offset, work.improve.walks[index].line.offset) {
+                true -> work.improve.walks[index].line.offset = line.offset
+                false -> none
+            }
+            Nothing -> when length(work.improve.walks) < most_walks {
+                true -> Bounded::append(
+                    work.improve.walks,
+                    State::Walk { base = base, line = line, sum = 0, place = 0, next = 0 },
+                )
+                false -> none
+            }
+        }
+    }
+
+    open(change work: Work::Tables, counter: WalkUses::Counter, index: usize, test: u32) = none {
+        var walk: State::Walk = work.improve.walks[index]
+        walk.sum = WalkParts::sum_for(work, counter, walk)
+        work.improve.walks[index].sum = walk.sum
+        held = work.program.operations[counter.value]
+        first = Threading::way_value(work, held, counter.front)
+        start = WalkParts::place_at(work, counter, walk, first)
+        place = WalkParts::open_merge(work, counter)
+
+        before = when test {
+            0 -> counter.step
+            _ -> test
+        }
+
+        block = Graph::home_of(work, before)
+        by = Folding::bits_of(work, work.program.operations[counter.step].second)
+        far = WalkParts::distance(work, by *% walk.line.scale)
+        next = WalkParts::put(work, block, before, Add, (place, far))
+        ways = work.program.operations[place].first
+        work.program.operands[ways] = counter.front
+        work.program.operands[ways +% 1] = start
+        work.program.operands[ways +% 2] = counter.latch
+        work.program.operands[ways +% 3] = next
+        work.improve.walks[index].place = place
+        work.improve.walks[index].next = next
+    }
+
+    use_walks(change work: Work::Tables, counter: WalkUses::Counter, block: u32) = none {
+        _ = WalkUses::is_ours(work, counter, block) or ret
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            held = work.program.operations[at]
+
+            when WalkUses::place_of(work, counter, held) {
+                Some((base, line)) -> use_walk(work, at, base, line)
+                Nothing -> none
+            }
+
+            held.next
+        }
+    }
+
+    use_walk(change work: Work::Tables, at: u32, base: u32, line: Lines::Line) = none {
+        index = when WalkUses::walk_of(work, base, line) {
+            Some(index) -> index
+            Nothing -> ret
+        }
+
+        walk = work.improve.walks[index]
+        _ = walk.place != 0 or ret
+
+        when line.offset -% walk.line.offset {
+            0 -> {
+                work.program.operations[at].kind = Known
+                work.program.operations[at].first = walk.place
+                work.program.operations[at].second = 0
+            }
+            bits -> {
+                far = WalkParts::distance(work, bits)
+                work.program.operations[at].first = walk.place
+                work.program.operations[at].second = far
+            }
+        }
+    }
+
+    move_test(change work: Work::Tables, counter: WalkUses::Counter, test: u32) = none {
+        walk = work.improve.walks[0]
+        held = work.program.operations[test]
+        end = WalkParts::place_at(work, counter, walk, held.second)
+
+        tests_next = Folding::plain_source(work, held.first) == counter.step
+
+        work.program.operations[test].first = when tests_next {
+            true -> walk.next
+            false -> walk.place
+        }
+
+        work.program.operations[test].second = end
+    }
+}

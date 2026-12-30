@@ -1,0 +1,271 @@
+module Thumb::Lanes::LaneMasks {
+    use Machine::Vectors::VectorSteps
+    use Thumb::Lanes::LaneCodes
+    use Thumb::Lanes::LaneOrder
+    use Thumb::Lanes::VectorNumbers
+    use Thumb::Lanes::VectorState
+    use Work
+
+    minus_one: u32 = 0xFFFF_FFFF
+
+    is_test(kind: VectorSteps::StepKind) = bool -> kind == GreaterLanes or kind == EqualLanes
+
+    waits(work: Work::Tables, number: u32) = bool {
+        when number {
+            0 -> ret false
+            _ -> none
+        }
+
+        step = VectorState::step_of(work, number)
+
+        when is_test(step.kind) and step.use_count == 1 and step.last_use != 0 {
+            true -> none
+            false -> ret false
+        }
+
+        user = VectorState::step_of(work, step.last_use)
+
+        when user.width == step.width {
+            true -> none
+            false -> ret false
+        }
+
+        when user.kind {
+            SelectLanes -> user.first == number
+            AndNotLanes -> user.first == number
+            TruthLanes -> true
+            AndLanes -> {
+                other = user.first ^ user.second ^ number
+                number > other or not is_test(VectorState::step_of(work, other).kind)
+            }
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    hold_back(change work: Work::Tables) = none {
+        for number in 1..work.thumb_vectors.step_count {
+            step = VectorState::step_of(work, number)
+
+            when waits(work, number) {
+                true -> {
+                    VectorState::use_until(work, step.first, step.last_use)
+                    VectorState::use_until(work, step.second, step.last_use)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    set_flags(change work: Work::Tables, width: u8, is_signed: bool, first: u8, second: u8) = none {
+        rule: LaneCodes::Rule = when is_signed {
+            true -> WrapSigned
+            false -> WrapUnsigned
+        }
+
+        spare = VectorState::take_any(work)
+        LaneCodes::difference(work, width, rule, spare, first, second)
+        VectorState::free(work, spare)
+    } $ {
+        public
+    }
+
+    test(change work: Work::Tables, number: u32, part: u32, is_crossed: bool) = bool {
+        step = VectorState::step_of(work, number)
+        first = LaneOrder::ordered(work, step.first, part, is_crossed)
+        second = LaneOrder::ordered(work, step.second, part, is_crossed)
+        is_equality = step.kind == EqualLanes
+
+        when is_equality {
+            true -> {
+                zero = VectorNumbers::held(work, 0)
+                apart = VectorState::take_any(work)
+                LaneCodes::differ(work, apart, first.register, second.register)
+                set_flags(work, step.width, false, zero, apart)
+                VectorState::free(work, apart)
+            }
+            false -> {
+                set_flags(work, step.width, step.is_signed, second.register, first.register)
+            }
+        }
+
+        LaneOrder::forget(work, first)
+        LaneOrder::forget(work, second)
+
+        is_equality
+    }
+
+    find_flags(change work: Work::Tables, mask: u32, part: u32, is_crossed: bool) = bool {
+        when waits(work, mask) {
+            true -> ret test(work, mask, part, is_crossed)
+            false -> none
+        }
+
+        held = LaneOrder::ordered(work, mask, part, is_crossed)
+        spare = VectorState::take_any(work)
+        LaneCodes::sum(work, 1, WrapUnsigned, spare, held.register, held.register)
+        VectorState::free(work, spare)
+        LaneOrder::forget(work, held)
+
+        true
+    }
+
+    choose(
+        change work: Work::Tables,
+        mask: u32,
+        part: u32,
+        is_crossed: bool,
+        to: u8,
+        ways: (u8, u8),
+    ) = none {
+        (holds, fails) = ways
+
+        when find_flags(work, mask, part, is_crossed) {
+            true -> LaneCodes::choose(work, to, holds, fails)
+            false -> LaneCodes::choose(work, to, fails, holds)
+        }
+    } $ {
+        public
+    }
+
+    crossing_of(work: Work::Tables, number: u32) = u32 {
+        when waits(work, number) {
+            true -> {
+                step = VectorState::step_of(work, number)
+
+                when VectorState::is_spread(work, step.first) {
+                    true -> step.second
+                    false -> step.first
+                }
+            }
+            false -> number
+        }
+    }
+
+    write_test(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        when waits(work, number) {
+            true -> ret
+            false -> none
+        }
+
+        is_crossed = LaneOrder::shared(work, [step.first, step.second, 0])
+        zero = VectorNumbers::held(work, 0)
+        whole = VectorNumbers::held(work, minus_one)
+
+        for part in 0..(VectorState::parts_of(work, step.width) - 1) {
+            is_equality = test(work, number, part, is_crossed)
+            made = VectorState::take_any(work)
+
+            when is_equality {
+                true -> LaneCodes::choose(work, made, whole, zero)
+                false -> LaneCodes::choose(work, made, zero, whole)
+            }
+
+            VectorState::set_part(work, number, part, made)
+        }
+
+        work.thumb_vectors.homes[number].is_crossed = is_crossed
+    } $ {
+        public
+    }
+
+    write_select(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        mask = crossing_of(work, step.first)
+        is_crossed = LaneOrder::shared(work, [step.second, step.third, mask])
+
+        for part in 0..(VectorState::parts_of(work, step.width) - 1) {
+            holds = LaneOrder::ordered(work, step.second, part, is_crossed)
+            fails = LaneOrder::ordered(work, step.third, part, is_crossed)
+            made = VectorState::take_any(work)
+            ways = (holds.register, fails.register)
+            choose(work, step.first, part, is_crossed, made, ways)
+            LaneOrder::forget(work, holds)
+            LaneOrder::forget(work, fails)
+            VectorState::set_part(work, number, part, made)
+        }
+
+        work.thumb_vectors.homes[number].is_crossed = is_crossed
+    } $ {
+        public
+    }
+
+    write_masked(
+        change work: Work::Tables,
+        number: u32,
+        width: u8,
+        mask: u32,
+        value: u32,
+        keeps: bool,
+    ) = none {
+        zero = VectorNumbers::held(work, 0)
+        is_crossed = LaneOrder::shared(work, [value, crossing_of(work, mask), 0])
+
+        for part in 0..(VectorState::parts_of(work, width) - 1) {
+            held = LaneOrder::ordered(work, value, part, is_crossed)
+            made = VectorState::take_any(work)
+
+            ways = when keeps {
+                true -> (held.register, zero)
+                false -> (zero, held.register)
+            }
+
+            choose(work, mask, part, is_crossed, made, ways)
+            LaneOrder::forget(work, held)
+            VectorState::set_part(work, number, part, made)
+        }
+
+        work.thumb_vectors.homes[number].is_crossed = is_crossed
+    } $ {
+        public
+    }
+
+    write_truth(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        zero = VectorNumbers::held(work, 0)
+        one = VectorNumbers::held(work, VectorNumbers::repeated(1, step.width))
+        is_crossed = LaneOrder::shared(work, [crossing_of(work, step.first), 0, 0])
+
+        ways = when step.is_signed {
+            true -> (zero, one)
+            false -> (one, zero)
+        }
+
+        for part in 0..(VectorState::parts_of(work, step.width) - 1) {
+            made = VectorState::take_any(work)
+            choose(work, step.first, part, is_crossed, made, ways)
+            VectorState::set_part(work, number, part, made)
+        }
+
+        work.thumb_vectors.homes[number].is_crossed = is_crossed
+    } $ {
+        public
+    }
+
+    write_extreme(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        is_crossed = LaneOrder::shared(work, [step.first, step.second, 0])
+
+        for part in 0..(VectorState::parts_of(work, step.width) - 1) {
+            first = LaneOrder::ordered(work, step.first, part, is_crossed)
+            second = LaneOrder::ordered(work, step.second, part, is_crossed)
+            one = first.register
+            two = second.register
+            set_flags(work, step.width, step.is_signed, one, two)
+            made = VectorState::take_any(work)
+
+            when step.kind {
+                MostLanes -> LaneCodes::choose(work, made, one, two)
+                _ -> LaneCodes::choose(work, made, two, one)
+            }
+
+            LaneOrder::forget(work, first)
+            LaneOrder::forget(work, second)
+            VectorState::set_part(work, number, part, made)
+        }
+
+        work.thumb_vectors.homes[number].is_crossed = is_crossed
+    } $ {
+        public
+    }
+}

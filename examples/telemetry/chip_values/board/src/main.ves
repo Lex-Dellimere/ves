@@ -1,0 +1,86 @@
+use Chip
+use Link::Frame
+use Telemetry::BitWriter
+use Telemetry::Changes
+use Telemetry::Frame
+
+@doc """
+The temperature goes out when it has moved by a fifth of a degree, and the pause when it is another
+one. Both are said again every 5 seconds.
+"""
+rules: [Changes::Rule; 2] = [
+    Changes::Rule { step = 20, shortest = 200, longest = 5000 },
+    Changes::Rule { step = 1, shortest = 1000, longest = 5000 },
+]
+
+@function """
+The temperature of the chip, from 64 samples. The sensor gives 706,000 microvolts at 27 degrees and
+1,721 fewer for each degree more.
+"""
+measure(change converter: ADC in On) = Chip::Temperature {
+    total = for _ in 1..64, reduce total: u32 = 0 {
+        when ADC::read(converter, 4) {
+            Done(steps) -> total +| (validate(steps) & 0xFFF)
+            Late -> total
+        }
+    }
+
+    microvolts: u32 = clamp((total as u64) *| 3_300_000 / (64 * 4096), u32)
+    above = clamp(microvolts, i32) -| 706_000
+
+    clamp(2700 - (above as i64) * 100 / 1721, Chip::Temperature)
+}
+
+@doc """
+Tells a computer on the USB cable how warm the chip is and how long the program was busy.
+"""
+reactor Main {
+    owns converter: ADC = adc
+    var changes: Changes::Changes<2> = Changes::make_changes(rules)
+    var values: Chip::Values = Chip::Values { temperature = 0, longest_pause = 0 }
+    var start: u8 = 0
+    var count: u16 = 0
+    var last_round: u64 = 0
+    var pause: Chip::Pause = 0
+
+    on start {
+        converter = ADC::start(converter)
+
+        for _ in 1..16 {
+            start = start *% 31 +% wrap(measure(converter), u8)
+        }
+
+        values.temperature = measure(converter)
+        last_round = Bare::time_now()
+    }
+
+    on every 1s {
+        values.longest_pause = pause
+        pause = 0
+    }
+
+    on every 100ms {
+        values.temperature = measure(converter)
+    }
+
+    on every 1ms {
+        time = Bare::time_now()
+        pause = max([pause, clamp((time -| last_round) / 1000, Chip::Pause)])
+        last_round = time
+        now = wrap(time / 1_000_000, u32)
+
+        when Chip::note_values(changes, values, now) {
+            true -> none
+            false -> ret
+        }
+
+        var writer: BitWriter::Writer<24> = BitWriter::make_empty()
+        count = count +% 1
+        front = Telemetry::Frame::Front { start = start, count = count, time = now }
+        Telemetry::Frame::begin(writer, front)
+        Changes::write(writer, changes, now)
+        var line: Bounded<u8, 40> = Bounded()
+        _ = Link::Frame::write(line, writer.bytes, 1, 1)
+        each(line, (byte) -> LogPort::write_byte(byte))
+    }
+}

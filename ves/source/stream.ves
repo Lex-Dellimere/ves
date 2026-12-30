@@ -1,0 +1,996 @@
+module Source::Stream {
+    use Diagnostics::Helps
+    use Diagnostics::Messages
+    use Source::CWords
+    use Source::Foreign
+    use Source::ParserHelps
+    use Source::Tokens
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    now(work: Work::Tables) = Tokens::Token {
+        work.tokens.list[work.reading.at]
+    } $ {
+        public
+    }
+
+    word_now(work: Work::Tables) = u32 {
+        token = work.tokens.list[work.reading.at]
+
+        when token.kind == Word or token.kind == Mark {
+            true -> token.word
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    token_after(work: Work::Tables, distance: u32) = Tokens::Token {
+        at = work.reading.at +% distance
+
+        when at < length(work.tokens.list) {
+            true -> work.tokens.list[at]
+            false -> work.tokens.list[work.reading.end]
+        }
+    } $ {
+        public
+    }
+
+    has_word(token: Tokens::Token, word: u32) = bool {
+        token.word == word and (token.kind == Word or token.kind == Mark)
+    } $ {
+        public
+    }
+
+    is_at(work: Work::Tables, at: u32, word: u32) = bool {
+        (work.tokens.list[at].word == word and
+            (work.tokens.list[at].kind == Word or work.tokens.list[at].kind == Mark))
+    }
+
+    is(work: Work::Tables, word: u32) = bool {
+        is_at(work, work.reading.at, word)
+    } $ {
+        public
+    }
+
+    is_next(work: Work::Tables, distance: u32, word: u32) = bool {
+        is_at(work, min([work.reading.at +% distance, work.reading.end]), word)
+    } $ {
+        public
+    }
+
+    at_line_end(work: Work::Tables) = bool {
+        kind = work.tokens.list[work.reading.at].kind
+
+        kind == EndOfLine or kind == EndOfFile
+    } $ {
+        public
+    }
+
+    skip_line_ends(change work: Work::Tables) = none {
+        for at in work.reading.at..work.reading.end {
+            when work.tokens.list[at].kind == EndOfLine {
+                true -> work.reading.at = at +% 1
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    step(change work: Work::Tables) = none {
+        when work.reading.at < work.reading.end {
+            true -> work.reading.at = work.reading.at +% 1
+            false -> none
+        }
+
+        when work.reading.depth > 0 {
+            true -> skip_line_ends(work)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    write_found(change work: Work::Tables, token: Tokens::Token) = none {
+        when token.kind {
+            EndOfFile -> Messages::add_text(work.messages, "the end of the file")
+            EndOfLine -> Messages::add_text(work.messages, "the end of the line")
+            Doc -> Messages::add_text(work.messages, "text between three quotes")
+            _ -> for index in 0..(min([token.count, 40]) - 1) {
+                Messages::add_byte(work.messages, work.files.bytes[token.start + index])
+            }
+        }
+    }
+
+    leave_off(change work: Work::Tables, at: u32) = none {
+        when work.reading.failed {
+            true -> none
+            false -> work.reading.stopped_at = at
+        }
+
+        work.reading.failed = true
+        work.reading.depth = 0
+        work.reading.at = work.reading.end
+    }
+
+    give_up(change work: Work::Tables) = none {
+        Messages::finish(work.messages)
+        leave_off(work, work.reading.at)
+    } $ {
+        public
+    }
+
+    is_refused_name(work: Work::Tables, word: u32) = bool {
+        any(
+            work.messages.list,
+            (message) -> message.code == 111 and work.tokens.list[message.first].word == word,
+        )
+    } $ {
+        public
+    }
+
+    stop(change work: Work::Tables, code: u16, message: [u8; ..200]) = none {
+        stop_with_help(work, code, message, "")
+    } $ {
+        public
+    }
+
+    stop_with_help(
+        change work: Work::Tables,
+        code: u16,
+        message: [u8; ..200],
+        help: [u8; ..200],
+    ) = none {
+        at = work.reading.at
+
+        when work.reading.failed {
+            true -> none
+            false -> {
+                Messages::start(work.messages, code, at, at)
+                Messages::add_text(work.messages, message)
+                Messages::end_title(work.messages)
+                Messages::add_text(work.messages, help)
+            }
+        }
+
+        give_up(work)
+    } $ {
+        public
+    }
+
+    opens_stop(change work: Work::Tables, code: u16, message: [u8; ..200]) = bool {
+        at = work.reading.at
+
+        when work.reading.failed {
+            true -> ret false
+            false -> none
+        }
+
+        Messages::start(work.messages, code, at, at)
+        Messages::add_text(work.messages, message)
+        Messages::end_title(work.messages)
+
+        true
+    } $ {
+        public
+    }
+
+    has_even_brackets(work: Work::Tables, first: u32, end: u32) = bool {
+        for at in first..(end - 1) {
+            token = work.tokens.list[at]
+            is_bracket = token.kind == Mark and (opens(token.word) or closes(token.word))
+
+            when is_bracket and token.value == 0 {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    has_even(change work: Work::Tables) = bool {
+        when work.reading.is_counted {
+            true -> none
+            false -> {
+                even = has_even_brackets(work, work.reading.first, work.reading.end)
+                work.reading.is_even = even
+                work.reading.is_counted = true
+            }
+        }
+
+        work.reading.is_even
+    }
+
+    resume_after(change work: Work::Tables, start: u32) = bool {
+        may_go_on = work.reading.failed and work.reading.stopped_at < work.reading.end
+
+        when may_go_on and has_even(work) {
+            true -> none
+            false -> ret false
+        }
+
+        _ = for at in start..(work.reading.end - 1), reduce covered: u32 = start {
+            token = work.tokens.list[at]
+            is_first = at > 0 and work.tokens.list[at -| 1].kind == EndOfLine
+            is_free = at > covered and at > work.reading.stopped_at and token.kind != EndOfLine
+
+            when is_free and (is_first or closes(token.word)) {
+                true -> {
+                    work.reading.at = at as u32
+                    work.reading.failed = false
+                    work.reading.depth = 0
+                    work.reading.head = false
+                    work.messages.quiet = false
+
+                    ret true
+                }
+                false -> none
+            }
+
+            when opens(token.word) and token.kind == Mark {
+                true -> max([covered, clamp(token.value, u32)])
+                false -> covered
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    most_nested: u32 = 250
+    most_open: u32 = 600
+
+    enter(change work: Work::Tables) = none {
+        work.reading.nested = work.reading.nested +% 1
+
+        when work.reading.nested > most_open {
+            true -> stop_nested(work)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    leave(change work: Work::Tables) = none {
+        work.reading.nested = work.reading.nested -| 1
+    } $ {
+        public
+    }
+
+    stop_nested(change work: Work::Tables) = none {
+        stop_with_help(
+            work,
+            116,
+            "this is nested too deeply",
+            "help: an inner part can have a name of its own, on a line before\n",
+        )
+    }
+
+    line_indent(work: Work::Tables, at: u32) = u32 {
+        start = work.tokens.list[at].start
+        first = work.files.list[work.tokens.list[at].file].start
+
+        for back in 1..(start -| first), reduce count: u32 = 0 {
+            when work.files.bytes[start -| back] {
+                0x20 -> count +| 1
+                0x0A -> ret count
+                _ -> 0
+            }
+        }
+    }
+
+    line_first(work: Work::Tables, at: u32) = u32 {
+        for back in 1..(at -| work.reading.first) {
+            when work.tokens.list[at -| back].kind == EndOfLine {
+                true -> ret (at -| back) +| 1
+                false -> none
+            }
+        }
+
+        work.reading.first
+    }
+
+    opens(word: u32) = bool {
+        (word == Words::mark_open_brace or word == Words::mark_open_round or
+            word == Words::mark_open_square)
+    }
+
+    closes(word: u32) = bool {
+        (word == Words::mark_close_brace or word == Words::mark_close_round or
+            word == Words::mark_close_square)
+    }
+
+    unclosed_before(work: Work::Tables, failed: u32) = u32 {
+        at = line_first(work, failed)
+        token = work.tokens.list[at]
+
+        when token.kind == Word or token.kind == EndOfFile or token.word == Words::mark_at_sign {
+            true -> none
+            false -> ret 0
+        }
+
+        _ = for back in 1..(at -| work.reading.first), reduce depth: u32 = 0 {
+            held = work.tokens.list[at -| back]
+
+            when (opens(held.word), closes(held.word)) {
+                (true, _) -> when depth {
+                    0 -> ret when line_indent(work, at -| back) >= line_indent(work, at) {
+                        true -> at -| back
+                        false -> 0
+                    }
+                    _ -> depth -| 1
+                }
+                (false, true) -> depth +| 1
+                (false, false) -> depth
+            }
+        }
+
+        0
+    }
+
+    has_error_after(work: Work::Tables, opened: u32) = bool {
+        file = work.tokens.list[opened].file
+
+        any(
+            work.messages.list,
+            (message) -> message.first > opened and work.tokens.list[message.first].file == file,
+        )
+    }
+
+    stops_unclosed(change work: Work::Tables) = bool {
+        opened = when work.reading.failed or has_even(work) {
+            true -> 0
+            false -> unclosed_before(work, work.reading.at)
+        }
+
+        when opened {
+            0 -> false
+            _ -> {
+                fail_unclosed(work, opened)
+                true
+            }
+        }
+    } $ {
+        public
+    }
+
+    left_open(work: Work::Tables, opened: u32) = u32 {
+        when work.tokens.list[opened].word == Words::mark_open_brace {
+            true -> none
+            false -> ret opened
+        }
+
+        var open: Bounded<u32, 64> = Bounded()
+
+        for at in opened..work.reading.at {
+            word = work.tokens.list[at].word
+
+            when word {
+                ^Words::mark_open_brace -> when length(open) < 64 {
+                    true -> Bounded::append(open, at)
+                    false -> ret opened
+                }
+                ^Words::mark_close_brace -> when length(open) {
+                    0 -> ret opened
+                    count -> {
+                        top = open[count - 1]
+                        is_first = line_first(work, at) == at
+
+                        when is_first and line_indent(work, at) < line_indent(work, top) {
+                            true -> ret top
+                            false -> Bounded::shorten(open, count - 1)
+                        }
+                    }
+                }
+                _ -> none
+            }
+        }
+
+        opened
+    }
+
+    fail_unclosed(change work: Work::Tables, opened: u32) = none {
+        when has_error_after(work, opened) {
+            true -> {
+                leave_off(work, work.reading.at)
+
+                ret
+            }
+            false -> none
+        }
+
+        failed = work.tokens.list[work.reading.at]
+        blamed = left_open(work, opened)
+        Messages::start(work.messages, 110, blamed, blamed)
+
+        when work.tokens.list[opened].word == Words::mark_open_brace {
+            true -> Messages::add_text(work.messages, "this block is not closed before ")
+            false -> Messages::add_text(work.messages, "this bracket is not closed before ")
+        }
+
+        when failed.kind == EndOfFile {
+            true -> Messages::add_text(work.messages, "the end of the file")
+            false -> {
+                Messages::add_text(work.messages, "line ")
+                add_number(work, failed.line)
+            }
+        }
+
+        give_up(work)
+    }
+
+    add_number(change work: Work::Tables, value: u32) = none {
+        when value {
+            0..9 -> Messages::add_byte(work.messages, 0x30 + value)
+            _ -> {
+                add_number(work, value / 10)
+                Messages::add_byte(work.messages, 0x30 + (value % 10))
+            }
+        }
+    } $ {
+        depth 12
+    }
+
+    write_bad_letter(change work: Work::Tables, token: Tokens::Token) = none {
+        first = work.files.bytes[token.start]
+        is_shown = (first >= 0x21 and first <= 0x7E) or (first >= 0xC2 and token.count > 1)
+
+        when is_shown {
+            true -> write_found(work, token)
+            false -> {
+                Messages::add_text(work.messages, "the byte 0x")
+                Messages::add_byte(work.messages, hex_digit(first >> 4))
+                Messages::add_byte(work.messages, hex_digit(first & 0x0F))
+            }
+        }
+    }
+
+    hex_digit(nibble: u8) = u8 ? nibble <= 15 {
+        when nibble {
+            0..9 -> 0x30 + nibble
+            10..15 -> 0x37 + nibble
+        }
+    }
+
+    explain_letter(change work: Work::Tables, token: Tokens::Token) = none {
+        Messages::add_text(work.messages, " is a character Ves does not use")
+
+        when CWords::explain_letter(work, token) {
+            true -> ret
+            false -> none
+        }
+
+        when work.files.bytes[token.start] {
+            0x23 -> {
+                _ = Foreign::say_note(work)
+            }
+            0xC2..0xF4 -> {
+                Messages::end_title(work.messages)
+
+                Helps::say(work, "a name has the letters a to z, digits and _")
+                Helps::say(work, "a text between quotes can have any letter")
+            }
+            _ -> none
+        }
+    }
+
+    explain_number(change work: Work::Tables, token: Tokens::Token) = none {
+        second = when token.count {
+            1 -> 0
+            _ -> work.files.bytes[token.start + 1]
+        }
+
+        Messages::end_title(work.messages)
+
+        when second {
+            0x62 -> Helps::example(work, "bits stand in hexadecimal", "0xA5")
+            0x6F -> Helps::example(work, "the number stands in hexadecimal", "0x1FF")
+            _ -> Messages::add_text(
+                work.messages,
+                "A number is digits, or 0x and hexadecimal digits, and needs no more than 64 bits.\n",
+            )
+        }
+
+        Messages::add_text(
+            work.messages,
+            "An underscore stands between two digits. The units are s, ms, us, KiB, MiB and uJ.\n",
+        )
+
+        Messages::add_text(
+            work.messages,
+            "With one the number gives whole nanoseconds, bytes or picojoules, as 1.5us does.\n",
+        )
+    }
+
+    fail(change work: Work::Tables, expected: [u8; ..200]) = none {
+        token = now(work)
+        at = work.reading.at
+
+        when work.reading.failed {
+            true -> ret
+            false -> none
+        }
+
+        opened = when has_even(work) {
+            true -> 0
+            false -> unclosed_before(work, at)
+        }
+
+        when opened {
+            0 -> none
+            _ -> {
+                fail_unclosed(work, opened)
+
+                ret
+            }
+        }
+
+        note = Foreign::note_end(work, at)
+
+        when note != 0 and work.reading.has_note {
+            true -> {
+                leave_off(work, note)
+
+                ret
+            }
+            false -> none
+        }
+
+        when token.kind {
+            BadCharacter -> {
+                Messages::start(work.messages, 101, at, at)
+                write_bad_letter(work, token)
+                explain_letter(work, token)
+            }
+            BadText -> {
+                Messages::start(work.messages, 101, at, at)
+                Messages::add_text(work.messages, "this text is not closed on its line")
+                Messages::end_title(work.messages)
+                ParserHelps::closed_text(work, at)
+            }
+            BadNumber -> {
+                Messages::start(work.messages, 102, at, at)
+                write_found(work, token)
+                Messages::add_text(work.messages, " is not a number Ves can read")
+
+                when CWords::explain_zero(work, at) or Foreign::explain_number(work, at) {
+                    true -> none
+                    false -> explain_number(work, token)
+                }
+            }
+            _ -> {
+                Messages::start(work.messages, 110, at, at)
+
+                when note {
+                    0 -> {
+                        Messages::add_text(work.messages, "expected ")
+                        Messages::add_text(work.messages, expected)
+                        Messages::add_text(work.messages, ", found ")
+                        write_found(work, token)
+                    }
+                    _ -> Messages::add_text(
+                        work.messages,
+                        "Ves has no notes that start with // or /*",
+                    )
+                }
+
+                Foreign::explain(work, at)
+            }
+        }
+
+        Messages::finish(work.messages)
+        work.reading.has_note = work.reading.has_note or note != 0
+        leave_off(work, max([note, at]))
+    } $ {
+        public
+    }
+
+    expect(change work: Work::Tables, word: u32, expected: [u8; ..200]) = none {
+        when is(work, word) {
+            true -> step(work)
+            false -> fail(work, expected)
+        }
+    } $ {
+        public
+    }
+
+    accept(change work: Work::Tables, word: u32) = bool {
+        when is(work, word) {
+            true -> {
+                step(work)
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    end_line(change work: Work::Tables) = none {
+        when at_line_end(work) {
+            true -> step(work)
+            false -> when is(work, Words::mark_close_brace) {
+                true -> {
+                    when opens_stop(work, 110, "expected the end of the line, found }") {
+                        true -> ParserHelps::brace_below(work, work.reading.at)
+                        false -> none
+                    }
+
+                    give_up(work)
+                }
+                false -> fail(work, "the end of the line")
+            }
+        }
+    } $ {
+        public
+    }
+
+    open(change work: Work::Tables, word: u32, expected: [u8; ..200]) = none {
+        when is(work, word) {
+            true -> {
+                work.reading.depth = work.reading.depth +% 1
+                step(work)
+            }
+            false -> fail(work, expected)
+        }
+    } $ {
+        public
+    }
+
+    close(change work: Work::Tables, word: u32, expected: [u8; ..200]) = none {
+        when is(work, word) {
+            true -> {
+                work.reading.depth = work.reading.depth -| 1
+                step(work)
+            }
+            false -> fail(work, expected)
+        }
+    } $ {
+        public
+    }
+
+    close_angle(change work: Work::Tables) = none {
+        when is(work, Words::mark_shift_right) {
+            true -> {
+                at = work.reading.at
+                work.tokens.list[at].word = Words::mark_greater
+                work.tokens.list[at].start = work.tokens.list[at].start +% 1
+                work.tokens.list[at].count = 1
+                work.reading.depth = work.reading.depth -| 1
+            }
+            false -> close(work, Words::mark_greater, ">")
+        }
+    } $ {
+        public
+    }
+
+    is_small_name(work: Work::Tables, distance: u32) = bool {
+        token = token_after(work, distance)
+
+        (token.kind == Word and token.word > Words::last_keyword and
+            token.word != Words::mark_underscore and not Words::is_capital(work.words, token.word))
+    } $ {
+        public
+    }
+
+    type_bit(word: u32) = u32 {
+        when word >= Words::word_u8 and word <= Words::word_vector3 {
+            true -> {
+                one: u32 = 1
+                place: u32 = word - Words::word_u8
+                one << (place & 31)
+            }
+            false -> 0
+        }
+    }
+
+    note_name(change work: Work::Tables, word: u32) = none {
+        work.reading.type_names = work.reading.type_names | type_bit(word)
+    } $ {
+        public
+    }
+
+    note_module_name(change work: Work::Tables, word: u32) = none {
+        work.reading.module_type_names = work.reading.module_type_names | type_bit(word)
+    } $ {
+        public
+    }
+
+    is_noted_name(work: Work::Tables, word: u32) = bool {
+        ((work.reading.type_names | work.reading.module_type_names) & type_bit(word)) != 0
+    } $ {
+        public
+    }
+
+    names_with_keyword(work: Work::Tables) = bool {
+        token = now(work)
+        is_keyword = token.kind == Word and token.word <= Words::last_keyword
+        given = is_next(work, 1, Words::mark_colon) or is_next(work, 1, Words::mark_assign)
+
+        is_keyword and given
+    } $ {
+        public
+    }
+
+    is_capital_name(work: Work::Tables, distance: u32) = bool {
+        token = token_after(work, distance)
+
+        token.kind == Word and Words::is_capital(work.words, token.word)
+    } $ {
+        public
+    }
+
+    has_capital(work: Work::Tables, word: u32) = bool {
+        any(
+            1..Words::size_of(work.words, word),
+            (place) -> when Words::letter(work.words, word, place -% 1) {
+                0x41..0x5A -> true
+                _ -> false
+            },
+        )
+    }
+
+    explain_name(change work: Work::Tables, code: u16, word: u32, at: u32) = none {
+        letter = Words::letter(work.words, word, 0)
+        is_small = letter >= 0x61 and letter <= 0x7A
+        opens_type = work.tokens.list[at -| 1].word == Words::word_type
+        opens_path = work.tokens.list[at +| 1].word == Words::mark_path
+        wants_capital = is_small and (opens_type or opens_path or not has_capital(work, word))
+
+        when (code, wants_capital) {
+            (111, _) -> ParserHelps::other_name(work, at)
+            (112, true) -> ParserHelps::capital_first(work, at)
+            (112, false) -> ParserHelps::small_first(work, at)
+            _ -> none
+        }
+    }
+
+    stop_with_word(change work: Work::Tables, code: u16, word: u32, message: [u8; ..200]) = none {
+        at = work.reading.at
+
+        when work.reading.failed {
+            true -> none
+            false -> {
+                Messages::start(work.messages, code, at, at)
+                add_word(work, word)
+                Messages::add_text(work.messages, message)
+                Messages::end_title(work.messages)
+                before: u32 = length(work.messages.letters)
+                Foreign::explain(work, at)
+
+                when length(work.messages.letters) == before {
+                    true -> explain_name(work, code, word, at)
+                    false -> none
+                }
+            }
+        }
+
+        give_up(work)
+    } $ {
+        public
+    }
+
+    add_word(change work: Work::Tables, word: u32) = none {
+        for index in 0..(Words::size_of(work.words, word) - 1) {
+            Messages::add_byte(work.messages, Words::letter(work.words, word, index))
+        }
+    } $ {
+        public
+    }
+
+    is_digit(letter: u8) = bool -> letter >= 0x30 and letter <= 0x39
+
+    is_well_spelled(work: Work::Tables, word: u32) = bool {
+        size = Words::size_of(work.words, word)
+        is_capital = Words::is_capital(work.words, word)
+
+        for index in 1..(size -| 1) {
+            letter = Words::letter(work.words, word, index)
+
+            when letter {
+                0x5F if is_capital -> {
+                    before = is_digit(Words::letter(work.words, word, index -| 1))
+                    is_inside = before and index +% 1 < size
+
+                    when is_inside and is_digit(Words::letter(work.words, word, index +% 1)) {
+                        true -> none
+                        false -> ret false
+                    }
+                }
+                0x41..0x5A if not is_capital -> ret false
+                _ -> none
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    small_letters: text = " holds a capital letter, and this name takes small ones" $ {
+        public
+    }
+
+    lone_underscore: text = " holds an underscore, which stands only between two digits here"
+
+    take_name(change work: Work::Tables, word: u32) = u32 {
+        when (is_well_spelled(work, word), Words::is_capital(work.words, word)) {
+            (true, _) -> {
+                step(work)
+
+                ret word
+            }
+            (false, true) -> stop_with_word(work, 112, word, lone_underscore)
+            (false, false) -> stop_with_word(work, 112, word, small_letters)
+        }
+
+        0
+    }
+
+    small_name(change work: Work::Tables, expected: [u8; ..200]) = u32 {
+        token = now(work)
+
+        when token.kind == Word and token.word != Words::mark_underscore {
+            true -> when is_small_name(work, 0) {
+                true -> take_name(work, token.word)
+                false -> {
+                    when Words::is_capital(work.words, token.word) {
+                        true -> stop_with_word(
+                            work,
+                            112,
+                            token.word,
+                            " starts with a capital letter, and this name takes a small one",
+                        )
+                        false -> stop_with_word(
+                            work,
+                            111,
+                            token.word,
+                            " is a keyword and can't be a name",
+                        )
+                    }
+
+                    0
+                }
+            }
+            false -> {
+                fail(work, expected)
+                0
+            }
+        }
+    } $ {
+        public
+    }
+
+    capital_name(change work: Work::Tables, expected: [u8; ..200]) = u32 {
+        token = now(work)
+
+        when is_capital_name(work, 0) {
+            true -> take_name(work, token.word)
+            false -> {
+                when token.kind == Word and token.word > Words::last_keyword {
+                    true -> stop_with_word(
+                        work,
+                        112,
+                        token.word,
+                        " starts with a small letter, and this name takes a capital one",
+                    )
+                    false -> fail(work, expected)
+                }
+
+                0
+            }
+        }
+    } $ {
+        public
+    }
+
+    last_passed(work: Work::Tables) = u32 {
+        for back in 1..work.reading.at {
+            at = work.reading.at -| back
+
+            when work.tokens.list[at].kind == EndOfLine {
+                true -> none
+                false -> ret at
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    make(
+        change work: Work::Tables,
+        kind: Tree::NodeKind,
+        token: u32,
+        word: u32,
+        first: u32,
+        second: u32,
+        third: u32,
+        value: u64,
+    ) = u32 {
+        last = last_passed(work)
+        height = Tree::height_over(work.tree, kind, first, second, third)
+
+        when height > most_nested {
+            true -> {
+                stop_nested(work)
+
+                ret make(work, Missing, token, 0, 0, 0, 0, 0)
+            }
+            false -> none
+        }
+
+        Tree::add(
+            work.tree,
+            Tree::Node {
+                kind = kind,
+                height = height,
+                token = token,
+                last = max([last, token]),
+                word = word,
+                first = first,
+                second = second,
+                third = third,
+                list = 0,
+                count = 0,
+                value = value,
+            },
+        )
+    } $ {
+        public
+        depth 4
+    }
+
+    start_list(work: Work::Tables) = u32 {
+        length(work.tree.waiting)
+    } $ {
+        public
+    }
+
+    most_waiting: usize = 990_000
+
+    add_child(change work: Work::Tables, node: u32) = none {
+        when length(work.tree.waiting) < most_waiting or work.reading.failed {
+            true -> none
+            false -> stop(
+                work,
+                117,
+                "this list has more parts than the compiler has room for, which is 990000",
+            )
+        }
+
+        Bounded::append(work.tree.waiting, node)
+    } $ {
+        public
+    }
+
+    finish_list(change work: Work::Tables, node: u32, mark: u32) = u32 {
+        Tree::settle(work.tree, node, mark)
+
+        when work.tree.nodes[node].height > most_nested {
+            true -> stop_nested(work)
+            false -> none
+        }
+
+        node
+    } $ {
+        public
+    }
+
+    after_bracket(work: Work::Tables, distance: u32) = Tokens::Token {
+        opened = token_after(work, distance)
+        here = work.reading.at +% distance
+
+        when opened.value > here and opened.value < work.reading.end {
+            true -> work.tokens.list[opened.value + 1]
+            false -> work.tokens.list[work.reading.end]
+        }
+    } $ {
+        public
+    }
+}

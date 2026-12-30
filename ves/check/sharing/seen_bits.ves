@@ -1,0 +1,531 @@
+module Check::Sharing::SeenBits {
+    use Check::Looping::AssumedValues
+    use Check::Ownership::DroppedSteps
+    use Check::Ownership::EndingsInFaults
+    use Check::Sharing::KeptPlaces
+    use Check::Sharing::LostUpdates
+    use Check::Sharing::SharedValues
+    use Check::Reactions::Urgency
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    type Action: choice -> u8 {
+        NoStep
+        Adds
+        KeepsBits
+        SetsBits
+        TurnsBits
+        PutsIn
+        ManySteps
+    }
+
+    type Step: record {
+        action: Action
+        value: u32
+        parameter: u32
+        width: u8
+    }
+
+    type Bits: record {
+        zeros: u64
+        ones: u64
+        zero_as_seen: u64
+        one_as_seen: u64
+        zero_against_seen: u64
+        one_against_seen: u64
+    }
+
+    no_step: Step = Step { action = NoStep, value = 0, parameter = 0, width = 0 }
+
+    every_bit: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+    unknown_bits: Bits = Bits {
+        zeros = 0,
+        ones = 0,
+        zero_as_seen = 0,
+        one_as_seen = 0,
+        zero_against_seen = 0,
+        one_against_seen = 0,
+    }
+
+    seen_bits: Bits = Bits {
+        zeros = 0,
+        ones = 0,
+        zero_as_seen = every_bit,
+        one_as_seen = every_bit,
+        zero_against_seen = 0,
+        one_against_seen = 0,
+    }
+
+    inspect(change work: Work::Tables, number: u32) = none {
+        for function in 1..(length(work.program.functions) -| 1) {
+            when work.program.functions[function].is_done and work.kept_reads.write == 0 {
+                true -> inspect_function(work, wrap(function, u32), number)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    inspect_function(change work: Work::Tables, function: u32, number: u32) = none {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            at: u32 = (held.first_operation +% index) -% 1
+            step = step_at(work, at, (number, 0), 0)
+
+            when step.action {
+                KeepsBits -> inspect_mask(work, function, at, step)
+                SetsBits -> inspect_mask(work, function, at, step)
+                _ -> none
+            }
+        }
+    }
+
+    inspect_mask(change work: Work::Tables, function: u32, at: u32, step: Step) = none {
+        source = KeptPlaces::of_value(work, step.value)
+
+        when source.read != 0 and step.width <= 8 {
+            true -> none
+            false -> ret
+        }
+
+        bits = bits_of(work, step.value, 0)
+        sets = step.action == SetsBits
+
+        rests = when sets {
+            true -> bits.one_as_seen & (bits.ones ^ every_bit)
+            false -> bits.zero_as_seen & (bits.zeros ^ every_bit)
+        }
+
+        found = rests & touched(work, function, source.keeper, not sets)
+
+        when found & whole(step.width) {
+            0 -> none
+            _ -> KeptPlaces::judge(work, source, at, false, false)
+        }
+    }
+
+    whole(width: u8) = u64 {
+        when width {
+            1 -> 0xFF
+            2 -> 0xFFFF
+            4 -> 0xFFFF_FFFF
+            _ -> every_bit
+        }
+    }
+
+    bits_of(work: Work::Tables, value: u32, level: u32) = Bits {
+        when level < 16 {
+            true -> none
+            false -> ret unknown_bits
+        }
+
+        operation = work.program.operations[AssumedValues::passed_through(work, value)]
+
+        when operation.kind {
+            Constant -> of_number(operation.constant)
+            Load -> of_load(work, operation, level)
+            AndBits -> {
+                one = bits_of(work, operation.first, level +% 1)
+                both(one, bits_of(work, operation.second, level +% 1))
+            }
+            OrBits -> {
+                one = turned(bits_of(work, operation.first, level +% 1), every_bit)
+                two = turned(bits_of(work, operation.second, level +% 1), every_bit)
+                turned(both(one, two), every_bit)
+            }
+            XorBits -> {
+                one = bits_of(work, operation.first, level +% 1)
+                turned_by(one, bits_of(work, operation.second, level +% 1))
+            }
+            Subtract -> {
+                one = bits_of(work, operation.first, level +% 1)
+                all = whole(operation.width)
+
+                when one.ones & all {
+                    ^all -> turned(bits_of(work, operation.second, level +% 1), every_bit)
+                    _ -> unknown_bits
+                }
+            }
+            _ -> unknown_bits
+        }
+    } $ {
+        depth 34
+    }
+
+    of_number(number: u64) = Bits {
+        var bits: Bits = unknown_bits
+        bits.ones = number
+        bits.zeros = number ^ every_bit
+
+        bits
+    }
+
+    both(one: Bits, two: Bits) = Bits {
+        Bits {
+            zeros = one.zeros | two.zeros,
+            ones = one.ones & two.ones,
+            zero_as_seen = one.zero_as_seen | two.zero_as_seen,
+            one_as_seen = ((one.one_as_seen & (two.one_as_seen | two.ones)) |
+                (two.one_as_seen & one.ones)),
+            zero_against_seen = one.zero_against_seen | two.zero_against_seen,
+            one_against_seen = ((one.one_against_seen & (two.one_against_seen | two.ones)) |
+                (two.one_against_seen & one.ones)),
+        }
+    }
+
+    turned(bits: Bits, mask: u64) = Bits {
+        Bits {
+            zeros = picked(bits.zeros, bits.ones, mask),
+            ones = picked(bits.ones, bits.zeros, mask),
+            zero_as_seen = picked(bits.zero_as_seen, bits.one_against_seen, mask),
+            one_as_seen = picked(bits.one_as_seen, bits.zero_against_seen, mask),
+            zero_against_seen = picked(bits.zero_against_seen, bits.one_as_seen, mask),
+            one_against_seen = picked(bits.one_against_seen, bits.zero_as_seen, mask),
+        }
+    }
+
+    picked(kept: u64, other: u64, mask: u64) = u64 -> (kept & (mask ^ every_bit)) | (other & mask)
+
+    turned_by(one: Bits, two: Bits) = Bits {
+        is_one_known = (one.ones | one.zeros) == every_bit
+        is_two_known = (two.ones | two.zeros) == every_bit
+
+        when (is_one_known, is_two_known) {
+            (_, true) -> turned(one, two.ones)
+            (true, false) -> turned(two, one.ones)
+            (false, false) -> unknown_bits
+        }
+    }
+
+    of_load(work: Work::Tables, load: Program::Operation, level: u32) = Bits {
+        range = KeptPlaces::range_at(work, load.first, load.constant, load.width)
+
+        when range.root {
+            StaticRoot -> none
+            _ -> ret unknown_bits
+        }
+
+        when range.number == work.kept_reads.number {
+            true -> ret seen_bits
+            false -> none
+        }
+
+        (bits, count) = for place in work.kept_reads.places, reduce held: (Bits, u32) = (
+            seen_bits,
+            0,
+        ) {
+            (total, stores) = held
+            is_there = KeptPlaces::overlap(place.range, range)
+
+            when is_there and place.source.read != 0 {
+                true -> (alike(total, stored_bits(work, place.source.keeper, level)), stores +% 1)
+                false -> held
+            }
+        }
+
+        when count {
+            0 -> unknown_bits
+            _ -> bits
+        }
+    } $ {
+        depth 34
+    }
+
+    stored_bits(work: Work::Tables, keeper: u32, level: u32) = Bits {
+        operation = work.program.operations[keeper]
+
+        when operation.kind {
+            Store -> bits_of(work, operation.second, level +% 1)
+            _ -> unknown_bits
+        }
+    } $ {
+        depth 34
+    }
+
+    alike(one: Bits, two: Bits) = Bits {
+        Bits {
+            zeros = one.zeros & two.zeros,
+            ones = one.ones & two.ones,
+            zero_as_seen = one.zero_as_seen & two.zero_as_seen,
+            one_as_seen = one.one_as_seen & two.one_as_seen,
+            zero_against_seen = one.zero_against_seen & two.zero_against_seen,
+            one_against_seen = one.one_against_seen & two.one_against_seen,
+        }
+    }
+
+    touched(change work: Work::Tables, function: u32, kept_at: u32, sets: bool) = u64 {
+        keeper = when kept_at {
+            0 -> function
+            _ -> KeptPlaces::function_of(work, kept_at)
+        }
+
+        for index in 0..(length(work.kept_reads.changers) - 1), reduce total: u64 = 0 {
+            changer = work.kept_reads.changers[index]
+            comes = kept_at != 0 or Urgency::interrupts(work, changer, function)
+            EndingsInFaults::find_reached(work, changer.function)
+            is_beside = work.colours[function] == 0 and work.colours[keeper] == 0
+
+            when comes and is_beside {
+                true -> total | touched_by_reached(work, sets)
+                false -> total
+            }
+        }
+    }
+
+    touched_by_reached(change work: Work::Tables, sets: bool) = u64 {
+        for function in 1..(length(work.program.functions) -| 1), reduce total: u64 = 0 {
+            held = work.program.functions[function]
+
+            when work.colours[function] != 0 and held.is_done {
+                true -> total | touched_inside(work, held, sets)
+                false -> total
+            }
+        }
+    }
+
+    touched_inside(change work: Work::Tables, held: Program::Function, sets: bool) = u64 {
+        number = work.kept_reads.number
+
+        for index in 1..held.operation_count, reduce total: u64 = 0 {
+            at: u32 = (held.first_operation +% index) -% 1
+            step = step_at(work, at, (number, 0), 0)
+            total | touched_by(work, step, sets)
+        }
+    }
+
+    touched_by(work: Work::Tables, step: Step, sets: bool) = u64 {
+        given = work.program.operations[step.value]
+        is_known = given.kind == Constant and step.parameter == 0
+
+        (ones, zeros) = when is_known {
+            true -> (given.constant, given.constant ^ every_bit)
+            false -> (every_bit, every_bit)
+        }
+
+        when (step.action, sets) {
+            (NoStep, _) -> 0
+            (ManySteps, _) -> 0
+            (Adds, _) -> every_bit
+            (TurnsBits, _) -> ones
+            (KeepsBits, true) -> 0
+            (KeepsBits, false) -> zeros
+            (SetsBits, true) -> ones
+            (SetsBits, false) -> 0
+            (PutsIn, true) -> ones
+            (PutsIn, false) -> zeros
+        }
+    }
+
+    step_at(change work: Work::Tables, at: u32, named: (u32, u32), level: u32) = Step {
+        operation = work.program.operations[at]
+
+        action = when operation.kind {
+            Store -> PutsIn
+            AtomicSwap -> PutsIn
+            AtomicAdd -> action_of(operation)
+            Call -> ret step_by_call(work, operation, named, level)
+            _ -> ret no_step
+        }
+
+        when LostUpdates::names(work, operation.first, named) {
+            true -> of_operand(work, action, operation.second, operation.width)
+            false -> no_step
+        }
+    } $ {
+        depth 20
+    }
+
+    action_of(operation: Program::Operation) = Action {
+        when operation.constant {
+            ^SharedValues::and_bits -> KeepsBits
+            ^SharedValues::or_bits -> SetsBits
+            ^SharedValues::xor_bits -> TurnsBits
+            _ -> Adds
+        }
+    }
+
+    of_operand(work: Work::Tables, action: Action, value: u32, width: u8) = Step {
+        source = Builder::source_of(work, value)
+        given = work.program.operations[source]
+
+        parameter: u32 = when given.kind {
+            Parameter -> wrap(given.constant, u32) +| 1
+            _ -> 0
+        }
+
+        Step { action = action, value = source, parameter = parameter, width = width }
+    }
+
+    step_by_call(
+        change work: Work::Tables,
+        call: Program::Operation,
+        named: (u32, u32),
+        level: u32,
+    ) = Step {
+        called = Program::called_by(call)
+        is_known = called != 0 and work.program.functions[called].is_done
+
+        when is_known and level < 8 {
+            true -> none
+            false -> ret no_step
+        }
+
+        (number, _) = named
+        access = work.accesses[called]
+
+        by_name = when number != 0 and (access.changes or access.writes) {
+            true -> step_inside(work, called, (number, 0), level)
+            false -> no_step
+        }
+
+        step = for index in 1..call.second, reduce total: Step = by_name {
+            given = work.program.operands[(call.first +% index) -% 1]
+
+            when LostUpdates::names(work, given, named) {
+                true -> one_of(total, step_inside(work, called, (0, index), level))
+                false -> total
+            }
+        }
+
+        when step.parameter {
+            0 -> ret step
+            _ -> none
+        }
+
+        when step.parameter <= call.second {
+            true -> {
+                value = work.program.operands[(call.first +% step.parameter) -% 1]
+                of_operand(work, step.action, value, step.width)
+            }
+            false -> no_step
+        }
+    } $ {
+        depth 20
+    }
+
+    step_inside(change work: Work::Tables, function: u32, named: (u32, u32), level: u32) = Step {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count, reduce total: Step = no_step {
+            at: u32 = (held.first_operation +% index) -% 1
+            one_of(total, step_at(work, at, named, level +% 1))
+        }
+    } $ {
+        depth 20
+    }
+
+    one_of(one: Step, two: Step) = Step {
+        when one.action {
+            NoStep -> ret two
+            _ -> none
+        }
+
+        when two.action {
+            NoStep -> one
+            _ -> Step { action = ManySteps, value = 0, parameter = 0, width = 0 }
+        }
+    }
+
+    replaced_on_a_way(change work: Work::Tables, function: u32, start: u32, number: u32) = u32 {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            at: u32 = (held.first_operation +% index) -% 1
+            step = step_at(work, at, (number, 0), 0)
+            is_mask = step.action == KeepsBits or step.action == SetsBits
+
+            when is_mask and work.program.operations[step.value].kind == Merge {
+                true -> when takes_all_on_a_way(work, held, (start, at), step) {
+                    true -> ret at
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    takes_all_on_a_way(
+        work: Work::Tables,
+        held: Program::Function,
+        steps: (u32, u32),
+        step: Step,
+    ) = bool {
+        (start, at) = steps
+        is_later = is_met(work, held, start, at)
+
+        when is_later {
+            true -> none
+            false -> ret false
+        }
+
+        merge = work.program.operations[step.value]
+        is_fixed = not is_met(work, held, start, step.value)
+        home = block_with(work, held, start)
+
+        mask = DroppedSteps::Mask {
+            parameter = 1,
+            width = step.width,
+            sets = step.action == SetsBits,
+        }
+
+        any(
+            0..(merge.second - 1),
+            (index) -> is_whole_way(work, (held.block_start, home), (merge, index), mask, is_fixed),
+        )
+    }
+
+    is_whole_way(
+        work: Work::Tables,
+        blocks: (u32, u32),
+        way: (Program::Operation, u32),
+        mask: DroppedSteps::Mask,
+        is_fixed: bool,
+    ) = bool {
+        (base, home) = blocks
+        (merge, index) = way
+        place: u32 = merge.first +% (index *% 2)
+        from = work.program.operands[place]
+        may_come = is_fixed or from == home or work.colours[from -% base] != 0
+
+        may_come and DroppedSteps::takes_all(work, mask, work.program.operands[place +% 1])
+    }
+
+    is_met(work: Work::Tables, held: Program::Function, start: u32, at: u32) = bool {
+        block = block_with(work, held, at)
+        is_behind = block == block_with(work, held, start) and at > start
+
+        block != 0 and (is_behind or work.colours[block -% held.block_start] != 0)
+    }
+
+    block_with(work: Work::Tables, held: Program::Function, wanted: u32) = u32 {
+        for index in 1..held.block_count {
+            block: u32 = (held.block_start +% index) -% 1
+
+            when holds(work, block, wanted) {
+                true -> ret block
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    holds(work: Work::Tables, block: u32, wanted: u32) = bool {
+        _ = for _ in 1..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at == 0 or at == wanted {
+                true -> ret at != 0
+                false -> work.program.operations[at].next
+            }
+        }
+
+        false
+    }
+}

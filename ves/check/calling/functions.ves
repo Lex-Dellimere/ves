@@ -1,0 +1,726 @@
+module Check::Calling::Functions {
+    use Base::Wide
+    use Check::Evaluation::Assembly
+    use Check::Naming::Bindings
+    use Check::Contracts::Capacity
+    use Check::Contracts::Claims
+    use Check::Calling::Depths
+    use Check::Evaluation::Expressions
+    use Check::Typing::Fitting
+    use Check::Evaluation::FloatTerms
+    use Check::Calling::FunctionArguments
+    use Check::States::HeldStates
+    use Check::Typing::Inference
+    use Check::Evaluation::Instructions
+    use Check::Naming::Lookup
+    use Check::Evaluation::Making
+    use Check::States::Markers
+    use Check::Naming::Names
+    use Check::Looping::Places
+    use Check::Contracts::Promises
+    use Check::Calling::Recursion
+    use Check::Memory::Regions
+    use Check::Naming::ReplacedNames
+    use Check::Contracts::Rules
+    use Check::Naming::Scope
+    use Check::Calling::Signatures
+    use Check::Evaluation::Statements
+    use Check::States::States
+    use Check::Calling::TailLoops
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Check::Typing::Wanted
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Edges
+    use IR::Program
+    use IR::Verify
+    use Kept::Marks
+    use Project::Settings
+    use Prove::Facts
+    use Prove::Forms
+    use Prove::Questions
+    use Source::ItemParser
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    parameter_node(work: Work::Tables, item: Tree::Node, index: u32) = u32 {
+        Tree::child(work.tree, item, Tree::function_parameters +% index)
+    } $ {
+        public
+    }
+
+    signature(change work: Work::Tables, number: u32) = u32 {
+        declaration = work.names.list[number]
+
+        when declaration.number {
+            0 -> none
+            _ -> ret declaration.number
+        }
+
+        when Capacity::has_functions(work, declaration.node) {
+            true -> none
+            false -> ret 0
+        }
+
+        item = work.tree.nodes[declaration.node]
+        count = item.count -| Tree::function_parameters
+        index: u32 = length(work.signatures.list)
+        var made: Signatures::Signature = Signatures::empty
+        made.declaration = number
+        made.count = count
+        made.is_foreign = declaration.kind == ForeignName
+
+        made.is_open = (not made.is_foreign and
+            has_open_names(work, declaration.module_number, item, count))
+
+        Bounded::append(work.signatures.list, made)
+        work.names.list[number].number = index
+
+        when made.is_open {
+            true -> none
+            false -> read_kinds(work, index)
+        }
+
+        index
+    } $ {
+        public
+    }
+
+    has_open_names(
+        change work: Work::Tables,
+        module_number: u32,
+        item: Tree::Node,
+        count: u32,
+    ) = bool {
+        for index in 0..(count - 1) {
+            parameter = work.tree.nodes[parameter_node(work, item, index)]
+
+            when is_open_type(work, module_number, parameter.first) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        result = Tree::child(work.tree, item, Tree::function_result)
+
+        is_open_type(work, module_number, result)
+    }
+
+    settled_kind(change work: Work::Tables, number: u32, parameter: Tree::Node) = u32 {
+        home = work.names.list[number].module_number
+
+        when is_open_type(work, home, parameter.first) {
+            true -> 0
+            false -> lent_kind(work, TypeReader::read(work, home, parameter.first))
+        }
+    } $ {
+        public
+    }
+
+    is_open_type(change work: Work::Tables, module_number: u32, node: u32) = bool {
+        first: u32 = length(work.bindings)
+
+        when Markers::first_free(work, module_number, node, first) {
+            0 -> none
+            _ -> ret true
+        }
+
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            TypeName -> is_open_name(work, module_number, node)
+            NameNode -> Lookup::find(work, module_number, item.word) == 0
+            MarkedType -> is_open_type(work, module_number, item.first)
+            ArrayType -> is_open_list(work, module_number, item)
+            ViewType -> is_open_list(work, module_number, item)
+            FunctionType -> (is_open_type(work, module_number, item.first) or
+                has_open_part(work, module_number, item))
+            _ -> has_open_part(work, module_number, item)
+        }
+    } $ {
+        depth 256
+    }
+
+    has_open_part(change work: Work::Tables, module_number: u32, item: Tree::Node) = bool {
+        for index in 0..(item.count - 1) {
+            when is_open_type(work, module_number, Tree::child(work.tree, item, index)) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 256
+    }
+
+    is_open_list(change work: Work::Tables, module_number: u32, item: Tree::Node) = bool {
+        count = work.tree.nodes[item.second]
+        open_length = count.kind == NameNode and Lookup::find(work, module_number, count.word) == 0
+
+        open_length or is_open_type(work, module_number, item.first)
+    }
+
+    is_open_name(change work: Work::Tables, module_number: u32, node: u32) = bool {
+        item = work.tree.nodes[node]
+        arguments = work.tree.nodes[item.first]
+
+        for index in 0..(arguments.count - 1) {
+            child = Tree::child(work.tree, arguments, index)
+
+            is_open = when Markers::stands_for(work, module_number, node, index) {
+                0 -> is_open_type(work, module_number, child)
+                _ -> false
+            }
+
+            when is_open {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        is_plain = item.count == 0 and Lookup::find(work, module_number, item.word) == 0
+
+        is_letter = (Words::size_of(work.words, item.word) == 1 or
+            not Words::is_capital(work.words, item.word))
+
+        is_plain and is_letter and not TypeReader::names_library_type(item.word)
+    }
+
+    longest_text: u64 = 65_535
+
+    lent_kind(change work: Work::Tables, kind: u32) = u32 {
+        entry = work.types.list[kind]
+
+        when entry.form == TextForm and entry.count == 0 {
+            true -> Types::make_list(work.types, ViewForm, Types::unsigned_8, longest_text)
+            false -> kind
+        }
+    }
+
+    read_kinds(change work: Work::Tables, index: u32) = none {
+        held = work.signatures.list[index]
+        declaration = work.names.list[held.declaration]
+        item = work.tree.nodes[declaration.node]
+        home = declaration.module_number
+        mark: u32 = length(work.kinds)
+        written = TypeReader::read(work, home, Tree::child(work.tree, item, Tree::function_result))
+
+        var result: u32 = when held.is_foreign and Types::is_number(work.types, written) {
+            true -> Types::marked_as(work.types, written, 1)
+            false -> written
+        }
+
+        when work.types.list[result].form == ViewForm {
+            true -> Report::simple(
+                work,
+                806,
+                Tree::child(work.tree, item, Tree::function_result),
+                "a view is only lent to a call, so no function gives one back",
+            )
+            false -> none
+        }
+
+        when TypeReader::is_open_text(work, result) {
+            true -> {
+                TypeReader::refuse_text(work, Tree::child(work.tree, item, Tree::function_result))
+                result = Types::broken
+            }
+            false -> none
+        }
+
+        Bounded::append(work.kinds, result)
+
+        for number in 0..(held.count - 1) {
+            parameter = work.tree.nodes[parameter_node(work, item, number)]
+            kind = lent_kind(work, TypeReader::read(work, home, parameter.first))
+            Bounded::append(work.kinds, kind)
+
+            when work.types.list[kind].form == FunctionForm {
+                true -> work.signatures.list[index].is_copied = true
+                false -> none
+            }
+        }
+
+        when Instructions::is_instruction(work, held.declaration) {
+            true -> work.signatures.list[index].is_copied = true
+            false -> none
+        }
+
+        work.signatures.list[index].kinds = length(work.signatures.kinds)
+
+        for number in mark..(length(work.kinds) - 1) {
+            Bounded::append(work.signatures.kinds, work.kinds[number])
+        }
+
+        Bounded::shorten(work.kinds, mark)
+        make_function(work, index)
+    } $ {
+        public
+    }
+
+    make_function(change work: Work::Tables, index: u32) = none {
+        held = work.signatures.list[index]
+        declaration = work.names.list[held.declaration]
+        item = work.tree.nodes[declaration.node]
+        claims = Tree::child(work.tree, item, Tree::function_claims)
+        number: u32 = length(work.program.functions)
+        var made: Program::Function = Program::empty_function
+        made.word = declaration.word
+        made.owner = held.declaration
+        made.node = declaration.node
+        made.claims = claims
+        made.file = work.names.modules[declaration.module_number].file
+        made.is_naked = ItemParser::has_claim(work, claims, Words::word_naked, 0)
+        made.ends = work.signatures.kinds[held.kinds] != Types::never_type
+        made.is_pure = is_pure(work, index)
+        made.is_trace = is_trace(work, held.declaration)
+        made.region = Regions::code_region(work, claims)
+        Bounded::append(work.program.functions, made)
+        work.signatures.list[index].function = number
+    }
+
+    is_trace(work: Work::Tables, number: u32) = bool {
+        declaration = work.names.list[number]
+        word = declaration.word
+
+        is_part = (word == Words::word_log_text or word == Words::word_log_line or
+            word == Words::word_log_unsigned or word == Words::word_log_signed)
+
+        is_part and work.names.modules[declaration.module_number].is_library
+    }
+
+    is_pure(work: Work::Tables, index: u32) = bool {
+        held = work.signatures.list[index]
+        item = work.tree.nodes[work.names.list[held.declaration].node]
+
+        for number in 0..(held.count - 1) {
+            parameter = work.tree.nodes[parameter_node(work, item, number)]
+            kind = work.signatures.kinds[held.kinds + number + 1]
+            entry = work.types.list[kind]
+            is_capability = Types::is_handle(work.types, kind)
+            takes_linear = parameter.value == Tree::mode_take and entry.linear
+
+            when is_capability or parameter.value == Tree::mode_change or takes_linear {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    result_kind(work: Work::Tables, index: u32) = u32 {
+        work.signatures.kinds[work.signatures.list[index].kinds]
+    } $ {
+        public
+    }
+
+    parameter_kind(work: Work::Tables, index: u32, number: u32) = u32 {
+        work.signatures.kinds[work.signatures.list[index].kinds + number + 1]
+    } $ {
+        public
+    }
+
+    open_function(change work: Work::Tables, function: u32, module_number: u32) = none {
+        work.building = Builder::nowhere
+        work.building.function = function
+        work.program.functions[function].first_slot = length(work.program.slots)
+        work.program.functions[function].first_operation = length(work.program.operations)
+        work.program.functions[function].block_start = length(work.program.blocks)
+        Bounded::clear(work.known)
+        Bounded::clear(work.loads)
+        Bounded::clear(work.lent_roots)
+        Bounded::clear(work.flag_reads)
+        Bounded::clear(work.saved_flags)
+        Bounded::clear(work.holds)
+        Inference::start(work, 0)
+        Bounded::clear(work.saved)
+        Bounded::append(work.saved, 0)
+        Bounded::clear(work.ends)
+        Bounded::clear(work.exits)
+        Forms::clear(work)
+        Bounded::shorten(work.locals, 1)
+        work.scope.head = 0
+        work.scope.first = 1
+        work.scope.module_number = module_number
+        work.making = Making::nowhere
+        work.making.first_sending = length(work.sendings)
+        block = Builder::new_block(work)
+        Builder::start_block(work, block)
+    } $ {
+        public
+    }
+
+    close_function(change work: Work::Tables, function: u32) = none {
+        Edges::split(work, function)
+        first = work.program.functions[function].first_operation
+        count = (length(work.program.operations) - first) as u32
+        work.program.functions[function].operation_count = count
+        start = work.program.functions[function].block_start
+        blocks = (length(work.program.blocks) - start) as u32
+        work.program.functions[function].block_count = blocks
+
+        when work.messages.errors {
+            0 -> Verify::inspect(work, function)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    take_parameter(
+        change work: Work::Tables,
+        number: u32,
+        low: Wide::Wide,
+        high: Wide::Wide,
+        width: u8,
+    ) = u32 {
+        var operation: Program::Operation = Builder::ranged(Parameter, low, high)
+        operation.constant = number
+        operation.width = width
+        function = work.building.function
+        count = work.program.functions[function].parameter_count
+        work.program.functions[function].parameter_count = count +% 1
+
+        Builder::emit(work, operation)
+    }
+
+    take_address(change work: Work::Tables, number: u32) = u32 {
+        end = Builder::address_end(work)
+
+        take_parameter(work, number, Wide::zero, end, work.types.address_bits / 8)
+    }
+
+    name_parameter(
+        change work: Work::Tables,
+        node: u32,
+        kind: u32,
+        next: u32,
+        position: u32,
+    ) = u32 {
+        parameter = work.tree.nodes[node]
+        entry = work.types.list[kind]
+        mode = parameter.value
+        by_place = ReplacedNames::by_place(work, node, kind)
+        own = mode == Tree::mode_take or mode == Tree::mode_copy
+
+        var local: Scope::Local = Statements::new_local(
+            node,
+            parameter.word,
+            kind,
+            ValueLocal,
+            mode != Tree::mode_plain,
+        )
+
+        local.silent = true
+        local.lent = mode == Tree::mode_plain or (mode == Tree::mode_copy and entry.linear)
+        local.returns = mode == Tree::mode_change
+
+        when entry.form == ViewForm {
+            true -> {
+                local.form = ViewLocal
+                local.changes = mode == Tree::mode_change
+                local.value = take_address(work, next)
+                most = Wide::from_unsigned(entry.count)
+                width: u8 = work.types.address_bits / 8
+                local.count = take_parameter(work, next +% 1, Wide::zero, most, width)
+                local.root = Scope::new_root(work)
+
+                when mode == Tree::mode_plain {
+                    true -> Inference::give(work, local.count, position, ItemCount)
+                    false -> none
+                }
+
+                place = Scope::add(work, local)
+                is_kept = mode == Tree::mode_plain or not reads_items(work, entry.rule)
+
+                when entry.rule != 0 and is_kept {
+                    true -> Rules::assume_type(work, Scope::term_of(work, place))
+                    false -> none
+                }
+
+                ret next +% 2
+            }
+            false -> none
+        }
+
+        when entry.scalar and not by_place {
+            true -> {
+                (low, high) = Places::range_of(work, kind)
+                width = Places::stored_width(work, kind)
+                local.value = take_parameter(work, next, low, high, width)
+                FloatTerms::mark_made(work, local.value, kind)
+
+                when Types::is_secret(work.types, kind) {
+                    true -> Builder::mark_secret(work, local.value)
+                    false -> none
+                }
+
+                when entry.is_device {
+                    true -> {
+                        var device: Terms::Term = Terms::value_of(kind, local.value)
+                        device.changes = true
+                        States::assume(work, device, kind)
+                    }
+                    false -> Inference::give(work, local.value, position, WholeNumber)
+                }
+            }
+            false -> {
+                local.form = PlaceLocal
+                local.value = take_address(work, next)
+                local.root = Scope::new_root(work)
+
+                when mode == Tree::mode_plain {
+                    true -> Inference::give(work, local.value, position, ObjectAddress)
+                    false -> none
+                }
+            }
+        }
+
+        number = Scope::add(work, local)
+
+        when own and not entry.scalar and mode == Tree::mode_copy {
+            true -> own_copy(work, number, kind)
+            false -> none
+        }
+
+        when entry.rule {
+            0 -> none
+            _ -> Rules::assume_type(work, Scope::term_of(work, number))
+        }
+
+        next +% 1
+    }
+
+    reads_items(work: Work::Tables, node: u32) = bool {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NumberNode -> false
+            BoolNode -> false
+            NameNode -> item.word == Words::word_value
+            GroupNode -> reads_items(work, item.first)
+            NotNode -> reads_items(work, item.first)
+            BinaryNode -> reads_items(work, item.first) or reads_items(work, item.second)
+            CallNode -> item.first != 0 or item.word != Words::word_length
+            _ -> true
+        }
+    } $ {
+        depth 512
+    }
+
+    own_copy(change work: Work::Tables, number: u32, kind: u32) = none {
+        given = Scope::term_of(work, number)
+        place = Places::new_place(work, kind)
+        Places::copy_into(work, place, given, work.types.list[kind].size)
+        work.locals[number].value = place.value
+        work.locals[number].offset = place.offset
+        work.locals[number].root = place.root
+        Marks::keep_value(work, number)
+    }
+
+    make(change work: Work::Tables, index: u32) = none {
+        was_dead = work.messages.in_dead_code
+        work.messages.in_dead_code = false
+        make_live(work, index)
+        work.messages.in_dead_code = was_dead
+    } $ {
+        public
+    }
+
+    make_live(change work: Work::Tables, index: u32) = none {
+        held = work.signatures.list[index]
+        declaration = work.names.list[held.declaration]
+        item = work.tree.nodes[declaration.node]
+        skips = held.is_open or held.is_foreign or held.is_copied
+
+        when held.progress == 0 and held.is_copied {
+            true -> {
+                work.signatures.list[index].progress = 2
+                FunctionArguments::inspect(work, index)
+            }
+            false -> none
+        }
+
+        when held.progress != 0 or skips {
+            true -> ret
+            false -> none
+        }
+
+        work.signatures.list[index].progress = 1
+        work.messages.quiet = false
+        bindings: u32 = length(work.bindings)
+
+        for number in 0..(held.binding_count - 1) {
+            Bounded::append(work.bindings, work.kept_bindings[held.bindings + number])
+        }
+
+        errors = work.messages.errors
+        entries: u32 = length(work.entries)
+        earlier = work.asking
+        work.asking = index
+        open_function(work, held.function, declaration.module_number)
+        work.building.node = declaration.node
+        result = result_kind(work, index)
+        entry = work.types.list[result]
+        work.making.declaration = held.declaration
+        Inference::start(work, index)
+        work.making.result_kind = result
+        in_memory = not entry.scalar and entry.size > 0
+
+        when work.program.functions[held.function].is_naked {
+            true -> {
+                body = Tree::child(work.tree, item, Tree::function_body)
+                Assembly::make(work, held.function, declaration.module_number, body)
+                close_function(work, held.function)
+                Bounded::shorten(work.bindings, bindings)
+                Bounded::shorten(work.entries, entries)
+                good = work.messages.errors == errors
+                work.program.functions[held.function].is_done = good
+                work.signatures.list[index].progress = 2
+
+                ret
+            }
+            false -> none
+        }
+
+        first: u32 = when in_memory {
+            true -> {
+                address = take_address(work, 0)
+                root = Scope::new_root(work)
+                work.making.result_place = Terms::place_of(result, address, 0, root, true)
+                work.making.has_place = true
+                1
+            }
+            false -> 0
+        }
+
+        _ = for number in 0..(held.count - 1), reduce next: u32 = first {
+            node = parameter_node(work, item, number)
+            name_parameter(work, node, parameter_kind(work, index, number), next, number as u32)
+        }
+
+        note_first_values(work)
+        work.making.member_head = work.scope.head
+        work.making.promise = Tree::child(work.tree, item, Tree::function_promise)
+        Promises::inspect(work, item)
+        Promises::note_entries(work, index, item)
+        Claims::inspect_function(work, held.declaration, item)
+        Recursion::inspect(work, held.declaration, item)
+        assume_rule(work, Tree::child(work.tree, item, Tree::function_rule))
+        Depths::open(work, declaration.module_number, item)
+        make_body(work, index, item)
+
+        when work.messages.errors == errors {
+            true -> TailLoops::run(work, index, item, in_memory)
+            false -> none
+        }
+
+        close_function(work, held.function)
+        Bounded::shorten(work.bindings, bindings)
+        Bounded::shorten(work.entries, entries)
+        work.program.functions[held.function].is_done = work.messages.errors == errors
+        work.signatures.list[index].progress = 2
+        work.asking = earlier
+    } $ {
+        public
+    }
+
+    note_first_values(change work: Work::Tables) = none {
+        Bounded::clear(work.first_values)
+
+        for number in work.scope.first..(length(work.locals) - 1) {
+            local = work.locals[number]
+
+            when local.form == ValueLocal and length(work.first_values) < 1024 {
+                true -> Bounded::append(work.first_values, (number as u32, local.value))
+                false -> none
+            }
+        }
+    }
+
+    first_value_of(work: Work::Tables, local: u32) = u32 {
+        for held in work.first_values {
+            (number, value) = held
+
+            when number == local {
+                true -> ret value
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    assume_rule(change work: Work::Tables, rule: u32) = none {
+        when rule {
+            0 -> none
+            _ -> {
+                work.making.rule_depth = work.making.rule_depth +% 1
+                condition = Expressions::fitted(work, rule, Types::truth)
+                work.making.rule_depth = work.making.rule_depth -% 1
+
+                when condition.form {
+                    ValueTerm -> Facts::assume(work, condition.value, true)
+                    _ -> none
+                }
+            }
+        }
+    }
+
+    make_body(change work: Work::Tables, index: u32, item: Tree::Node) = none {
+        body = Tree::child(work.tree, item, Tree::function_body)
+        result = work.making.result_kind
+        work.making.end_node = body
+        work.making.body = body
+
+        when result {
+            1 -> {
+                term = when work.tree.nodes[body].kind == BlockNode {
+                    true -> Statements::block(work, body, Wanted::statement)
+                    false -> Statements::run(work, body)
+                }
+
+                when term.form {
+                    BrokenTerm -> none
+                    _ -> {
+                        HeldStates::prove_parameters(work, body)
+                        Statements::finish(work, Terms::nothing)
+                    }
+                }
+            }
+            2 -> {
+                _ = Expressions::value(work, body, 0)
+
+                when Builder::is_reached(work) {
+                    true -> Report::simple(
+                        work,
+                        510,
+                        body,
+                        "this function gives never, and its body can end",
+                    )
+                    false -> none
+                }
+            }
+            _ -> {
+                term = Statements::give_result(work, body)
+
+                when term.form == NothingTerm and not work.making.has_place {
+                    true -> Report::simple(work, 510, body, "this body gives no value")
+                    false -> {
+                        HeldStates::prove_parameters(work, body)
+                        Statements::finish(work, term)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,275 @@
+module Arm64::Selection::Functions {
+    use Arm64::Selection::Calculations
+    use Arm64::Selection::Calls
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Frame
+    use Arm64::Selection::Helpers
+    use Arm64::Encoding::Hints
+    use Arm64::Encoding::Instructions
+    use Arm64::Selection::Jumps
+    use Arm64::Lanes::LaneFolds
+    use Arm64::Selection::MemoryAccess
+    use Arm64::Selection::Operands
+    use Arm64::Plans::Placing
+    use Arm64::Encoding::Registers
+    use Arm64::Selection::Selection
+    use Arm64::Lanes::VectorLoops
+    use Arm64::Encoding::Writer
+    use ConstantTime::Spans
+    use ConstantTime::Walk
+    use Image::Image
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Registers::Liveness
+    use Machine::Registers::Needs
+    use Machine::Registers::OwnCopy
+    use Machine::Secrecy::SecretMarks
+    use Machine::Registers::RepeatedEnds
+    use Machine::Registers::Shape
+    use Machine::Registers::Unwritten
+    use Machine::Registers::Threads
+    use Work
+
+    compile(change work: Work::Tables, function: u32) = none {
+        OwnCopy::open(work, function)
+        Shape::read(work, function)
+        Needs::find(work)
+        SecretMarks::find(work)
+        Selection::find(work)
+        Liveness::find(work)
+        Hints::find(work)
+        Allocation::find(work, Registers::kept, Registers::changed)
+        Frame::lay_out(work)
+        Threads::find(work)
+        start = Writer::here(work)
+        write_until_near(work, start)
+
+        work.image.functions[function] = Image::Placed {
+            start = start,
+            size = Writer::here(work) -% start,
+        }
+
+        work.image.stacks[function] = Frame::total(work)
+        Walk::inspect(work, function)
+
+        when work.arm64.failed {
+            true -> Unwritten::refuse(work, function, start)
+            false -> none
+        }
+
+        OwnCopy::close(work)
+        Helpers::write_new(work)
+    } $ {
+        public
+    }
+
+    write_until_near(change work: Work::Tables, start: u32) = none {
+        fixups: u32 = length(work.image.fixups)
+        faults: u32 = length(work.image.faults)
+        work.arm64.reach = NearReach
+
+        for _ in 1..3 {
+            Bounded::shorten(work.image.code, start)
+            Bounded::shorten(work.image.fixups, fixups)
+            Bounded::shorten(work.image.faults, faults)
+            work.arm64.too_far = false
+            write(work)
+
+            when work.arm64.too_far {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    write(change work: Work::Tables) = none {
+        Bounded::clear(work.arm64.waiting)
+        Bounded::clear(work.arm64.stubs)
+        Bounded::clear(work.arm64.labels)
+        each(0..work.shape.block_count, (_) -> Bounded::append(work.arm64.labels, 0))
+        work.arm64.returned = false
+        Writer::seal(work)
+        Writer::forget_flags(work)
+        Spans::clear(work)
+        Frame::open(work)
+        Calls::take_parameters(work)
+
+        for index in 1..length(work.threads.order) {
+            block = work.threads.order[index -% 1]
+            Jumps::place_label(work, Shape::block_index(work, block))
+            Registers::enter(work, block, index == 1)
+            write_block(work, block, Threads::after(work, index -% 1))
+        }
+
+        Spans::begin(work, 0)
+        Jumps::write_stubs(work)
+        Jumps::settle(work)
+    }
+
+    write_block(change work: Work::Tables, block: u32, next: u32) = none {
+        write_operations(work, block, next)
+        end = work.program.operations[work.program.blocks[block].last]
+
+        when end.kind == Jump and RepeatedEnds::repeats(work, end.first, next) {
+            true -> {
+                Registers::enter(work, end.first, false)
+                write_operations(work, end.first, next)
+            }
+            false -> none
+        }
+    }
+
+    write_operations(change work: Work::Tables, block: u32, next: u32) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            operation = work.program.operations[at]
+
+            when Shape::role_of(work, at) {
+                Plain -> {
+                    keep_apart(work)
+                    Spans::begin(work, at)
+                    Registers::begin(work, at)
+                    write_operation(work, at, operation, next)
+                    Registers::end(work, at)
+                }
+                _ -> none
+            }
+
+            operation.next
+        }
+    }
+
+    keep_apart(change work: Work::Tables) = none {
+        when work.constant_time.is_watched {
+            true -> Writer::seal(work)
+            false -> none
+        }
+    }
+
+    write_operation(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        next: u32,
+    ) = none {
+        when operation.kind {
+            Parameter -> none
+            Merge -> none
+            Load -> MemoryAccess::load(work, number, operation)
+            Store -> MemoryAccess::store(work, number, operation)
+            CopyMemory -> MemoryAccess::copy_object(work, number, operation)
+            ClearMemory -> MemoryAccess::clear_object(work, number, operation)
+            Call -> Calls::call(work, number, operation)
+            Native -> Calls::native(work, number, operation)
+            Instruction -> Instructions::write(work, number, operation)
+            VectorLoop -> VectorLoops::write(work, operation)
+            VectorTotal -> LaneFolds::write_total(work, number, operation)
+            AtomicAdd -> Instructions::change_shared(work, number, operation)
+            AtomicSwap -> Instructions::change_shared(work, number, operation)
+            FaultWhen -> Jumps::fault_when(work, operation)
+            Jump -> {
+                home = work.shape.values[Shape::index_of(work, number)].home
+                fill_merges(work, home, operation.first)
+
+                when RepeatedEnds::repeats(work, operation.first, next) {
+                    true -> none
+                    false -> jump_on(work, operation.first, next)
+                }
+            }
+            Branch -> Jumps::branch(work, operation, next)
+            Return -> give_back(work, operation)
+            Unreachable -> Writer::put(work, 0xD420_0000)
+            Constant -> make_fixed(work, number)
+            StaticAddress -> make_fixed(work, number)
+            FrameAddress -> make_fixed(work, number)
+            _ -> Calculations::write(work, number)
+        }
+    }
+
+    make_fixed(change work: Work::Tables, number: u32) = none {
+        register = Operands::held_register(work, number)
+
+        when register {
+            ^Encoder::no_register -> none
+            _ -> Operands::make(work, number, register, 0)
+        }
+    }
+
+    jump_on(change work: Work::Tables, target: u32, next: u32) = none {
+        label = Threads::label_of(work, target)
+
+        when next != 0 and Threads::label_of(work, next) == label {
+            true -> none
+            false -> Jumps::jump(work, label)
+        }
+    }
+
+    give_back(change work: Work::Tables, operation: Program::Operation) = none {
+        when operation.first {
+            0 -> none
+            _ -> Placing::add(work, operation.first, Frame::departure(0))
+        }
+
+        Placing::run(work)
+
+        when work.arm64.returned and not Frame::is_empty(work) {
+            true -> Jumps::jump(work, Jumps::return_label(work))
+            false -> {
+                Jumps::place_label(work, Jumps::return_label(work))
+                work.arm64.returned = true
+                Frame::leave(work)
+            }
+        }
+    }
+
+    fill_merges(change work: Work::Tables, from: u32, target: u32) = none {
+        first = work.program.blocks[target].first
+
+        _ = for _ in 0..1_000_000, reduce at: u32 = first {
+            operation = work.program.operations[at]
+
+            when at != 0 and operation.kind == Merge {
+                true -> none
+                false -> {
+                    Placing::run(work)
+
+                    ret
+                }
+            }
+
+            when Shape::role_of(work, at) {
+                Plain -> fill_merge(work, from, at, operation)
+                _ -> none
+            }
+
+            operation.next
+        }
+    }
+
+    fill_merge(
+        change work: Work::Tables,
+        from: u32,
+        merge: u32,
+        operation: Program::Operation,
+    ) = none {
+        for index in 1..operation.second {
+            place = operation.first +% ((index -% 1) *% 2)
+
+            when work.program.operands[place] == from {
+                true -> {
+                    value = work.program.operands[place +% 1]
+                    Placing::add(work, value, Frame::location(work, merge))
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+}

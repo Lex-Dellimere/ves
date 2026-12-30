@@ -1,0 +1,521 @@
+module Translate::Writing::LoopWriter {
+    use Translate::Reading::BasicTypes
+    use Translate::Reading::CTypes
+    use Translate::Writing::ExpressionWriter
+    use Translate::Failing
+    use Translate::Comparison::HelperWriter
+    use Translate::Reading::Jumps
+    use Translate::Writing::Lines
+    use Translate::Study::LoopShapes
+    use Translate::Writing::Naming
+    use Translate::Reading::Nodes
+    use Translate::Writing::Output
+    use Translate::Writing::PlaceWriter
+    use Translate::Study::Ranges
+    use Translate::Writing::StatementWriter
+    use Translate::Store
+    use Translate::Study::Truths
+    use Translate::Study::Waiting
+    use Translate::Study::Walking
+    use Translate::Writing::WorkWriter
+
+    find_leave(store: Store::Table, next: u32, is_top: bool) = Store::Leave {
+        node = store.nodes[next]
+        c_type = CTypes::item_of(store, store.symbols[store.function].c_type)
+        is_silent = CTypes::kind_of(store, c_type) == VoidType
+
+        when is_top and store.context.helper == NoHelper {
+            true -> none
+            false -> ret NoLeave
+        }
+
+        when (next, is_silent) {
+            (0, true) -> PlainLeave
+            (0, false) -> NoLeave
+            _ -> when node.kind == ReturnNode and not Walking::has_side(store, node.first) {
+                true -> when is_silent {
+                    true -> PlainLeave
+                    false -> ReturnLeave
+                }
+                false -> NoLeave
+            }
+        }
+    }
+
+    is_endless(store: Store::Table, number: u32) = bool {
+        question = Jumps::question_of(store, number)
+
+        is_open = when store.nodes[question].kind {
+            MissingNode -> true
+            _ -> Truths::find(store, question) == AlwaysTrue
+        }
+
+        is_open and not Jumps::has_break(store, Jumps::body_of(store, number))
+    } $ {
+        public
+    }
+
+    runs_once(store: Store::Table, number: u32) = bool {
+        body = store.nodes[number].first
+        question = store.nodes[body].next
+
+        (store.nodes[number].kind == DoNode and Truths::find(store, question) == NeverTrue and
+            not Jumps::has_break(store, body) and not Jumps::skips_rest(store, body))
+    }
+
+    write_loop(change store: Store::Table, number: u32, next: u32, is_top: bool) = none {
+        counted = LoopShapes::find_count(store, number)
+        body = Jumps::body_of(store, number)
+        rounds = LoopShapes::find_rounds(store, number)
+        is_open = not counted.is_good and rounds.kind == OpenRounds
+        needs_leave = is_open or Jumps::has_break(store, body)
+        node = store.nodes[number]
+
+        when runs_once(store, number) {
+            true -> {
+                StatementWriter::write_alone(store, body, 0)
+
+                ret
+            }
+            false -> none
+        }
+
+        when is_endless(store, number) and not Jumps::has_return(store, body) {
+            true -> {
+                Failing::fail(
+                    store,
+                    node.token,
+                    "an endless loop has to become a reaction of a reactor",
+                )
+
+                ret
+            }
+            false -> none
+        }
+
+        leave = find_leave(store, next, is_top)
+
+        when needs_leave and leave == NoLeave {
+            true -> {
+                HelperWriter::write_helper_call(store, number)
+
+                ret
+            }
+            false -> none
+        }
+
+        inside = store.context
+        store.context.leave_node = next
+
+        store.context.leave = when needs_leave {
+            true -> leave
+            false -> NoLeave
+        }
+
+        write_whole(store, number)
+        store.context.leave = inside.leave
+        store.context.leave_node = inside.leave_node
+    } $ {
+        public
+    }
+
+    write_whole(change store: Store::Table, number: u32) = none {
+        counted = LoopShapes::find_count(store, number)
+        inside = store.context.breaks_switch
+        store.context.breaks_switch = false
+
+        rounds = LoopShapes::find_rounds(store, number)
+
+        when counted.is_good {
+            true -> write_counted(store, number, counted)
+            false -> when rounds.kind {
+                OpenRounds -> write_general(store, number)
+                _ -> write_rounds(store, number, rounds)
+            }
+        }
+
+        store.context.breaks_switch = inside
+    } $ {
+        public
+    }
+
+    write_first(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+
+        when node.kind {
+            ForNode -> StatementWriter::write_items(store, store.nodes[node.first].first, 0, false)
+            _ -> none
+        }
+    }
+
+    own_basic(store: Store::Table, counted: LoopShapes::Counted) = u32 {
+        CTypes::basic_of(store, store.symbols[counted.symbol].c_type)
+    }
+
+    write_last(change store: Store::Table, counted: LoopShapes::Counted, basic: u32) = none {
+        held = Nodes::evaluate(store, counted.last)
+        node = store.nodes[counted.last]
+        range = Ranges::range_of(store, counted.last)
+
+        when held.is_good and node.kind == NumberNode and held.value > 0 {
+            true -> {
+                last = when counted.is_included {
+                    true -> held.value
+                    false -> held.value -| 1
+                }
+
+                Output::write_digits(store, last)
+
+                ret
+            }
+            false -> none
+        }
+
+        when counted.is_included {
+            true -> none
+            false -> Output::write(store, "(")
+        }
+
+        written = when Ranges::fits(range, basic) {
+            true -> ExpressionWriter::write_exact(store, counted.last)
+            false -> ExpressionWriter::write_typed(store, counted.last, basic, 6)
+        }
+
+        when written.strength < 6 {
+            true -> Output::enclose(store, written.start)
+            false -> none
+        }
+
+        is_above = basic == BasicTypes::u64_type and not Ranges::fits(range, BasicTypes::i64_type)
+        is_lowest = basic == BasicTypes::i64_type and range.low == i64::low
+
+        when (counted.is_included, is_above, is_lowest) {
+            (true, _, _) -> none
+            (false, true, _) -> {
+                Output::insert(store, written.start, "clamp(")
+                Output::write(store, ", i64) - 1)")
+            }
+            (false, false, true) -> Output::write(store, " -| 1)")
+            (false, false, false) -> Output::write(store, " - 1)")
+        }
+    }
+
+    write_counted(change store: Store::Table, number: u32, counted: LoopShapes::Counted) = none {
+        symbol = store.symbols[counted.symbol]
+        body = Jumps::body_of(store, number)
+        is_own = symbol.is_loop_only
+        is_read = Walking::has_name(store, body, counted.symbol)
+        basic = own_basic(store, counted)
+
+        when is_own {
+            true -> none
+            false -> write_first(store, number)
+        }
+
+        Output::write(store, "for ")
+
+        when is_own and is_read {
+            true -> Output::write_word(store, symbol.name)
+            false -> Output::write(store, "_")
+        }
+
+        Output::write(store, " in ")
+
+        when is_own {
+            true -> {
+                first = ExpressionWriter::write_exact(store, counted.first)
+
+                when first.strength < 6 {
+                    true -> Output::enclose(store, first.start)
+                    false -> none
+                }
+            }
+            false -> {
+                question = Jumps::question_of(store, number)
+                PlaceWriter::write_place(store, store.nodes[question].first)
+            }
+        }
+
+        Output::write(store, "..")
+        write_last(store, counted, basic)
+        Output::write(store, " \{\n")
+
+        when store.has_failed {
+            true -> ret
+            false -> none
+        }
+
+        when is_own {
+            true -> {
+                keep_counting(store, counted)
+                StatementWriter::write_alone(store, body, 0)
+                _ = Bounded::take_last(store.counting)
+            }
+            false -> StatementWriter::write_alone(store, body, add_tail(store, number))
+        }
+
+        Output::write(store, "\}")
+        Lines::end_line(store, false)
+    }
+
+    write_bound(change store: Store::Table, bound: u32) = none {
+        written = ExpressionWriter::write_exact(store, bound)
+
+        when written.strength < 7 {
+            true -> Output::enclose(store, written.start)
+            false -> none
+        }
+    }
+
+    write_floor(change store: Store::Table, bound: u32) = none {
+        held = Nodes::evaluate(store, bound)
+
+        when held.is_good and held.value == 0 {
+            true -> none
+            false -> {
+                Output::write(store, " - ")
+                write_bound(store, bound)
+            }
+        }
+    }
+
+    write_distance(change store: Store::Table, rounds: LoopShapes::Rounds, name: u32) = none {
+        rest = when rounds.is_included {
+            true -> rounds.stride
+            false -> rounds.stride -| 1
+        }
+
+        when rest {
+            0 -> none
+            _ -> Output::write(store, "(")
+        }
+
+        when rounds.kind {
+            UpRounds -> {
+                write_bound(store, rounds.bound)
+                Output::write(store, " - ")
+                Output::write_word(store, name)
+            }
+            _ -> {
+                Output::write_word(store, name)
+                write_floor(store, rounds.bound)
+            }
+        }
+
+        when rest {
+            0 -> none
+            _ -> {
+                Output::write(store, " + ")
+                Output::write_number(store, rest)
+                Output::write(store, ")")
+            }
+        }
+    }
+
+    write_rounds(change store: Store::Table, number: u32, rounds: LoopShapes::Rounds) = none {
+        name = store.symbols[rounds.symbol].name
+        body = Jumps::body_of(store, number)
+        write_first(store, number)
+        Output::write(store, "for _ in 1..")
+
+        when rounds.kind {
+            OffRounds -> Output::write_word(store, name)
+            _ -> {
+                Output::write(store, "(")
+                write_distance(store, rounds, name)
+
+                when rounds.stride {
+                    1 -> none
+                    _ -> {
+                        Output::write(store, " / ")
+                        Output::write_number(store, rounds.stride)
+                    }
+                }
+
+                Output::write(store, ")")
+            }
+        }
+
+        Output::write(store, " \{\n")
+
+        when store.has_failed {
+            true -> ret
+            false -> none
+        }
+
+        tail = when rounds.kind {
+            OffRounds -> 0
+            _ -> add_tail(store, number)
+        }
+
+        StatementWriter::write_alone(store, body, tail)
+        Output::write(store, "\}")
+        Lines::end_line(store, false)
+    }
+
+    keep_counting(change store: Store::Table, counted: LoopShapes::Counted) = none {
+        when length(store.counting) < 64 {
+            true -> Bounded::append(
+                store.counting,
+                Store::Counting {
+                    symbol = counted.symbol,
+                    first = counted.first,
+                    last = counted.last,
+                    is_included = counted.is_included,
+                },
+            )
+            false -> store.is_full = true
+        }
+    }
+
+    add_tail(change store: Store::Table, number: u32) = u32 {
+        var frame: Store::Frame = StatementWriter::plain_frame
+        frame.tail = number
+
+        StatementWriter::add_frame(store, frame)
+    }
+
+    write_question(change store: Store::Table, question: u32) = none {
+        node = store.nodes[question]
+        second = store.nodes[node.first].next
+
+        is_split = (node.kind == LogicNode and node.mark == BothHold and
+            Walking::has_side(store, second))
+
+        when is_split {
+            true -> {
+                write_question(store, node.first)
+                write_question(store, second)
+
+                ret
+            }
+            false -> none
+        }
+
+        when Truths::find(store, question) == AlwaysTrue or node.kind == MissingNode {
+            true -> ret
+            false -> none
+        }
+
+        StatementWriter::write_test(store, question)
+        Output::write(store, "none\nfalse -> ")
+        (start, lines) = Lines::begin_row(store)
+        StatementWriter::write_leave(store)
+        Lines::end_row(store, start, lines)
+        Output::write(store, "\}")
+        Lines::end_line(store, true)
+    } $ {
+        depth 256
+    }
+
+    write_tail(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+        start = Output::end_of(store)
+        lines = store.context.lines
+        inside = store.context.breaks_switch
+        store.context.breaks_switch = false
+        Lines::clear_changes(store)
+
+        when node.kind {
+            ForNode -> {
+                step = Nodes::child(store, number, 2)
+
+                when store.nodes[step].kind {
+                    MissingNode -> none
+                    _ -> {
+                        WorkWriter::write_work(store, step)
+                        WorkWriter::write_following(store)
+                    }
+                }
+            }
+            DoNode -> write_question(store, Jumps::question_of(store, number))
+            _ -> none
+        }
+
+        store.context.breaks_switch = inside
+        Lines::finish(store, start, lines)
+    } $ {
+        public
+    }
+
+    write_limit(change store: Store::Table, number: u32) = none {
+        front = store.symbols[store.function].name
+        word = Naming::name_for(store, number, front, "_rounds", true)
+
+        is_known = any(store.limits, (held) -> held.token == store.nodes[number].token)
+
+        when length(store.limits) < 16_384 and not is_known {
+            true -> Bounded::append(
+                store.limits,
+                Store::Limit {
+                    module_number = store.module_number,
+                    word = word,
+                    token = store.nodes[number].token,
+                },
+            )
+            false -> none
+        }
+
+        store.modules[store.module_number].has_limit = true
+        Output::write_word(store, word)
+    }
+
+    write_general(change store: Store::Table, number: u32) = none {
+        node = store.nodes[number]
+
+        when Waiting::waits(store, number) {
+            true -> {
+                Failing::fail(
+                    store,
+                    node.token,
+                    "this loop waits for something outside it, which a reaction does in Ves",
+                )
+
+                ret
+            }
+            false -> none
+        }
+
+        write_first(store, number)
+        Output::write(store, "for _ in 1..")
+        write_limit(store, number)
+        Output::write(store, " \{\n")
+
+        when node.kind {
+            DoNode -> none
+            _ -> write_question(store, Jumps::question_of(store, number))
+        }
+
+        when store.has_failed {
+            true -> ret
+            false -> none
+        }
+
+        tail = when node.kind {
+            WhileNode -> 0
+            _ -> add_tail(store, number)
+        }
+
+        StatementWriter::write_alone(store, Jumps::body_of(store, number), tail)
+        Output::write(store, "\}")
+        Lines::end_line(store, false)
+        Output::write(store, "Some(_) = no_value")
+        Lines::end_line(store, false)
+    }
+
+    write_end(change store: Store::Table) = none {
+        when store.context.helper {
+            ValueHelper -> {
+                Output::write(store, "ret Nothing")
+                Lines::end_line(store, true)
+            }
+            TruthHelper -> {
+                Output::write(store, "ret false")
+                Lines::end_line(store, true)
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+}

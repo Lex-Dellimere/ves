@@ -1,0 +1,187 @@
+use HTTP
+use HTTP::WebServer
+use Net::IP
+use Net::IP::SLIP
+use Net::TCP
+use Page
+
+var server_memory: WebServer::WebServer<4, 2048, 64> $ {
+    zeroed
+}
+
+var question_memory: HTTP::Question<64> $ {
+    zeroed
+}
+
+var reader_memory: SLIP::Reader<576> $ {
+    zeroed
+}
+
+@function """
+The temperature of the chip in hundredths of a degree Celsius, from 64 samples. The sensor gives
+706,000 microvolts at 27 degrees and 1,721 fewer for each degree more.
+"""
+measure(change converter: ADC in On) = i16 {
+    total = for _ in 1..64, reduce total: u32 = 0 {
+        when ADC::read(converter, 4) {
+            Done(steps) -> total +| (validate(steps) & 0xFFF)
+            Late -> total
+        }
+    }
+
+    microvolts: u32 = clamp((total as u64) *| 3_300_000 / (64 * 4096), u32)
+    above = clamp(microvolts, i32) -| 706_000
+
+    clamp(2700 - (above as i64) * 100 / 1721, i16)
+}
+
+@function """
+Does what a visitor asks for, and shows the page or says why not.
+"""
+answer(
+    change server: WebServer::WebServer<4, 2048, 64>,
+    ticket: WebServer::Ticket,
+    question: HTTP::Question<64>,
+    change led: Pin,
+    hundredths: i16,
+) = none {
+    seconds = wrap(Bare::time_now() / 1_000_000_000, u32)
+    status = carry_out(question, led)
+    var page: Bounded<u8, 1400> = Bounded()
+
+    when status {
+        Fine -> Page::write(page, hundredths, seconds, GPIO::read(led))
+        NotFound -> Page::write_nothing(page)
+        _ -> Page::write_refusal(page)
+    }
+
+    _ = WebServer::answer(server, ticket, status, "text/html", page)
+}
+
+@function """
+/on and /off switch the light, but only for a POST. A browser may load a link before anybody has
+clicked it, and so do programs that show a preview.
+"""
+carry_out(question: HTTP::Question<64>, change led: Pin) = HTTP::Status {
+    is_reading = question.method == Get or question.method == Head
+
+    when question.path {
+        [0x2F] -> when is_reading {
+            true -> Fine
+            false -> OnlyGet
+        }
+        [0x2F, 0x6F, 0x6E] -> switch_light(question.method, led, true)
+        [0x2F, 0x6F, 0x66, 0x66] -> switch_light(question.method, led, false)
+        _ -> NotFound
+    }
+}
+
+switch_light(method: HTTP::Method, change led: Pin, is_on: bool) = HTTP::Status {
+    when method {
+        Post -> none
+        _ -> ret OnlyPost
+    }
+
+    when is_on {
+        true -> GPIO::high(led)
+        false -> GPIO::low(led)
+    }
+
+    Fine
+}
+
+@doc """
+A web page over the USB cable. The board has the address 10.7.0.2, and the page is at port 80.
+"""
+reactor Main {
+    owns led: Pin = Board::led
+    owns converter: ADC = adc
+    owns server: WebServer::WebServer<4, 2048, 64> = server_memory
+    owns question: HTTP::Question<64> = question_memory
+    owns reader: SLIP::Reader<576> = reader_memory
+    var host: IP::Host = IP::Host { address = [10, 7, 0, 2], number = 0 }
+    var hundredths: i16 = 0
+    var mark: u32 = 1
+
+    on start {
+        converter = ADC::start(converter)
+
+        for _ in 1..8 {
+            mark = mark *% 31 +% bits(measure(converter) as i32, u32)
+        }
+
+        hundredths = measure(converter)
+        WebServer::open(server, 80)
+    }
+
+    on every 1s {
+        hundredths = measure(converter)
+    }
+
+    on every 1ms {
+        now = wrap(Bare::time_now() / 1_000_000, u32)
+        take_input(reader, host, server, now)
+        mark = mark *% 1_664_525 +% now +% 1_013_904_223
+        WebServer::update(server, mark, now)
+
+        when WebServer::take_question(server, question) {
+            Some(ticket) -> answer(server, ticket, question, led, hundredths)
+            Nothing -> none
+        }
+
+        var packet: Bounded<u8, 576> = Bounded()
+
+        when WebServer::transmit(server, host, now, packet) {
+            true -> send(packet)
+            false -> none
+        }
+    }
+}
+
+@function """
+Reads what has come over the cable.
+"""
+take_input(
+    change reader: SLIP::Reader<576>,
+    change host: IP::Host,
+    change server: WebServer::WebServer<4, 2048, 64>,
+    now: u32,
+) = none {
+    for _ in 1..256 {
+        when LogPort::read() {
+            Some(byte) -> when SLIP::receive(reader, byte) {
+                true -> hear(reader.packet, host, server, now)
+                false -> none
+            }
+            Nothing -> ret
+        }
+    }
+}
+
+send(packet: Bounded<u8, 576>) = none {
+    var line: Bounded<u8, 1154> = Bounded()
+    SLIP::write(line, packet)
+    each(line, (byte) -> LogPort::write_byte(byte))
+}
+
+hear(
+    packet: Bounded<u8, 576>,
+    change host: IP::Host,
+    change server: WebServer::WebServer<4, 2048, 64>,
+    now: u32,
+) = none {
+    var answer: Bounded<u8, 576> = Bounded()
+
+    when IP::receive(host, packet, answer) {
+        Answer -> send(answer)
+        Came(part) -> {
+            is_taken = WebServer::receive(server, packet, part, now)
+
+            when not is_taken and TCP::refuse(host, packet, part, answer) {
+                true -> send(answer)
+                false -> none
+            }
+        }
+        NoNews -> none
+    }
+}

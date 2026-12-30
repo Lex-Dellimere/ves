@@ -1,0 +1,403 @@
+module X86::Selection::Branches {
+    use Image::Image
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::NeededBits
+    use Machine::Registers::Shape
+    use Machine::Registers::Threads
+    use Work
+    use X86::Selection::Encoder
+    use X86::Calls::Frame
+    use X86::Selection::Operands
+    use X86::Selection::Units
+
+    code_of(condition: Program::Condition) = u8 {
+        when condition {
+            Below -> 2
+            AboveOrEqual -> 3
+            Equal -> 4
+            NotEqual -> 5
+            BelowOrEqual -> 6
+            Above -> 7
+            Less -> 12
+            GreaterOrEqual -> 13
+            LessOrEqual -> 14
+            Greater -> 15
+        }
+    }
+
+    unsigned_form(condition: Program::Condition) = Program::Condition {
+        when condition {
+            Less -> Below
+            LessOrEqual -> BelowOrEqual
+            Greater -> Above
+            GreaterOrEqual -> AboveOrEqual
+            _ -> condition
+        }
+    }
+
+    signed_form(condition: Program::Condition) = Program::Condition {
+        when condition {
+            Below -> Less
+            BelowOrEqual -> LessOrEqual
+            Above -> Greater
+            AboveOrEqual -> GreaterOrEqual
+            _ -> condition
+        }
+    }
+
+    compare(change work: Work::Tables, test: Program::Operation) = u8 {
+        when test.kind {
+            FloatCompare -> ret code_of(Units::compare(work, test))
+            _ -> none
+        }
+
+        is_unsigned = (Operands::fits_unsigned(work, test.first) and
+            Operands::fits_unsigned(work, test.second))
+
+        is_signed = (Operands::fits_signed(work, test.first) and
+            Operands::fits_signed(work, test.second))
+
+        is_wide = not is_unsigned and not is_signed
+
+        condition = when (is_unsigned, is_signed) {
+            (true, _) -> unsigned_form(test.condition)
+            (false, true) -> signed_form(test.condition)
+            (false, false) -> test.condition
+        }
+
+        when masked_by(work, test) {
+            Some(mask) -> {
+                test_mask(work, test, mask)
+
+                ret code_of(test.condition)
+            }
+            Nothing -> none
+        }
+
+        when NeededBits::tests_nothing_else(work, test) {
+            true -> {
+                register = Operands::in_register(work, test.first, Encoder::rax)
+                test_short(work, test, Encoder::in_register(register))
+
+                ret code_of(test.condition)
+            }
+            false -> none
+        }
+
+        when has_zero_flag(work, test) {
+            true -> ret code_of(test.condition)
+            false -> none
+        }
+
+        left = Operands::source(work, test.first, Encoder::rax)
+
+        when Operands::number_of(work, test.second, is_wide) {
+            Some(number) -> compare_number(work, left, number, is_wide)
+            Nothing -> {
+                right = Operands::source(work, test.second, Encoder::rcx)
+                compare_places(work, left, right, is_wide)
+            }
+        }
+
+        code_of(condition)
+    } $ {
+        public
+    }
+
+    has_zero_flag(work: Work::Tables, test: Program::Operation) = bool {
+        is_equality = test.condition == Equal or test.condition == NotEqual
+        second = work.program.operations[Shape::source(work, test.second)]
+        is_zero = second.kind == Constant and second.constant == 0
+        value = Shape::source(work, test.first)
+        is_fresh = work.frame.flags_at == length(work.image.code)
+        is_kept = is_fresh and value == work.frame.flags_value
+
+        is_equality and is_zero and is_kept and not Builder::is_secret(work, value)
+    }
+
+    masked_by(work: Work::Tables, test: Program::Operation) = Maybe<u32> {
+        value = Shape::source(work, test.first)
+        held = work.program.operations[value]
+        is_masked = held.kind == AndBits and Shape::role_of(work, value) == Joined
+
+        when is_masked {
+            true -> Operands::number_of(work, held.second, false)
+            false -> Nothing
+        }
+    }
+
+    tested_value(work: Work::Tables, test: Program::Operation) = u32 {
+        when masked_by(work, test) {
+            Some(_) -> work.program.operations[Shape::source(work, test.first)].first
+            Nothing -> test.first
+        }
+    } $ {
+        public
+    }
+
+    bits_within(held: Program::Operation) = u32 {
+        when (held.width, held.negative) {
+            (1, false) -> 0xFF
+            (2, false) -> 0xFFFF
+            _ -> 0xFFFF_FFFF
+        }
+    }
+
+    test_mask(change work: Work::Tables, test: Program::Operation, mask: u32) = none {
+        held = work.program.operations[Shape::source(work, test.first)]
+        register = Operands::in_register(work, held.first, Encoder::rax)
+        place = Encoder::in_register(register)
+
+        kept = mask & bits_within(held)
+
+        when kept {
+            0..0xFF -> {
+                Encoder::instruction(work, 0xF6, false, 0, place, true)
+                Encoder::byte(work, wrap(kept, u8))
+            }
+            _ -> {
+                Encoder::instruction(work, 0xF7, false, 0, place, false)
+                Encoder::word_32(work, kept)
+            }
+        }
+    }
+
+    test_short(change work: Work::Tables, test: Program::Operation, left: Encoder::Operand) = none {
+        when work.program.operations[Shape::source(work, test.first)].width {
+            1 -> Encoder::instruction(work, 0x84, false, left.register, left, true)
+            _ -> Encoder::instruction(work, 0x6600_0085, false, left.register, left, false)
+        }
+    }
+
+    can_mask(work: Work::Tables, test: Program::Operation) = bool {
+        value = Shape::source(work, test.first)
+        held = work.program.operations[value]
+        _ = held.kind == AndBits or ret false
+        is_equality = test.condition == Equal or test.condition == NotEqual
+
+        is_zero = when Operands::number_of(work, test.second, false) {
+            Some(number) -> number == 0
+            Nothing -> false
+        }
+
+        has_mask = when Operands::number_of(work, held.second, false) {
+            Some(_) -> held.high <= 0xFFFF_FFFF and not held.negative
+            Nothing -> false
+        }
+
+        (is_equality and is_zero and has_mask and
+            work.shape.values[Shape::index_of(work, value)].use_count == 1 and
+            Shape::role_of(work, value) == Plain)
+    } $ {
+        public
+    }
+
+    compare_number(
+        change work: Work::Tables,
+        left: Encoder::Operand,
+        number: u32,
+        is_wide: bool,
+    ) = none {
+        when number == 0 and not left.is_memory {
+            true -> Encoder::instruction(work, 0x85, is_wide, left.register, left, false)
+            false -> Encoder::with_number(work, 7, is_wide, left, number)
+        }
+    }
+
+    compare_places(
+        change work: Work::Tables,
+        left: Encoder::Operand,
+        right: Encoder::Operand,
+        is_wide: bool,
+    ) = none {
+        when (left.is_memory, right.is_memory) {
+            (_, false) -> Encoder::instruction(work, 0x39, is_wide, right.register, left, false)
+            (false, true) -> Encoder::instruction(work, 0x3B, is_wide, left.register, right, false)
+            (true, true) -> {
+                Encoder::instruction(work, 0x8B, true, Encoder::rax, left, false)
+                Encoder::instruction(work, 0x3B, is_wide, Encoder::rax, right, false)
+            }
+        }
+    }
+
+    test(change work: Work::Tables, operand: u32) = u8 {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> {
+                held = work.program.operations[value]
+                compare(work, held)
+            }
+            _ -> {
+                place = Operands::source(work, value, Encoder::rax)
+                compare_number(work, place, 0, false)
+                code_of(NotEqual)
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_short(work: Work::Tables, target: u32) = bool {
+        when work.frame.is_final {
+            true -> none
+            false -> ret false
+        }
+
+        from = work.frame.jumps[work.frame.jump_count]
+        to = work.frame.old_blocks[Threads::label_of(work, target)]
+        distance = to -% from
+
+        distance < 0x78 or distance >= 0xFFFF_FF88
+    }
+
+    note_jump(change work: Work::Tables) = none {
+        when work.frame.is_final {
+            true -> none
+            false -> Bounded::append(work.frame.jumps, length(work.image.code))
+        }
+
+        work.frame.jump_count = work.frame.jump_count +% 1
+    }
+
+    jump(change work: Work::Tables, target: u32, code: u8) = none {
+        short = is_short(work, target)
+        note_jump(work)
+
+        when (short, code < 16) {
+            (true, true) -> Encoder::byte(work, 0x70 | (code & 15))
+            (true, false) -> Encoder::byte(work, 0xEB)
+            (false, true) -> {
+                Encoder::byte(work, 0x0F)
+                Encoder::byte(work, 0x80 | (code & 15))
+            }
+            (false, false) -> Encoder::byte(work, 0xE9)
+        }
+
+        Bounded::append(
+            work.frame.waiting,
+            Frame::Waiting { at = length(work.image.code), block = target, is_short = short },
+        )
+
+        when short {
+            true -> Encoder::byte(work, 0)
+            false -> Encoder::word_32(work, 0)
+        }
+    } $ {
+        public
+    }
+
+    always: u8 = 16 $ {
+        public
+    }
+
+    go_on(change work: Work::Tables, target: u32, next: u32) = none {
+        when Threads::is_next(work, target, next) {
+            true -> none
+            false -> jump(work, target, always)
+        }
+    } $ {
+        public
+    }
+
+    branch(change work: Work::Tables, operation: Program::Operation, next: u32) = none {
+        holds = Threads::label_of(work, operation.second)
+        fails = Threads::label_of(work, operation.third)
+        _ = holds != fails or ret go_on(work, operation.second, next)
+        code = test(work, operation.first)
+
+        when Threads::is_next(work, operation.second, next) {
+            true -> jump(work, operation.third, code ^ 1)
+            false -> {
+                jump(work, operation.second, code)
+                go_on(work, operation.third, next)
+            }
+        }
+    } $ {
+        public
+    }
+
+    fault_when(change work: Work::Tables, operation: Program::Operation) = none {
+        code = test(work, operation.first)
+        Encoder::byte(work, 0x0F)
+        Encoder::byte(work, 0x80 | code)
+
+        Bounded::append(
+            work.frame.stubs,
+            Frame::Stub {
+                at = length(work.image.code),
+                code = wrap(operation.constant, u32),
+                node = operation.node,
+            },
+        )
+
+        Encoder::word_32(work, 0)
+    } $ {
+        public
+    }
+
+    write_stubs(change work: Work::Tables) = none {
+        for index in 0..(length(work.frame.stubs) - 1) {
+            stub = work.frame.stubs[index]
+            here: u32 = length(work.image.code)
+            patch(work, stub.at, here -% (stub.at +% 4))
+            call(work, work.image.fault_function)
+
+            when work.frame.is_final {
+                true -> Bounded::append(
+                    work.image.faults,
+                    Image::FaultPlace { at = here +% 5, code = stub.code, node = stub.node },
+                )
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    patch(change work: Work::Tables, at: u32, value: u32) = none {
+        work.image.code[at] = wrap(value, u8)
+        work.image.code[at + 1] = wrap(value >> 8, u8)
+        work.image.code[at + 2] = wrap(value >> 16, u8)
+        work.image.code[at + 3] = wrap(value >> 24, u8)
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, function: u32) = none {
+        Encoder::byte(work, 0xE8)
+
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = length(work.image.code),
+                target = function,
+                distance = 0,
+                kind = CallFixup,
+                form = 0,
+            },
+        )
+
+        Encoder::word_32(work, 0)
+    } $ {
+        public
+    }
+
+    settle_jumps(change work: Work::Tables) = none {
+        for index in 0..(length(work.frame.waiting) - 1) {
+            waiting = work.frame.waiting[index]
+            target = work.frame.blocks[Threads::label_of(work, waiting.block)]
+
+            when waiting.is_short {
+                true -> {
+                    distance = target -% (waiting.at +% 1)
+                    work.image.code[waiting.at] = wrap(distance, u8)
+                }
+                false -> patch(work, waiting.at, target -% (waiting.at +% 4))
+            }
+        }
+    } $ {
+        public
+    }
+}

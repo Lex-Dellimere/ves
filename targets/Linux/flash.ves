@@ -1,0 +1,495 @@
+@module """
+A model of flash in memory, for programs and tests that run without a board. It can lose power in
+the middle of a write or an erase, and then the bits of that step may read differently each time.
+"""
+module Flash {
+    @type """
+    Sectors of one size that follow each other. longest_erase is the most milliseconds that one of
+    them takes.
+    """
+    type Run: record {
+        count: usize
+        size: usize
+        longest_erase: u32
+    } $ {
+        public
+    }
+
+    start: usize = 0x0800_0000 $ {
+        public
+    }
+
+    runs: [Run; 1] = [Run { count = 16, size = 4096, longest_erase = 0 }] $ {
+        public
+    }
+
+    @doc """
+    The bytes that one write programs.
+    """
+    unit: usize = 4 $ {
+        public
+    }
+
+    @doc """
+    Whether a unit takes the same words a second time, which finishes a write that a cut left half
+    done.
+    """
+    repeats: bool = true $ {
+        public
+    }
+
+    @doc """
+    How many erases a sector stands.
+    """
+    endurance: u32 = 10_000 $ {
+        public
+    }
+
+    words: usize = 16_384
+
+    @doc """
+    Which bits are programmed, so that the zeros of a fresh start stand for erased flash.
+    """
+    kept: [u32; words] $ {
+        zeroed
+    }
+
+    @doc """
+    Which bits a cut left between the two states.
+    """
+    doubtful: [u32; words] $ {
+        zeroed
+    }
+
+    @doc """
+    Which bits no erase takes away any more.
+    """
+    worn: [u32; words] $ {
+        zeroed
+    }
+
+    @doc """
+    The steps left before the power goes, whether it is gone, the noise, how the noise of this start
+    behaves, the counts of writes, erases, wrong writes and starts, the size of a sector when a test
+    chose one, the steps taken, and how often the flash was renewed or got its power back.
+    """
+    state: [usize; 11] $ {
+        zeroed
+    }
+
+    steps_left: usize = 0
+    is_off: usize = 1
+    noise: usize = 2
+    manner: usize = 3
+    writes: usize = 4
+    erases: usize = 5
+    faults: usize = 6
+    starts: usize = 7
+    chosen_size: usize = 8
+    steps_taken: usize = 9
+    renewals: usize = 10
+
+    word_size: usize = usize::size
+
+    held(place: usize) = usize -> Native::load_word(bits(ref state, usize) +% (place *% word_size))
+
+    hold(place: usize, value: usize) = none {
+        Native::store_word(bits(ref state, usize) +% (place *% word_size), value)
+    }
+
+    place_of(address: usize) = usize ! 0..16_383 -> ((address -% start) / 4) % words
+
+    load(list: usize, place: usize) = u32 {
+        at = list +% (place *% 4)
+        low: u32 = Native::load_byte(at)
+        second: u32 = Native::load_byte(at +% 1)
+        third: u32 = Native::load_byte(at +% 2)
+        high: u32 = Native::load_byte(at +% 3)
+
+        low | (second << 8) | (third << 16) | wrap(high << 24, u32)
+    }
+
+    store(list: usize, place: usize, value: u32) = none {
+        at = list +% (place *% 4)
+        Native::store_byte(at, wrap(value, u8))
+        Native::store_byte(at +% 1, wrap(value >> 8, u8))
+        Native::store_byte(at +% 2, wrap(value >> 16, u8))
+        Native::store_byte(at +% 3, wrap(value >> 24, u8))
+    }
+
+    mixed(value: u32) = u32 {
+        first = (value ^ (value >> 16)) *% 0x45D9_F3B3
+        second = (first ^ (first >> 15)) *% 0x2C1B_3C6D
+
+        second ^ (second >> 16)
+    }
+
+    chance() = u32 {
+        next = wrap(held(noise), u32) +% 0x9E37_79B9
+        hold(noise, next)
+
+        mixed(next)
+    }
+
+    @function """
+    What the doubtful bits of a word read as: another value each time, one value for each start, or
+    all the same way for one start.
+    """
+    reading_of(place: usize) = u32 {
+        begun = wrap(held(starts), u32) *% 0x0100_0193
+
+        when held(manner) % 4 {
+            0 -> chance()
+            1 -> mixed(begun +% wrap(place, u32))
+            2 -> 0
+            _ -> 0xFFFF_FFFF
+        }
+    }
+
+    @function """
+    Reads a word.
+    """
+    read(address: usize) = u32 {
+        place = place_of(address)
+        doubt = load(bits(ref doubtful, usize), place)
+        seen = load(bits(ref kept, usize), place)
+
+        when doubt {
+            0 -> seen ^ 0xFFFF_FFFF
+            _ -> ((seen & (doubt ^ 0xFFFF_FFFF)) | (doubt & reading_of(place))) ^ 0xFFFF_FFFF
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    How far a step came before the power went.
+    """
+    type Step: choice -> u8 {
+        Whole
+        Broken
+        Gone
+    }
+
+    take_step() = Step {
+        when held(is_off) {
+            0 -> none
+            _ -> ret Gone
+        }
+
+        hold(steps_taken, held(steps_taken) +% 1)
+
+        when held(steps_left) {
+            0 -> Whole
+            1 -> {
+                hold(steps_left, 0)
+                hold(is_off, 1)
+                Broken
+            }
+            left -> {
+                hold(steps_left, left -% 1)
+                Whole
+            }
+        }
+    }
+
+    one_bit() = u32 {
+        one: u32 = 1
+
+        one << (chance() % 32)
+    }
+
+    break_word(place: usize, wanted: u32, way: u32) = none {
+        done: u32 = when way % 4 {
+            0 -> 0
+            1 -> wanted
+            2 -> wanted & chance()
+            _ -> wanted & chance() & chance() & chance()
+        }
+
+        doubt: u32 = when (way / 4) % 5 {
+            0 -> 0
+            1 -> wanted
+            2 -> wanted & chance()
+            3 -> wanted & one_bit()
+            _ -> wanted & chance() & chance() & chance()
+        }
+
+        kept_list = bits(ref kept, usize)
+        doubt_list = bits(ref doubtful, usize)
+        earlier = load(kept_list, place)
+        in_doubt = load(doubt_list, place)
+        finished = earlier & (in_doubt ^ 0xFFFF_FFFF)
+        store(kept_list, place, earlier | done)
+        store(doubt_list, place, in_doubt | (doubt & (finished ^ 0xFFFF_FFFF)))
+    }
+
+    program_word(place: usize, value: u32) = none {
+        wanted = value ^ 0xFFFF_FFFF
+        kept_list = bits(ref kept, usize)
+        doubt_list = bits(ref doubtful, usize)
+        store(kept_list, place, load(kept_list, place) | wanted)
+        left = load(doubt_list, place) & value
+        store(doubt_list, place, left)
+
+        when (load(kept_list, place) & value) | left {
+            0 -> none
+            _ -> hold(faults, held(faults) +% 1)
+        }
+    }
+
+    @function """
+    Writes one unit with the words from first on. Gives false when the flash did not take it.
+    """
+    program(address: usize, list: [u32; ..1024], first: usize) = bool {
+        step = take_step()
+
+        way = when step {
+            Broken -> chance()
+            _ -> 0
+        }
+
+        for index in 0..((unit / 4) - 1) {
+            place = place_of(address +% (index *% 4))
+
+            value: u32 = when first +% index < length(list) {
+                true -> list[first +% index]
+                false -> 0
+            }
+
+            when step {
+                Whole -> program_word(place, value)
+                Broken -> break_word(place, value ^ 0xFFFF_FFFF, way)
+                Gone -> none
+            }
+        }
+
+        hold(writes, held(writes) +% 1)
+
+        step == Whole
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a whole page of 256 bytes. Gives false when the flash did not take it.
+    """
+    program_page(address: usize, list: [u32; 64]) = bool {
+        for index in 0..(256 / unit - 1) {
+            when program(address +% (index *% unit), list, index *% (unit / 4)) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a write stays inside a region. No program lies in this memory.
+    """
+    may_change(region: Region, address: usize, size: usize) = bool {
+        address >= region.start and (address -% region.start) +| size <= region.size
+    } $ {
+        public
+    }
+
+    break_erase(place: usize, way: u32) = none {
+        kept_list = bits(ref kept, usize)
+        doubt_list = bits(ref doubtful, usize)
+        earlier = load(kept_list, place)
+
+        left: u32 = when way % 5 {
+            0 -> earlier
+            1 -> 0
+            2 -> earlier & chance()
+            3 -> earlier & chance() & chance() & chance()
+            _ -> when chance() % 4 {
+                0 -> earlier
+                _ -> 0
+            }
+        }
+
+        doubt: u32 = when (way / 5) % 4 {
+            0 -> 0
+            1 -> earlier
+            2 -> earlier & chance()
+            _ -> earlier & chance() & chance() & chance()
+        }
+
+        store(kept_list, place, left)
+        store(doubt_list, place, load(doubt_list, place) | doubt)
+    }
+
+    @function """
+    Erases the sector that starts at an address. Gives false when the flash did not erase.
+    """
+    erase(address: usize) = bool {
+        step = take_step()
+
+        way = when step {
+            Broken -> chance()
+            _ -> 0
+        }
+
+        first = place_of(address)
+
+        size: usize = when held(chosen_size) {
+            0 -> 4096
+            chosen -> chosen
+        }
+
+        for index in 1..(size / 4) {
+            place: usize = (first +% index -% 1) % words
+
+            when step {
+                Whole -> {
+                    store(bits(ref kept, usize), place, load(bits(ref worn, usize), place))
+                    store(bits(ref doubtful, usize), place, 0)
+                }
+                Broken -> break_erase(place, way)
+                Gone -> none
+            }
+        }
+
+        hold(erases, held(erases) +% 1)
+
+        step == Whole
+    } $ {
+        public
+    }
+
+    @function """
+    Lets the power go in the middle of the step that comes after steps - 1 whole ones, each a write
+    of a unit or an erase. From then on every write is lost. 0 takes the order back.
+    """
+    cut_after(steps: usize) = none {
+        hold(steps_left, steps)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes every sector size bytes large, so that a test fills them soon.
+    """
+    use_sectors(size: usize) = none {
+        hold(chosen_size, size)
+    } $ {
+        public
+    }
+
+    @function """
+    How many steps were taken with the power on.
+    """
+    step_count() = usize {
+        held(steps_taken)
+    } $ {
+        public
+    }
+
+    count_renewal() = none -> hold(renewals, held(renewals) +% 1)
+
+    @function """
+    Which start this is. power_on and renew begin another one, in which every journal reads the
+    flash again.
+    """
+    start_number() = u16 {
+        wrap(held(renewals), u16)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the flash as it comes from the maker, and begins another start for the journals.
+    """
+    renew() = none {
+        for place in 0..(words - 1) {
+            store(bits(ref kept, usize), place, 0)
+            store(bits(ref doubtful, usize), place, 0)
+            store(bits(ref worn, usize), place, 0)
+        }
+
+        each(0..7, (place) -> hold(place, 0))
+        hold(steps_taken, 0)
+        count_renewal()
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the power is gone.
+    """
+    is_cut() = bool {
+        held(is_off) != 0
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the power back, as a start of the device does: every journal has to be recovered again
+    before it takes a value. The seed decides how doubtful bits read from here on.
+    """
+    power_on(seed: u32) = none {
+        hold(is_off, 0)
+        hold(steps_left, 0)
+        hold(noise, held(noise) ^ seed)
+        hold(starts, held(starts) +% 1)
+        hold(manner, chance() >> 8)
+        count_renewal()
+    } $ {
+        public
+    }
+
+    @function """
+    Turns bits of a word around, as wear and radiation do.
+    """
+    flip(address: usize, mask: u32) = none {
+        kept_list = bits(ref kept, usize)
+        place = place_of(address)
+        store(kept_list, place, load(kept_list, place) ^ mask)
+    } $ {
+        public
+    }
+
+    @function """
+    Wears bits of a word out, so that they stay programmed through every erase.
+    """
+    wear(address: usize, mask: u32) = none {
+        place = place_of(address)
+        worn_list = bits(ref worn, usize)
+        kept_list = bits(ref kept, usize)
+        store(worn_list, place, load(worn_list, place) | mask)
+        store(kept_list, place, load(kept_list, place) | mask)
+    } $ {
+        public
+    }
+
+    @function """
+    How many writes were asked of the flash.
+    """
+    write_count() = usize {
+        held(writes)
+    } $ {
+        public
+    }
+
+    @function """
+    How many erases were asked of the flash.
+    """
+    erase_count() = usize {
+        held(erases)
+    } $ {
+        public
+    }
+
+    @function """
+    How many writes met a unit that was not erased and wanted other bits in it.
+    """
+    fault_count() = usize {
+        held(faults)
+    } $ {
+        public
+    }
+}

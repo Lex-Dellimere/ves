@@ -1,0 +1,758 @@
+module Check::Reactions::Ports {
+    use Base::Wide
+    use Check::Ownership::Endings
+    use Check::Evaluation::Expressions
+    use Check::Naming::Lookup
+    use Check::Ownership::LostSends
+    use Check::Naming::Names
+    use Check::Reactions::Overruns
+    use Check::Looping::Places
+    use Check::Reactions::Reactors
+    use Check::Choices::RowGuards
+    use Check::Naming::Scope
+    use Check::Reactions::Sendings
+    use Check::Ownership::SpentMessages
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeNames
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Need: record {
+        count: u32
+        is_open: bool
+        is_known: bool
+        is_round: bool
+    } $ {
+        public
+    }
+
+    no_need: Need = Need { count = 0, is_open = false, is_known = false, is_round = false } $ {
+        public
+    }
+
+    type Port: record {
+        owner: u32
+        node: u32
+        word: u32
+        is_output: bool
+        reaction: u32
+        ring: u32
+        room: u32
+        first_need: Need
+        later_need: Need
+    } $ {
+        public
+    }
+
+    type PartForm: choice -> u8 {
+        PlaceMask
+        RoomLimit
+        FullTest
+    } $ {
+        public
+    }
+
+    type RingPart: record {
+        port: u32
+        operation: u32
+        form: PartForm
+    } $ {
+        public
+    }
+
+    most_values: u32 = 4096 $ {
+        public
+    }
+
+    read_place: u64 = 0 $ {
+        public
+    }
+
+    written_place: u64 = 4 $ {
+        public
+    }
+
+    pending_place: u64 = 8 $ {
+        public
+    }
+
+    lost_place: u64 = 12 $ {
+        public
+    }
+
+    first_item_place: u64 = 16
+
+    declare(change work: Work::Tables, owner: u32) = none {
+        item = work.tree.nodes[work.names.list[owner].node]
+
+        for index in 0..(item.count - 1) {
+            node = Tree::child(work.tree, item, index)
+            held = work.tree.nodes[node]
+
+            when held.kind == PortNode and length(work.ports) >= 16_384 {
+                true -> ret Report::too_many(work, node, "ports", 16_384)
+                false -> none
+            }
+
+            when held.kind == PortNode {
+                true -> Bounded::append(
+                    work.ports,
+                    Port {
+                        owner = owner,
+                        node = node,
+                        word = held.word,
+                        is_output = held.value == 1,
+                        reaction = reaction_on(work, item, held.word),
+                        ring = 0,
+                        room = 0,
+                        first_need = no_need,
+                        later_need = no_need,
+                    },
+                )
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    reaction_on(work: Work::Tables, item: Tree::Node, word: u32) = u32 {
+        for index in 0..(item.count - 1) {
+            node = Tree::child(work.tree, item, index)
+            held = work.tree.nodes[node]
+            is_input = held.kind == ReactionNode and held.value == Tree::on_input
+
+            when is_input and held.word == word {
+                true -> ret node
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    find(work: Work::Tables, owner: u32, word: u32, is_output: bool) = Maybe<u32> {
+        for index in 0..(length(work.ports) - 1) {
+            port = work.ports[index]
+            same = port.owner == owner and port.word == word and port.is_output == is_output
+
+            when same {
+                true -> ret Some(index as u32)
+                false -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    kind_of(change work: Work::Tables, port: u32) = u32 {
+        held = work.ports[port]
+        home = work.names.list[held.owner].module_number
+        node = work.tree.nodes[held.node].first
+        kind = TypeReader::read(work, home, node)
+
+        when Report::is_repeated(work, 806, node) or Report::is_repeated(work, 803, node) {
+            true -> Types::broken
+            false -> TypeReader::kept(work, node, kind)
+        }
+    } $ {
+        public
+    }
+
+    ring_of(change work: Work::Tables, port: u32) = u32 {
+        when work.ports[port].ring {
+            0 -> none
+            made -> ret made
+        }
+
+        kind = kind_of(work, port)
+        entry = work.types.list[kind]
+        number: u32 = length(work.program.statics)
+        var held: Program::Static = Program::empty_static
+        held.word = work.ports[port].word
+        held.node = work.ports[port].node
+        held.size = items_place(entry) +% entry.size
+        held.align = max([entry.align, 8])
+        held.zeroed = true
+        held.changes = true
+        held.shown_type = kind
+        Bounded::append(work.program.statics, held)
+        work.ports[port].ring = number
+
+        number
+    } $ {
+        public
+    }
+
+    items_place(entry: Types::Entry) = u64 {
+        Types::round_up(first_item_place, max([entry.align, 1]))
+    }
+
+    size_with(work: Work::Tables, port: u32, room: u32) = u64 {
+        entry = work.types.list[work.program.statics[work.ports[port].ring].shown_type]
+
+        items_place(entry) +% (entry.size *% room)
+    } $ {
+        public
+    }
+
+    counter(change work: Work::Tables, port: u32, place: u64) = Terms::Term {
+        ring = ring_of(work, port)
+        address = Builder::static_address(work, ring)
+
+        Terms::place_of(Types::unsigned_32, address, place, 0, true)
+    } $ {
+        public
+    }
+
+    part_of(change work: Work::Tables, port: u32, form: PartForm) = u32 {
+        when work.ports[port].room {
+            0 -> none
+            room -> when form {
+                PlaceMask -> ret Builder::number(work, room -% 1)
+                _ -> ret Builder::number(work, room)
+            }
+        }
+
+        high = Wide::from_unsigned(most_values)
+        var operation: Program::Operation = Builder::ranged(Constant, Wide::zero, high)
+        operation.constant = most_values
+        number = Builder::emit(work, operation)
+        Bounded::append(work.ring_parts, RingPart { port = port, operation = number, form = form })
+
+        number
+    } $ {
+        public
+    }
+
+    item_at(change work: Work::Tables, port: u32, number: u32) = Terms::Term {
+        kind = kind_of(work, port)
+        entry = work.types.list[kind]
+        ring = ring_of(work, port)
+        address = Builder::static_address(work, ring)
+        most = Wide::from_unsigned(most_values -| 1)
+        mask = part_of(work, port, PlaceMask)
+        place = Builder::binary(work, AndBits, number, mask, Wide::zero, most)
+        root = Scope::new_root(work)
+        first = Terms::place_of(kind, address, items_place(entry), root, false)
+
+        Places::item(work, first, kind, place)
+    } $ {
+        public
+    }
+
+    open_message(change work: Work::Tables, port: u32) = Terms::Term {
+        counter_place = counter(work, port, read_place)
+        number = Places::load(work, counter_place)
+
+        item_at(work, port, number)
+    } $ {
+        public
+    }
+
+    message_number(change work: Work::Tables, port: u32) = u32 {
+        Places::load(work, counter(work, port, read_place))
+    } $ {
+        public
+    }
+
+    close_message(change work: Work::Tables, port: u32, number: u32) = none {
+        SpentMessages::erase(work, port, number)
+        next = step(work, number)
+        Places::store(work, counter(work, port, read_place), next)
+    } $ {
+        public
+    }
+
+    step(change work: Work::Tables, number: u32) = u32 {
+        entry = work.types.list[Types::unsigned_32]
+        var operation: Program::Operation = Builder::ranged(Add, entry.low, entry.high)
+        operation.first = number
+        operation.second = Builder::number(work, 1)
+        operation.third = 1
+
+        Builder::pure(work, operation)
+    }
+
+    send(change work: Work::Tables, node: u32, item: Tree::Node) = Terms::Term {
+        port_node = Tree::child(work.tree, item, 0)
+        value_node = Tree::child(work.tree, item, 1)
+
+        when RowGuards::refuses_act(work, node, RowGuards::sends) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        word = work.tree.nodes[port_node].word
+
+        port = when find(work, work.making.owner, word, true) {
+            Some(found) -> found
+            Nothing -> {
+                Lookup::unknown(work, port_node, word)
+
+                ret Terms::broken
+            }
+        }
+
+        kind = kind_of(work, port)
+
+        given = when work.types.list[kind].scalar {
+            true -> Expressions::fitted(work, value_node, kind)
+            false -> Expressions::placed(work, value_node, kind)
+        }
+
+        when given.form {
+            BrokenTerm -> ret given
+            NeverTerm -> ret given
+            _ -> none
+        }
+
+        is_joined = any(work.connections, (held) -> held.from == port)
+
+        when Endings::is_linear(work, kind) and not is_joined {
+            true -> {
+                Report::named(
+                    work,
+                    701,
+                    node,
+                    word,
+                    " is joined to no input, so the linear value sent to it is lost",
+                )
+
+                ret Terms::nothing
+            }
+            false -> none
+        }
+
+        Sendings::note(work, port, node)
+
+        for index in 0..(length(work.connections) - 1) {
+            when work.connections[index].from == port {
+                true -> deliver(work, node, work.connections[index].to, given)
+                false -> none
+            }
+        }
+
+        LostSends::note(work, node, word, kind)
+
+        Terms::nothing
+    } $ {
+        public
+    }
+
+    warn_of_loss(change work: Work::Tables, node: u32, word: u32) = none {
+        when length(work.connections) {
+            0 -> ret
+            _ -> none
+        }
+
+        quiet = work.messages.quiet
+        Report::start(work, 1509, node)
+        Report::word(work, word)
+        Report::add(work, " is joined to no input, so the value is lost")
+        Report::finish_warning(work)
+        work.messages.quiet = quiet
+    }
+
+    deliver(change work: Work::Tables, node: u32, port: u32, given: Terms::Term) = none {
+        read_counter = counter(work, port, read_place)
+        pending_counter = counter(work, port, pending_place)
+        read = Places::load(work, read_counter)
+        waits = Places::load(work, pending_counter)
+        entry = work.types.list[Types::unsigned_32]
+        var waiting: Program::Operation = Builder::ranged(Subtract, entry.low, entry.high)
+        waiting.first = waits
+        waiting.second = read
+        waiting.third = 1
+        count = Builder::pure(work, waiting)
+        limit = part_of(work, port, RoomLimit)
+        is_full = Builder::compare(work, AboveOrEqual, count, limit)
+
+        Bounded::append(
+            work.ring_parts,
+            RingPart { port = port, operation = is_full, form = FullTest },
+        )
+
+        overrun = overrun_of(work, port)
+        loads: u32 = length(work.loads)
+        known: u32 = length(work.known)
+        after = meet_full(work, port, overrun, is_full)
+
+        pending = when overrun {
+            KeepsLatest -> Builder::select(work, is_full, step(work, read), waits)
+            _ -> waits
+        }
+
+        target = item_at(work, port, pending)
+        _ = Expressions::store_whole(work, node, given, target)
+        next = step(work, pending)
+        Places::store(work, pending_counter, next)
+
+        when after {
+            0 -> none
+            _ -> {
+                Builder::jump(work, after)
+                Bounded::shorten(work.loads, loads)
+                Bounded::shorten(work.known, known)
+                Places::forget(work, 0, pending_counter.value, pending_place, 4)
+                Builder::start_block(work, after)
+            }
+        }
+    }
+
+    overrun_of(work: Work::Tables, port: u32) = Overruns::Overrun {
+        Overruns::of_claims(work, work.tree.nodes[work.ports[port].reaction].third)
+    } $ {
+        public
+    }
+
+    meet_full(
+        change work: Work::Tables,
+        port: u32,
+        overrun: Overruns::Overrun,
+        is_full: u32,
+    ) = u32 {
+        when overrun {
+            DropsNew -> none
+            Faults -> none
+            _ -> ret 0
+        }
+
+        after = Builder::new_block(work)
+        stores = Builder::new_block(work)
+
+        when overrun {
+            Faults -> {
+                loses = Builder::new_block(work)
+                Builder::branch(work, is_full, loses, stores)
+                Builder::start_block(work, loses)
+                place = counter(work, port, lost_place)
+                Places::store(work, place, Builder::number(work, 1))
+                Places::forget(work, 0, place.value, lost_place, 4)
+                Builder::jump(work, after)
+            }
+            _ -> Builder::branch(work, is_full, after, stores)
+        }
+
+        Builder::start_block(work, stores)
+
+        after
+    }
+
+    stop_lost(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        when reaction.trigger == Tree::on_input and reaction.port != 0 {
+            true -> none
+            false -> ret
+        }
+
+        port = reaction.port -% 1
+
+        when overrun_of(work, port) {
+            Faults -> none
+            _ -> ret
+        }
+
+        place = counter(work, port, lost_place)
+        lost = Places::load(work, place)
+        nothing = Builder::number(work, 0)
+        Places::store(work, place, nothing)
+        has_lost = Builder::compare(work, NotEqual, lost, nothing)
+        Overruns::fail(work, work.tree.nodes[reaction.node].third, has_lost)
+        Places::forget_all(work)
+    } $ {
+        public
+    }
+
+    commit(change work: Work::Tables) = none {
+        for index in work.making.first_sending..(length(work.sendings) - 1) {
+            sending = work.sendings[index]
+
+            when Sendings::may_wait(sending) {
+                true -> commit_sent(work, sending.port)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    expect_at(change work: Work::Tables, node: u32) = none {
+        item = work.tree.nodes[node]
+        is_send = item.kind == CallNode and item.word == Words::word_send and item.first == 0
+
+        when is_send and item.count == 2 {
+            true -> none
+            false -> ret
+        }
+
+        word = work.tree.nodes[Tree::child(work.tree, item, 0)].word
+
+        when find(work, work.making.owner, word, true) {
+            Some(port) -> Sendings::expect(work, port, node)
+            Nothing -> none
+        }
+    }
+
+    expect_in(change work: Work::Tables, body: u32) = none {
+        when body == 0 or work.making.owner == 0 {
+            true -> ret
+            false -> none
+        }
+
+        start = work.tree.nodes[body].token
+
+        for back in 0..body {
+            node: u32 = body - back
+
+            when work.tree.nodes[node].token < start {
+                true -> ret
+                false -> expect_at(work, node)
+            }
+        }
+    } $ {
+        public
+    }
+
+    give_out(change work: Work::Tables, reaction: u32) = none {
+        for index in 0..(length(work.sendings) - 1) {
+            sending = work.sendings[index]
+
+            when sending.reaction == reaction {
+                true -> commit_sent(work, sending.port)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    commit_sent(change work: Work::Tables, output_port: u32) = none {
+        for index in 0..(length(work.connections) - 1) {
+            connection = work.connections[index]
+
+            when connection.from == output_port {
+                true -> {
+                    port = connection.to
+                    count = Places::load(work, counter(work, port, pending_place))
+                    target = counter(work, port, written_place)
+                    earlier = Places::load(work, target)
+                    Places::store(work, target, count)
+
+                    when overrun_of(work, port) == KeepsLatest {
+                        true -> SpentMessages::erase_between(work, port, count, earlier)
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    take_back(change work: Work::Tables, reaction: u32) = none {
+        for index in 0..(length(work.sendings) - 1) {
+            sending = work.sendings[index]
+
+            when sending.reaction == reaction {
+                true -> take_back_sent(work, sending.port)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    take_back_sent(change work: Work::Tables, output_port: u32) = none {
+        for index in 0..(length(work.connections) - 1) {
+            connection = work.connections[index]
+
+            when connection.from == output_port {
+                true -> {
+                    port = connection.to
+                    written = Places::load(work, counter(work, port, written_place))
+                    target = counter(work, port, pending_place)
+                    pending = Places::load(work, target)
+                    SpentMessages::erase_between(work, port, written, pending)
+                    Places::store(work, target, written)
+                }
+                false -> none
+            }
+        }
+    }
+
+    type Connection: record {
+        from: u32
+        to: u32
+        node: u32
+    } $ {
+        public
+    }
+
+    refuse_types(change work: Work::Tables, node: u32, sides: (u32, u32)) = none {
+        (from, to) = sides
+        Report::start(work, 1504, node)
+        name_port(work, from)
+        Report::add(work, " gives ")
+        TypeNames::add(work, kind_of(work, from))
+        Report::add(work, ", and ")
+        name_port(work, to)
+        Report::add(work, " takes ")
+        TypeNames::add(work, kind_of(work, to))
+        Report::finish(work)
+    }
+
+    name_port(change work: Work::Tables, port: u32) = none {
+        held = work.ports[port]
+        Report::word(work, work.names.list[held.owner].word)
+        Report::add(work, ".")
+        Report::word(work, held.word)
+    }
+
+    join(change work: Work::Tables, node: u32) = none {
+        item = work.tree.nodes[node]
+        from = named_port(work, node, item, 0, true)
+        to = named_port(work, node, item, 2, false)
+
+        when (from, to) {
+            (Some(output_port), Some(input_port)) -> {
+                same = is_same_type(work, output_port, input_port)
+
+                when same {
+                    true -> none
+                    false -> refuse_types(work, node, (output_port, input_port))
+                }
+
+                is_single = work.types.list[kind_of(work, output_port)].linear
+                is_joined = any(work.connections, (other) -> other.from == output_port)
+
+                when is_single and is_joined {
+                    true -> Report::simple(
+                        work,
+                        703,
+                        node,
+                        "this output sends linear values, so only one input takes them",
+                    )
+                    false -> none
+                }
+
+                inspect_input(work, node, input_port)
+
+                when length(work.connections) >= 16_384 {
+                    true -> ret Report::too_many(work, node, "connect lines", 16_384)
+                    false -> none
+                }
+
+                Bounded::append(
+                    work.connections,
+                    Connection { from = output_port, to = input_port, node = node },
+                )
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    inspect_input(change work: Work::Tables, node: u32, input_port: u32) = none {
+        port = work.ports[input_port]
+
+        when port.reaction {
+            0 -> Report::named(
+                work,
+                1509,
+                node,
+                port.word,
+                " has no reaction on it, so every value sent to it is lost",
+            )
+            _ -> none
+        }
+
+        refuse_loss(work, node, input_port)
+
+        for index in 0..(length(work.connections) - 1) {
+            earlier = work.connections[index]
+
+            when earlier.to == input_port {
+                true -> {
+                    Report::start(work, 1507, node)
+                    Report::word(work, port.word)
+                    Report::add(work, " is joined to an output already, on line ")
+                    Report::line_of(work, earlier.node)
+                    Report::end_title(work)
+
+                    Helps::say(
+                        work,
+                        "with one input for each output, the reactor has a reaction on each",
+                    )
+
+                    Report::finish(work)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    refuse_loss(change work: Work::Tables, node: u32, input_port: u32) = none {
+        port = work.ports[input_port]
+        overrun = Overruns::of_claims(work, work.tree.nodes[port.reaction].third)
+        may_lose = overrun == DropsNew or overrun == KeepsLatest
+
+        when may_lose and work.types.list[kind_of(work, input_port)].linear {
+            true -> Report::named(
+                work,
+                701,
+                node,
+                port.word,
+                " takes linear values, and overrun on its reaction would lose one",
+            )
+            false -> none
+        }
+    }
+
+    is_same_type(change work: Work::Tables, one: u32, two: u32) = bool {
+        left = kind_of(work, one)
+        right = kind_of(work, two)
+
+        work.types.list[left].plain == work.types.list[right].plain
+    }
+
+    named_port(
+        change work: Work::Tables,
+        node: u32,
+        item: Tree::Node,
+        place: u32,
+        is_output: bool,
+    ) = Maybe<u32> {
+        reactor_word = Tree::child(work.tree, item, place)
+        port_word = Tree::child(work.tree, item, place +% 1)
+        owner = Lookup::find(work, work.names.entry, reactor_word)
+
+        when work.names.list[owner].kind == ReactorName {
+            true -> none
+            false -> {
+                Lookup::unknown(work, node, reactor_word)
+
+                ret Nothing
+            }
+        }
+
+        found = find(work, owner, port_word, is_output)
+
+        when found {
+            Some(_) -> none
+            Nothing -> Lookup::unknown(work, node, port_word)
+        }
+
+        found
+    }
+}

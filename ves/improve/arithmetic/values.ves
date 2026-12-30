@@ -1,0 +1,237 @@
+module Improve::Arithmetic::Values {
+    use Base::Wide
+    use Improve::Storage::Copying
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::Settling
+    use Improve::Flow::State
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    place_of(work: Work::Tables, block: u32, cell: u32) = u32 {
+        (Graph::index_of(work, block) *% work.improve.cell_count) +% cell
+    }
+
+    prepare(change work: Work::Tables) = none {
+        Bounded::clear(work.improve.definitions)
+        Bounded::clear(work.improve.open)
+
+        for _ in 1..(work.improve.block_count *% work.improve.cell_count) {
+            Bounded::append(work.improve.definitions, 0)
+        }
+
+        var nothing: Program::Operation = Program::empty
+        nothing.kind = Constant
+        nothing.width = 1
+        work.improve.undefined = Folding::float(work, nothing)
+    } $ {
+        public
+    }
+
+    shape_of(cell: State::Cell) = Program::Operation {
+        range = when cell.loaded.is_known {
+            true -> cell.loaded
+            false -> cell.stored
+        }
+
+        var shape: Program::Operation = Program::empty
+
+        when range.is_known and not range.is_mixed {
+            true -> shape = Builder::ranged(Empty, range.low, range.high)
+            false -> shape.high = most_in(cell.size)
+        }
+
+        shape.width = clamp(cell.size, u8)
+
+        shape
+    } $ {
+        public
+    }
+
+    most_in(size: u64) = u64 {
+        when size {
+            1 -> 0xFF
+            2 -> 0xFFFF
+            4 -> 0xFFFF_FFFF
+            _ -> 0xFFFF_FFFF_FFFF_FFFF
+        }
+    }
+
+    define(change work: Work::Tables, block: u32, cell: u32, value: u32) = none {
+        work.improve.definitions[place_of(work, block, cell)] = value
+    } $ {
+        public
+    }
+
+    read(change work: Work::Tables, block: u32, cell: State::Cell) = u32 {
+        place = place_of(work, block, cell.number)
+
+        when work.improve.definitions[place] {
+            0 -> none
+            held -> ret held
+        }
+
+        value = read_start(work, block, cell)
+        work.improve.definitions[place] = value
+
+        value
+    } $ {
+        public
+    }
+
+    read_start(change work: Work::Tables, block: u32, cell: State::Cell) = u32 {
+        _ = for _ in 1..10_000_000, reduce at: u32 = block {
+            held = work.improve.places[Graph::index_of(work, at)]
+
+            when held.way_count {
+                0 -> ret work.improve.undefined
+                1 -> none
+                _ -> ret open_merge(work, at, cell)
+            }
+
+            from = work.improve.ways[held.ways].from
+
+            when work.improve.definitions[place_of(work, from, cell.number)] {
+                0 -> from
+                value -> ret value
+            }
+        }
+
+        work.improve.undefined
+    }
+
+    open_merge(change work: Work::Tables, block: u32, cell: State::Cell) = u32 {
+        count = work.improve.places[Graph::index_of(work, block)].way_count
+        shape = shape_of(cell)
+        (low, high) = stored_range(cell, shape)
+        var made: Program::Operation = Builder::ranged(Merge, low, high)
+        made.width = shape.width
+        made.first = Copying::open_ways(work, count)
+        made.second = count
+        made.node = work.building.node
+        number = Folding::float(work, made)
+        next = work.program.blocks[block].first
+        work.program.operations[number].next = next
+        work.program.blocks[block].first = number
+
+        when next {
+            0 -> work.program.blocks[block].last = number
+            _ -> none
+        }
+
+        place = place_of(work, block, cell.number)
+
+        when work.improve.definitions[place] {
+            0 -> work.improve.definitions[place] = number
+            _ -> none
+        }
+
+        Bounded::append(
+            work.improve.open,
+            State::Open { merge_number = number, block = block, cell = cell },
+        )
+
+        number
+    }
+
+    fill_merges(change work: Work::Tables) = none {
+        for _ in 1..100_000_000 {
+            count = length(work.improve.open)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            opened = work.improve.open[count - 1]
+            Bounded::shorten(work.improve.open, count - 1)
+            fill_merge(work, opened)
+        }
+    } $ {
+        public
+    }
+
+    fill_merge(change work: Work::Tables, opened: State::Open) = none {
+        first = work.program.operations[opened.merge_number].first
+        held = work.improve.places[Graph::index_of(work, opened.block)]
+
+        _ = for index in 0..(held.way_count - 1), reduce at: u32 = held.ways {
+            way = work.improve.ways[at]
+            value = read(work, way.from, opened.cell)
+            place: u32 = first +% wrap(index *% 2, u32)
+            work.program.operands[place] = way.from
+            work.program.operands[place +% 1] = value
+            way.next
+        }
+    }
+
+    whole_range(shape: Program::Operation) = (Wide::Wide, Wide::Wide) {
+        bits: u32 = shape.width * 8
+
+        when shape.negative {
+            true -> {
+                half = Wide::power_of_two(bits -| 1)
+                (Wide::negate(half), Wide::subtract(half, Wide::one))
+            }
+            false -> (Wide::zero, Wide::subtract(Wide::power_of_two(bits), Wide::one))
+        }
+    } $ {
+        public
+    }
+
+    stored_range(cell: State::Cell, shape: Program::Operation) = (Wide::Wide, Wide::Wide) {
+        (least, most) = whole_range(shape)
+        stored = cell.stored
+        is_told = stored.is_known and not stored.is_mixed
+        keeps_sign = stored.low.negative == shape.negative
+        fits = Wide::is_at_most(least, stored.low) and Wide::is_at_most(stored.high, most)
+
+        when is_told and keeps_sign and fits {
+            true -> (stored.low, stored.high)
+            false -> (least, most)
+        }
+    }
+
+    as_shape(change work: Work::Tables, value: u32, shape: Program::Operation) = u32 {
+        when Folding::lies_inside(work.program.operations[value], shape) {
+            true -> ret value
+            false -> none
+        }
+
+        when value == work.improve.undefined {
+            true -> ret value
+            false -> none
+        }
+
+        (low, high) = whole_range(shape)
+        var made: Program::Operation = Builder::ranged(Empty, low, high)
+        made.width = shape.width
+        made.node = work.building.node
+        made.first = value
+
+        when shape.negative or shape.width == 8 {
+            true -> {
+                made.kind = ExtendSign
+                made.constant = shape.width * 8
+            }
+            false -> {
+                made.kind = AndBits
+                made.second = Folding::number(work, most_in(shape.width), false)
+            }
+        }
+
+        simpler = Folding::simpler(work, made)
+
+        when simpler {
+            0 -> {
+                number = Folding::float(work, made)
+                Settling::link(work, work.building.block, number)
+                number
+            }
+            _ -> simpler
+        }
+    } $ {
+        public
+    }
+}

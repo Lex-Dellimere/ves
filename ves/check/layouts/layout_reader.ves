@@ -1,0 +1,326 @@
+module Check::Layouts::LayoutReader {
+    use Base::Wide
+    use Check::Evaluation::Constants
+    use Check::Layouts::FieldWidths
+    use Check::Layouts::LayoutChecks
+    use Check::Naming::Lookup
+    use Check::Typing::TypeNames
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Check::Layouts::WholeRegisters
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use Source::Tree
+    use Work
+
+    find_state(work: Work::Tables, kind: u32, word: u32) = u32 {
+        item = work.tree.nodes[work.types.list[kind].node]
+        list = work.tree.nodes[work.tree.nodes[item.first].first]
+
+        for index in 0..(list.count - 1) {
+            state = work.tree.nodes[Tree::child(work.tree, list, index)]
+
+            when state.word == word {
+                true -> ret index + 1
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    field_align(work: Work::Tables, kind: u32) = u64 {
+        entry = work.types.list[kind]
+
+        align = when entry.form {
+            ViewForm -> work.types.list[entry.item].align
+            _ -> entry.align
+        }
+
+        min([align, 8])
+    }
+
+    fitting_align(size: u64, align: u64) = u64 {
+        for _ in 1..3, reduce now: u64 = align {
+            when now > 1 and size % now != 0 {
+                true -> now / 2
+                false -> now
+            }
+        }
+    }
+
+    make(change work: Work::Tables, home: u32, number: u32, base: Tree::Node) = Types::Entry {
+        mark: u32 = length(work.kinds)
+
+        for index in 0..(base.count - 1) {
+            field = work.tree.nodes[Tree::child(work.tree, base, index)]
+            kind = TypeReader::from_bytes(work, home, field.first)
+            Bounded::append(work.kinds, kind)
+        }
+
+        var entry: Types::Entry = Types::empty
+        entry.form = LayoutForm
+        entry.members = length(work.types.members)
+        entry.member_count = base.count
+
+        _ = for index in 0..(base.count - 1), reduce next_bit: u64 = 0 {
+            node = Tree::child(work.tree, base, index)
+            member = place_field(work, home, node, work.kinds[mark + index], next_bit)
+            check_overlap(work, entry, member, index)
+            Bounded::append(work.types.members, member)
+            end = member.offset +% member.width
+            entry.size = max([entry.size, (end +% 7) / 8])
+            entry.align = max([entry.align, field_align(work, member.kind)])
+            end
+        }
+
+        LayoutChecks::inspect(work, home, entry)
+        Bounded::shorten(work.kinds, mark)
+        entry.layout_size = entry.size
+        entry.align = fitting_align(entry.size, entry.align)
+
+        when is_device(work, number, base) {
+            true -> as_handle(work, entry)
+            false -> none
+        }
+
+        entry
+    } $ {
+        public
+    }
+
+    is_device(change work: Work::Tables, number: u32, base: Tree::Node) = bool {
+        when base.first {
+            0 -> none
+            _ -> ret true
+        }
+
+        for index in 0..(base.count - 1) {
+            field = work.tree.nodes[Tree::child(work.tree, base, index)]
+
+            when (field.value & access) != 0 {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        for index in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[index]
+
+            when declaration.kind == PlacementName {
+                true -> {
+                    kind = work.tree.nodes[work.tree.nodes[declaration.node].first]
+                    same = kind.word == work.names.list[number].word
+                    home = declaration.module_number
+
+                    when same and Lookup::find(work, home, kind.word) == number {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    as_handle(work: Work::Tables, change entry: Types::Entry) = none {
+        address = work.types.list[Types::address]
+        entry.is_device = true
+        entry.scalar = true
+        entry.linear = true
+        entry.size = address.size
+        entry.align = address.align
+        entry.low = address.low
+        entry.high = address.high
+        entry.bits = address.bits
+    }
+
+    place_field(
+        change work: Work::Tables,
+        home: u32,
+        node: u32,
+        kind: u32,
+        next_bit: u64,
+    ) = Types::Member {
+        field = work.tree.nodes[node]
+        var member: Types::Member = Types::empty_member
+        member.word = field.word
+        member.node = node
+        member.kind = kind
+
+        member.flags = when field.value & turns {
+            ^turns -> field.value ^ turns
+            _ -> field.value
+        }
+
+        place = number_at(work, home, Tree::child(work.tree, field, 0))
+        width = number_at(work, home, Tree::child(work.tree, field, 1))
+        in_bytes = (field.value & Tree::field_at_byte) != 0
+        in_bits = (field.value & Tree::field_at_bit) != 0
+
+        member.offset = when (in_bytes, in_bits) {
+            (true, _) -> place *% 8
+            (false, true) -> place
+            (false, false) -> next_bit
+        }
+
+        member.width = when width {
+            0 -> FieldWidths::natural(work, kind)
+            _ -> width as u32
+        }
+
+        member.times = when Tree::child(work.tree, field, LayoutChecks::times_child) {
+            0 -> 1
+            times -> number_at(work, home, times)
+        }
+
+        member.more = number_at(work, home, Tree::child(work.tree, field, LayoutChecks::more_child))
+        member.less = number_at(work, home, Tree::child(work.tree, field, LayoutChecks::less_child))
+
+        when kind == 0 or may_hold(work, kind) {
+            true -> none
+            false -> refuse_field(work, node, kind)
+        }
+
+        when member.offset & 31 {
+            0 -> none
+            _ -> refuse_start(work, node, kind)
+        }
+
+        entry = work.types.list[kind]
+        is_list = entry.form == ArrayForm or entry.form == ViewForm
+        is_turned = is_list and (field.value & Tree::field_big) != 0
+
+        when is_turned and work.types.list[entry.item].size > 1 {
+            true -> refuse_turned_list(work, node, field.word)
+            false -> none
+        }
+
+        member
+    }
+
+    refuse_start(change work: Work::Tables, node: u32, kind: u32) = none {
+        when WholeRegisters::holds_registers(work, kind) {
+            true -> none
+            false -> ret
+        }
+
+        Report::start(work, 910, node)
+        TypeNames::add(work, kind)
+        Report::add(work, " holds registers, and each of them starts at a multiple of 4 bytes")
+        Report::finish(work)
+    }
+
+    may_hold(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            RecordForm -> false
+            TupleForm -> false
+            BoundedForm -> false
+            HandleForm -> false
+            BufferForm -> false
+            FunctionForm -> false
+            TextForm -> false
+            ChoiceForm -> entry.scalar
+            ArrayForm -> may_hold(work, entry.item)
+            ViewForm -> may_hold(work, entry.item)
+            _ -> true
+        }
+    } $ {
+        depth 256
+    }
+
+    refuse_field(change work: Work::Tables, node: u32, kind: u32) = none {
+        Report::start(work, 510, node)
+        Report::add(work, "a layout has no field of the type ")
+        TypeNames::add(work, kind)
+        Report::end_title(work)
+
+        Helps::say(
+            work,
+            "a field is a number, a bool, a choice without values, a layout or an array of these",
+        )
+
+        Report::finish(work)
+    }
+
+    refuse_turned_list(change work: Work::Tables, node: u32, word: u32) = none {
+        Report::start(work, 510, node)
+        Report::add(work, "big turns the bytes of one number, and ")
+        Report::word(work, word)
+        Report::add(work, " is a list")
+        Report::end_title(work)
+
+        Helps::say(work, "a list of bytes keeps them as they come, and << joins two to a number")
+        Report::finish(work)
+    }
+
+    most_place: u64 = 16_777_216
+
+    number_at(change work: Work::Tables, home: u32, node: u32) = u64 {
+        when node {
+            0 -> 0
+            _ -> when Constants::evaluate(work, home, node, 0) {
+                Some(value) -> when value.negative or value.high != 0 or value.low > most_place {
+                    true -> {
+                        Report::start(work, 501, node)
+                        Report::source(work, node)
+                        Report::add(work, " is no place in a layout, whose places go from 0 to ")
+                        Report::number(work, most_place)
+                        Report::finish(work)
+                        0
+                    }
+                    false -> value.low
+                }
+                Nothing -> {
+                    Report::simple(
+                        work,
+                        201,
+                        node,
+                        "a field's place is a number known at build time",
+                    )
+
+                    0
+                }
+            }
+        }
+    }
+
+    access: u64 = 0xF0
+
+    turns: u64 = 0x30
+
+    check_overlap(
+        change work: Work::Tables,
+        entry: Types::Entry,
+        member: Types::Member,
+        count: u32,
+    ) = none {
+        for index in 0..(count - 1) {
+            other = work.types.members[entry.members + index]
+
+            apart = (other.offset +% other.width <= member.offset or
+                member.offset +% member.width <= other.offset)
+
+            one = other.flags & turns
+            two = member.flags & turns
+            takes_turns = one != 0 and two != 0 and (one & two) == 0
+
+            when apart or takes_turns {
+                true -> none
+                false -> {
+                    Report::start(work, 910, member.node)
+                    Report::word(work, member.word)
+                    Report::add(work, " overlaps ")
+                    Report::word(work, other.word)
+                    Report::finish(work)
+                }
+            }
+        }
+    }
+}

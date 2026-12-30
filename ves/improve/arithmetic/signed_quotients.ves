@@ -1,0 +1,184 @@
+module Improve::Arithmetic::SignedQuotients {
+    use Base::Wide
+    use Improve::Arithmetic::Folding
+    use Improve::Arithmetic::Quotients
+    use Improve::Arithmetic::Reciprocals
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::HalfValues
+    use Work
+
+    has_fixed_divisor(work: Work::Tables, held: Program::Operation) = bool {
+        _ = Folding::is_number(work, held.second) or ret false
+        divisor = Folding::bits_of(work, held.second)
+
+        divisor > 1 and divisor <= 0x7FFF_FFFF_FFFF_FFFF
+    } $ {
+        public
+    }
+
+    size_of(value: Program::Operation) = u64 {
+        below = 0 -% value.low
+
+        when value.high < 0x8000_0000_0000_0000 {
+            true -> max([below, value.high])
+            false -> below
+        }
+    } $ {
+        public
+    }
+
+    replace(change work: Work::Tables, change spot: Quotients::Spot) = bool {
+        held = work.program.operations[spot.at]
+        value = work.program.operations[held.first]
+        most = size_of(value)
+        divisor = Folding::bits_of(work, held.second)
+        _ = (HalfValues::fits_signed(value) and divisor <= 0x7FFF_FFFF) or ret false
+
+        when divisor & (divisor -% 1) {
+            0 -> shift_down(work, spot, divisor)
+            _ -> multiply(work, spot, most, divisor)
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    ranged(
+        kind: Program::OperationKind,
+        operands: (u32, u32),
+        ends: (Wide::Wide, Wide::Wide),
+    ) = Program::Operation {
+        (first, second) = operands
+        (low, high) = ends
+        var made: Program::Operation = Builder::ranged(kind, low, high)
+        made.first = first
+        made.second = second
+
+        made
+    }
+
+    put(
+        change work: Work::Tables,
+        change spot: Quotients::Spot,
+        kind: Program::OperationKind,
+        operands: (u32, u32),
+        ends: (Wide::Wide, Wide::Wide),
+    ) = u32 {
+        var made: Program::Operation = ranged(kind, operands, ends)
+        made.is_secret = work.program.operations[spot.at].is_secret
+
+        Quotients::put(work, spot, made)
+    }
+
+    sign_of(change work: Work::Tables, change spot: Quotients::Spot, value: u32) = u32 {
+        by = Folding::number(work, 31, false)
+        minus_one = Wide::negate(Wide::one)
+
+        put(work, spot, ShiftRightSigned, (value, by), (minus_one, Wide::zero))
+    }
+
+    ends_of(work: Work::Tables, value: u32) = (Wide::Wide, Wide::Wide) {
+        held = work.program.operations[value]
+
+        (Program::low_of(held), Program::high_of(held))
+    }
+
+    type Power: u32 ? 0..63
+
+    power_of(divisor: u64) = Power {
+        for power in 1..62 {
+            when divisor >> power {
+                1 -> ret power
+                _ -> none
+            }
+        }
+
+        63
+    }
+
+    shift_down(change work: Work::Tables, change spot: Quotients::Spot, divisor: u64) = none {
+        value = work.program.operations[spot.at].first
+        (low, high) = ends_of(work, value)
+        most = Wide::from_unsigned(divisor -% 1)
+        mask = Folding::number(work, divisor -% 1, false)
+        sign = sign_of(work, spot, value)
+        more = put(work, spot, AndBits, (sign, mask), (Wide::zero, most))
+        sum = put(work, spot, Add, (value, more), (low, Wide::larger(high, Wide::zero)))
+        by = Folding::number(work, power_of(divisor), false)
+        finish(work, spot, ShiftRightSigned, (sum, by))
+    }
+
+    multiply(
+        change work: Work::Tables,
+        change spot: Quotients::Spot,
+        most: u64,
+        divisor: u64,
+    ) = none {
+        value = work.program.operations[spot.at].first
+        plan = Reciprocals::find(most, divisor, 32)
+        sign = sign_of(work, spot, value)
+
+        quotient = when plan.factor <= 0x7FFF_FFFF {
+            true -> {
+                product = scaled(work, spot, value, Wide::from_unsigned(plan.factor))
+                shifted(work, spot, product, plan.shift)
+            }
+            false -> {
+                factor = Wide::from_signed(plan.factor -% 0x1_0000_0000)
+                product = scaled(work, spot, value, factor)
+                upper = shifted(work, spot, product, 32)
+                sum = put(work, spot, Add, (upper, value), whole_word)
+                shifted(work, spot, sum, plan.shift -| 32)
+            }
+        }
+
+        finish(work, spot, Subtract, (quotient, sign))
+    }
+
+    whole_word: (Wide::Wide, Wide::Wide) = (
+        Wide::from_signed(0xFFFF_FFFF_8000_0000),
+        Wide::from_unsigned(0x7FFF_FFFF),
+    )
+
+    scaled(
+        change work: Work::Tables,
+        change spot: Quotients::Spot,
+        value: u32,
+        factor: Wide::Wide,
+    ) = u32 {
+        (low, high) = ends_of(work, value)
+        one = Wide::multiply(low, factor)
+        two = Wide::multiply(high, factor)
+        by = Folding::number(work, Wide::to_bits(factor), factor.negative)
+        ends = (Wide::smaller(one, two), Wide::larger(one, two))
+
+        put(work, spot, Multiply, (value, by), ends)
+    }
+
+    shifted(change work: Work::Tables, change spot: Quotients::Spot, value: u32, count: u32) = u32 {
+        held = work.program.operations[value]
+        by = Folding::number(work, count, false)
+        low = Arithmetic::apply(ShiftRightSigned, held.low, count)
+        high = Arithmetic::apply(ShiftRightSigned, held.high, count)
+        ends = (Wide::from_signed(low), Wide::from_signed(high))
+
+        put(work, spot, ShiftRightSigned, (value, by), ends)
+    }
+
+    finish(
+        change work: Work::Tables,
+        spot: Quotients::Spot,
+        kind: Program::OperationKind,
+        operands: (u32, u32),
+    ) = none {
+        (first, second) = operands
+        work.program.operations[spot.at].kind = kind
+        work.program.operations[spot.at].first = first
+        work.program.operations[spot.at].second = second
+        work.program.operations[spot.at].third = 0
+        work.program.operations[spot.at].constant = 0
+    }
+}

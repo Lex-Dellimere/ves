@@ -1,0 +1,381 @@
+module Check::Looping::EarlyPlaces {
+    use Check::Calling::EarlyCalls
+    use Check::Evaluation::Evaluator
+    use Check::Looping::Places
+    use Check::Evaluation::Values
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Kept::Marks
+    use Work
+
+    type Written: record {
+        slot: u64
+        size: u64
+        from: u32
+        until: u32
+        level: u32
+    }
+
+    number_of(change work: Work::Tables, value: u32) = Maybe<u64> {
+        extent = Places::extent_of(work, value, 0, 0)
+        base = work.program.operations[extent.base]
+
+        when extent.low == extent.high {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when base.kind {
+            StaticAddress -> number_in(work, value)
+            FrameAddress -> {
+                written = written_in(work, base.constant, length(work.program.operations), 0)
+
+                when can_follow(work, written) {
+                    true -> {
+                        static_number: u64 = copy_of(work, written) as u64
+                        Some(Evaluator::fixed_address(static_number) +% extent.low)
+                    }
+                    false -> Nothing
+                }
+            }
+            _ -> number_in(work, value)
+        }
+    } $ {
+        public
+    }
+
+    number_in(work: Work::Tables, value: u32) = Maybe<u64> {
+        held = work.program.operations[Builder::source_of(work, value)]
+
+        when held.kind {
+            Constant -> ret Some(held.constant)
+            _ -> none
+        }
+
+        extent = Places::extent_of(work, value, 0, 0)
+        base = work.program.operations[extent.base]
+        static_number: u32 = wrap(base.constant, u32)
+        is_fixed = base.kind == StaticAddress and extent.low == extent.high
+
+        when is_fixed and not work.program.statics[static_number].changes {
+            true -> Some(Evaluator::fixed_address(base.constant) +% extent.low)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    written_in(work: Work::Tables, slot: u64, until: u32, level: u32) = Written {
+        first = work.program.functions[work.building.function].first_operation
+        size = work.program.slots[slot].size
+        whole = Written { slot = slot, size = size, from = first, until = until, level = level }
+
+        from = when is_changing(work, slot) {
+            true -> start_of_block(work, first, until)
+            false -> first_write(work, whole)
+        }
+
+        Written { slot = slot, size = size, from = from, until = until, level = level }
+    }
+
+    is_changing(work: Work::Tables, slot: u64) = bool {
+        any(work.locals, (local) -> local.changes and stands_in(work, local.value, slot))
+    }
+
+    stands_in(work: Work::Tables, value: u32, slot: u64) = bool {
+        base = work.program.operations[Places::extent_of(work, value, 0, 0).base]
+
+        base.kind == FrameAddress and base.constant == slot
+    }
+
+    start_of_block(work: Work::Tables, first: u32, until: u32) = u32 {
+        for back in 1..(until -| first) {
+            when ends_block(work.program.operations[until -% back].kind) {
+                true -> ret (until -% back) +% 1
+                false -> none
+            }
+        }
+
+        first
+    }
+
+    end_of_block(work: Work::Tables, written: Written) = u32 {
+        for index in written.from..(written.until - 1) {
+            when ends_block(work.program.operations[index].kind) {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        written.until
+    }
+
+    first_write(work: Work::Tables, written: Written) = u32 {
+        for index in written.from..(written.until - 1) {
+            operation = work.program.operations[index]
+
+            is_write = (operation.kind == Store or operation.kind == CopyMemory or
+                operation.kind == ClearMemory)
+
+            when is_write and stands_in(work, operation.first, written.slot) {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        written.until
+    }
+
+    ends_block(kind: Program::OperationKind) = bool {
+        when kind {
+            Jump -> true
+            Branch -> true
+            Return -> true
+            Unreachable -> true
+            _ -> false
+        }
+    }
+
+    most_nested: u32 = 63
+
+    can_follow(work: Work::Tables, written: Written) = bool {
+        when written.level >= most_nested {
+            true -> ret false
+            false -> none
+        }
+
+        first = work.program.functions[work.building.function].first_operation
+        end = end_of_block(work, written)
+
+        all(
+            first..(written.until - 1),
+            (index) -> is_followed(work, written, index, index >= written.from and index < end),
+        )
+    } $ {
+        depth 64
+    }
+
+    copy_of(change work: Work::Tables, written: Written) = u32 {
+        held = work.program.slots[written.slot]
+
+        static_number = EarlyCalls::keep_room(
+            work,
+            held.word,
+            held.shown_type,
+            held.size,
+            held.align,
+        )
+
+        start = work.program.statics[static_number].data
+        each(written.from..(written.until - 1), (index) -> write(work, written, index, start))
+        work.program.statics[static_number].is_waiting = false
+
+        static_number
+    } $ {
+        depth 64
+    }
+
+    is_followed(work: Work::Tables, written: Written, index: u32, is_here: bool) = bool {
+        operation = work.program.operations[index]
+        first = is_in(work, written, Reading::first_source(work, operation))
+        second = is_in(work, written, Reading::second_source(work, operation))
+
+        when operation.kind {
+            Store -> ((not second or Marks::is_note(work, operation.first)) and
+                (not first or (is_here and is_plain_store(work, written, operation))))
+            CopyMemory -> not first or (is_here and is_plain_copy(work, written, operation, index))
+            ClearMemory -> (not first or
+                (is_here and fits(work, written, (operation.first, 0, operation.constant))))
+            Load -> true
+            SameMemory -> true
+            Compare -> true
+            Known -> true
+            Add -> true
+            _ -> not first and not second and not is_listed(work, written, operation)
+        }
+    }
+
+    is_in(work: Work::Tables, written: Written, value: u32) = bool {
+        stands_in(work, value, written.slot)
+    }
+
+    is_listed(work: Work::Tables, written: Written, operation: Program::Operation) = bool {
+        when operation.kind {
+            Merge -> any(
+                1..operation.second,
+                (way) -> is_in(
+                    work,
+                    written,
+                    work.program.operands[operation.first +% (way *% 2) -% 1],
+                ),
+            )
+            Select -> is_in(work, written, operation.third)
+            _ -> (Reading::reads(operation.kind).many and
+                any(
+                    1..operation.second,
+                    (next) -> is_in(
+                        work,
+                        written,
+                        work.program.operands[operation.first +% next -% 1],
+                    ),
+                ))
+        }
+    }
+
+    fits(work: Work::Tables, written: Written, place: (u32, u64, u64)) = bool {
+        (address, offset, size) = place
+        extent = Places::extent_of(work, address, offset, 0)
+
+        extent.low == extent.high and size <= written.size and extent.low <= written.size -| size
+    }
+
+    is_plain_store(work: Work::Tables, written: Written, operation: Program::Operation) = bool {
+        place = (operation.first, operation.constant, operation.width as u64)
+
+        is_known = when number_in(work, operation.second) {
+            Some(_) -> true
+            Nothing -> false
+        }
+
+        is_known and not operation.device and fits(work, written, place)
+    }
+
+    is_plain_copy(
+        work: Work::Tables,
+        written: Written,
+        operation: Program::Operation,
+        index: u32,
+    ) = bool {
+        source = Places::extent_of(work, operation.second, 0, 0)
+        base = work.program.operations[source.base]
+
+        size = when base.kind {
+            StaticAddress -> fixed_size(work, wrap(base.constant, u32))
+            FrameAddress -> work.program.slots[base.constant].size
+            _ -> 0
+        }
+
+        is_inside = (source.low == source.high and operation.constant <= size and
+            source.low <= size -| operation.constant and
+            fits(work, written, (operation.first, 0, operation.constant)))
+
+        when is_inside and base.kind == FrameAddress {
+            true -> can_follow(work, written_in(work, base.constant, index, written.level +% 1))
+            false -> is_inside
+        }
+    }
+
+    fixed_size(work: Work::Tables, static_number: u32) = u64 {
+        held = work.program.statics[static_number]
+
+        when held.changes or held.is_waiting or held.zeroed {
+            true -> 0
+            false -> held.size
+        }
+    }
+
+    write(change work: Work::Tables, written: Written, index: u32, start: u32) = none {
+        operation = work.program.operations[index]
+
+        when is_in(work, written, Reading::first_source(work, operation)) {
+            true -> none
+            false -> ret
+        }
+
+        extent = Places::extent_of(work, operation.first, 0, 0)
+
+        when operation.kind {
+            Store -> {
+                at: u32 = wrap(extent.low +% operation.constant +% start, u32)
+                store(work, at, operation)
+            }
+            CopyMemory -> {
+                at: u32 = wrap(extent.low +% start, u32)
+                copy_part(work, at, operation, index)
+            }
+            ClearMemory -> {
+                at: u32 = wrap(extent.low +% start, u32)
+                clear(work, at, operation.constant)
+            }
+            _ -> none
+        }
+    }
+
+    store(change work: Work::Tables, at: u32, operation: Program::Operation) = none {
+        given = work.program.operations[Builder::source_of(work, operation.second)]
+
+        number = when number_in(work, operation.second) {
+            Some(number) -> number
+            Nothing -> ret
+        }
+
+        clear(work, at, operation.width as u64)
+
+        when given.kind {
+            Constant -> Values::keep_number(work, at, number, operation.width as u64)
+            _ -> Values::keep_address(work, at, number)
+        }
+    }
+
+    copy_part(
+        change work: Work::Tables,
+        at: u32,
+        operation: Program::Operation,
+        index: u32,
+    ) = none {
+        source = Places::extent_of(work, operation.second, 0, 0)
+        base = work.program.operations[source.base]
+
+        static_number = when base.kind {
+            FrameAddress -> copy_of(work, written_in(work, base.constant, index, 0))
+            _ -> wrap(base.constant, u32)
+        }
+
+        from: u32 = wrap(source.low +% work.program.statics[static_number].data, u32)
+        clear(work, at, operation.constant)
+
+        for next in 1..operation.constant {
+            work.program.data[(next -% 1) +| at] = work.program.data[(next -% 1) +| from]
+        }
+
+        for number in 0..(length(work.program.relocations) - 1) {
+            held = work.program.relocations[number]
+
+            when held.at >= from and held.at < operation.constant +| from {
+                true -> {
+                    var moved: Program::Relocation = held
+                    moved.at = wrap(((held.at as u64) -% from) +% at, u32)
+                    Bounded::append(work.program.relocations, moved)
+                }
+                false -> none
+            }
+        }
+    }
+
+    forget_addresses(change work: Work::Tables, at: u32, size: u64) = none {
+        count = length(work.program.relocations)
+
+        for back in 1..count {
+            number = count -% back
+            place = work.program.relocations[number].at
+
+            when place >= at and place < size +| at {
+                true -> {
+                    last = length(work.program.relocations) -% 1
+                    work.program.relocations[number] = work.program.relocations[last]
+                    Bounded::shorten(work.program.relocations, last as u32)
+                }
+                false -> none
+            }
+        }
+    }
+
+    clear(change work: Work::Tables, at: u32, size: u64) = none {
+        forget_addresses(work, at, size)
+
+        for next in 1..size {
+            work.program.data[(next -% 1) +| at] = 0
+        }
+    }
+}

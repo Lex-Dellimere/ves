@@ -1,0 +1,217 @@
+module Improve::Flow::Inlining {
+    use Improve::Flow::HandWritten
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Backend
+    use Machine::Secrecy::SecretCalls
+    use Source::ItemParser
+    use Source::Words
+    use Work
+
+    never_inline: u32 = 0xFFFF_FFFF $ {
+        public
+    }
+
+    make_room(change work: Work::Tables) = none {
+        for _ in length(work.improve.calls)..length(work.program.functions) {
+            Bounded::append(work.improve.calls, 0)
+            Bounded::append(work.improve.counted, false)
+        }
+    }
+
+    expect_calls(change work: Work::Tables, function: u32) = none {
+        make_room(work)
+        work.improve.calls[function] = work.improve.calls[function] +% 2
+    } $ {
+        public
+    }
+
+    count_calls(change work: Work::Tables, function: u32) = none {
+        make_room(work)
+        Bounded::clear(work.improve.pending)
+        add_function(work, function)
+
+        for _ in 1..10_000_000 {
+            count = length(work.improve.pending)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            next = work.improve.pending[count - 1]
+            Bounded::shorten(work.improve.pending, count - 1)
+            count_in(work, work.program.functions[next].first_block)
+        }
+    } $ {
+        public
+    }
+
+    add_function(change work: Work::Tables, function: u32) = none {
+        when work.improve.counted[function] {
+            true -> none
+            false -> {
+                work.improve.counted[function] = true
+                Bounded::append(work.improve.pending, function)
+            }
+        }
+    }
+
+    count_in(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 1..10_000_000, reduce block: u32 = first {
+            when block {
+                0 -> ret
+                _ -> none
+            }
+
+            count_block(work, work.program.blocks[block].first)
+            work.program.blocks[block].next
+        }
+    }
+
+    count_block(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 1..100_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+
+            when held.kind {
+                Call -> {
+                    callee: u32 = wrap(held.constant, u32)
+                    work.improve.calls[callee] = work.improve.calls[callee] +% 1
+                    add_function(work, callee)
+                }
+                _ -> none
+            }
+
+            held.next
+        }
+    }
+
+    cost_of(held: Program::Operation) = u32 {
+        when held.kind {
+            Constant -> 0
+            StaticAddress -> 0
+            FrameAddress -> 0
+            Known -> 0
+            Parameter -> 0
+            Merge -> 0
+            Jump -> 0
+            Return -> 0
+            Unreachable -> 0
+            Select -> 2
+            FaultWhen -> 2
+            Call -> 2 +% held.second
+            CopyMemory -> 4
+            ClearMemory -> 3
+            Native -> 8
+            _ -> 1
+        }
+    }
+
+    weigh(change work: Work::Tables, function: u32) = none {
+        var total: u32 = 0
+
+        for block in work.improve.order {
+            cost = weigh_block(work, work.program.blocks[block].first)
+            total = total +| cost
+        }
+
+        held = work.program.functions[function]
+        has_depth = ItemParser::has_claim(work, held.claims, Words::word_depth, 0)
+        is_apart = held.is_alone or held.region != 0
+        stays = held.is_naked or not held.ends or has_depth or is_apart
+
+        work.program.functions[function].inline_cost = when stays {
+            true -> never_inline
+            false -> total
+        }
+    } $ {
+        public
+    }
+
+    weigh_block(work: Work::Tables, first: u32) = u32 {
+        _ = for _ in 1..100_000_000, reduce state: (u32, u32) = (first, 0) {
+            (at, total) = state
+
+            when at {
+                0 -> ret total
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            is_caller = held.kind == Native and held.constant == 5
+            is_bound = is_caller or HandWritten::calls_address(work, held)
+
+            when is_bound {
+                true -> ret never_inline
+                false -> (held.next, total +| cost_of(held))
+            }
+        }
+
+        0
+    }
+
+    slot_room(work: Work::Tables, held: Program::Function) = u64 {
+        for index in 1..held.slot_count, reduce total: u64 = 0 {
+            total +| work.program.slots[held.first_slot +% index -% 1].size
+        }
+    }
+
+    count_numbers(work: Work::Tables, call: Program::Operation) = u32 {
+        for index in 1..call.second, reduce count: u32 = 0 {
+            given = work.program.operands[call.first +% index -% 1]
+            source = work.program.operations[Builder::source_of(work, given)]
+
+            when source.kind {
+                Constant -> count +% 1
+                _ -> count
+            }
+        }
+    }
+
+    most_once: u32 = 400
+    most_grown: u32 = 6000
+
+    room_of(work: Work::Tables) = u32 {
+        when work.settings.saves_bytes {
+            true -> 4
+            false -> 6
+        }
+    }
+
+    room_for_numbers(work: Work::Tables, call: Program::Operation) = u32 {
+        count_numbers(work, call) *% Backend::room_for_number(work)
+    }
+
+    fits(work: Work::Tables, call: Program::Operation) = bool {
+        function: u32 = wrap(call.constant, u32)
+        held = work.program.functions[function]
+        is_ready = function != work.improve.function and work.improve.progress[function] == Finished
+        stays_apart = SecretCalls::stays_apart(work, work.improve.function, function)
+
+        when is_ready and held.inline_cost != never_inline and not stays_apart {
+            true -> none
+            false -> ret false
+        }
+
+        grown = length(work.program.operations) -| work.improve.first_operation
+
+        when grown > most_grown or slot_room(work, held) > 64 {
+            true -> ret false
+            false -> none
+        }
+
+        most = when work.improve.calls[function] {
+            1 -> most_once
+            _ -> call.second +% room_of(work) +% room_for_numbers(work, call)
+        }
+
+        held.inline_cost <= most
+    } $ {
+        public
+    }
+}

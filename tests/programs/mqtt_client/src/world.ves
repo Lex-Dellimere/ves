@@ -1,0 +1,244 @@
+@module """
+A client, a broker, and what is on its way between them. A cut of the line loses that.
+"""
+module World {
+    use Broker
+    use Client
+    use Dice
+    use MQTT
+    use Numbers
+
+    @type """
+    The client sends numbers to the topic up, and the broker sends numbers to the topic down.
+    """
+    type World: record {
+        broker: Broker::Broker
+        there: Bounded<u8, 512>
+        back: Bounded<u8, 512>
+        sent: u32
+        taken: u32
+        again: u32
+        wrong: u32
+        confirmed: u32
+        wishes: u32
+        put_back: u32
+        cuts: u32
+        now: u32
+    } $ {
+        public
+    }
+
+    @type """
+    Rough cuts the line now and then, and Smooth never does. Nobody has anything to say in Silent.
+    """
+    type Weather: choice -> u8 {
+        Rough
+        Smooth
+        Silent
+    } $ {
+        public
+    }
+
+    note_wrong(change world: World) = none {
+        world.wrong = world.wrong +% 1
+    }
+
+    @function """
+    Cuts the line, and the client greets the broker on a new one.
+    """
+    cut(change world: World, change client: MQTT::Client<64, 4>, forgets: bool) = none {
+        world.cuts = world.cuts +% 1
+        Bounded::clear(world.there)
+        Bounded::clear(world.back)
+        Broker::end_line(world.broker)
+
+        when forgets {
+            true -> Broker::forget(world.broker)
+            false -> none
+        }
+
+        _ = MQTT::begin(client, MQTT::make_card("rover"), world.now)
+    } $ {
+        public
+    }
+
+    @function """
+    Moves some bytes from the front of a line to the other end.
+    """
+    move_on(change line: Bounded<u8, 512>, count: usize) = Bounded<u8, 512> {
+        var part: Bounded<u8, 512> = Bounded()
+        var left: Bounded<u8, 512> = Bounded()
+
+        for (index, byte) in enumerate(line) {
+            when index < count {
+                true -> put(part, byte)
+                false -> put(left, byte)
+            }
+        }
+
+        line = left
+
+        part
+    }
+
+    put(change list: Bounded<u8, 512>, byte: u8) = none {
+        when length(list) < 512 {
+            true -> Bounded::append(list, byte)
+            false -> none
+        }
+    }
+
+    say_next(change world: World, change client: MQTT::Client<64, 4>) = bool {
+        bytes = Numbers::make_bytes(world.sent)
+
+        when MQTT::publish(client, "up", bytes, AtLeastOnce, false) {
+            Kept -> {
+                world.sent = world.sent +% 1
+                true
+            }
+            _ -> false
+        }
+    }
+
+    @function """
+    Compares a number from the broker with the one that comes next, or with the one after a loss of
+    its memory. Each new one makes the client send a number, or it is put back.
+    """
+    take_number(change world: World, change client: MQTT::Client<64, 4>) = none {
+        number = Numbers::read_number(client.reader.body)
+        is_next = number == world.taken or number == world.broker.restart
+
+        when (is_next, number < world.taken) {
+            (_, true) -> world.again = world.again +% 1
+            (true, false) -> when say_next(world, client) {
+                true -> world.taken = number +% 1
+                false -> {
+                    world.put_back = world.put_back +% 1
+                    MQTT::put_back(client)
+                }
+            }
+            (false, false) -> note_wrong(world)
+        }
+
+        when Client::is_equal(client.reader.topic, "down") {
+            true -> none
+            false -> note_wrong(world)
+        }
+    }
+
+    step(
+        change world: World,
+        change client: MQTT::Client<64, 4>,
+        change dice: Dice::Source,
+        weather: Weather,
+    ) = none {
+        world.now = world.now +% 1
+
+        when weather == Rough and Dice::take_below(dice, 60) == 0 {
+            true -> cut(world, client, Dice::take_below(dice, 4) == 0)
+            false -> none
+        }
+
+        when MQTT::is_lost(client, world.now) {
+            true -> cut(world, client, false)
+            false -> none
+        }
+
+        when weather != Silent and Dice::take_below(dice, 9) == 0 {
+            true -> {
+                _ = say_next(world, client)
+            }
+            false -> none
+        }
+
+        bring_up(world, client, dice)
+        run_broker(world, dice, weather)
+
+        bring_down(world, client, dice)
+    } $ {
+        public
+    }
+
+    bring_up(
+        change world: World,
+        change client: MQTT::Client<64, 4>,
+        change dice: Dice::Source,
+    ) = none {
+        for _ in 1..3 {
+            var line: Bounded<u8, 64> = Bounded()
+
+            when length(world.there) < 400 and MQTT::transmit(client, world.now, line) {
+                true -> each(line, (byte) -> put(world.there, byte))
+                false -> none
+            }
+        }
+
+        arrived = move_on(world.there, Dice::take_below(dice, 90) as usize)
+        each(arrived, (byte) -> Broker::receive(world.broker, byte, world.back))
+    }
+
+    @function """
+    The broker has much to say in 128 of 256 steps, and little in the others.
+    """
+    run_broker(change world: World, change dice: Dice::Source, weather: Weather) = none {
+        is_burst = (world.now & 128) != 0
+
+        for _ in 1..4 {
+            wants = weather != Silent and (is_burst or Dice::take_below(dice, 16) == 0)
+            Broker::send(world.broker, world.back, wants)
+        }
+    }
+
+    bring_down(
+        change world: World,
+        change client: MQTT::Client<64, 4>,
+        change dice: Dice::Source,
+    ) = none {
+        arrived = move_on(world.back, Dice::take_below(dice, 90) as usize)
+
+        for byte in arrived {
+            when MQTT::receive(client, byte, world.now) {
+                Subscribed(is_good) -> when is_good {
+                    true -> world.wishes = world.wishes +% 1
+                    false -> note_wrong(world)
+                }
+                Message -> take_number(world, client)
+                Delivered(_) -> world.confirmed = world.confirmed +% 1
+                Broken -> note_wrong(world)
+                _ -> none
+            }
+        }
+    }
+
+    try_world(change out: Stdout, change world: World, change client: MQTT::Client<64, 4>) = none {
+        var dice: Dice::Source = Dice::Source { state = 21 }
+        MQTT::open(client, 10)
+        _ = MQTT::subscribe(client, "down", AtLeastOnce)
+        cut(world, client, false)
+        each(1..100_000, (_) -> step(world, client, dice, Rough))
+        each(1..500, (_) -> step(world, client, dice, Smooth))
+        each(1..500, (_) -> step(world, client, dice, Silent))
+        is_up = world.broker.taken == world.sent and world.broker.wrong == 0
+        is_down = world.taken == world.broker.sent and world.wrong == 0
+        Client::say(out, "every message goes up in order ", is_up)
+        Client::say(out, "every message comes down in order ", is_down)
+        Client::say(out, "the broker knows what the client wants ", world.broker.is_wished)
+        is_confirmed = world.confirmed == world.sent and MQTT::count_waiting(client) == 0
+        Client::say(out, "each is confirmed once ", is_confirmed)
+
+        Client::say(out, "all tried ", is_all_tried(world))
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether each kind of trouble has come often enough.
+    """
+    is_all_tried(world: World) = bool {
+        is_again = world.again > 100 and world.broker.again > 0
+        is_cut = world.cuts > 1000 and world.broker.forgot > 200
+        is_wished = world.wishes > 500 and world.put_back > 500
+
+        is_again and is_cut and is_wished and world.sent > 10_000 and world.taken > 10_000
+    }
+}

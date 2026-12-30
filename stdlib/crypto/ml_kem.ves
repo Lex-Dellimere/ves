@@ -1,0 +1,283 @@
+@module """
+The key encapsulation ML-KEM of FIPS 203 for the sets 512, 768 and 1024. NIST recommends 768.
+"""
+module Crypto::MLKEM {
+    use Crypto::MLKEMKeys
+    use Crypto::Parts::MLKEMField
+    use Crypto::Parts::MLKEMPolynomials
+    use Crypto::Parts::MLKEMProducts
+    use Crypto::Secrets
+    use Crypto::SHA3
+    use Crypto::SHAKE256
+
+    @type """
+    Secret random bytes for one shared secret. Whoever can guess them has the secret.
+    """
+    type RandomBytes: record {
+        bytes: secret [u8; 32]
+    } $ {
+        public
+        linear
+        sealed
+        release forget_random
+    }
+
+    @function """
+    Makes the random bytes for one shared secret from 32 bytes that a random source gave, and never
+    from a text or a key.
+    """
+    make_random_bytes(bytes: secret [u8; 32]) = RandomBytes {
+        RandomBytes { bytes = bytes }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases random bytes that are not wanted any more.
+    """
+    forget_random(take random: RandomBytes) = none {
+        random.bytes = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    type Vector<rank: usize>: record {
+        rows: secret [[MLKEMField::Coefficient; 256]; rank]
+    } $ {
+        linear
+        release forget_vector
+    }
+
+    make_zero_polynomial() = Secrets::Held<MLKEMField::Coefficient, 256> {
+        Secrets::Held { items = map(0..255, (_) -> 0) }
+    }
+
+    forget_vector(take vector: Vector<rank>) = none {
+        for index in 0..(rank - 1) {
+            vector.rows[index] = map(0..255, (_) -> 0)
+        }
+    }
+
+    fill_mask(
+        change mask: Vector<rank>,
+        seed: secret [u8; 32],
+        noise: MLKEMKeys::NoiseWidth,
+    ) = none {
+        for index in 0..(rank - 1) {
+            MLKEMPolynomials::add_noise(mask.rows[index], seed, wrap(index, u8), noise)
+            MLKEMPolynomials::transform(mask.rows[index])
+        }
+    }
+
+    mask_row(
+        change total: secret [MLKEMField::Coefficient; 256],
+        key: MLKEMKeys::PublicKey<rank>,
+        mask: Vector<rank>,
+        seed: secret [u8; 32],
+        row: usize,
+    ) = none ? row < rank {
+        MLKEMPolynomials::clear(total)
+
+        for column in 0..(rank - 1) {
+            MLKEMProducts::add_entry(
+                total,
+                key.seed,
+                wrap(row, u8),
+                wrap(column, u8),
+                mask.rows[column],
+            )
+        }
+
+        MLKEMPolynomials::turn_back(total)
+
+        MLKEMPolynomials::add_noise(total, seed, wrap(rank + row, u8), 2)
+    }
+
+    mask_message(
+        change total: secret [MLKEMField::Coefficient; 256],
+        key: MLKEMKeys::PublicKey<rank>,
+        mask: Vector<rank>,
+        seed: secret [u8; 32],
+        message: secret [u8; 32],
+    ) = none {
+        MLKEMPolynomials::clear(total)
+
+        for column in 0..(rank - 1) {
+            MLKEMProducts::add_packed(total, key.vector[column], mask.rows[column])
+        }
+
+        MLKEMPolynomials::turn_back(total)
+        MLKEMPolynomials::add_noise(total, seed, wrap(2 * rank, u8), 2)
+
+        MLKEMPolynomials::add_message(total, message)
+    }
+
+    derive_parts(message: secret [u8; 32], digest: [u8; 32]) = Secrets::Held<u8, 64> {
+        var hasher = SHA3::start_512()
+        SHA3::add(hasher, message)
+        SHA3::add(hasher, digest)
+
+        Secrets::Held { items = SHA3::finish(hasher) }
+    }
+
+    @function """
+    Makes a shared secret and the cipher text that carries it. Gives Nothing when the list for the
+    cipher text has the wrong length.
+    """
+    encapsulate(
+        level: MLKEMKeys::Level<rank, vector_bits, scalar_bits>,
+        key: MLKEMKeys::PublicKey<rank>,
+        take random: RandomBytes,
+        change filled: [u8; ..1_073_741_824],
+    ) = Maybe<Secrets::Held<u8, 32>> {
+        when length(filled) == 32 * ((vector_bits * rank) + scalar_bits) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        parts = derive_parts(random.bytes, MLKEMKeys::hash_key(key))
+        var mask: Vector<rank> = make_zero_vector(level)
+        fill_mask(mask, parts.items[32..63], level.noise)
+        var total = make_zero_polynomial()
+
+        for row in 0..(rank - 1) {
+            mask_row(total.items, key, mask, parts.items[32..63], row)
+            first: usize = row * vector_bits * 32
+
+            MLKEMPolynomials::publish(
+                total.items,
+                vector_bits,
+                filled[first..(first + (vector_bits * 32) - 1)],
+            )
+        }
+
+        mask_message(total.items, key, mask, parts.items[32..63], random.bytes)
+        last: usize = rank * vector_bits * 32
+
+        MLKEMPolynomials::publish(
+            total.items,
+            scalar_bits,
+            filled[last..(last + (scalar_bits * 32) - 1)],
+        )
+
+        Some(Secrets::Held { items = map(0..31, (index) -> parts.items[index]) })
+    } $ {
+        public
+    }
+
+    make_zero_vector(level: MLKEMKeys::Level<rank, vector_bits, scalar_bits>) = Vector<rank> {
+        Vector { rows = map(0..(rank - 1), (_) -> map(0..255, (_) -> 0)) }
+    }
+
+    open_row(
+        change total: secret [MLKEMField::Coefficient; 256],
+        change other: secret [MLKEMField::Coefficient; 256],
+        row: secret [u8; 384],
+        width: MLKEMPolynomials::Width,
+        part: [u8; ..1_073_741_824],
+    ) = none {
+        MLKEMPolynomials::load(other, width, part)
+        MLKEMPolynomials::transform(other)
+
+        MLKEMProducts::add_packed(total, row, other)
+    }
+
+    open_message(
+        change total: secret [MLKEMField::Coefficient; 256],
+        change other: secret [MLKEMField::Coefficient; 256],
+        width: MLKEMPolynomials::Width,
+        part: [u8; ..1_073_741_824],
+        change message: secret [u8; 32],
+    ) = none {
+        MLKEMPolynomials::turn_back(total)
+        MLKEMPolynomials::load(other, width, part)
+        MLKEMPolynomials::find_message(other, total, message)
+
+        MLKEMPolynomials::clear(other)
+    }
+
+    choose(first: secret u8, second: secret u8, mask: secret u8) = secret u8 {
+        second ^ ((first ^ second) & mask)
+    }
+
+    derive_fallback(
+        key: MLKEMKeys::SecretKey<rank>,
+        sealed_bytes: [u8; ..1_073_741_824],
+    ) = Secrets::Held<u8, 32> {
+        var message = SHAKE256::start()
+        SHAKE256::add(message, key.fallback)
+        SHAKE256::add(message, sealed_bytes)
+        var stream = SHAKE256::finish(message)
+        var shared: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        SHAKE256::read(stream, shared.items)
+
+        shared
+    }
+
+    @function """
+    Opens a cipher text and gives the shared secret. A cipher text that was changed gives an
+    unrelated secret, and nothing tells that it did. Gives Nothing only for a wrong length.
+    """
+    decapsulate(
+        level: MLKEMKeys::Level<rank, vector_bits, scalar_bits>,
+        key: MLKEMKeys::SecretKey<rank>,
+        sealed_bytes: [u8; ..1_073_741_824],
+    ) = Maybe<Secrets::Held<u8, 32>> {
+        when length(sealed_bytes) == 32 * ((vector_bits * rank) + scalar_bits) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        var total = make_zero_polynomial()
+        var mask: Vector<rank> = make_zero_vector(level)
+
+        for row in 0..(rank - 1) {
+            first: usize = row * vector_bits * 32
+            part_end: usize = first + (vector_bits * 32) - 1
+
+            open_row(
+                total.items,
+                mask.rows[0],
+                key.vector[row],
+                vector_bits,
+                sealed_bytes[first..part_end],
+            )
+        }
+
+        last: usize = rank * vector_bits * 32
+        end: usize = last + (scalar_bits * 32) - 1
+        var message: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        open_message(total.items, mask.rows[0], scalar_bits, sealed_bytes[last..end], message.items)
+        parts = derive_parts(message.items, key.digest)
+        fill_mask(mask, parts.items[32..63], level.noise)
+        var found: secret u8 = 0
+
+        for row in 0..(rank - 1) {
+            mask_row(total.items, key.public_key, mask, parts.items[32..63], row)
+            first: usize = row * vector_bits * 32
+            part_end: usize = first + (vector_bits * 32) - 1
+
+            part = MLKEMPolynomials::find_difference(
+                total.items,
+                vector_bits,
+                sealed_bytes[first..part_end],
+            )
+
+            found = found | part
+        }
+
+        mask_message(total.items, key.public_key, mask, parts.items[32..63], message.items)
+
+        found = (found |
+            MLKEMPolynomials::find_difference(total.items, scalar_bits, sealed_bytes[last..end]))
+
+        same = wrap(Secrets::make_mask(found == 0), u8)
+        other = derive_fallback(key, sealed_bytes)
+
+        Some(Secrets::Held {
+            items = map(0..31, (at) -> choose(parts.items[at], other.items[at], same)),
+        })
+    } $ {
+        public
+    }
+}

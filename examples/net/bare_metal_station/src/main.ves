@@ -1,0 +1,445 @@
+use Date
+use MQTT
+use Net::Card::VirtIO
+use Net::DHCP
+use Net::DHCP::Client
+use Net::DNS
+use Net::Ethernet
+use Net::IP
+use Net::IP::Header
+use Net::SNTP
+use Net::TCP
+use Net::UDP
+use Text::NumberText
+
+network_card: VirtIO::Registers at 0x1000_1000
+
+@type """
+All that the station knows of its network. finders look for the broker and for the time server, in
+this order. mark is a number that changes with everything that comes, for what nobody shall guess.
+"""
+type Station: record {
+    driver: VirtIO::Driver
+    port: Ethernet::Port<8>
+    host: IP::Host
+    lease: Client::Client
+    finders: [DNS::Finder; 2]
+    clock: SNTP::Clock
+    stream: TCP::Stream<2048>
+    broker: MQTT::Client<256, 16>
+    is_greeted: bool
+    tried_at: u32
+    mark: u64
+    reports: u32
+}
+
+var station_memory: Station $ {
+    zeroed
+}
+
+broker_name: text = "broker.station.example"
+
+time_name: text = "time.station.example"
+
+type Finder: usize ? 0..1
+
+at_broker: Finder = 0
+
+at_time: Finder = 1
+
+@doc """
+A station without an operating system. It drives its network card, gets an address, finds its broker
+by name, asks for the time, and reports every two seconds. What others say on station/say goes into
+its log.
+"""
+reactor Main {
+    owns card: VirtIO::Registers = network_card
+    owns memory: Region = packets
+    owns station: Station = station_memory
+    var ready: Maybe<VirtIO::Ready> = Nothing
+
+    on start {
+        ready = VirtIO::start(station.driver, card, memory)
+        own = VirtIO::read_name(card)
+        Ethernet::open(station.port, own, DHCP::nobody)
+        IP::open(station.host, DHCP::nobody)
+        station.mark = Bare::time_now() | 1
+        Client::clear(station.lease, station.host, own, make_next_mark(station))
+        each(0..1, (index) -> DNS::clear(station.finders[index]))
+        SNTP::clear(station.clock)
+        TCP::clear(station.stream)
+        MQTT::open(station.broker, 20)
+        _ = MQTT::subscribe(station.broker, "station/say", AtLeastOnce)
+
+        when ready {
+            Some(_) -> Log::info("the network card runs")
+            Nothing -> Log::info("there is no network card")
+        }
+    }
+
+    on every 1ms {
+        when ready {
+            Some(running) -> {
+                now = wrap(Bare::time_now() / 1_000_000, u32)
+                take_frames(running, station, card, memory, now)
+                ask_all(running, station, card, memory, now)
+                talk(running, station, card, memory, now)
+            }
+            Nothing -> none
+        }
+    }
+
+    on every 2s {
+        report(station, wrap(Bare::time_now() / 1_000_000, u32))
+    }
+}
+
+make_next_mark(change station: Station) = u32 {
+    station.mark = station.mark *% 0x5851_F42D_4C95_7F2D +% Bare::time_now() +% 1
+
+    wrap(station.mark >> 32, u32)
+}
+
+@function """
+Tells the broker what time it is here, once it is known.
+"""
+report(change station: Station, now: u32) = none {
+    stamp = when SNTP::find_time(station.clock, now) {
+        Some(stamp) -> stamp
+        Nothing -> ret
+    }
+
+    date = Date::from_seconds(clamp(stamp.seconds, Date::Seconds))
+    var words: Bounded<u8, 64> = Bounded()
+    put(words, "report ")
+    station.reports = station.reports +% 1
+    put_number(words, station.reports)
+    put(words, " at ")
+    put_number(words, date.year)
+    put(words, "-")
+    put_two(words, date.month)
+    put(words, "-")
+    put_two(words, date.day)
+    put(words, " ")
+    put_two(words, date.hour)
+    put(words, ":")
+    put_two(words, date.minute)
+    put(words, ":")
+    put_two(words, date.second)
+    _ = MQTT::publish(station.broker, "station/report", words, AtLeastOnce, false)
+}
+
+put(change list: Bounded<u8, 64>, words: [u8; ..64]) = none {
+    when length(list) + length(words) <= 64 {
+        true -> Bounded::append_all(list, words)
+        false -> none
+    }
+}
+
+put_number(change list: Bounded<u8, 64>, number: u32) = none {
+    put(list, NumberText::from_u64(number))
+}
+
+type TwoDigits: u8 ? 0..99
+
+put_two(change list: Bounded<u8, 64>, number: TwoDigits) = none {
+    put(list, [0x30 + number / 10, 0x30 + number % 10])
+}
+
+@function """
+Reads the frames that have come: answers about addresses, names and the time, and what the broker
+says.
+"""
+take_frames(
+    running: VirtIO::Ready,
+    change station: Station,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    now: u32,
+) = none {
+    for _ in 1..32 {
+        var front: Ethernet::Front = map(0..13, (_) -> 0)
+        var packet: Bounded<u8, 1500> = Bounded()
+
+        when VirtIO::receive(running, station.driver, card, memory, front, packet) {
+            true -> none
+            false -> ret
+        }
+
+        _ = make_next_mark(station)
+        var back: Ethernet::Front = front
+        var answer: Bounded<u8, 28> = Bounded()
+
+        when Ethernet::receive(station.port, front, packet, now, back, answer) {
+            NoNews -> none
+            Answer -> {
+                _ = VirtIO::send(running, station.driver, card, memory, back, answer)
+            }
+            Packet -> hear(running, station, card, memory, packet, now)
+        }
+    }
+}
+
+hear(
+    running: VirtIO::Ready,
+    change station: Station,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    packet: Bounded<u8, 1500>,
+    now: u32,
+) = none {
+    var answer: Bounded<u8, 1500> = Bounded()
+
+    part = when IP::receive(station.host, packet, answer) {
+        NoNews -> ret
+        Answer -> {
+            send(running, station, card, memory, answer, now)
+
+            ret
+        }
+        Came(part) -> part
+    }
+
+    message = when UDP::read(packet, part) {
+        Some(message) -> message
+        Nothing -> {
+            _ = TCP::receive(station.stream, packet, part, now)
+
+            ret
+        }
+    }
+
+    when Client::receive(station.lease, station.host, packet, message, now) {
+        true -> move(station)
+        false -> none
+    }
+
+    server = station.lease.network.names
+
+    for index in 0..1 {
+        _ = DNS::receive(station.finders[index], server, packet, message, now)
+    }
+
+    when DNS::find_address(station.finders[at_time], now) {
+        Some(address) -> when SNTP::receive(station.clock, address, packet, message, now) {
+            true -> Log::info("the time is known")
+            false -> none
+        }
+        Nothing -> none
+    }
+}
+
+@function """
+Begins again after the address of the station has changed or is gone.
+"""
+move(change station: Station) = none {
+    station.port.address = station.host.address
+    (a, b) = (station.host.address[0], station.host.address[1])
+    (c, d) = (station.host.address[2], station.host.address[3])
+    Log::info("the address is {a}.{b}.{c}.{d}")
+    TCP::clear(station.stream)
+    each(0..1, (index) -> DNS::clear(station.finders[index]))
+}
+
+@function """
+Sends the questions that are due: for an address, for the two names, and for the time.
+"""
+ask_all(
+    running: VirtIO::Ready,
+    change station: Station,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    now: u32,
+) = none {
+    had = station.host.address
+    var packet: Bounded<u8, 600> = Bounded()
+
+    when Client::transmit(station.lease, station.host, now, packet) {
+        true -> send(running, station, card, memory, packet, now)
+        false -> none
+    }
+
+    when station.host.address == had {
+        true -> none
+        false -> move(station)
+    }
+
+    when Client::has_address(station.lease, now) {
+        true -> none
+        false -> ret
+    }
+
+    for index in 0..1 {
+        find_name(station, index, now)
+        server = station.lease.network.names
+
+        when DNS::transmit(station.finders[index], station.host, server, now, packet) {
+            true -> send(running, station, card, memory, packet, now)
+            false -> none
+        }
+    }
+
+    seed = ((make_next_mark(station) as u64) << 32) | make_next_mark(station)
+
+    when DNS::find_address(station.finders[at_time], now) {
+        Some(server) -> when SNTP::transmit(
+            station.clock,
+            station.host,
+            server,
+            seed,
+            now,
+            packet,
+        ) {
+            true -> send(running, station, card, memory, packet, now)
+            false -> none
+        }
+        Nothing -> none
+    }
+}
+
+@function """
+Begins to look for a name when its address is not known, and ten seconds after a search in vain.
+"""
+find_name(change station: Station, index: Finder, now: u32) = none {
+    is_known = when DNS::find_address(station.finders[index], now) {
+        Some(_) -> true
+        Nothing -> false
+    }
+
+    is_resting = now -% station.finders[index].asked_at < 10_000
+
+    when station.finders[index].stage {
+        Asking -> ret
+        Idle -> none
+        Known -> when is_known {
+            true -> ret
+            false -> none
+        }
+        _ -> when is_resting {
+            true -> ret
+            false -> none
+        }
+    }
+
+    seed = make_next_mark(station)
+
+    _ = when index {
+        ^at_broker -> DNS::find(station.finders[index], broker_name, seed)
+        _ -> DNS::find(station.finders[index], time_name, seed)
+    }
+}
+
+@function """
+Keeps the stream to the broker, and passes on what goes over it.
+"""
+talk(
+    running: VirtIO::Ready,
+    change station: Station,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    now: u32,
+) = none {
+    when TCP::update_stage(station.stream, now) {
+        Closed -> open_stream(station, now)
+        Open -> talk_to_broker(station, now)
+        _ -> none
+    }
+
+    for _ in 1..4 {
+        var packet: Bounded<u8, 1500> = Bounded()
+
+        when TCP::transmit(station.stream, station.host, now, packet) {
+            true -> send(running, station, card, memory, packet, now)
+            false -> ret
+        }
+    }
+}
+
+@function """
+Opens the stream once the address of the broker is known, and tries it once a second.
+"""
+open_stream(change station: Station, now: u32) = none {
+    when now -% station.tried_at < 1000 {
+        true -> ret
+        false -> station.tried_at = now
+    }
+
+    when DNS::find_address(station.finders[at_broker], now) {
+        Some(address) -> {
+            own_port: u16 = 0xC000 | wrap(make_next_mark(station), u16)
+            station.is_greeted = false
+            TCP::open(station.stream, address, 1883, own_port, make_next_mark(station), now)
+        }
+        Nothing -> none
+    }
+}
+
+talk_to_broker(change station: Station, now: u32) = none {
+    when station.is_greeted {
+        true -> none
+        false -> station.is_greeted = MQTT::begin(station.broker, MQTT::make_card("station"), now)
+    }
+
+    var bytes: Bounded<u8, 512> = Bounded()
+    _ = TCP::read(station.stream, bytes)
+
+    for byte in bytes {
+        when MQTT::receive(station.broker, byte, now) {
+            Joined(_) -> Log::info("the broker is there")
+            Message -> show(station.broker.reader.body)
+            _ -> none
+        }
+    }
+
+    var line: Bounded<u8, 256> = Bounded()
+
+    when (TCP::count_free_bytes(station.stream) >= 256 and
+        MQTT::transmit(station.broker, now, line)) {
+        true -> {
+            _ = TCP::write(station.stream, line)
+        }
+        false -> none
+    }
+
+    when MQTT::is_lost(station.broker, now) or TCP::has_ended(station.stream) {
+        true -> TCP::cut(station.stream)
+        false -> none
+    }
+}
+
+show(words: [u8; ..256]) = none {
+    count = length(words)
+
+    sum = for byte in words, reduce total: u32 = 0 {
+        total +% byte
+    }
+
+    Log::info("somebody says {count} letters with the sum {sum}")
+}
+
+@function """
+Sends a packet to the computer that it goes to first. When its card is not known, the station asks
+for it, and whoever sent the packet sends it again.
+"""
+send(
+    running: VirtIO::Ready,
+    change station: Station,
+    change card: VirtIO::Registers,
+    change memory: Region,
+    packet: [u8; ..1500],
+    now: u32,
+) = none {
+    to: IP::Address = map(0..3, (index) -> Header::read_byte(packet, index + 16))
+    next = Client::find_next_computer(station.lease, to)
+
+    when Ethernet::find_front(station.port, next, now) {
+        Some(front) -> {
+            _ = VirtIO::send(running, station.driver, card, memory, front, packet)
+        }
+        Nothing -> {
+            var question: Bounded<u8, 28> = Bounded()
+            front = Ethernet::ask(station.port, question, next)
+            _ = VirtIO::send(running, station.driver, card, memory, front, question)
+        }
+    }
+}

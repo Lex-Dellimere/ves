@@ -1,0 +1,296 @@
+@module """
+Message signing of MAVLink 2 for links to drones.
+"""
+module Crypto::MAVLinkSigning {
+    use Crypto::Counters
+    use Crypto::Secrets
+    use Crypto::SHA256
+
+    @doc """
+    How far a packet may be behind, one minute in steps of 10 microseconds.
+    """
+    longest_delay: u64 = 6_000_000 $ {
+        public
+    }
+
+    signed_size: usize = 25
+
+    @type """
+    The key that both ends of a link share. The build erases it where its owner's path ends.
+    """
+    type Key: record {
+        bytes: secret [u8; 32]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    The latest time from one sender on one link.
+    """
+    type Stream: record {
+        system: u8
+        component: u8
+        link: u8
+        latest: u64
+    } $ {
+        public
+    }
+
+    @type """
+    What is known of up to 16 streams. A stream that is not known yet must be newer than floor, the
+    newest time from before the reset.
+    """
+    type Memory: record {
+        streams: Bounded<Stream, 16>
+        newest: u64
+        floor: u64
+    } $ {
+        public
+    }
+
+    @type """
+    What a receiver remembers. A fault does not take it back, so a packet that was taken before the
+    fault is not taken again. The newest time must survive a reset.
+    """
+    type Receiver: record {
+        memory: Memory
+    } $ {
+        public
+        sealed
+        kept
+    }
+
+    @type """
+    What came of a packet. The guide says what each refusal means.
+    """
+    type Verdict: choice -> u8 {
+        Accepted
+        NotSigned
+        WrongCode
+        TooLate
+        Repeated
+        OlderThanReset
+        NoRoom
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a key from 32 secret bytes.
+    """
+    make_key(bytes: secret [u8; 32]) = Key {
+        Key { bytes = bytes }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: Key) = none {
+        key.bytes = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Starts a receiver from the newest time it had stored, or from 0.
+    """
+    listen(newest: u64) = Receiver {
+        Receiver { memory = Memory { streams = Bounded(), newest = newest, floor = newest } }
+    } $ {
+        public
+    }
+
+    @function """
+    The newest time that came from anyone. Store it, and give it to listen after a reset.
+    """
+    read_newest(receiver: Receiver) = u64 {
+        receiver.memory.newest
+    } $ {
+        public
+    }
+
+    make_code(key: Key, packet: [u8; ..280], block: [u8; ..280]) = secret [u8; 6] {
+        var hasher = SHA256::start()
+        SHA256::add(hasher, key.bytes)
+        SHA256::add(hasher, packet)
+        SHA256::add(hasher, block)
+        digest = SHA256::finish(hasher)
+
+        map(0..5, (index) -> digest[index])
+    }
+
+    @function """
+    Gives the 13 bytes to send after a whole packet whose third byte is 1. The time counts steps of
+    10 microseconds since 1 January 2015.
+    """
+    sign(key: Key, link: u8, take time: Counters::Number, packet: [u8; ..280]) = Maybe<[u8; 13]> {
+        value = Counters::spend(time)
+
+        when is_ready(packet) and value < 0x1_0000_0000_0000 {
+            true -> {
+                var block: [u8; 13] = map(0..12, (_) -> 0)
+                block[0] = link
+
+                for index in 0..5 {
+                    block[index + 1] = wrap(value >> (index * 8), u8)
+                }
+
+                code = declassify(make_code(key, packet, block[0..6]))
+
+                for (index, byte) in enumerate(code) {
+                    block[index + 7] = byte
+                }
+
+                Some(block)
+            }
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    is_ready(packet: [u8; ..280]) = bool {
+        when length(packet) >= 12 and length(packet) <= 267 {
+            true -> {
+                is_marked = packet[0] == 0xFD and packet[2] == 1
+                is_marked and length(packet) == packet[1] + 12
+            }
+            false -> false
+        }
+    }
+
+    read_time(packet: [u8; ..280]) = u64 ? length(packet) >= 25 {
+        first: usize = length(packet) - 12
+
+        for index in 0..5, reduce time: u64 = 0 {
+            byte: u64 = packet[first + index]
+            time | (byte << (index * 8))
+        }
+    }
+
+    has_form(packet: [u8; ..280]) = bool {
+        when length(packet) >= signed_size {
+            true -> {
+                is_signed = packet[0] == 0xFD and packet[2] == 1
+                is_signed and length(packet) == packet[1] + signed_size
+            }
+            false -> false
+        }
+    }
+
+    is_same(one: Stream, two: Stream) = bool {
+        one.system == two.system and one.component == two.component and one.link == two.link
+    }
+
+    find_place(streams: Bounded<Stream, 16>, stream: Stream) = usize {
+        for (index, known) in enumerate(streams) {
+            when is_same(known, stream) {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        length(streams)
+    }
+
+    judge_first(change memory: Memory, stream: Stream) = Verdict {
+        when stream.latest > memory.floor or memory.floor == 0 {
+            true -> when length(memory.streams) < 16 {
+                true -> {
+                    Bounded::append(memory.streams, stream)
+                    Accepted
+                }
+                false -> NoRoom
+            }
+            false -> OlderThanReset
+        }
+    }
+
+    judge_next(change memory: Memory, stream: Stream) = Verdict {
+        place = find_place(memory.streams, stream)
+
+        when place < length(memory.streams) {
+            true -> {
+                before = memory.streams[place].latest
+                memory.streams[place].latest = max([before, stream.latest])
+
+                when stream.latest > before {
+                    true -> Accepted
+                    false -> Repeated
+                }
+            }
+            false -> judge_first(memory, stream)
+        }
+    }
+
+    is_signed_with(key: Key, packet: [u8; ..280]) = bool ? length(packet) >= 25 {
+        code: usize = length(packet) - 6
+        wanted = make_code(key, packet[0..(code - 1)], "")
+
+        Secrets::is_equal(wanted, packet[code..(length(packet) - 1)])
+    }
+
+    read_stream(packet: [u8; ..280]) = Stream ? length(packet) >= 25 {
+        Stream {
+            system = packet[5],
+            component = packet[6],
+            link = packet[length(packet) - 13],
+            latest = read_time(packet),
+        }
+    }
+
+    @function """
+    Says whether a packet counts, and why it does not. now counts steps of 10 microseconds since 1
+    January 2015, or is 0 without a clock.
+    """
+    judge(change receiver: Receiver, key: Key, now: u64, packet: [u8; ..280]) = Verdict {
+        when length(packet) >= signed_size {
+            true -> none
+            false -> ret NotSigned
+        }
+
+        when has_form(packet) {
+            true -> none
+            false -> ret NotSigned
+        }
+
+        when is_signed_with(key, packet) {
+            true -> none
+            false -> ret WrongCode
+        }
+
+        stream = read_stream(packet)
+        var memory = receiver.memory
+        memory.newest = max([memory.newest, stream.latest])
+        is_recent = stream.latest +| longest_delay >= max([now, memory.newest])
+
+        verdict: Verdict = when is_recent {
+            true -> judge_next(memory, stream)
+            false -> TooLate
+        }
+
+        receiver = Receiver { memory = memory }
+
+        verdict
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a packet is signed with the key, newer than every packet of its stream, and at
+    most a minute behind. It is judge without the reason.
+    """
+    accept(change receiver: Receiver, key: Key, now: u64, packet: [u8; ..280]) = bool {
+        when judge(receiver, key, now, packet) {
+            Accepted -> true
+            _ -> false
+        }
+    } $ {
+        public
+    }
+}

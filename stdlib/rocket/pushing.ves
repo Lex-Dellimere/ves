@@ -1,0 +1,302 @@
+@module """
+What the push sensor of a rocket tells: how hard something pushes it upward, and how fast it climbs
+by the sum of that.
+"""
+module Rocket::Pushing {
+    use Flight::Attitude
+    use Flight::Motion
+    use Flight::Rest
+    use Math::Float32
+    use Rocket::Climb
+    use Time
+
+    @type """
+    means is what the sensor says at rest, and Nothing until that is known or after a silence.
+    speed is the sum of the push since the launch, and fastest the most that it has been.
+    """
+    type Pushing: record {
+        rest: Rest::Rest
+        means: Maybe<Motion::Motion>
+        attitude: Attitude::Attitude
+        speed: Climb::Speed
+        fastest: Climb::Speed
+        gain: Climb::Gain
+        hearing: Hearing
+        feeling: Feeling
+    } $ {
+        public
+    }
+
+    @type """
+    changed_at is when the sensor last said another push than before.
+    """
+    type Hearing: record {
+        push: [Motion::Push; 3]
+        changed_at: Time::Moment
+        is_heard: bool
+    } $ {
+        public
+    }
+
+    @type """
+    heavy_at is when the rocket last felt half of its weight or more, and moving_at when something
+    last pushed it out of its rest.
+    """
+    type Feeling: record {
+        heavy_at: Time::Moment
+        moving_at: Time::Moment
+    } $ {
+        public
+    }
+
+    @type """
+    In g, as the sensor says it.
+    """
+    type Weight: f32 ? 0.0..200.0
+
+    gravity: f32 = 9.80665
+
+    @doc """
+    A push above the weight from which on a rocket is no longer at rest.
+    """
+    leaving_gain: f32 = 5.0 $ {
+        public
+    }
+
+    calm_gain: f32 = 3.0
+
+    @doc """
+    In g. A rest that is no weight comes from a broken sensor.
+    """
+    least_weight: f32 = 0.8
+
+    most_weight: f32 = 1.2
+
+    @doc """
+    A sensor in order has noise in its last bits, so one that says the same for so long is broken.
+    """
+    longest_silence: Time::Span = 100
+
+    @doc """
+    Nothing that stands on the ground or is carried feels no weight for so long.
+    """
+    weightless_time: Time::Span = 1000
+
+    @doc """
+    In metres a second. No hand throws a rocket so fast.
+    """
+    thrown_speed: f32 = 25.0
+
+    calm_time: Time::Span = 500
+
+    @function """
+    Gives a witness that hears only the push, for a rocket that stands on its pad.
+    """
+    make_pushing() = Pushing {
+        Pushing {
+            rest = Rest::make_rest(),
+            means = Nothing,
+            attitude = Attitude::make_attitude(),
+            speed = 0.0,
+            fastest = 0.0,
+            gain = 0.0,
+            hearing = Hearing { push = [0.0, 0.0, 0.0], changed_at = 0, is_heard = false },
+            feeling = Feeling { heavy_at = 0, moving_at = 0 },
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    On the pad the sensor learns what it says at rest. In the air only its turning tells where up
+    is, since a rocket that coasts feels no weight.
+    """
+    feel(
+        change pushing: Pushing,
+        motion: Maybe<Motion::Motion>,
+        is_on_pad: bool,
+        seconds: Attitude::Period,
+        now: Time::Moment,
+    ) = none {
+        listen(pushing, motion, now)
+
+        measured = when motion {
+            Some(measured) if pushing.hearing.is_heard -> measured
+            _ -> ret
+        }
+
+        when is_on_pad {
+            true -> learn_rest(pushing, measured)
+            false -> none
+        }
+
+        means = when pushing.means {
+            Some(means) -> means
+            Nothing -> ret
+        }
+
+        turned = Rest::correct(measured, means)
+        weightless = Motion::Motion { turning = turned.turning, push = [0.0, 0.0, 0.0] }
+        Attitude::follow(pushing.attitude, weightless, seconds)
+        pushing.gain = find_gain(pushing.attitude, measured.push, means.push)
+        pushing.speed = clamp(pushing.speed + pushing.gain * seconds, Climb::Speed)
+        pushing.fastest = max([pushing.fastest, pushing.speed])
+        note_feeling(pushing, measured.push, means.push, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the sensor speaks and knows its rest.
+    """
+    is_known(pushing: Pushing) = bool {
+        when pushing.means {
+            Some(_) -> true
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the rocket has felt hardly any push for a while, as it does when its motor is out.
+    """
+    is_weightless(pushing: Pushing, now: Time::Moment) = bool {
+        is_known(pushing) and Time::is_over(pushing.feeling.heavy_at, now, weightless_time)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the push looks like that of a whole launch: a high speed, and then two seconds
+    without weight.
+    """
+    is_thrown(pushing: Pushing, now: Time::Moment) = bool {
+        is_floating = Time::is_over(pushing.feeling.heavy_at, now, weightless_time *| 2)
+
+        is_known(pushing) and is_floating and pushing.fastest > thrown_speed
+    } $ {
+        public
+    }
+
+    @function """
+    Begins the sum of the push again.
+    """
+    forget_speed(change pushing: Pushing) = none {
+        pushing.speed = 0.0
+        pushing.fastest = 0.0
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the rocket has felt its weight for a while and nothing else.
+    """
+    is_calm(pushing: Pushing, now: Time::Moment) = bool {
+        is_known(pushing) and Time::is_over(pushing.feeling.moving_at, now, calm_time)
+    } $ {
+        public
+    }
+
+    listen(change pushing: Pushing, motion: Maybe<Motion::Motion>, now: Time::Moment) = none {
+        when motion {
+            Some(measured) if not is_same(measured.push, pushing.hearing.push) -> {
+                pushing.hearing = Hearing {
+                    push = measured.push,
+                    changed_at = now,
+                    is_heard = true,
+                }
+            }
+            _ -> when Time::is_over(pushing.hearing.changed_at, now, longest_silence) {
+                true -> forget(pushing)
+                false -> none
+            }
+        }
+    }
+
+    is_same(one: [Motion::Push; 3], other: [Motion::Push; 3]) = bool {
+        all(0..2, (axis) -> one[axis] == other[axis])
+    }
+
+    @function """
+    The sum of the push has a hole after a silence, so it says nothing any more.
+    """
+    forget(change pushing: Pushing) = none {
+        pushing.hearing.is_heard = false
+        pushing.rest = Rest::make_rest()
+        pushing.means = Nothing
+        pushing.gain = 0.0
+        forget_speed(pushing)
+    }
+
+    @function """
+    The first pushes of a motor are no rest, although the rocket does not turn.
+    """
+    learn_rest(change pushing: Pushing, measured: Motion::Motion) = none {
+        when pushing.gain > leaving_gain {
+            true -> {
+                pushing.rest = Rest::make_rest()
+
+                ret
+            }
+            false -> none
+        }
+
+        when Rest::add(pushing.rest, measured) {
+            Some(means) -> take_rest(pushing, means)
+            Nothing -> none
+        }
+    }
+
+    take_rest(change pushing: Pushing, means: Motion::Motion) = none {
+        weight = find_size(means.push)
+        pushing.rest = Rest::make_rest()
+        forget_speed(pushing)
+
+        when weight > least_weight and weight < most_weight {
+            true -> {
+                pushing.means = Some(means)
+                Attitude::settle(pushing.attitude, means.push)
+            }
+            false -> pushing.means = Nothing
+        }
+    }
+
+    @function """
+    How much faster the rocket climbs, without its weight. What the sensor says at rest is one g,
+    whatever it is.
+    """
+    find_gain(
+        attitude: Attitude::Attitude,
+        push: [Motion::Push; 3],
+        resting: [Motion::Push; 3],
+    ) = Climb::Gain {
+        down = Attitude::find_down(attitude)
+        lift: f32 = push[0] * down[0] + push[1] * down[1] + push[2] * down[2]
+
+        clamp((0.0 - lift - find_size(resting)) * gravity, Climb::Gain)
+    }
+
+    find_size(push: [Motion::Push; 3]) = Weight {
+        square: f32 = push[0] * push[0] + push[1] * push[1] + push[2] * push[2]
+
+        clamp(Float32::square_root(max([square, 0.0])), Weight)
+    }
+
+    note_feeling(
+        change pushing: Pushing,
+        push: [Motion::Push; 3],
+        resting: [Motion::Push; 3],
+        now: Time::Moment,
+    ) = none {
+        when find_size(push) * 2.0 >= find_size(resting) {
+            true -> pushing.feeling.heavy_at = now
+            false -> none
+        }
+
+        when pushing.gain > calm_gain or pushing.gain < 0.0 - calm_gain {
+            true -> pushing.feeling.moving_at = now
+            false -> none
+        }
+    }
+}

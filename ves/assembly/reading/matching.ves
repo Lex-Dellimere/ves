@@ -1,0 +1,326 @@
+module Assembly::Reading::Matching {
+    use Assembly::Reading::Classes
+    use Assembly::Reading::Rules
+    use Assembly::Reading::State
+    use Assembly::Reading::Table
+    use Assembly::Reading::Values
+    use Assembly::Processors::X86Operands
+    use Source::Words
+    use Work
+
+    type Match: record {
+        fits: bool
+        fields: [u32; 26]
+        has_field: [bool; 26]
+        fixup: Classes::Encoded
+        written_class: [u32; 26]
+    } $ {
+        public
+    }
+
+    no_match: Match = Match {
+        fits = false,
+        fields = map(0..25, (_) -> 0),
+        has_field = map(0..25, (_) -> false),
+        fixup = Classes::refused,
+        written_class = map(0..25, (_) -> 0),
+    }
+
+    is_hash(work: Work::Tables, at: u32) = bool {
+        token = work.tokens.list[at]
+
+        token.kind == BadCharacter and work.files.bytes[token.start] == 0x23
+    }
+
+    word_at(work: Work::Tables, at: u32) = u32 -> Table::spoken(work, work.tokens.list[at].word)
+
+    type Letter: u8 ? 0..25 $ {
+        public
+    }
+
+    place_of(letter: u8) = Letter {
+        clamp(letter -| 0x61, Letter)
+    } $ {
+        public
+    }
+
+    match(change work: Work::Tables, number: u32, first: u32, last: u32) = Match {
+        entry = work.assembly.entries[number]
+        work.assembly.memory = X86Operands::empty
+        var found: Match = no_match
+        var at: u32 = first
+        hash = Words::add_text(work.words, "#")
+
+        for index in 1..entry.count {
+            piece = work.assembly.pieces[(entry.first +% index) -% 1]
+
+            when (piece.letter, piece.word == hash) {
+                (0, true) -> {
+                    when at < last and is_hash(work, at) {
+                        true -> at = at +% 1
+                        false -> none
+                    }
+                }
+                (0, false) -> {
+                    word = word_at(work, at)
+
+                    when at < last and word == piece.word and word != 0 {
+                        true -> at = at +% 1
+                        false -> ret no_match
+                    }
+                }
+                _ -> {
+                    next = read_operand(work, piece, at, last, found)
+
+                    when next {
+                        0 -> ret no_match
+                        _ -> at = next
+                    }
+                }
+            }
+        }
+
+        fits = at == last and Rules::hold(work, entry, found.fields)
+        found.fits = fits
+
+        found
+    } $ {
+        public
+    }
+
+    read_operand(
+        change work: Work::Tables,
+        piece: State::Piece,
+        at: u32,
+        last: u32,
+        change found: Match,
+    ) = u32 {
+        when at < last {
+            true -> none
+            false -> ret 0
+        }
+
+        letter = place_of(piece.letter)
+
+        when Words::letter(work.words, piece.class, 0) == 0x5F {
+            true -> ret read_list(work, piece, at, last, found)
+            false -> none
+        }
+
+        when work.settings.machine {
+            X86Machine -> {
+                kind = X86Operands::kind_of(work, piece.class)
+
+                when kind.is_memory {
+                    true -> ret read_either(work, kind, letter, at, last, found)
+                    false -> none
+                }
+            }
+            _ -> none
+        }
+
+        when Table::has_names(work, piece.class) {
+            true -> {
+                word = word_at(work, at)
+
+                value = when Table::find_name(work, piece.class, word) {
+                    Some(number) -> number
+                    Nothing -> ret 0
+                }
+
+                when found.has_field[letter] and found.fields[letter] != value {
+                    true -> ret 0
+                    false -> none
+                }
+
+                found.fields[letter] = value
+                found.has_field[letter] = true
+                found.written_class[letter] = piece.class
+
+                ret at +% 1
+            }
+            false -> none
+        }
+
+        var reading: Values::Reading = Values::Reading {
+            at = at,
+            end = last,
+            is_good = true,
+            nested = 0,
+        }
+
+        when is_hash(work, at) {
+            true -> reading.at = at +% 1
+            false -> none
+        }
+
+        value = Values::read(work, reading)
+
+        when reading.is_good {
+            true -> none
+            false -> ret 0
+        }
+
+        encoded = Classes::encode(work, piece.class, value, work.assembly.place)
+
+        when encoded.fits {
+            true -> none
+            false -> ret 0
+        }
+
+        found.fields[letter] = encoded.bits
+        found.has_field[letter] = true
+
+        when encoded.has_fixup {
+            true -> found.fixup = encoded
+            false -> none
+        }
+
+        reading.at
+    }
+
+    read_either(
+        change work: Work::Tables,
+        kind: X86Operands::Kind,
+        letter: Letter,
+        at: u32,
+        last: u32,
+        change found: Match,
+    ) = u32 {
+        class = X86Operands::register_class(work, kind.bits)
+        found.written_class[letter] = class
+        found.has_field[letter] = true
+
+        when kind.takes_register {
+            true -> when Table::find_name(work, class, word_at(work, at)) {
+                Some(number) -> {
+                    work.assembly.memory = X86Operands::empty
+                    found.fields[letter] = number
+
+                    ret at +% 1
+                }
+                Nothing -> none
+            }
+            false -> none
+        }
+
+        X86Operands::read_memory(work, kind, at, last)
+    }
+
+    type Small: u32 ? 0..31
+
+    read_list(
+        change work: Work::Tables,
+        piece: State::Piece,
+        at: u32,
+        last: u32,
+        change found: Match,
+    ) = u32 {
+        letter = place_of(piece.letter)
+        found.written_class[letter] = piece.class
+        found.has_field[letter] = true
+        var mask: u32 = 0
+
+        _ = for _ in 1..64, reduce here: u32 = at {
+            first = when Table::find_name(work, piece.class, word_at(work, here)) {
+                Some(value) -> value
+                Nothing -> ret 0
+            }
+
+            is_range = here +% 2 < last and work.tokens.list[here +% 1].word == Words::mark_minus
+
+            end = when is_range {
+                true -> when Table::find_name(work, piece.class, word_at(work, here +% 2)) {
+                    Some(value) -> value
+                    Nothing -> ret 0
+                }
+                false -> first
+            }
+
+            for register in first..end {
+                one: u32 = 1
+                mask = mask | (one << clamp(register, Small))
+            }
+
+            next = when is_range {
+                true -> here +% 3
+                false -> here +% 1
+            }
+
+            goes_on = next < last and work.tokens.list[next].word == Words::mark_comma
+
+            when goes_on {
+                true -> next +% 1
+                false -> {
+                    is_many = Words::letter(work.words, piece.class, 1) == 0x6D
+
+                    when is_many and (mask & (mask -% 1)) == 0 {
+                        true -> ret 0
+                        false -> none
+                    }
+
+                    found.fields[letter] = mask
+
+                    ret next
+                }
+            }
+        }
+
+        0
+    }
+
+    is_register(work: Work::Tables, class: u32, register_bits: u32) = bool {
+        limit: u32 = 1 << clamp(register_bits, Small)
+        is_list = class == 0 or Words::letter(work.words, class, 0) == 0x5F
+        fits = all(work.assembly.names, (name) -> name.class != class or name.value < limit)
+
+        fits and not is_list
+    }
+
+    bits_of(work: Work::Tables, entry: State::Entry, found: Match, register_bits: u32) = u64 {
+        var taken: [u32; 26] = map(0..25, (_) -> 0)
+        total: u32 = entry.size * 8
+        var widths: [u32; 26] = map(0..25, (_) -> 32)
+
+        for place in 0..25 {
+            when is_register(work, found.written_class[place], register_bits) {
+                false -> none
+                true -> widths[place] = width_of(entry, 0x61 + place, total, register_bits)
+            }
+        }
+
+        for back in 1..total, reduce bits_done: u64 = 0 {
+            letter = entry.pattern[total -% back]
+            here: u32 = back -% 1
+
+            one: u64 = when letter {
+                0x31 -> 1
+                0x61..0x7A -> {
+                    place = place_of(letter)
+                    count = taken[place]
+                    taken[place] = count +% 1
+                    (found.fields[place] >> clamp(count % max([widths[place], 1]), Small)) & 1
+                }
+                _ -> 0
+            }
+
+            bits_done | (one << clamp(here, Shift))
+        }
+    } $ {
+        public
+    }
+
+    type Shift: u32 ? 0..63
+
+    width_of(entry: State::Entry, letter: u8, total: u32, register_bits: u32) = u32 {
+        amount: u32 = wrap(count(1..total, (at) -> entry.pattern[at -% 1] == letter), u32)
+
+        when (register_bits, amount) {
+            (4, 6) -> 3
+            (4, 8) -> 4
+            (5, 10) -> 5
+            (5, 15) -> 5
+            _ -> 32
+        }
+    }
+}

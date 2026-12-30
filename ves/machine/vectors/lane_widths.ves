@@ -1,0 +1,233 @@
+module Machine::Vectors::LaneWidths {
+    use IR::Program
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Machine::Vectors::VectorSteps
+    use Machine::Vectors::VectorTargets
+    use Work
+
+    exact: u8 = 8
+
+    find(change work: Work::Tables) = none {
+        settle_products(work)
+
+        for index in 1..length(work.vectors.contributions) {
+            need_contribution(work, VectorNodes::contribution(work, index - 1))
+        }
+
+        count = length(work.vectors.nodes)
+
+        for back in 1..(count - 1) {
+            when VectorReasons::is_refused(work) {
+                true -> ret
+                false -> none
+            }
+
+            settle(work, (count - back) as u32)
+        }
+    } $ {
+        public
+    }
+
+    settle_products(change work: Work::Tables) = none {
+        for index in 1..length(work.vectors.contributions) {
+            held = work.vectors.contributions[index - 1]
+            total = work.vectors.carried[held.total]
+            value = VectorNodes::plain(work, held.node)
+            node = work.vectors.nodes[value]
+            is_product = node.kind == MultiplyLanes and node.constant == 0
+            is_sum = held.kind == TotalAdd and held.mask == 0 and total.width >= 4
+            is_joined = has_small_factors(work, node) and not stays_product(work, node)
+
+            when is_product and is_sum and is_joined {
+                true -> {
+                    work.vectors.contributions[index - 1].kind = TotalProducts
+                    work.vectors.contributions[index - 1].node = value
+                }
+                false -> none
+            }
+        }
+    }
+
+    stays_product(work: Work::Tables, node: VectorNodes::Node) = bool {
+        first = work.vectors.nodes[node.first]
+        second = work.vectors.nodes[node.second]
+        are_signed = VectorNodes::fits_signed(first, 1) and VectorNodes::fits_signed(second, 1)
+
+        are_unsigned = (VectorNodes::fits_unsigned(first, 1) and
+            VectorNodes::fits_unsigned(second, 1))
+
+        VectorTargets::widens_products(work, 2) and (are_signed or are_unsigned)
+    }
+
+    has_small_factors(work: Work::Tables, node: VectorNodes::Node) = bool {
+        (VectorNodes::fits_signed(work.vectors.nodes[node.first], 2) and
+            VectorNodes::fits_signed(work.vectors.nodes[node.second], 2))
+    }
+
+    need_contribution(change work: Work::Tables, held: VectorNodes::Contribution) = none {
+        when held.mask {
+            0 -> none
+            _ -> need(work, held.mask, exact)
+        }
+
+        when held.kind {
+            TotalProducts -> {
+                node = work.vectors.nodes[held.node]
+                need(work, node.first, exact)
+                need(work, node.second, exact)
+            }
+            TotalLeast -> need(work, held.node, exact)
+            TotalMost -> need(work, held.node, exact)
+            _ -> need(work, held.node, work.vectors.carried[held.total].width)
+        }
+    }
+
+    need(change work: Work::Tables, number: u32, bytes: u8) = none {
+        held = work.vectors.nodes[number]
+
+        when held.bad {
+            NoReason -> none
+            reason -> {
+                VectorReasons::refuse(work, reason, work.vectors.reason_node)
+
+                ret
+            }
+        }
+
+        when held.carries {
+            0 -> work.vectors.nodes[number].demand = max([held.demand, bytes])
+            _ -> VectorReasons::refuse(work, CarriesValue, work.vectors.reason_node)
+        }
+    }
+
+    settle(change work: Work::Tables, number: u32) = none {
+        node = work.vectors.nodes[number]
+
+        when node.kind {
+            StoreLanes -> {
+                need(work, node.first, node.size)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when node.demand {
+            0 -> ret
+            _ -> none
+        }
+
+        range_width = VectorNodes::width_of(node.low, node.high)
+        least = min([range_width, node.demand])
+
+        when node.kind {
+            FillLanes -> none
+            CountLanes -> set(work, number, least)
+            LoadLanes -> set(work, number, node.size)
+            AddLanes -> need_both(work, number, node, least)
+            SubtractLanes -> need_both(work, number, node, least)
+            MultiplyLanes -> need_both(work, number, node, least)
+            AndLanes -> settle_bits(work, number, node, least)
+            OrLanes -> settle_bits(work, number, node, least)
+            XorLanes -> settle_bits(work, number, node, least)
+            ShiftLeftLanes -> settle_left(work, number, node, least)
+            ShiftRightLanes -> settle_right(work, number, node)
+            ShiftRightSignedLanes -> settle_right(work, number, node)
+            SignLanes -> {
+                set(work, number, node.size)
+                need(work, node.first, node.size)
+            }
+            SameLanes -> {
+                set(work, number, least)
+                need(work, node.first, least)
+            }
+            EqualLanes -> settle_pair(work, number, node)
+            GreaterLanes -> settle_pair(work, number, node)
+            LeastLanes -> settle_pair(work, number, node)
+            MostLanes -> settle_pair(work, number, node)
+            TruthLanes -> need(work, node.first, exact)
+            SelectLanes -> {
+                set(work, number, least)
+                need(work, node.first, exact)
+                need(work, node.second, least)
+                need(work, node.third, least)
+            }
+            AddHeldLanes -> settle_held(work, number, node)
+            SubtractHeldLanes -> settle_held(work, number, node)
+            HoldLanes -> {
+                set(work, number, node.size)
+                need(work, node.first, exact)
+            }
+            _ -> VectorReasons::refuse(work, LacksInstruction, work.vectors.reason_node)
+        }
+    }
+
+    set(change work: Work::Tables, number: u32, width: u8) = none {
+        work.vectors.nodes[number].width = width
+    }
+
+    need_both(change work: Work::Tables, number: u32, node: VectorNodes::Node, width: u8) = none {
+        set(work, number, width)
+        need(work, node.first, width)
+        need(work, node.second, width)
+    }
+
+    settle_bits(change work: Work::Tables, number: u32, node: VectorNodes::Node, width: u8) = none {
+        when node.is_mask {
+            true -> {
+                need(work, node.first, exact)
+                need(work, node.second, exact)
+            }
+            false -> need_both(work, number, node, width)
+        }
+    }
+
+    settle_pair(change work: Work::Tables, number: u32, node: VectorNodes::Node) = none {
+        first = work.vectors.nodes[node.first]
+        second = work.vectors.nodes[node.second]
+        width = VectorNodes::common_width(first, second)
+
+        work.vectors.nodes[number].is_signed = (VectorNodes::fits_signed(first, width) and
+            VectorNodes::fits_signed(second, width))
+
+        set(work, number, width)
+        need(work, node.first, exact)
+        need(work, node.second, exact)
+    }
+
+    settle_held(change work: Work::Tables, number: u32, node: VectorNodes::Node) = none {
+        set(work, number, node.size)
+        need(work, node.first, exact)
+        need(work, node.second, exact)
+    }
+
+    width_for_count(work: Work::Tables, node: VectorNodes::Node, width: u8) = u8 {
+        most = work.vectors.nodes[node.second].high.low
+
+        for power in 0..3, reduce found: u8 = width {
+            bytes: u8 = 1 << power
+            is_wide_enough = bytes >= width and most < bytes * 8
+
+            when is_wide_enough {
+                true -> ret bytes
+                false -> found
+            }
+        }
+    }
+
+    settle_left(change work: Work::Tables, number: u32, node: VectorNodes::Node, width: u8) = none {
+        chosen = width_for_count(work, node, width)
+        set(work, number, chosen)
+        need(work, node.first, chosen)
+        need(work, node.second, exact)
+    }
+
+    settle_right(change work: Work::Tables, number: u32, node: VectorNodes::Node) = none {
+        first = work.vectors.nodes[node.first]
+        width = VectorNodes::width_of(first.low, first.high)
+        set(work, number, width_for_count(work, node, width))
+        need(work, node.first, exact)
+        need(work, node.second, exact)
+    }
+}

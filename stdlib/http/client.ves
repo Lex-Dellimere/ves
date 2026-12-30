@@ -1,0 +1,222 @@
+@module """
+The asking half of HTTP 1.1 (RFC 9112): it writes a question to a server and reads the reply.
+"""
+module HTTP::Client {
+    use HTTP
+    use HTTP::Reader
+    use HTTP::ReplyBody
+    use HTTP::ReplyFront
+    use Text::NumberText
+
+    @type """
+    What comes next in a reply.
+    """
+    type Stage: choice -> u8 {
+        InVersion
+        InStatus
+        InReason
+        InName
+        InValue
+        InBody
+        InPieceSize
+        InPieceNote
+        InPiece
+        BehindPiece
+        InTrailer
+        Over
+    } $ {
+        public
+    }
+
+    @type """
+    How the end of a body is known: there is none, by its size, by pieces with a size each, or by
+    the end of the stream (RFC 9112, 6.3).
+    """
+    type Length: choice -> u8 {
+        NoBody
+        BySize
+        ByPieces
+        ByEnd
+    } $ {
+        public
+    }
+
+    @type """
+    status is a number such as 200 or 404, and count that of all bytes in the body. body holds the
+    first of them, or those since the program has cleared it. is_cut says that some had no room.
+    """
+    type Reply<room: usize>: record {
+        status: u16
+        body: Bounded<u8, room>
+        count: u32
+        is_cut: bool
+        stage: Stage
+        length: Length
+        left: u32
+        has_digit: bool
+        is_head: bool
+        front: ReplyFront::Front
+    } $ {
+        public
+    }
+
+    @type """
+    Whole: the reply is there. is_cut says that body had no room for all of it. Broken: this is no
+    HTTP, or it ended too early.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Whole
+        Broken
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a question into a line. host is the name of the server, with :port when that is not 80.
+    Gives false, and leaves the line empty, without room or when a text has a wrong letter.
+    """
+    ask(change line: Bounded<u8, space>, host: [u8; ..256], path: [u8; ..256]) = bool {
+        write(line, "GET ", host, path, "", "")
+    } $ {
+        public
+    }
+
+    @function """
+    Like ask, with a body for the server. kind names what the body is, such as application/json.
+    """
+    send(
+        change line: Bounded<u8, space>,
+        host: [u8; ..256],
+        path: [u8; ..256],
+        kind: [u8; ..64],
+        body: [u8; ..65_535],
+    ) = bool {
+        length(kind) > 0 and write(line, "POST ", host, path, kind, body)
+    } $ {
+        public
+    }
+
+    write(
+        change line: Bounded<u8, space>,
+        method: [u8; ..8],
+        host: [u8; ..256],
+        path: [u8; ..256],
+        kind: [u8; ..64],
+        body: [u8; ..65_535],
+    ) = bool {
+        Bounded::clear(line)
+        is_right = is_word(host) and is_path(path) and is_text(kind)
+        is_asked = is_right and add(line, method) and add(line, path)
+        is_named = is_asked and add(line, " HTTP/1.1\r\nHost: ") and add(line, host)
+        is_front = is_named and add(line, "\r\nConnection: close\r\n")
+        is_whole = is_front and add_body(line, kind, body)
+
+        when is_whole {
+            true -> none
+            false -> Bounded::clear(line)
+        }
+
+        is_whole
+    }
+
+    @function """
+    Ends the front, with the lines about the body when there is a kind.
+    """
+    add_body(change line: Bounded<u8, space>, kind: [u8; ..64], body: [u8; ..65_535]) = bool {
+        when length(kind) {
+            0 -> ret add(line, "\r\n")
+            _ -> none
+        }
+
+        is_kind = add(line, "Content-Type: ") and add(line, kind)
+        is_named = is_kind and add(line, "\r\nContent-Length: ")
+        is_sized = is_named and add(line, NumberText::from_u64(length(body) as u64))
+
+        is_sized and add(line, "\r\n\r\n") and add(line, body)
+    }
+
+    add(change line: Bounded<u8, space>, words: [u8; ..65_535]) = bool {
+        when length(line) + length(words) <= space {
+            true -> {
+                Bounded::append_all(line, words)
+                true
+            }
+            false -> false
+        }
+    }
+
+    @function """
+    A letter outside of these could end the line and begin another one.
+    """
+    is_word(text: [u8; ..256]) = bool {
+        length(text) > 0 and all(text, (letter) -> letter > 0x20 and letter < 0x7F)
+    }
+
+    is_path(path: [u8; ..256]) = bool {
+        when path {
+            [0x2F, ..] -> is_word(path)
+            _ -> false
+        }
+    }
+
+    is_text(text: [u8; ..64]) = bool -> all(text, (letter) -> letter >= 0x20 and letter < 0x7F)
+
+    @function """
+    Call it before each question. is_head says that it was a HEAD, whose reply has no body.
+    """
+    clear(change reply: Reply<room>, is_head: bool) = none {
+        reply.status = 0
+        Bounded::clear(reply.body)
+        reply.count = 0
+        reply.is_cut = false
+        reply.stage = InVersion
+        reply.length = ByEnd
+        reply.left = 0
+        reply.has_digit = false
+        reply.is_head = is_head
+        reply.front = ReplyFront::nothing_yet
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the next byte of a reply. Bytes behind a whole or a broken one bring no news.
+    """
+    receive(change reply: Reply<room>, byte: untrusted u8) = News {
+        letter = validate(byte)
+
+        news = when reply.stage {
+            Over -> ret NoNews
+            InBody -> ReplyBody::take_byte(reply, letter)
+            InPiece -> ReplyBody::take_byte(reply, letter)
+            _ -> ReplyFront::take_letter(reply, letter)
+        }
+
+        when news {
+            NoNews -> none
+            _ -> reply.stage = Over
+        }
+
+        news
+    } $ {
+        public
+    }
+
+    @function """
+    Call it once when the stream has ended. A body without a size ends with it.
+    """
+    end(change reply: Reply<room>) = News {
+        is_there = reply.stage == InBody and reply.length == ByEnd
+        is_over = reply.stage == Over
+        reply.stage = Over
+
+        when (is_over, is_there) {
+            (true, _) -> NoNews
+            (false, true) -> Whole
+            (false, false) -> Broken
+        }
+    } $ {
+        public
+    }
+}

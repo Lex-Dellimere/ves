@@ -1,0 +1,354 @@
+module Check::Evaluation::Instructions {
+    use Base::Wide
+    use Check::Evaluation::Expressions
+    use Check::Calling::Functions
+    use Check::Calling::LibraryCalls
+    use Check::Naming::Lookup
+    use Check::Calling::NativeCalls
+    use Check::Evaluation::Operators
+    use Check::Looping::Places
+    use Check::Memory::ReservedMemory
+    use Check::Sharing::SharedValues
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Project::Settings
+    use Prove::Facts
+    use Prove::Questions
+    use SmallThumb::Selection::Allowed
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    machine_of(word: u32) = Settings::Machine {
+        when word {
+            ^Words::word_thumb -> ThumbMachine
+            ^Words::word_x86 -> X86Machine
+            ^Words::word_riscv -> RISCVMachine
+            _ -> NoMachine
+        }
+    }
+
+    machine_in(work: Work::Tables, body: u32) = Settings::Machine {
+        _ = for _ in 1..8, reduce at: u32 = body {
+            item = work.tree.nodes[at]
+            path = work.tree.nodes[item.first]
+
+            is_native = (item.kind == CallNode and item.first != 0 and
+                path.word == Words::name_native)
+
+            when (item.kind == BlockNode and item.count == 1, is_native and item.count > 0) {
+                (true, _) -> Tree::child(work.tree, item, 0)
+                (false, true) -> {
+                    when machine_of(item.word) {
+                        NoMachine -> none
+                        machine -> ret machine
+                    }
+
+                    Tree::child(work.tree, item, 0)
+                }
+                (false, false) -> ret NoMachine
+            }
+        }
+
+        NoMachine
+    }
+
+    pattern_in(work: Work::Tables, body: u32) = u32 {
+        _ = for _ in 1..8, reduce at: u32 = body {
+            item = work.tree.nodes[at]
+            _ = item.count != 0 or ret 0
+            inner = Tree::child(work.tree, item, 0)
+
+            when item.kind == CallNode and machine_of(item.word) != NoMachine {
+                true -> ret work.tree.nodes[inner].word
+                false -> inner
+            }
+        }
+
+        0
+    }
+
+    is_on_core(change work: Work::Tables, body: u32) = bool {
+        _ = work.settings.is_small or ret true
+
+        Allowed::has_pattern(work, pattern_in(work, body))
+    }
+
+    is_instruction(work: Work::Tables, number: u32) = bool {
+        declaration = work.names.list[number]
+        item = work.tree.nodes[declaration.node]
+        is_library = work.names.modules[declaration.module_number].is_library
+
+        when is_library and item.kind == FunctionItem {
+            true -> none
+            false -> ret false
+        }
+
+        machine_in(work, Tree::child(work.tree, item, Tree::function_body)) != NoMachine
+    } $ {
+        public
+    }
+
+    takes_handle(work: Work::Tables, number: u32, wanted: u32) = bool {
+        item = work.tree.nodes[work.names.list[number].node]
+
+        any(
+            Tree::function_parameters..(item.count - 1),
+            (index) -> (
+                work.tree.nodes[work.tree.nodes[Tree::child(work.tree, item, index)].first].word ==
+                wanted),
+        )
+    }
+
+    takes_ports(work: Work::Tables, number: u32) = bool {
+        takes_handle(work, number, Words::name_io_ports)
+    } $ {
+        public
+    }
+
+    takes_the_chip(change work: Work::Tables, number: u32) = bool {
+        takes_handle(work, number, Words::name_core) or takes_ports(work, number)
+    } $ {
+        public
+    }
+
+    may_run(change work: Work::Tables, node: u32, number: u32) = bool {
+        declaration = work.names.list[number]
+        item = work.tree.nodes[declaration.node]
+        body = Tree::child(work.tree, item, Tree::function_body)
+        is_here = machine_in(work, body) == work.settings.machine and is_on_core(work, body)
+        is_process = work.settings.ground == LinuxGround and takes_the_chip(work, number)
+
+        when is_here and not is_process {
+            true -> ret true
+            false -> none
+        }
+
+        Report::start(work, 1203, node)
+        Report::word(work, work.names.modules[declaration.module_number].path)
+        Report::add(work, "::")
+        Report::word(work, declaration.word)
+
+        when is_here {
+            true -> Report::add(work, " is not allowed in a Linux process")
+            false -> Report::add(work, " is an instruction this processor does not have")
+        }
+
+        Report::finish(work)
+
+        false
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, node: u32, item: Tree::Node, expected: u32) = Terms::Term {
+        is_library = work.names.modules[work.scope.module_number].is_library
+
+        when is_library {
+            true -> none
+            false -> ret NativeCalls::call(work, node, item, expected)
+        }
+
+        when item.word {
+            ^Words::word_thumb -> write(work, node, item, expected)
+            ^Words::word_x86 -> write(work, node, item, expected)
+            ^Words::word_riscv -> write(work, node, item, expected)
+            ^Words::word_means -> with_meaning(work, node, item, expected)
+            ^Words::word_within -> narrow(work, node, item, expected)
+            ^Words::word_atomic_add -> SharedValues::exchange(work, node, item, SharedValues::add)
+            ^Words::word_atomic_and -> SharedValues::exchange(
+                work,
+                node,
+                item,
+                SharedValues::and_bits,
+            )
+            ^Words::word_atomic_or -> SharedValues::exchange(
+                work,
+                node,
+                item,
+                SharedValues::or_bits,
+            )
+            ^Words::word_atomic_xor -> SharedValues::exchange(
+                work,
+                node,
+                item,
+                SharedValues::xor_bits,
+            )
+            ^Words::word_atomic_swap -> SharedValues::exchange(work, node, item, SharedValues::swap)
+            ^Words::word_need -> need(work, node, item)
+            ^Words::word_allocator_memory -> ReservedMemory::allocator_memory(work)
+            _ -> NativeCalls::call(work, node, item, expected)
+        }
+    } $ {
+        public
+    }
+
+    has_whole_instructions(work: Work::Tables, pattern: u32) = bool {
+        count = Words::size_of(work.words, pattern)
+
+        (bits, good) = for index in 1..count, reduce state: (u32, bool) = (0, true) {
+            (bits, good) = state
+
+            when Words::letter(work.words, pattern, (index -% 1) as u32) {
+                0x20 -> state
+                0x3B -> (0, good and (bits == 16 or bits == 32))
+                _ -> (bits +% 1, good)
+            }
+        }
+
+        good and (bits == 16 or bits == 32)
+    }
+
+    write(change work: Work::Tables, node: u32, item: Tree::Node, expected: u32) = Terms::Term {
+        pattern = work.tree.nodes[Tree::child(work.tree, item, 0)]
+
+        when item.word == Words::word_x86 or has_whole_instructions(work, pattern.word) {
+            true -> none
+            false -> {
+                Report::simple(
+                    work,
+                    1203,
+                    node,
+                    "an instruction has 16 or 32 bits, and ; stands between two of them",
+                )
+
+                ret Terms::broken
+            }
+        }
+
+        mark: u32 = length(work.arguments)
+
+        for index in 1..(item.count - 1) {
+            given = Tree::child(work.tree, item, index)
+            term = Expressions::value(work, given, 0)
+
+            when term.form {
+                ValueTerm -> Bounded::append(work.arguments, term.value)
+                _ -> {
+                    Bounded::shorten(work.arguments, mark)
+                    Report::simple(work, 510, given, "an instruction takes numbers")
+
+                    ret Terms::broken
+                }
+            }
+        }
+
+        entry = work.types.list[expected]
+        (low, high) = Places::range_of(work, expected)
+
+        var made: Program::Operation = when entry.scalar {
+            true -> Builder::ranged(Instruction, low, high)
+            false -> Builder::ranged(Instruction, Wide::zero, Wide::zero)
+        }
+
+        made.constant = Allowed::short_form(work, pattern.word)
+        made.first = length(work.program.operands)
+        made.second = (length(work.arguments) - mark) as u32
+
+        for index in mark..(length(work.arguments) - 1) {
+            Builder::add_operand(work, work.arguments[index])
+        }
+
+        Bounded::shorten(work.arguments, mark)
+        number = Builder::emit(work, made)
+
+        when entry.scalar {
+            true -> Terms::value_of(expected, number)
+            false -> Terms::nothing
+        }
+    }
+
+    with_meaning(
+        change work: Work::Tables,
+        node: u32,
+        item: Tree::Node,
+        expected: u32,
+    ) = Terms::Term {
+        given = work.tree.nodes[Tree::child(work.tree, item, 1)]
+        number = Lookup::find(work, work.scope.module_number, given.word)
+
+        when given.kind == CallNode and work.names.list[number].kind == FunctionName {
+            true -> none
+            false -> {
+                Report::simple(work, 510, node, "the meaning of an instruction is a call")
+
+                ret Terms::broken
+            }
+        }
+
+        index = Functions::signature(work, number)
+        Bounded::append(work.copies, index)
+        mark: u32 = length(work.arguments)
+
+        for place in 0..(given.count - 1) {
+            kind = Functions::parameter_kind(work, index, place)
+            term = Expressions::fitted(work, Tree::child(work.tree, given, place), kind)
+            Bounded::append(work.arguments, term.value)
+        }
+
+        first = Tree::child(work.tree, item, 0)
+        inner = work.tree.nodes[first]
+        made = write(work, first, inner, expected)
+
+        for place in mark..(length(work.arguments) - 1) {
+            Builder::add_operand(work, work.arguments[place])
+        }
+
+        Bounded::shorten(work.arguments, mark)
+        work.program.operations[made.value].third = work.signatures.list[index].function
+
+        made
+    }
+
+    narrow(change work: Work::Tables, node: u32, item: Tree::Node, expected: u32) = Terms::Term {
+        when LibraryCalls::has_arguments(work, node, item, 3) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        given = Expressions::fitted(work, Tree::child(work.tree, item, 0), expected)
+        low = Expressions::fitted(work, Tree::child(work.tree, item, 1), expected)
+        high = Expressions::fitted(work, Tree::child(work.tree, item, 2), expected)
+        is_number = given.form == ValueTerm and low.form == ValueTerm and high.form == ValueTerm
+
+        when is_number {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        least = Builder::low(work, low.value)
+        most = Builder::high(work, high.value)
+
+        Terms::value_of(expected, Builder::narrowed(work, given.value, least, most))
+    }
+
+    need(change work: Work::Tables, node: u32, item: Tree::Node) = Terms::Term {
+        when LibraryCalls::has_arguments(work, node, item, 2) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        condition = Expressions::fitted(work, Tree::child(work.tree, item, 0), Types::truth)
+        code = work.tree.nodes[Tree::child(work.tree, item, 1)].value
+
+        when condition.form {
+            ValueTerm -> none
+            _ -> ret condition
+        }
+
+        when Questions::proves(work, condition.value, true) {
+            true -> Builder::proven(work, condition.value)
+            false -> {
+                fails = Builder::opposite(work, condition.value)
+                Builder::fault_when(work, fails, code)
+                Facts::assume(work, condition.value, true)
+            }
+        }
+
+        Terms::nothing
+    }
+}

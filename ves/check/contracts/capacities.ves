@@ -1,0 +1,447 @@
+module Check::Contracts::Capacities {
+    use Base::Wide
+    use Check::Helps::ClaimHelps
+    use Check::Reactions::Levels
+    use Check::Reactions::Ports
+    use Check::Reactions::Reactors
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    values_from_interrupts: u32 = 16
+
+    settle(change work: Work::Tables) = none {
+        when work.messages.errors {
+            0 -> none
+            _ -> ret
+        }
+
+        for index in 0..(length(work.ports) - 1) {
+            when work.ports[index].ring {
+                0 -> none
+                _ -> settle_port(work, index as u32)
+            }
+        }
+    } $ {
+        public
+    }
+
+    settle_port(change work: Work::Tables, port: u32) = none {
+        level = level_of_reader(work, port)
+
+        at_start = when level {
+            0 -> need_of(work, port, true)
+            _ -> known(0, false)
+        }
+
+        later = when level {
+            0 -> need_of(work, port, false)
+            _ -> need_when_urgent(work, port, level)
+        }
+
+        times = when at_start.is_round or later.is_round {
+            true -> most_restarts(work)
+            false -> 1
+        }
+
+        need = known(
+            max([at_start.count, later.count, 1]) *| times,
+            at_start.is_open or later.is_open,
+        )
+
+        is_too_large = need.count > Ports::most_values
+        keeps_all = Ports::overrun_of(work, port) == KeepsAll
+
+        when (keeps_all, is_too_large, need.is_open) {
+            (true, true, _) -> refuse(work, port, need.count)
+            (true, false, true) -> refuse_open(work, port)
+            _ -> none
+        }
+
+        count = when is_too_large {
+            true -> values_from_interrupts
+            false -> when need.is_open {
+                true -> max([need.count +| 2, values_from_interrupts])
+                false -> need.count
+            }
+        }
+
+        room = power_above(count)
+        work.ports[port].room = room
+        ring = work.ports[port].ring
+        size = Ports::size_with(work, port, room)
+        work.program.statics[ring].size = size
+        write_parts(work, port, room, not need.is_open and not is_too_large)
+    }
+
+    level_of_reader(work: Work::Tables, port: u32) = u32 {
+        node = work.ports[port].reaction
+
+        for reaction in work.reactions, reduce level: u32 = 0 {
+            when reaction.is_raised and reaction.node == node {
+                true -> reaction.level
+                false -> level
+            }
+        }
+    }
+
+    need_when_urgent(work: Work::Tables, port: u32, level: u32) = Ports::Need {
+        for connection in work.connections {
+            when connection.to == port {
+                true -> ret urgent_need(work, connection.from, level)
+                false -> none
+            }
+        }
+
+        known(0, false)
+    }
+
+    urgent_need(work: Work::Tables, output_port: u32, level: u32) = Ports::Need {
+        owner = work.ports[output_port].owner
+        started = started_with(work, owner, output_port)
+
+        for reaction in work.reactions, reduce total: Ports::Need = known(started, false) {
+            sent = most_sent(work, reaction.node, output_port)
+            is_sender = reaction.owner == owner and max([sent, started]) > 0
+            is_urgent = reaction.level != 0 and reaction.level <= level
+
+            when is_sender {
+                true -> known(max([total.count, sent]), total.is_open or is_urgent)
+                false -> total
+            }
+        }
+    }
+
+    power_above(count: u32) = u32 {
+        for index in 0..31 {
+            size: u64 = (1 as u64) << index
+
+            when size >= count {
+                true -> ret size as u32
+                false -> none
+            }
+        }
+
+        1
+    }
+
+    write_parts(change work: Work::Tables, port: u32, room: u32, is_proven: bool) = none {
+        for index in 0..(length(work.ring_parts) - 1) {
+            part = work.ring_parts[index]
+
+            when part.port == port {
+                true -> when part.form {
+                    PlaceMask -> put_number(work, part.operation, room -% 1)
+                    RoomLimit -> put_number(work, part.operation, room)
+                    FullTest -> when is_proven {
+                        true -> {
+                            work.program.operations[part.operation].kind = Constant
+                            put_number(work, part.operation, 0)
+                        }
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    put_number(change work: Work::Tables, operation: u32, number: u32) = none {
+        work.program.operations[operation].constant = number
+        work.program.operations[operation].low = number
+        work.program.operations[operation].high = number
+    }
+
+    need_of(change work: Work::Tables, port: u32, at_start: bool) = Ports::Need {
+        held = work.ports[port]
+
+        before = when at_start {
+            true -> held.first_need
+            false -> held.later_need
+        }
+
+        when before.is_known {
+            true -> ret before
+            false -> none
+        }
+
+        keep_need(work, port, at_start, round_need)
+        need = work_out(work, port, at_start)
+        keep_need(work, port, at_start, need)
+
+        need
+    } $ {
+        depth 4096
+    }
+
+    keep_need(change work: Work::Tables, port: u32, at_start: bool, need: Ports::Need) = none {
+        when at_start {
+            true -> work.ports[port].first_need = need
+            false -> work.ports[port].later_need = need
+        }
+    }
+
+    work_out(change work: Work::Tables, port: u32, at_start: bool) = Ports::Need {
+        for connection in work.connections {
+            when connection.to == port {
+                true -> ret need_from(work, connection.from, at_start)
+                false -> none
+            }
+        }
+
+        known(0, false)
+    } $ {
+        depth 4096
+    }
+
+    known(count: u32, is_open: bool) = Ports::Need {
+        Ports::Need { count = count, is_open = is_open, is_known = true, is_round = false }
+    }
+
+    round_need: Ports::Need = Ports::Need {
+        count = 0,
+        is_open = false,
+        is_known = true,
+        is_round = true,
+    }
+
+    most_restarts(work: Work::Tables) = u32 {
+        starts = count(work.reactions, (reaction) -> reaction.trigger == Tree::on_start)
+        limit = clamp(work.settings.fault_limit, u32)
+
+        1 +| (starts as u32 *| limit)
+    }
+
+    need_from(change work: Work::Tables, output_port: u32, at_start: bool) = Ports::Need {
+        owner = work.ports[output_port].owner
+        started = started_with(work, owner, output_port)
+
+        first: u32 = when at_start {
+            true -> started
+            false -> 0
+        }
+
+        for index in 0..(length(work.reactions) - 1), reduce total: Ports::Need = known(
+            first,
+            false,
+        ) {
+            reaction = work.reactions[index]
+
+            when reaction.owner == owner and reaction.trigger != Tree::on_start {
+                true -> {
+                    sent = max([most_sent(work, reaction.node, output_port), started])
+
+                    runs = when sent {
+                        0 -> known(0, false)
+                        _ -> runs_of(work, reaction, at_start)
+                    }
+
+                    Ports::Need {
+                        count = total.count +| (runs.count *| sent),
+                        is_open = total.is_open or runs.is_open,
+                        is_known = true,
+                        is_round = total.is_round or runs.is_round,
+                    }
+                }
+                false -> total
+            }
+        }
+    } $ {
+        depth 4096
+    }
+
+    runs_of(change work: Work::Tables, reaction: Reactors::Reaction, at_start: bool) = Ports::Need {
+        when reaction.is_raised {
+            true -> ret known(1, true)
+            false -> none
+        }
+
+        when reaction.trigger {
+            ^Tree::on_input -> when reaction.port {
+                0 -> known(0, false)
+                port -> need_of(work, port -% 1, at_start)
+            }
+            ^Tree::on_every -> when (at_start, reaction.is_raised) {
+                (true, _) -> known(0, false)
+                (false, is_open) -> known(1, is_open)
+            }
+            _ -> known(1, true)
+        }
+    } $ {
+        depth 4096
+    }
+
+    most_sent(work: Work::Tables, reaction: u32, output_port: u32) = u32 {
+        for sending in work.sendings, reduce most: u32 = 0 {
+            when sending.reaction == reaction and sending.port == output_port {
+                true -> max([most, sending.most])
+                false -> most
+            }
+        }
+    }
+
+    started_with(work: Work::Tables, owner: u32, output_port: u32) = u32 {
+        for index in 0..(length(work.reactions) - 1), reduce most: u32 = 0 {
+            reaction = work.reactions[index]
+
+            when reaction.owner == owner and reaction.trigger == Tree::on_start {
+                true -> max([most, most_sent(work, reaction.node, output_port)])
+                false -> most
+            }
+        }
+    }
+
+    raised_sender(work: Work::Tables, port: u32) = Maybe<usize> {
+        for sending in work.sendings {
+            feeds = any(
+                work.connections,
+                (connection) -> connection.from == sending.port and connection.to == port,
+            )
+
+            for index in 0..(length(work.reactions) - 1) {
+                reaction = work.reactions[index]
+                is_sender = feeds and reaction.node == sending.reaction
+
+                when is_sender and reaction.is_raised {
+                    true -> ret Some(index)
+                    false -> none
+                }
+            }
+        }
+
+        Nothing
+    }
+
+    name_input(change work: Work::Tables, port: u32) = none {
+        Report::add(work, "on input ")
+        Report::word(work, work.ports[port].word)
+        Report::add(work, " on line ")
+        Report::line_of(work, work.ports[port].reaction)
+    }
+
+    has_number(work: Work::Tables, reaction: u32) = bool {
+        claims = work.tree.nodes[reaction].third
+
+        Levels::claim_with(work, claims, Words::word_priority) != 0
+    }
+
+    explain_interrupting(change work: Work::Tables, port: u32, sender: usize) = none {
+        reaction = work.reactions[sender]
+        reader = work.ports[port].reaction
+        level = reaction.level -| 1
+        Report::add(work, "the reaction on line ")
+        Report::line_of(work, reaction.node)
+        Report::add(work, " has priority ")
+        Report::number(work, level)
+        Report::add(work, " and interrupts ")
+        name_input(work, port)
+        Report::add(work, ", so its next value may come before this one is read")
+        Report::end_title(work)
+
+        when has_number(work, reader) {
+            true -> Helps::say(
+                work,
+                "with the same number on both, neither interrupts the other and every value is read",
+            )
+            false -> ClaimHelps::offer_number(
+                work,
+                reader,
+                "with the same number neither interrupts the other, and every value is read",
+                "priority",
+                level,
+            )
+        }
+    }
+
+    explain_waiting(change work: Work::Tables, port: u32) = none {
+        Report::add(work, "nothing limits how long ")
+        name_input(work, port)
+        Report::add(work, " can be held up, so this value may find its input full")
+        Report::end_title(work)
+
+        offer_latest(work, port)
+
+        ClaimHelps::offer(
+            work,
+            work.ports[port].reaction,
+            "a value that finds the input full restarts the reactor that reads too slowly",
+            "overrun fault",
+        )
+    }
+
+    offer_latest(change work: Work::Tables, port: u32) = none {
+        ClaimHelps::offer(
+            work,
+            work.ports[port].reaction,
+            "a value that finds the input full takes the place of an older one",
+            "overrun latest",
+        )
+    }
+
+    refuse_open(change work: Work::Tables, port: u32) = none {
+        Report::start(work, 1508, open_send(work, port))
+
+        when raised_sender(work, port) {
+            Some(sender) -> {
+                explain_interrupting(work, port, sender)
+                offer_latest(work, port)
+            }
+            Nothing -> explain_waiting(work, port)
+        }
+
+        Report::finish(work)
+    }
+
+    open_send(work: Work::Tables, port: u32) = u32 {
+        for sending in work.sendings {
+            feeds = any(
+                work.connections,
+                (connection) -> connection.from == sending.port and connection.to == port,
+            )
+
+            is_open = any(
+                work.reactions,
+                (reaction) -> reaction.node == sending.reaction and reaction.level != 0,
+            )
+
+            when feeds and is_open {
+                true -> ret sending.node
+                false -> none
+            }
+        }
+
+        work.ports[port].node
+    }
+
+    refuse(change work: Work::Tables, port: u32, count: u32) = none {
+        for sending in work.sendings {
+            feeds = any(
+                work.connections,
+                (connection) -> connection.from == sending.port and connection.to == port,
+            )
+
+            when feeds {
+                true -> {
+                    Report::start(work, 1508, sending.node)
+                    Report::add(work, "one instant may send ")
+
+                    when count {
+                        0xFFFF_FFFF -> Report::add(work, "any number of")
+                        _ -> Report::number(work, count)
+                    }
+
+                    Report::add(work, " values here, and an input holds at most ")
+                    Report::number(work, Ports::most_values)
+                    Report::finish(work)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+}

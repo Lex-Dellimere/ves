@@ -1,0 +1,321 @@
+@module """
+Drives a brushless motor with an encoder: it holds a torque or a speed, and takes the power away
+when something is wrong.
+"""
+module Motor::Drive {
+    use Math::Turn
+    use Motor::Bridge
+    use Motor::Field
+    use Motor::Guard
+    use Motor::Health
+    use Motor::Model
+    use Motor::Plate
+    use Motor::Rotor
+    use Motor::Steady
+
+    @type """
+    In nanoseconds from one step to the next. The windings are too quick for a slower loop.
+    """
+    type Period: u32 ? 20_000..100_000 $ {
+        public
+    }
+
+    @type """
+    Survey finds the mounting. No motor gets more current than torque_limit, which its windings have
+    to bear for long, and limits are where the guard takes the power away.
+    """
+    type Settings: record {
+        plate: Plate::Plate
+        mounting: Rotor::Mounting
+        limits: Guard::Limits
+        torque_limit: Field::Current
+        pickup: Steady::Pickup
+    } $ {
+        public
+    }
+
+    @type """
+    angle is Nothing when the encoder did not answer.
+    """
+    type Measured: record {
+        currents: [Field::Current; 2]
+        angle: Maybe<Turn::Turn16>
+        supply: Field::Voltage
+    } $ {
+        public
+    }
+
+    @type """
+    Torque is in amperes. Above 0 the encoder counts up.
+    """
+    type Order: choice -> u8 {
+        Rest
+        Torque: Field::Current
+        Speed: Rotor::Speed
+    } $ {
+        public
+    }
+
+    @type """
+    Where the shaft stood, and by how much it turned in the last step. gap counts the steps in which
+    the encoder did not answer.
+    """
+    type Shaft: record {
+        angle: Turn::Turn16
+        moved: Turn::Turn16
+        gap: u8 ? 0..3
+    }
+
+    @type """
+    count goes round once in about a millisecond. held counts the rounds in which the motor pushes
+    with all its torque, and way how far it turned in them, in thousandths of a turn.
+    """
+    type Drive: record {
+        guard: Guard::Guard
+        field: Field::Field
+        model: Model::Model
+        health: Health::Health
+        rotor: Rotor::Rotor
+        steady: Steady::Steady
+        shaft: Shaft
+        torque_limit: Field::Current
+        steps_of_round: Count
+        count: Count
+        held: u32
+        way: fixed32
+        wanted: Field::Pair
+        reason: Maybe<Guard::Reason>
+        has_speed: bool
+    } $ {
+        public
+    }
+
+    type Count: u32 ? 0..50
+
+    @doc """
+    Wrong sums on the wire of an encoder happen, and a rotor turns on as before for so many steps.
+    """
+    longest_gap: u8 = 3
+
+    @doc """
+    In turns a second. A shaft that is held may tremble, but it stays where it is, and one that
+    turns shares the heat between its windings.
+    """
+    least_speed: fixed32 = 0.1
+
+    @function """
+    Gives a drive that is switched off, for a motor with these settings. period is the time from one
+    step to the next, in nanoseconds.
+    """
+    make_drive(settings: Settings, period: Period) = Drive {
+        steps: Count = 1_000_000 / period
+        round: u64 = steps * period
+        poles = settings.plate.pole_pairs
+
+        Drive {
+            guard = Guard::make_guard(settings.limits),
+            field = Field::make_field(settings.plate, period),
+            model = Model::make_model(settings.plate),
+            health = Health::make_health(settings.plate),
+            rotor = Rotor::make_rotor(poles, settings.mounting, round),
+            steady = Steady::make_steady(settings.pickup, round, settings.torque_limit),
+            shaft = Shaft { angle = 0, moved = 0, gap = longest_gap },
+            torque_limit = settings.torque_limit,
+            steps_of_round = steps,
+            count = 0,
+            held = 0,
+            way = 0.0,
+            wanted = Field::still,
+            reason = Some(SwitchWasOn),
+            has_speed = false,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives how long each half bridge is on in the next period, or Nothing when the whole bridge has
+    to be off. Call it once in each period of the PWM.
+    """
+    step(change drive: Drive, measured: Measured, order: Order) = Maybe<[Bridge::Share; 3]> {
+        follow_shaft(drive, measured.angle)
+        is_round_over = pass_round(drive)
+        electric = Rotor::find_electric(drive.rotor, drive.shaft.angle)
+
+        when Guard::look(drive.guard, find_checks(drive, measured, order)) {
+            MayDrive(permission) -> {
+                drive.reason = Nothing
+
+                when is_round_over {
+                    true -> end_round(drive, order)
+                    false -> none
+                }
+
+                voltages = Field::step(
+                    drive.field,
+                    measured.currents,
+                    electric,
+                    drive.wanted,
+                    Model::find_turning(drive.model, drive.wanted, drive.rotor.speed),
+                    measured.supply,
+                )
+
+                needed = Model::find_needed(drive.model, drive.field.seen, drive.rotor.speed)
+                resisted = Model::find_resisted(drive.model, drive.field.seen)
+                Health::watch(drive.health, drive.field.given, needed, resisted)
+
+                Some(Bridge::find_shares(permission, voltages, measured.supply))
+            }
+            MustRest(reason) -> {
+                drive.reason = Some(reason)
+                rest(drive, electric)
+
+                Nothing
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The speed in turns a second, above 0 when the encoder counts up.
+    """
+    find_speed(drive: Drive) = Rotor::Speed {
+        turn_round(drive, drive.rotor.speed)
+    } $ {
+        public
+    }
+
+    rest(change drive: Drive, electric: Turn::Turn16) = none {
+        drive.wanted = Field::still
+        drive.held = 0
+        drive.way = 0.0
+        Health::forget(drive.health)
+        Field::forget_sums(drive.field, electric)
+        Steady::begin(drive.steady, drive.rotor.speed)
+    }
+
+    @function """
+    For a few steps without an answer the shaft goes on as it turned before.
+    """
+    follow_shaft(change drive: Drive, answer: Maybe<Turn::Turn16>) = none {
+        when answer {
+            Some(angle) -> {
+                shaft = Rotor::find_shaft(drive.rotor, angle)
+                moved = shaft -% drive.shaft.angle
+                drive.shaft = Shaft { angle = shaft, moved = moved, gap = 0 }
+            }
+            Nothing -> when drive.shaft.gap < longest_gap {
+                true -> {
+                    drive.shaft.gap = min([drive.shaft.gap, 2]) + 1
+                    drive.shaft.angle = drive.shaft.angle +% drive.shaft.moved
+                }
+                false -> none
+            }
+        }
+    }
+
+    has_angle(drive: Drive) = bool -> drive.shaft.gap < longest_gap
+
+    @function """
+    Measures the speed at the end of each round, also while the motor rests. Tells whether this was
+    the end of one.
+    """
+    pass_round(change drive: Drive) = bool {
+        when drive.count + 1 < drive.steps_of_round {
+            true -> {
+                drive.count = drive.count + 1
+
+                ret false
+            }
+            false -> drive.count = 0
+        }
+
+        when (has_angle(drive), drive.has_speed) {
+            (true, true) -> {
+                _ = Rotor::measure_speed(drive.rotor, drive.shaft.angle)
+            }
+            (true, false) -> Rotor::start(drive.rotor, drive.shaft.angle)
+            (false, _) -> none
+        }
+
+        drive.has_speed = has_angle(drive)
+
+        true
+    }
+
+    find_checks(drive: Drive, measured: Measured, order: Order) = Guard::Checks {
+        Guard::Checks {
+            is_wanted = when order {
+                Rest -> false
+                _ -> true
+            },
+            has_angle = has_angle(drive),
+            is_sound = Health::is_sound(drive.health),
+            held = drive.held,
+            currents = measured.currents,
+            supply = measured.supply,
+        }
+    }
+
+    end_round(change drive: Drive, order: Order) = none {
+        Health::end_round(drive.health, drive.field.limit)
+        watch_hold(drive)
+        drive.wanted = find_wish(drive, order)
+    }
+
+    @function """
+    Counts how long the motor pushes with nearly all its torque, and begins again when it has turned
+    enough in that time.
+    """
+    watch_hold(change drive: Drive) = none {
+        push: fixed32 = drive.field.seen.across
+
+        when max([push, 0.0 - push]) > drive.torque_limit * 0.8 {
+            true -> {
+                drive.held = drive.held +| 1
+                drive.way = clamp(drive.way + drive.rotor.speed, fixed32)
+            }
+            false -> {
+                drive.held = 0
+                drive.way = 0.0
+            }
+        }
+
+        longest = drive.guard.limits.longest_hold
+        turned = max([drive.way, 0.0 -| drive.way])
+
+        when drive.held >= longest and turned > least_speed * longest {
+            true -> {
+                drive.held = 0
+                drive.way = 0.0
+            }
+            false -> none
+        }
+    }
+
+    find_wish(change drive: Drive, order: Order) = Field::Pair {
+        when order {
+            Rest -> Field::still
+            Torque(current) -> {
+                push: Field::Current = turn_round(drive, current)
+                across = min([max([push, 0.0 - drive.torque_limit]), drive.torque_limit])
+
+                Field::Pair { along = 0.0, across = across }
+            }
+            Speed(wanted) -> {
+                Steady::step(drive.steady, turn_round(drive, wanted), drive.rotor.speed)
+            }
+        }
+    }
+
+    @function """
+    From the direction of the encoder to that of the field, or back.
+    """
+    turn_round(drive: Drive, value: T) = T {
+        when drive.rotor.mounting.is_reversed {
+            true -> 0.0 - value
+            false -> value
+        }
+    }
+}

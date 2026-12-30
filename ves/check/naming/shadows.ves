@@ -1,0 +1,303 @@
+module Check::Naming::Shadows {
+    use Base::Wide
+    use Check::Looping::Changes
+    use Check::Looping::Places
+    use Check::Naming::Scope
+    use Check::Evaluation::Terms
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Work
+
+    type FlagRead: record {
+        key: u32
+        device: u32
+        bit: u64
+        value: u32
+        used: u32
+        is_written: bool
+    } $ {
+        public
+    }
+
+    type SavedFlag: record {
+        before: FlagRead
+        after: FlagRead
+    } $ {
+        public
+    }
+
+    marker: u32 = 0xFFFF_FFF0 $ {
+        public
+    }
+
+    key_of(work: Work::Tables, address: u32) = u32 {
+        source = Builder::source_of(work, address)
+        held = work.program.operations[source]
+
+        when held.kind {
+            Constant -> wrap(held.constant, u32) | 0x8000_0000
+            _ -> source
+        }
+    } $ {
+        public
+    }
+
+    find(work: Work::Tables, key: u32, bit: u64, width: u32) = u32 {
+        count: u32 = length(work.loads)
+
+        for back in 1..count {
+            held = work.loads[count -% back]
+            same = held.address == marker and held.root == key and held.offset == bit
+
+            when same and held.size == width and held.value != 0 and held.under == 0 {
+                true -> ret held.value
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    keep(change work: Work::Tables, key: u32, term: Terms::Term, value: u32) = none {
+        Bounded::append(
+            work.loads,
+            Scope::KnownLoad {
+                address = marker,
+                value = value,
+                offset = term.offset,
+                size = term.count,
+                root = key,
+                kind = 0xFFFF_FFFF,
+                fixed = false,
+                under = 0,
+                under_holds = true,
+                earlier = 0,
+                is_covered = false,
+            },
+        )
+    }
+
+    read(change work: Work::Tables, term: Terms::Term) = u32 {
+        key = key_of(work, term.value)
+        known = find(work, key, term.offset, term.count)
+
+        when known {
+            0 -> none
+            _ -> ret known
+        }
+
+        (low, high) = Places::range_of(work, term.kind)
+        var unknown: Program::Operation = Builder::ranged(Load, low, high)
+        unknown.first = term.value
+        unknown.second = 4
+        unknown.constant = term.offset / 32 *% 4
+        value = Builder::emit(work, unknown)
+        keep(work, key, term, value)
+
+        value
+    } $ {
+        public
+    }
+
+    lose(change work: Work::Tables, term: Terms::Term) = none {
+        key = key_of(work, term.value)
+
+        for index in 0..(length(work.loads) - 1) {
+            held = work.loads[index]
+            same = held.address == marker and held.root == key and held.offset == term.offset
+
+            when same {
+                true -> work.loads[index].value = 0
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, term: Terms::Term, value: u32) = none {
+        lose(work, term)
+
+        when Builder::is_reached(work) {
+            true -> keep(work, key_of(work, term.value), term, value)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    forget(change work: Work::Tables, address: u32) = none {
+        key = key_of(work, address)
+
+        for index in 0..(length(work.loads) - 1) {
+            held = work.loads[index]
+
+            when held.address == marker and held.root == key {
+                true -> work.loads[index].value = 0
+                false -> none
+            }
+        }
+
+        note_write(work, address)
+    } $ {
+        public
+    }
+
+    note_flag(change work: Work::Tables, term: Terms::Term, value: u32) = none {
+        key = key_of(work, term.value)
+        device = device_key(work, term.value)
+
+        Bounded::append(
+            work.flag_reads,
+            FlagRead {
+                key = key,
+                device = device,
+                bit = term.offset,
+                value = value,
+                used = 0,
+                is_written = false,
+            },
+        )
+    } $ {
+        public
+    }
+
+    device_key(work: Work::Tables, address: u32) = u32 {
+        source = Builder::source_of(work, address)
+        held = work.program.operations[source]
+
+        when held.kind {
+            Add -> device_key(work, held.first)
+            _ -> key_of(work, address)
+        }
+    } $ {
+        depth 64
+    }
+
+    note_write(change work: Work::Tables, address: u32) = none {
+        device = device_key(work, address)
+
+        for index in 0..(length(work.flag_reads) - 1) {
+            when work.flag_reads[index].device == device {
+                true -> work.flag_reads[index].is_written = true
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_writes_anywhere(change work: Work::Tables) = none {
+        for index in 0..(length(work.flag_reads) - 1) {
+            work.flag_reads[index].is_written = true
+        }
+    } $ {
+        public
+    }
+
+    enter_loop(change work: Work::Tables) = u32 {
+        mark = save_flags(work)
+
+        for index in 0..(length(work.flag_reads) - 1) {
+            work.flag_reads[index].used = 0
+        }
+
+        mark
+    } $ {
+        public
+    }
+
+    leave_loop(change work: Work::Tables, mark: u32) = none {
+        for index in mark..(length(work.saved_flags) - 1) {
+            before = work.saved_flags[index].before
+            at: u32 = index - mark
+            read = work.flag_reads[at]
+            is_over = read.is_written or (read.value == 0 and before.value != 0)
+
+            when read.used != 0 and is_over {
+                true -> refuse_next_round(work, read.used)
+                false -> none
+            }
+
+            when read.used == 0 {
+                true -> work.flag_reads[at].used = before.used
+                false -> none
+            }
+        }
+
+        Bounded::shorten(work.saved_flags, mark)
+    } $ {
+        public
+    }
+
+    refuse_next_round(change work: Work::Tables, node: u32) = none {
+        Report::start(work, 901, node)
+        Report::source(work, node)
+        Report::add(work, " is read in a loop that ends the wait before its next round")
+        Report::end_title(work)
+        Helps::say(work, "a wait inside the loop, before this read, is there for every round")
+        Report::finish(work)
+    }
+
+    save_flags(change work: Work::Tables) = u32 {
+        mark: u32 = length(work.saved_flags)
+
+        for index in 0..(length(work.flag_reads) - 1) {
+            read = work.flag_reads[index]
+            Bounded::append(work.saved_flags, SavedFlag { before = read, after = read })
+        }
+
+        mark
+    } $ {
+        public
+    }
+
+    restart_flags(change work: Work::Tables, mark: u32) = none {
+        for index in mark..(length(work.saved_flags) - 1) {
+            saved = work.saved_flags[index]
+            at: u32 = index - mark
+            read = work.flag_reads[at]
+            var after: FlagRead = saved.after
+            after.is_written = after.is_written or read.is_written
+
+            when read.value == 0 {
+                true -> after.value = 0
+                false -> none
+            }
+
+            when read.used != 0 {
+                true -> after.used = read.used
+                false -> none
+            }
+
+            work.saved_flags[index].after = after
+            work.flag_reads[at] = saved.before
+        }
+    } $ {
+        public
+    }
+
+    join_flags(change work: Work::Tables, mark: u32) = none {
+        for index in mark..(length(work.saved_flags) - 1) {
+            work.flag_reads[index - mark] = work.saved_flags[index].after
+        }
+
+        Bounded::shorten(work.saved_flags, mark)
+    } $ {
+        public
+    }
+
+    forget_flags(change work: Work::Tables, key: u32) = none {
+        for index in 0..(length(work.flag_reads) - 1) {
+            when work.flag_reads[index].key == key {
+                true -> work.flag_reads[index].value = 0
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

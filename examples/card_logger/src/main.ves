@@ -1,0 +1,118 @@
+use CardBus
+use FAT
+use Line
+use SDCard
+use SDCard::Bus
+use SDCard::Files
+use Thermometer
+
+@doc """
+A card module for 3.3 volts: GP16 goes to MISO or DO, GP17 to CS, GP18 to SCK or CLK, and GP19 to
+MOSI or DI. Keep the wires shorter than 10 cm. A module without a resistor from MISO to 3.3 volts
+needs one of about 10 kilohms.
+"""
+card_bus: SPI = spi0 $ {
+    pins gp16, gp18, gp19
+}
+
+card_select: Pin = gp17 $ {
+    output high
+}
+
+card_memory: SDCard::Card $ {
+    zeroed
+}
+
+volume_memory: FAT::Volume $ {
+    zeroed
+}
+
+@doc """
+Puts a line behind the file temperature.csv on an SD card each second: the seconds since the start
+and the temperature of the chip in degrees, such as 1,27.1. Each line is saved at once, so pulling
+the plug costs one line at most. The next start goes on behind the last line and counts from 1.
+
+The green light is on while the last line is kept. It goes out when a line did not reach the card.
+The program then starts the card again each second, so you may take it out and put it back.
+
+It runs on the simulated Pico 2 with a card in a file:
+
+mkfs.fat -C -F 32 build/card.img 65536
+
+sbcl --script tests/boards/simulator/run_pico2.lisp examples/card_logger/build/program
+    --milliseconds 3200 --card build/card.img
+
+7z e -so build/card.img temperature.csv
+"""
+reactor Logger {
+    owns bus: SPI = card_bus
+    owns select: Pin = card_select
+    owns card: SDCard::Card = card_memory
+    owns volume: FAT::Volume = volume_memory
+    owns converter: ADC = adc
+    owns light: Pin = Board::led
+    var seconds: u32 = 0
+    var is_open: bool = false
+
+    on start {
+        converter = ADC::start(converter)
+    }
+
+    on every 1s {
+        seconds = seconds +| 1
+
+        when is_open {
+            true -> none
+            false -> is_open = open_file(bus, select, card, volume)
+        }
+
+        line = Line::make_line(seconds, Thermometer::measure(converter))
+        is_open = is_open and keep_line(bus, select, card, volume, line)
+
+        when is_open {
+            true -> GPIO::high(light)
+            false -> GPIO::low(light)
+        }
+    }
+}
+
+@function """
+Starts the card and opens the file.
+"""
+open_file(
+    change bus: SPI,
+    change select: Pin,
+    change card: SDCard::Card,
+    change volume: FAT::Volume,
+) = bool {
+    SPI::set_speed(bus, CardBus::slowly)
+    SDCard::start(card, CardBus::slowly)
+    _ = SDCard::Bus::finish(bus, select, card, volume.block) == Finished or ret false
+
+    SPI::set_speed(bus, CardBus::fast)
+    SDCard::set_speed(card, CardBus::fast)
+    FAT::mount(volume, card.blocks)
+    _ = SDCard::Files::finish(bus, select, card, volume) == Finished or ret false
+
+    FAT::open(volume, "temperature.csv", ToAppend)
+
+    SDCard::Files::finish(bus, select, card, volume) == Finished
+}
+
+@function """
+Puts a line behind the file and saves it, so that a loss of power takes no line that was kept.
+"""
+keep_line(
+    change bus: SPI,
+    change select: Pin,
+    change card: SDCard::Card,
+    change volume: FAT::Volume,
+    line: [u8; ..32],
+) = bool {
+    FAT::append(volume, line)
+    _ = SDCard::Files::finish(bus, select, card, volume) == Finished or ret false
+
+    FAT::save(volume)
+
+    SDCard::Files::finish(bus, select, card, volume) == Finished
+}

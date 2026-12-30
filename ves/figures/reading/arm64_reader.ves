@@ -1,0 +1,201 @@
+module Figures::Reading::Arm64Reader {
+    use Figures::Counting::Steps
+    use Work
+
+    stack: u32 = 31
+
+    unread: Steps::Step = Steps::of_kind(4, Unread)
+    passes: Steps::Step = Steps::passing(4)
+
+    read(work: Work::Tables, at: u32) = Steps::Step {
+        code = Steps::word_at(work, at)
+
+        when (code >> 24) & 0x1F {
+            0x08..0x09 -> memory(code)
+            0x0C..0x0D -> memory(code)
+            0x18..0x19 -> memory(code)
+            0x1C..0x1D -> memory(code)
+            0x10 -> passes
+            0x11 -> add_number(work, at, code)
+            0x12 -> logic_or_move(code)
+            0x13 -> passes
+            0x0A -> passes
+            0x0B -> add_register(code)
+            0x1A..0x1B -> passes
+            0x0E..0x0F -> passes
+            0x1E..0x1F -> passes
+            _ -> jump(at, code)
+        }
+    } $ {
+        public
+    }
+
+    ends_on_stack(code: u32) = bool -> (code & 31) == stack
+
+    starts_on_stack(code: u32) = bool -> ((code >> 5) & 31) == stack
+
+    sets_flags(code: u32) = bool -> (code & 0x2000_0000) != 0
+
+    takes_away(code: u32) = bool -> (code & 0x4000_0000) != 0
+
+    is_wide(code: u32) = bool -> code >= 0x8000_0000
+
+    returns_to_guard(work: Work::Tables, at: u32, code: u32) = bool {
+        number = Steps::word_at(work, at +% 4)
+        gives_one = number == 0x5280_0020 or number == 0xD280_0020
+        leaves = (Steps::word_at(work, at +% 8) & 0xFFFF_FC1F) == 0xD61F_0000
+
+        code == 0x9100_005F and gives_one and leaves
+    }
+
+    add_number(work: Work::Tables, at: u32, code: u32) = Steps::Step {
+        when ends_on_stack(code) and not sets_flags(code) {
+            true -> none
+            false -> ret passes
+        }
+
+        when returns_to_guard(work, at, code) {
+            true -> ret Steps::of_kind(12, Stops)
+            false -> none
+        }
+
+        number = (code >> 10) & 0xFFF
+
+        size = when code & 0x40_0000 {
+            0 -> number
+            _ -> number *% 4096
+        }
+
+        is_plain = starts_on_stack(code) and is_wide(code) and (code & 0x80_0000) == 0
+
+        when (is_plain, takes_away(code)) {
+            (false, _) -> unread
+            (true, true) -> Steps::pushing(4, size)
+            (true, false) -> Steps::pushing(4, 0 -% size)
+        }
+    }
+
+    add_register(code: u32) = Steps::Step {
+        is_extended = (code & 0x20_0000) != 0
+
+        when is_extended and ends_on_stack(code) and not sets_flags(code) {
+            true -> none
+            false -> ret passes
+        }
+
+        is_whole = (code & 0xFC00) == 0x6000 and is_wide(code)
+
+        when is_whole and starts_on_stack(code) and (code & 0xC0_0000) == 0 {
+            true -> Steps::moving_stack(4, wrap(code >> 16, u8) & 31, takes_away(code))
+            false -> unread
+        }
+    }
+
+    logic_or_move(code: u32) = Steps::Step {
+        kind = (code >> 29) & 3
+
+        when code & 0x80_0000 {
+            0 -> {
+                is_stack = ends_on_stack(code) and kind != 3
+
+                when is_stack {
+                    true -> unread
+                    false -> passes
+                }
+            }
+            _ -> move_number(code, kind)
+        }
+    }
+
+    move_number(code: u32, kind: u32) = Steps::Step {
+        to: u8 = wrap(code, u8) & 31
+        number = (code >> 5) & 0xFFFF
+
+        when (kind, (code >> 21) & 3) {
+            (2, 0) -> Steps::loading(4, WholeLoad, to, number)
+            (2, 1) -> Steps::loading(4, WholeLoad, to, number *% 0x1_0000)
+            (0, 0) -> Steps::loading(4, WholeLoad, to, number ^ 0xFFFF_FFFF)
+            (0, 1) -> Steps::loading(4, WholeLoad, to, (number *% 0x1_0000) ^ 0xFFFF_FFFF)
+            (3, 1) -> Steps::loading(4, HighLoad, to, number)
+            _ -> passes
+        }
+    }
+
+    signed(value: u32, bits_used: u32) = u32 {
+        top: u32 = 1 << (bits_used -% 1)
+
+        (value ^ top) -% top
+    }
+
+    memory(code: u32) = Steps::Step {
+        is_pair = (code & 0x3A00_0000) == 0x2800_0000
+        is_single = (code & 0x3B20_0000) == 0x3800_0000
+        is_series = (code & 0xBE80_0000) == 0x0C80_0000
+
+        when (starts_on_stack(code), is_pair, is_single) {
+            (true, true, _) -> pair(code)
+            (true, false, true) -> when code & 0x400 {
+                0 -> passes
+                _ -> Steps::pushing(4, 0 -% signed((code >> 12) & 0x1FF, 9))
+            }
+            _ -> when starts_on_stack(code) and is_series {
+                true -> unread
+                false -> passes
+            }
+        }
+    }
+
+    pair(code: u32) = Steps::Step {
+        kind = code >> 30
+        is_float = (code & 0x400_0000) != 0
+
+        unit_size: u32 = when (is_float, kind) {
+            (false, 2) -> 8
+            (true, 1) -> 8
+            (true, 2) -> 16
+            _ -> 4
+        }
+
+        when code & 0x80_0000 {
+            0 -> passes
+            _ -> {
+                units = signed((code >> 15) & 0x7F, 7)
+                Steps::pushing(4, 0 -% (units *% unit_size))
+            }
+        }
+    }
+
+    jump(at: u32, code: u32) = Steps::Step {
+        near = signed((code >> 5) & 0x7_FFFF, 19) *% 4
+
+        when code >> 24 {
+            0x14..0x17 -> Steps::going(4, Jumps, at +% (signed(code & 0x3FF_FFFF, 26) *% 4))
+            0x94..0x97 -> Steps::of_kind(4, Calls)
+            0x34..0x35 -> Steps::going(4, Branches, at +% near)
+            0xB4..0xB5 -> Steps::going(4, Branches, at +% near)
+            0x36..0x37 -> test_bit(at, code)
+            0xB6..0xB7 -> test_bit(at, code)
+            0x54 -> Steps::going(4, Branches, at +% near)
+            0xD4 -> when code & 0xFFE0_001F {
+                0xD400_0001 -> Steps::of_kind(4, AsksSystem)
+                0xD420_0000 -> Steps::of_kind(4, Stops)
+                _ -> unread
+            }
+            0xD5 -> when code & 0xFFFF_0000 {
+                0xD503_0000 -> passes
+                _ -> unread
+            }
+            0xD6 -> when code {
+                0xD65F_03C0 -> Steps::of_kind(4, Returns)
+                _ -> unread
+            }
+            _ -> unread
+        }
+    }
+
+    test_bit(at: u32, code: u32) = Steps::Step {
+        distance = signed((code >> 5) & 0x3FFF, 14) *% 4
+
+        Steps::going(4, Branches, at +% distance)
+    }
+}

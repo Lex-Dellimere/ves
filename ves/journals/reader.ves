@@ -1,0 +1,672 @@
+module Journals::Reader {
+    use Base::Wide
+    use Check::Typing::AnyBits
+    use Check::Evaluation::Constants
+    use Check::Naming::Names
+    use Check::Typing::TypeNames
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use Journals::KeptFields
+    use Journals::Shapes
+    use Journals::Table
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    read_all(change work: Work::Tables) = none {
+        for number in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[number]
+            home = work.names.modules[declaration.module_number]
+            base = work.tree.nodes[work.tree.nodes[declaration.node].first]
+            is_journal = declaration.kind == TypeName and base.kind == JournalBase
+
+            when is_journal and not home.is_library {
+                true -> {
+                    work.messages.quiet = false
+                    read(work, number as u32, base)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    read(change work: Work::Tables, number: u32, base: Tree::Node) = none {
+        declaration = work.names.list[number]
+        kind = TypeReader::plain_declared(work, number)
+
+        var made: Table::Journal = Table::Journal {
+            declaration = number,
+            node = declaration.node,
+            kind = kind,
+            region = region_of(work, declaration.node, base.word),
+            plan = 0,
+            owner = 0,
+            first_version = length(work.journals.versions),
+            version_count = 0,
+            name = Shapes::name_number(work, declaration.word),
+            period = 0,
+            years = 0,
+            years_node = 0,
+        }
+
+        read_claims(work, made)
+        read_fields(work, kind, base, declaration.node)
+
+        for index in 0..(base.count - 1) {
+            node = Tree::child(work.tree, base, index)
+
+            when work.tree.nodes[node].kind == MigrationNode {
+                true -> read_migration(work, declaration.module_number, made, node)
+                false -> none
+            }
+        }
+
+        made.version_count = length(work.journals.versions) -| made.first_version
+        Bounded::append(work.journals.list, made)
+        _ = work.messages.errors == 0 or ret
+
+        for index in 0..(made.version_count - 1) {
+            var version: Table::Version = work.journals.versions[made.first_version + index]
+
+            when index {
+                0 -> version.node = made.node
+                _ -> none
+            }
+
+            KeptFields::compare(work, made, version)
+        }
+    }
+
+    region_of(change work: Work::Tables, node: u32, word: u32) = u32 {
+        for index in 0..(length(work.settings.regions) - 1) {
+            when work.settings.regions[index].word == word {
+                true -> ret index as u32
+                false -> none
+            }
+        }
+
+        Report::named(work, 201, node, word, " is no region of build.ves")
+
+        0
+    }
+
+    read_claims(change work: Work::Tables, change made: Table::Journal) = none {
+        claims = work.tree.nodes[work.tree.nodes[made.node].third]
+        lifetime = Words::add_text(work.words, "lifetime")
+
+        for index in 0..(claims.count - 1) {
+            node = Tree::child(work.tree, claims, index)
+            claim = work.tree.nodes[node]
+            value = work.tree.nodes[Tree::child(work.tree, claim, 0)]
+
+            when claim.word == Words::word_period {
+                true -> when value.kind == QuantityNode and claim.count == 1 {
+                    true -> made.period = Constants::quantity(value)
+                    false -> Report::simple(work, 1803, node, "period takes a time, as period 60s")
+                }
+                false -> none
+            }
+
+            when claim.word == lifetime {
+                true -> when value.kind == NumberNode and claim.count == 1 and value.value > 0 {
+                    true -> {
+                        made.years = value.value
+                        made.years_node = node
+                    }
+                    false -> Report::simple(
+                        work,
+                        1803,
+                        node,
+                        "lifetime takes a number of years, as lifetime 10",
+                    )
+                }
+                false -> none
+            }
+        }
+    }
+
+    is_claim(change work: Work::Tables, entry: Types::Entry, word: u32) = bool {
+        lifetime = Words::add_text(work.words, "lifetime")
+        base = work.tree.nodes[work.tree.nodes[entry.node].first]
+
+        base.kind == JournalBase and (word == Words::word_period or word == lifetime)
+    } $ {
+        public
+    }
+
+    version_number(change work: Work::Tables, node: u32) = u64 {
+        value = work.tree.nodes[node].value
+
+        when value {
+            1..65_535 -> value
+            _ -> {
+                Report::simple(work, 1803, node, "the version of a journal is a number of 1..65535")
+                1
+            }
+        }
+    }
+
+    open_version(change work: Work::Tables, node: u32, number: u64) = Table::Version {
+        Table::Version {
+            number = number,
+            node = node,
+            first_field = length(work.journals.fields),
+            field_count = 0,
+            size = 0,
+            shape = 0,
+        }
+    }
+
+    close_version(change work: Work::Tables, version: Table::Version) = none {
+        var made: Table::Version = version
+        made.field_count = length(work.journals.fields) -| version.first_field
+        order_fields(work, version.first_field)
+        made.shape = Shapes::shape_number(work, made)
+        Bounded::append(work.journals.versions, made)
+    }
+
+    comes_before(work: Work::Tables, one: u32, two: u32) = bool {
+        one_size = Words::size_of(work.words, one)
+        two_size = Words::size_of(work.words, two)
+
+        for index in 1..min([one_size, two_size]) {
+            left = Words::letter(work.words, one, index -| 1)
+            right = Words::letter(work.words, two, index -| 1)
+
+            when left == right {
+                true -> none
+                false -> ret left < right
+            }
+        }
+
+        one_size < two_size
+    }
+
+    move_to_front(change work: Work::Tables, first: usize, last: usize) = none {
+        _ = for _ in 1..(last -| first), reduce at: usize = last {
+            before = at -| 1
+
+            when at < length(work.journals.fields) {
+                true -> none
+                false -> ret
+            }
+
+            held = work.journals.fields[at]
+            earlier = work.journals.fields[before]
+
+            when comes_before(work, held.word, earlier.word) {
+                true -> none
+                false -> ret
+            }
+
+            work.journals.fields[before] = held
+            work.journals.fields[at] = earlier
+            before
+        }
+    }
+
+    order_fields(change work: Work::Tables, first: usize) = none {
+        count = length(work.journals.fields) -| first
+        each(1..count, (index) -> move_to_front(work, first, first +| (index -| 1)))
+
+        _ = for index in 1..count, reduce end: u64 = 0 {
+            place = first +| (index -| 1)
+            work.journals.fields[place].place = end
+            end +% work.journals.fields[place].size
+        }
+    }
+
+    add_field(
+        change work: Work::Tables,
+        change version: Table::Version,
+        kind: u32,
+        word: u32,
+        node: u32,
+        type_node: u32,
+    ) = none {
+        size = stored_size(work, kind)
+
+        when kind != Types::broken and size == 0 {
+            true -> refuse(work, word, type_node, kind)
+            false -> none
+        }
+
+        Bounded::append(
+            work.journals.fields,
+            Table::Field {
+                word = word,
+                kind = kind,
+                node = node,
+                type_node = type_node,
+                place = version.size,
+                size = size,
+            },
+        )
+
+        version.size = version.size +% size
+    }
+
+    refuse(change work: Work::Tables, word: u32, node: u32, kind: u32) = none {
+        entry = work.types.list[kind]
+
+        item = when entry.form {
+            ArrayForm -> entry.item
+            _ -> kind
+        }
+
+        rule = when rule_of(work, kind) {
+            0 -> rule_of(work, item)
+            own -> own
+        }
+
+        Report::start(work, 1801, node)
+
+        when rule != 0 and is_storable(work, item) {
+            true -> {
+                Report::word(work, word)
+                Report::add(work, " has the rule ")
+                Report::source(work, rule)
+                Report::add(work, ", and a journal keeps no rule but a range")
+                Report::end_title(work)
+
+                Helps::say(work, "a range such as 0..100 can stand in place of the rule")
+                Helps::say(work, "a value without a rule is kept, and a test follows recover")
+            }
+            false -> {
+                Report::add(work, "a journal can't keep ")
+                TypeNames::add(work, kind)
+                Report::end_title(work)
+
+                Report::add(
+                    work,
+                    "A field of a journal is a number, a truth value, a choice without values, or an array of these.\n",
+                )
+
+                help_parts(work)
+            }
+        }
+
+        Report::finish(work)
+    }
+
+    refuse_unread(change work: Work::Tables, node: u32, word: u32) = none {
+        Report::start(work, 1803, node)
+        Report::word(work, word)
+        Report::add(work, " is read by no line, so its value would be lost")
+        Report::end_title(work)
+        Helps::show(work, "the field is gone, and its value goes with it")
+        Report::add(work, "_ = old.")
+        Report::word(work, word)
+        Helps::close(work)
+        Helps::show(work, "a field of today takes the value over")
+        Report::add(work, "today = old.")
+        Report::word(work, word)
+        Helps::close(work)
+        Report::finish(work)
+    }
+
+    help_parts(change work: Work::Tables) = none {
+        Helps::example(
+            work,
+            "the journal keeps the parts, each in a field of its own",
+            "offset: [i32; 3]",
+        )
+
+        Helps::example(
+            work,
+            "a map brings a list whose type has a name over, and back",
+            "offset = map(given.offset, (part) -> part)",
+        )
+    }
+
+    rule_of(work: Work::Tables, kind: u32) = u32 {
+        _ = for _ in 1..1_000_000, reduce at: u32 = kind {
+            entry = work.types.list[at]
+
+            when entry.rule != 0 or entry.base == at or entry.base == 0 {
+                true -> ret entry.rule
+                false -> entry.base
+            }
+        }
+
+        0
+    }
+
+    is_storable(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            BoolForm -> true
+            IntegerForm -> true
+            FractionForm -> true
+            FloatForm -> true
+            _ -> entry.form == ChoiceForm and entry.scalar
+        }
+    }
+
+    item_size(work: Work::Tables, kind: u32) = u64 {
+        entry = work.types.list[kind]
+        has_other_marks = (entry.marks & 0xFD) != 0
+        is_free = not has_other_marks and not entry.linear and not AnyBits::has_rule(work, kind)
+
+        when is_storable(work, kind) and is_free {
+            true -> entry.size
+            false -> 0
+        }
+    }
+
+    stored_size(work: Work::Tables, kind: u32) = u64 {
+        entry = work.types.list[kind]
+        is_ruled = AnyBits::has_rule(work, kind)
+
+        when entry.form == ArrayForm and (entry.marks & 0xFD) == 0 and not is_ruled {
+            true -> entry.count *% item_size(work, entry.item)
+            false -> item_size(work, kind)
+        }
+    } $ {
+        public
+    }
+
+    read_fields(change work: Work::Tables, kind: u32, base: Tree::Node, node: u32) = none {
+        entry = work.types.list[kind]
+        var version: Table::Version = open_version(work, 0, version_number(work, base.first))
+
+        for index in 0..(entry.member_count - 1) {
+            member = work.types.members[entry.members + index]
+            field = work.tree.nodes[member.node]
+
+            for earlier in 0..(index - 1) {
+                when work.types.members[entry.members + earlier].word == member.word {
+                    true -> Report::named(
+                        work,
+                        202,
+                        member.node,
+                        member.word,
+                        " is a field already",
+                    )
+                    false -> none
+                }
+            }
+
+            add_field(work, version, member.kind, member.word, member.node, field.first)
+        }
+
+        when entry.member_count {
+            0 -> Report::simple(work, 1801, node, "a journal keeps at least one field")
+            _ -> none
+        }
+
+        close_version(work, version)
+    }
+
+    old_line(work: Work::Tables, migration: Tree::Node, word: u32) = u32 {
+        for index in 0..(migration.count - 1) {
+            child = Tree::child(work.tree, migration, index)
+            item = work.tree.nodes[child]
+
+            when item.kind == RecordField and item.word == word {
+                true -> ret child
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    gives_new(work: Work::Tables, node: u32, word: u32) = bool {
+        is_assigned(work, work.tree.nodes[node], word) and not reads_old(work, node, word)
+    }
+
+    is_assigned(work: Work::Tables, migration: Tree::Node, word: u32) = bool {
+        any(
+            0..(migration.count - 1),
+            (index) -> assigned_word(work, Tree::child(work.tree, migration, index as u32)) == word,
+        )
+    } $ {
+        public
+    }
+
+    spells_all(
+        work: Work::Tables,
+        current: Table::Version,
+        version: Table::Version,
+        node: u32,
+    ) = bool {
+        migration = work.tree.nodes[node]
+
+        for back in 1..(length(work.journals.fields) -| version.first_field) {
+            old = work.journals.fields[length(work.journals.fields) -| back]
+
+            for index in 0..(current.field_count - 1) {
+                field = work.journals.fields[current.first_field + index]
+                is_same = field.word == old.word and field.kind == old.kind
+
+                when is_same and not is_assigned(work, migration, field.word) {
+                    true -> ret true
+                    false -> none
+                }
+            }
+        }
+
+        false
+    }
+
+    ask_for_line(change work: Work::Tables, node: u32, number: u64, field: Table::Field) = none {
+        Report::start(work, 1803, node)
+        Report::word(work, field.word)
+        Report::add(work, " has no line here, and the old lines spell out what version ")
+        Report::number(work, number)
+        Report::add(work, " kept")
+        Report::end_title(work)
+        Report::add(work, "help: version ")
+        Report::number(work, number)
+        Report::add(work, " had no ")
+        Report::word(work, field.word)
+        Report::add(work, ", and the field is new")
+        Helps::next_line(work, 0)
+        Report::word(work, field.word)
+        Report::add(work, " = ")
+        Report::source(work, work.tree.nodes[field.node].second)
+        Helps::close(work)
+        Report::add(work, "help: version ")
+        Report::number(work, number)
+        Report::add(work, " had ")
+        Report::word(work, field.word)
+        Helps::next_line(work, 0)
+        Report::add(work, "old ")
+        Report::word(work, field.word)
+        Report::add(work, ": ")
+        Report::source(work, field.type_node)
+        Helps::close(work)
+        Report::finish(work)
+    }
+
+    add_old(
+        change work: Work::Tables,
+        home: u32,
+        made: Table::Journal,
+        change version: Table::Version,
+        child: u32,
+    ) = none {
+        item = work.tree.nodes[child]
+        kind = TypeReader::read(work, home, item.first)
+        ruled = TypeReader::ruled(work, home, made.declaration, kind, item.second)
+        add_field(work, version, ruled, item.word, child, item.first)
+    }
+
+    read_migration(change work: Work::Tables, home: u32, made: Table::Journal, node: u32) = none {
+        migration = work.tree.nodes[node]
+        number = version_number(work, migration.first)
+        current = work.journals.versions[made.first_version]
+        check_number(work, made, node, number, current.number)
+        var version: Table::Version = open_version(work, node, number)
+
+        for index in 0..(migration.count - 1) {
+            child = Tree::child(work.tree, migration, index)
+            item = work.tree.nodes[child]
+
+            when item.kind {
+                RecordField -> when old_line(work, migration, item.word) == child {
+                    true -> add_old(work, home, made, version, child)
+                    false -> Report::named(work, 202, child, item.word, " has an old line already")
+                }
+                _ -> none
+            }
+        }
+
+        is_whole = spells_all(work, current, version, node)
+
+        for index in 0..(current.field_count - 1) {
+            field = work.journals.fields[current.first_field + index]
+
+            is_told = (old_line(work, migration, field.word) != 0 or
+                gives_new(work, node, field.word))
+
+            when is_told {
+                true -> none
+                false -> {
+                    Bounded::append(work.journals.fields, field)
+                    version.size = version.size +% field.size
+
+                    when is_whole {
+                        true -> ask_for_line(work, node, number, field)
+                        false -> none
+                    }
+                }
+            }
+        }
+
+        when migration.count {
+            0 -> Report::simple(
+                work,
+                1803,
+                node,
+                "this migrate block says no difference between the two versions",
+            )
+            _ -> none
+        }
+
+        close_version(work, version)
+        check_lines(work, made, version.first_field, node)
+    }
+
+    check_number(
+        change work: Work::Tables,
+        made: Table::Journal,
+        node: u32,
+        number: u64,
+        current: u64,
+    ) = none {
+        when number < current {
+            true -> none
+            false -> {
+                Report::start(work, 1803, node)
+                Report::add(work, "this journal is at version ")
+                Report::number(work, current)
+                Report::add(work, ", and migrate reads an earlier one")
+                Report::finish(work)
+            }
+        }
+
+        for index in made.first_version..(length(work.journals.versions) - 1) {
+            earlier = work.journals.versions[index]
+
+            when earlier.number == number and earlier.node != 0 {
+                true -> Report::simple(work, 1803, node, "this version is migrated above already")
+                false -> none
+            }
+        }
+    }
+
+    has_field(work: Work::Tables, version: Table::Version, word: u32) = bool {
+        for index in 0..(version.field_count - 1) {
+            when work.journals.fields[version.first_field + index].word == word {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    reads_old(work: Work::Tables, node: u32, word: u32) = bool {
+        item = work.tree.nodes[node]
+
+        for at in item.token..(item.last - 2) {
+            is_read = (work.tokens.list[at].word == Words::word_old and
+                work.tokens.list[at + 1].word == Words::mark_dot and
+                work.tokens.list[at + 2].word == word)
+
+            when is_read {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    check_lines(
+        change work: Work::Tables,
+        made: Table::Journal,
+        first_field: u32,
+        node: u32,
+    ) = none {
+        migration = work.tree.nodes[node]
+        current = work.journals.versions[made.first_version]
+
+        for index in 0..(migration.count - 1) {
+            child = Tree::child(work.tree, migration, index)
+            item = work.tree.nodes[child]
+
+            when item.kind {
+                RecordField -> {
+                    is_read = (reads_old(work, node, item.word) or
+                        has_field(work, current, item.word))
+
+                    when is_read {
+                        true -> none
+                        false -> {
+                            refuse_unread(work, child, item.word)
+                        }
+                    }
+                }
+                DropNode -> none
+                _ -> {
+                    word = assigned_word(work, child)
+
+                    when word != 0 and has_field(work, current, word) {
+                        true -> none
+                        false -> Report::simple(
+                            work,
+                            1803,
+                            child,
+                            "a line of migrate gives a field of this journal its value",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    assigned_word(work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            LocalNode -> when item.first {
+                0 -> item.word
+                _ -> 0
+            }
+            AssignNode -> work.tokens.list[item.token].word
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+}

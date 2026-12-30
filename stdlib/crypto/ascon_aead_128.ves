@@ -1,0 +1,226 @@
+@module """
+The sealed message Ascon-AEAD128 of NIST SP 800-232, with a tag of 16 bytes.
+"""
+module Crypto::AsconAEAD128 {
+    use Crypto::Nonces
+    use Crypto::Parts::Ascon
+    use Crypto::Parts::LongWords
+    use Crypto::Secrets
+
+    @type """
+    A key for this cipher and no other. The build erases it where its owner's path ends.
+    """
+    type Key: record {
+        words: secret [u64; 2]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    What travels beside a sealed message.
+    """
+    type Seal: record {
+        nonce: [u8; 16]
+        tag: [u8; 16]
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a key from 16 secret bytes.
+    """
+    make_key(bytes: secret [u8; 16]) = Key {
+        Key { words = map(0..1, (index) -> LongWords::read_little_word(bytes, index * 8)) }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: Key) = none {
+        key.words = map(0..1, (_) -> 0)
+    } $ {
+        public
+    }
+
+    add_key(change state: secret [u64; 5], key: Key, first: usize) = none ? first <= 3 {
+        for index in 0..1 {
+            state[first + index] = state[first + index] ^ key.words[index]
+        }
+    }
+
+    mix_word(
+        change state: secret [u64; 5],
+        index: usize,
+        word: secret u64,
+        sealing: bool,
+    ) = secret u64 ? index <= 1 {
+        turned = state[index] ^ word
+
+        state[index] = when sealing {
+            true -> turned
+            false -> word
+        }
+
+        turned
+    }
+
+    mix_byte(
+        change state: secret [u64; 5],
+        place: usize,
+        byte: secret u8,
+        sealing: bool,
+    ) = secret u8 ? place <= 15 {
+        word = state[place >> 3]
+        shift: u32 = wrap((place & 7) * 8, u32)
+        turned = wrap(word >> shift, u8) ^ byte
+
+        plain: secret u64 = when sealing {
+            true -> byte
+            false -> turned
+        }
+
+        state[place >> 3] = word ^ (plain << shift)
+
+        turned
+    }
+
+    end_part(change state: secret [u64; 5], size: usize) = none {
+        _ = mix_byte(state, size & 15, 1, true)
+    }
+
+    take_in(
+        change state: secret [u64; 5],
+        bytes: secret [u8; ..1_073_741_824],
+        sealing: bool,
+    ) = none {
+        blocks: usize = length(bytes) / 16
+
+        for number in 0..(blocks - 1) {
+            for index in 0..1 {
+                word = LongWords::read_little_word(bytes, (number * 16) + (index * 8))
+                _ = mix_word(state, index, word, sealing)
+            }
+
+            Ascon::permute(state, 8)
+        }
+
+        for index in (blocks * 16)..(length(bytes) - 1) {
+            _ = mix_byte(state, index & 15, bytes[index], sealing)
+        }
+
+        end_part(state, length(bytes))
+    }
+
+    turn(
+        change state: secret [u64; 5],
+        change message: secret [u8; ..1_073_741_824],
+        sealing: bool,
+    ) = none {
+        blocks: usize = length(message) / 16
+
+        for number in 0..(blocks - 1) {
+            for index in 0..1 {
+                place: usize = (number * 16) + (index * 8)
+                word = LongWords::read_little_word(message, place)
+                LongWords::put_little_word(message, place, mix_word(state, index, word, sealing))
+            }
+
+            Ascon::permute(state, 8)
+        }
+
+        for index in (blocks * 16)..(length(message) - 1) {
+            message[index] = mix_byte(state, index & 15, message[index], sealing)
+        }
+
+        end_part(state, length(message))
+    }
+
+    start(
+        change state: secret [u64; 5],
+        key: Key,
+        nonce: [u8; 16],
+        extra: [u8; ..1_073_741_824],
+    ) = none {
+        state[0] = 0x0000_1000_808c_0001
+
+        for index in 0..1 {
+            state[index + 1] = 0
+            state[index + 3] = LongWords::read_little_word(nonce, index * 8)
+        }
+
+        add_key(state, key, 1)
+        Ascon::permute(state, 12)
+        add_key(state, key, 3)
+
+        when length(extra) {
+            0 -> none
+            _ -> {
+                take_in(state, extra, true)
+                Ascon::permute(state, 8)
+            }
+        }
+
+        state[4] = state[4] ^ 0x8000_0000_0000_0000
+    }
+
+    end(change state: secret [u64; 5], key: Key, change tag: secret [u8; 16]) = none {
+        add_key(state, key, 2)
+        Ascon::permute(state, 12)
+        add_key(state, key, 3)
+
+        each(0..1, (index) -> LongWords::put_little_word(tag, index * 8, state[index + 3]))
+    }
+
+    @function """
+    Seals a message in place. The seal also covers extra, which stays readable.
+    """
+    seal(
+        key: Key,
+        take nonce: Nonces::Nonce<16>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Seal {
+        number = Nonces::spend(nonce)
+        var state: Secrets::Held<u64, 5> = Secrets::Held { items = map(0..4, (_) -> 0) }
+        start(state.items, key, number, extra)
+        turn(state.items, message, true)
+        var tag: secret [u8; 16] = map(0..15, (_) -> 0)
+        end(state.items, key, tag)
+
+        Seal { nonce = number, tag = declassify(tag) }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a sealed message in place. Gives false when the seal is wrong, and then changes nothing.
+    """
+    open(
+        key: Key,
+        seal: Seal,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = bool {
+        var state: Secrets::Held<u64, 5> = Secrets::Held { items = map(0..4, (_) -> 0) }
+        start(state.items, key, seal.nonce, extra)
+        var kept: Secrets::Held<u64, 5> = Secrets::Held { items = state.items }
+        take_in(state.items, message, false)
+        var tag: Secrets::Held<u8, 16> = Secrets::Held { items = map(0..15, (_) -> 0) }
+        end(state.items, key, tag.items)
+
+        when Secrets::is_equal(tag.items, seal.tag) {
+            true -> {
+                turn(kept.items, message, false)
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

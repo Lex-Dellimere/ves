@@ -1,0 +1,239 @@
+module Machine::Vectors::VectorTargets {
+    use Diagnostics::Report
+    use Image::ChipFacts
+    use IR::Program
+    use Machine::Halves::HalfValues
+    use Machine::Vectors::VectorNodes
+    use Work
+
+    type Trial: record {
+        is_good: bool
+        inside: u64
+        outside: u64
+        once: u64
+    } $ {
+        public
+    }
+
+    no_trial: Trial = Trial { is_good = false, inside = 0, outside = 0, once = 0 } $ {
+        public
+    }
+
+    settle(change work: Work::Tables) = none {
+        when work.settings.machine == ThumbMachine and work.settings.lanes != 0 {
+            true -> none
+            false -> ret
+        }
+
+        when work.settings.is_small {
+            true -> {
+                refuse_asked(work)
+                work.settings.lanes = 0
+
+                ret
+            }
+            false -> none
+        }
+
+        is_asked = work.settings.lanes == half_lanes
+        has_them = work.settings.ground == LinuxGround or chip_has_them(work)
+
+        work.settings.lanes = when has_them {
+            true -> half_lanes
+            false -> 0
+        }
+
+        reason = "this processor has no DSP instructions, so lanes can only be 0"
+
+        when is_asked and not has_them {
+            true -> Report::simple(work, 1605, work.settings.node, reason)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    half_lanes: u16 = 32
+
+    refuse_asked(change work: Work::Tables) = none {
+        when work.settings.lanes {
+            ^half_lanes -> Report::simple(
+                work,
+                1605,
+                work.settings.node,
+                "this processor has no DSP instructions, so lanes can only be 0",
+            )
+            _ -> none
+        }
+    }
+
+    chip_has_them(change work: Work::Tables) = bool {
+        usual: u64 = when ChipFacts::of_chip(work, "cortex", 4) {
+            4 -> 1
+            7 -> 1
+            33 -> 1
+            _ -> 0
+        }
+
+        ChipFacts::of_chip(work, "has_dsp", usual) != 0
+    }
+
+    has_vectors(work: Work::Tables) = bool {
+        when work.settings.machine {
+            X86Machine -> work.settings.lanes >= 128
+            ThumbMachine -> work.settings.lanes == half_lanes
+            Arm64Machine -> work.settings.lanes == 128 and work.settings.ground == LinuxGround
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    counting_width(work: Work::Tables, held: VectorNodes::Contribution) = u8 {
+        width = max([work.vectors.nodes[held.mask].width, 1])
+        is_masked = work.settings.machine == ThumbMachine and held.mask != 0
+        is_number = is_masked and VectorNodes::is_number(work, held.node)
+
+        when is_number and VectorNodes::fits_unsigned(work.vectors.nodes[held.node], width) {
+            true -> width
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    widens_products(work: Work::Tables, width: u8) = bool {
+        when work.settings.machine {
+            Arm64Machine -> width >= 2
+            _ -> width >= 4
+        }
+    } $ {
+        public
+    }
+
+    begin_trials(change work: Work::Tables) = none {
+        work.thumb_vectors.best.items = 0
+        work.thumb_vectors.lacks_registers = false
+        work.arm64_vectors.lacks_registers = false
+    } $ {
+        public
+    }
+
+    try(change work: Work::Tables, loop_number: u32, items: u32) = Trial {
+        when work.settings.machine {
+            ThumbMachine -> {
+                is_good = Thumb::Lanes::VectorLoops::try(work, loop_number, items)
+
+                Trial {
+                    is_good = is_good and work.vectors.loops[loop_number].most_items != 0,
+                    inside = work.thumb_vectors.inside,
+                    outside = work.thumb_vectors.outside,
+                    once = 0,
+                }
+            }
+            Arm64Machine -> Arm64::Lanes::VectorLoops::try(work, loop_number, items)
+            _ -> {
+                is_good = X86::Lanes::VectorLoops::try(work, loop_number, items)
+
+                Trial {
+                    is_good = is_good,
+                    inside = work.vector_frame.inside,
+                    outside = work.vector_frame.outside,
+                    once = 0,
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_few(work: Work::Tables, most: u64) = bool {
+        when work.settings.machine {
+            ThumbMachine -> most < max([work.thumb_vectors.group, 2])
+            _ -> most < 2
+        }
+    } $ {
+        public
+    }
+
+    lacks_registers(work: Work::Tables) = bool {
+        when work.settings.machine {
+            ThumbMachine -> work.thumb_vectors.lacks_registers
+            Arm64Machine -> work.arm64_vectors.lacks_registers
+            _ -> work.vector_frame.lacks_registers
+        }
+    } $ {
+        public
+    }
+
+    most_items(whole: Program::Operation) = u64 {
+        when (HalfValues::is_wide(whole), whole.negative) {
+            (true, _) -> 0
+            (false, true) -> 0x7FFF_FFFF
+            (false, false) -> max([whole.high, 1])
+        }
+    } $ {
+        public
+    }
+
+    scalar_cost(work: Work::Tables) = u64 {
+        when work.settings.machine {
+            ThumbMachine -> ret thumb_cost(work)
+            _ -> none
+        }
+
+        nodes = reduce(work.vectors.nodes, 0, (total, node) -> total +% node_cost(node))
+
+        (nodes +% length(work.vectors.contributions)) +% 2
+    } $ {
+        public
+    }
+
+    node_cost(node: VectorNodes::Node) = u64 {
+        when node.kind {
+            StoreLanes -> 1
+            FillLanes -> 0
+            SameLanes -> 0
+            CountLanes -> 0
+            TruthLanes -> 0
+            _ -> when node.demand {
+                0 -> 0
+                _ -> 1
+            }
+        }
+    }
+
+    thumb_loop_cost: u64 = 6
+
+    thumb_cost(work: Work::Tables) = u64 {
+        nodes = reduce(work.vectors.nodes, 0, (total, node) -> total +% thumb_node_cost(node))
+
+        for held in work.vectors.contributions, reduce total: u64 = nodes +% thumb_loop_cost {
+            total +% words_in(work.vectors.carried[held.total].width)
+        }
+    }
+
+    words_in(width: u8) = u64 {
+        when width {
+            8 -> 2
+            _ -> 1
+        }
+    }
+
+    thumb_node_cost(node: VectorNodes::Node) = u64 {
+        when node.kind {
+            LoadLanes -> access_cost(node.size)
+            StoreLanes -> access_cost(node.size)
+            _ -> node_cost(node)
+        }
+    }
+
+    access_cost(size: u8) = u64 {
+        when size {
+            1 -> 3
+            2 -> 4
+            4 -> 5
+            _ -> 10
+        }
+    }
+}

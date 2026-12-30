@@ -1,0 +1,255 @@
+module X86::Lanes::LaneMemory {
+    use Machine::Vectors::VectorSteps
+    use Work
+    use X86::Selection::Encoder
+    use X86::Lanes::LaneOperations
+    use X86::Lanes::VectorCodes
+    use X86::Lanes::VectorState
+
+    place_for(
+        work: Work::Tables,
+        step: VectorSteps::Step,
+        size: u8,
+        extra: u32,
+    ) = Encoder::Operand {
+        var place: Encoder::Operand = work.vector_frame.places[step.operand]
+        place.distance = (place.distance +% step.distance) +% extra
+
+        when work.vector_frame.is_single {
+            true -> place.distance = place.distance +% (work.vector_frame.begin *% size)
+            false -> {
+                place.index = Encoder::rax
+                place.scale = size
+            }
+        }
+
+        place
+    } $ {
+        public
+    }
+
+    load_code(bytes: u32) = u32 {
+        when bytes {
+            4 -> 0x116E
+            8 -> 0x1_217E
+            _ -> 0x1_216F
+        }
+    }
+
+    load_from(change work: Work::Tables, to: u8, place: Encoder::Operand, bytes: u32) = none {
+        work.vector_frame.memory_size = bytes
+        size = max([bytes, 16])
+
+        when bytes {
+            0..3 -> VectorState::fail(work)
+            _ -> VectorCodes::write(work, load_code(bytes), size, to, VectorCodes::unused, place)
+        }
+    } $ {
+        public
+    }
+
+    store_to(change work: Work::Tables, from: u8, place: Encoder::Operand, bytes: u32) = none {
+        work.vector_frame.memory_size = bytes
+        size = max([bytes, 16])
+
+        code: u32 = when bytes {
+            4 -> 0x117E
+            8 -> 0x1_11D6
+            _ -> 0x1_217F
+        }
+
+        when bytes {
+            0..3 -> VectorState::fail(work)
+            _ -> VectorCodes::write(work, code, size, from, VectorCodes::unused, place)
+        }
+    } $ {
+        public
+    }
+
+    load(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        bytes = VectorState::bytes_of(work, step.width)
+
+        for part in 1..VectorState::parts_of(work, step.width) {
+            register = VectorState::new_register(work)
+            VectorState::set_part(work, number, part - 1, register)
+            place = place_for(work, step, step.width, (part - 1) *% bytes)
+            load_from(work, register, place, bytes)
+        }
+    } $ {
+        public
+    }
+
+    store(change work: Work::Tables, step: VectorSteps::Step) = none {
+        bytes = VectorState::bytes_of(work, step.width)
+
+        for part in 1..VectorState::parts_of(work, step.width) {
+            register = VectorState::part(work, step.first, part - 1)
+            place = place_for(work, step, step.width, (part - 1) *% bytes)
+            store_to(work, register, place, bytes)
+        }
+    } $ {
+        public
+    }
+
+    full_size(work: Work::Tables) = u32 -> work.vector_frame.bytes
+
+    spread(change work: Work::Tables, register: u8, width: u8) = none {
+        size = full_size(work)
+
+        when work.settings.lanes {
+            128 -> spread_plain(work, register, width)
+            _ -> {
+                code: u32 = when width {
+                    1 -> 0x1278
+                    2 -> 0x1279
+                    4 -> 0x1258
+                    _ -> 0x1_1259
+                }
+
+                LaneOperations::two(work, code, size, register, register)
+            }
+        }
+    } $ {
+        public
+    }
+
+    spread_plain(change work: Work::Tables, register: u8, width: u8) = none {
+        when width {
+            1 -> {
+                LaneOperations::two(work, 0x1160, 16, register, register)
+                LaneOperations::two_with(work, 0x3170, 16, register, register, 0)
+                LaneOperations::two_with(work, 0x1170, 16, register, register, 0)
+            }
+            2 -> {
+                LaneOperations::two_with(work, 0x3170, 16, register, register, 0)
+                LaneOperations::two_with(work, 0x1170, 16, register, register, 0)
+            }
+            4 -> LaneOperations::two_with(work, 0x1170, 16, register, register, 0)
+            _ -> LaneOperations::two(work, 0x1_116C, 16, register, register)
+        }
+    }
+
+    from_general(change work: Work::Tables, to: u8, from: u8, is_wide: bool) = none {
+        code: u32 = when is_wide {
+            true -> 0x3_116E
+            false -> 0x116E
+        }
+
+        VectorCodes::write(work, code, 16, to, VectorCodes::unused, Encoder::in_register(from))
+    } $ {
+        public
+    }
+
+    series_of(first: u64, width: u8) = u64 {
+        lanes: u64 = 8 / max([width, 1])
+
+        for index in 1..lanes, reduce found: u64 = 0 {
+            place: u64 = index - 1
+            shift: Shift = clamp(place *% (width * 8), Shift)
+            value = (first +% place) & lane_mask(width)
+            found | (value << shift)
+        }
+    }
+
+    type Shift: u64 ? 0..63
+
+    lane_mask(width: u8) = u64 {
+        when width {
+            1 -> 0xFF
+            2 -> 0xFFFF
+            4 -> 0xFFFF_FFFF
+            _ -> LaneOperations::all_ones
+        }
+    }
+
+    load_series(change work: Work::Tables, register: u8, first: u64, width: u8, size: u32) = none {
+        lanes: u64 = 8 / max([width, 1])
+
+        when size {
+            16 -> {
+                spare = VectorState::new_register(work)
+                Encoder::load_number(work, Encoder::rax, series_of(first, width))
+                from_general(work, register, Encoder::rax, true)
+                Encoder::load_number(work, Encoder::rax, series_of(first +% lanes, width))
+                from_general(work, spare, Encoder::rax, true)
+                LaneOperations::three(work, 0x1_116C, 16, register, register, spare, false)
+                VectorState::free(work, spare)
+            }
+            _ -> {
+                for index in 1..(size / 8) {
+                    chunk: u64 = index - 1
+                    value = series_of(first +% (chunk *% lanes), width)
+                    Encoder::load_number(work, Encoder::rax, value)
+                    place = below_stack(size, wrap(chunk *% 8, u32))
+                    Encoder::instruction(work, 0x89, true, Encoder::rax, place, false)
+                }
+
+                load_from(work, register, below_stack(size, 0), size)
+            }
+        }
+    } $ {
+        public
+    }
+
+    below_stack(size: u32, distance: u32) = Encoder::Operand {
+        Encoder::in_memory(Encoder::rsp, distance -% size)
+    }
+
+    load_pattern(change work: Work::Tables, register: u8, pattern: u64) = none {
+        size = full_size(work)
+        low = pattern & 0xFFFF_FFFF
+        is_word = low == (pattern >> 32)
+
+        when pattern {
+            0 -> clear(work, register)
+            ^LaneOperations::all_ones -> set_all(work, register, size)
+            _ -> {
+                VectorCodes::count_one(work)
+
+                when is_word {
+                    true -> {
+                        Encoder::load_number(work, Encoder::rax, low)
+                        from_general(work, register, Encoder::rax, false)
+                        spread(work, register, 4)
+                    }
+                    false -> {
+                        Encoder::load_number(work, Encoder::rax, pattern)
+                        from_general(work, register, Encoder::rax, true)
+                        spread(work, register, 8)
+                    }
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    clear(change work: Work::Tables, register: u8) = none {
+        LaneOperations::three(
+            work,
+            LaneOperations::xor_code,
+            full_size(work),
+            register,
+            register,
+            register,
+            true,
+        )
+    } $ {
+        public
+    }
+
+    set_all(change work: Work::Tables, register: u8, size: u32) = none {
+        when work.settings.lanes {
+            512 -> LaneOperations::three_with(
+                work,
+                0x1325,
+                size,
+                register,
+                register,
+                register,
+                0xFF,
+            )
+            _ -> LaneOperations::three(work, 0x1176, size, register, register, register, true)
+        }
+    }
+}

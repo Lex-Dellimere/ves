@@ -1,0 +1,161 @@
+module Thumb::Lanes::LaneOperations {
+    use Machine::Vectors::VectorSteps
+    use Thumb::Encoding::Encoder
+    use Thumb::Lanes::LaneCodes
+    use Thumb::Lanes::LaneMasks
+    use Thumb::Lanes::LaneOrder
+    use Thumb::Lanes::VectorNumbers
+    use Thumb::Lanes::VectorState
+    use Work
+
+    write_pair(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        when (step.kind, LaneMasks::waits(work, step.first), LaneMasks::waits(work, step.second)) {
+            (AndLanes, true, _) -> {
+                LaneMasks::write_masked(work, number, step.width, step.first, step.second, true)
+
+                ret
+            }
+            (AndLanes, false, true) -> {
+                LaneMasks::write_masked(work, number, step.width, step.second, step.first, true)
+
+                ret
+            }
+            (AndNotLanes, true, _) -> {
+                LaneMasks::write_masked(work, number, step.width, step.first, step.second, false)
+
+                ret
+            }
+            _ -> none
+        }
+
+        is_crossed = LaneOrder::shared(work, [step.first, step.second, 0])
+
+        for part in 0..(VectorState::parts_of(work, step.width) - 1) {
+            first = LaneOrder::ordered(work, step.first, part, is_crossed)
+            second = LaneOrder::ordered(work, step.second, part, is_crossed)
+            made = LaneOrder::target(work, step.first, part, first)
+            combine(work, step, made, first.register, second.register)
+            LaneOrder::forget(work, first)
+            LaneOrder::forget(work, second)
+            VectorState::set_part(work, number, part, made)
+        }
+
+        work.thumb_vectors.homes[number].is_crossed = is_crossed
+    } $ {
+        public
+    }
+
+    combine(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        to: u8,
+        first: u8,
+        second: u8,
+    ) = none {
+        width = step.width
+
+        when step.kind {
+            AndLanes -> Encoder::logic_registers(work, AndLogic, to, first, second)
+            AndNotLanes -> Encoder::logic_registers(work, ClearLogic, to, second, first)
+            OrLanes -> Encoder::logic_registers(work, OrLogic, to, first, second)
+            XorLanes -> Encoder::logic_registers(work, XorLogic, to, first, second)
+            AddLanes -> when width {
+                4 -> Encoder::add_registers(work, to, first, second)
+                _ -> LaneCodes::sum(work, width, WrapUnsigned, to, first, second)
+            }
+            SubtractLanes -> when width {
+                4 -> Encoder::subtract_registers(work, to, first, second)
+                _ -> LaneCodes::difference(work, width, WrapUnsigned, to, first, second)
+            }
+            AddHeldLanes -> LaneCodes::sum(work, width, holding(step), to, first, second)
+            SubtractHeldLanes -> {
+                LaneCodes::difference(work, width, holding(step), to, first, second)
+            }
+            _ -> VectorState::fail(work)
+        }
+    }
+
+    holding(step: VectorSteps::Step) = LaneCodes::Rule {
+        when step.is_signed {
+            true -> HoldSigned
+            false -> HoldUnsigned
+        }
+    }
+
+    kept_bits(step: VectorSteps::Step, by: u32) = u32 {
+        whole = VectorNumbers::repeated(0xFFFF_FFFF, step.width)
+        bits: u32 = step.width * 8
+
+        end: u32 = when bits {
+            32 -> 0xFFFF_FFFF
+            _ -> ((1 as u32) << (bits & 31)) -% 1
+        }
+
+        kept: u32 = when step.kind {
+            ShiftLeftLanes -> (end << (by & 31)) & end
+            _ -> end >> (by & 31)
+        }
+
+        whole & VectorNumbers::repeated(kept, step.width)
+    }
+
+    plain_shift(step: VectorSteps::Step) = Encoder::ShiftKind {
+        when step.kind {
+            ShiftLeftLanes -> LeftShift
+            ShiftRightLanes -> RightShift
+            _ -> SignedShift
+        }
+    }
+
+    knows_shift(step: VectorSteps::Step) = bool {
+        bits: u64 = step.width * 8
+        is_signed = step.kind == ShiftRightSignedLanes
+        fits = step.is_constant and step.width <= 4 and step.constant > 0 and step.constant < bits
+
+        fits and (not is_signed or step.width >= 2)
+    } $ {
+        public
+    }
+
+    write_shift(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        by: u32 = wrap(step.constant, u32) & 31
+
+        for part in 0..(VectorState::parts_of(work, step.width) - 1) {
+            source = VectorState::part(work, step.first, part)
+            made = VectorState::take_any(work)
+
+            when (step.width == 4, step.kind == ShiftRightSignedLanes) {
+                (true, _) -> {
+                    Encoder::shift_number(work, plain_shift(step), made, source, by)
+                }
+                (false, true) -> {
+                    upper = VectorState::take_any(work)
+                    Encoder::take_bits(work, true, made, source, by, 16 -% by)
+                    Encoder::shift_number(work, SignedShift, upper, source, by)
+                    LaneCodes::join_apart(work, made, made, upper)
+                    VectorState::free(work, upper)
+                }
+                (false, false) -> shift_and_cut(work, step, made, source, by)
+            }
+
+            VectorState::set_part(work, number, part, made)
+        }
+
+        crossed = VectorState::is_crossed(work, step.first)
+        work.thumb_vectors.homes[number].is_crossed = crossed
+    } $ {
+        public
+    }
+
+    shift_and_cut(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        to: u8,
+        from: u8,
+        by: u32,
+    ) = none {
+        mask = VectorNumbers::held(work, kept_bits(step, by))
+        Encoder::shift_number(work, plain_shift(step), to, from, by)
+        Encoder::logic_registers(work, AndLogic, to, to, mask)
+    }
+}

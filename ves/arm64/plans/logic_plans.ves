@@ -1,0 +1,350 @@
+module Arm64::Plans::LogicPlans {
+    use Arm64::Encoding::Encoder
+    use Arm64::Plans::FieldPlans
+    use Arm64::Selection::Immediates
+    use Arm64::Selection::Operands
+    use Arm64::Plans::SecondOperands
+    use Arm64::Selection::State
+    use Arm64::Plans::Uses
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    plan(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        result = Uses::outcome(work, number, operation)
+        (first, second) = SecondOperands::in_order(work, operation)
+
+        when Operands::number_of(work, second) {
+            Some(value) -> {
+                is_done = when operation.kind {
+                    AndBits -> with_mask(work, number, first, value, result)
+                    _ -> with_number(work, number, operation.kind, first, value, result)
+                }
+
+                when is_done {
+                    true -> ret
+                    false -> none
+                }
+            }
+            Nothing -> none
+        }
+
+        when operation.kind == OrBits and FieldPlans::plan(work, number, operation, result) {
+            true -> ret
+            false -> none
+        }
+
+        when with_opposite(work, number, operation.kind, first, second, result) {
+            true -> ret
+            false -> none
+        }
+
+        when with_opposite(work, number, operation.kind, second, first, result) {
+            true -> ret
+            false -> none
+        }
+
+        when with_shifted(work, number, operation.kind, first, second, result) {
+            true -> ret
+            false -> none
+        }
+
+        when with_shifted(work, number, operation.kind, second, first, result) {
+            true -> ret
+            false -> none
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.code = Encoder::code(plain_code(operation.kind), result.is_wide)
+        plan.after = result.after
+
+        read = when operation.kind {
+            AndBits -> bits_under(work, second, result.inner)
+            _ -> result.inner
+        }
+
+        plan.first = Uses::need(work, first, read)
+        plan.second = Uses::need(work, second, result.inner)
+        Uses::set_plan(work, number, plan)
+    } $ {
+        public
+    }
+
+    bits_under(work: Work::Tables, second: u32, most: u32) = u32 {
+        when Operands::number_of(work, second) {
+            Some(mask) -> max([min([most, size_in_bits(mask)]), 1])
+            Nothing -> most
+        }
+    } $ {
+        public
+    }
+
+    plain_code(kind: Program::OperationKind) = Encoder::Code {
+        when kind {
+            AndBits -> AndRegisters
+            OrBits -> OrRegisters
+            _ -> XorRegisters
+        }
+    }
+
+    opposite_code(kind: Program::OperationKind) = Encoder::Code {
+        when kind {
+            AndBits -> AndNot
+            OrBits -> OrNot
+            _ -> XorNot
+        }
+    }
+
+    number_code(kind: Program::OperationKind) = Encoder::Code {
+        when kind {
+            AndBits -> AndNumber
+            OrBits -> OrNumber
+            _ -> XorNumber
+        }
+    }
+
+    possible_bits(held: Program::Operation) = u64 {
+        when held.negative {
+            true -> Immediates::all_ones
+            false -> Immediates::ones(size_in_bits(held.high))
+        }
+    } $ {
+        public
+    }
+
+    size_in_bits(value: u64) = u32 {
+        for back in 1..64 {
+            when (value >> (64 - back)) & 1 {
+                0 -> none
+                _ -> ret 65 -% wrap(back, u32)
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    with_mask(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        mask: u64,
+        result: Uses::Outcome,
+    ) = bool {
+        possible = possible_bits(work.program.operations[first])
+        read = Immediates::ones(min([result.need, result.exact]))
+        lost = possible & read & (mask ^ Immediates::all_ones)
+
+        when lost == 0 and result.after == 0 {
+            true -> when Uses::become(work, number, first) {
+                true -> ret true
+                false -> none
+            }
+            false -> none
+        }
+
+        when with_lifted(work, number, first, mask, result) {
+            true -> ret true
+            false -> none
+        }
+
+        is_wide = result.is_wide and mask > 0xFFFF_FFFF and possible > 0xFFFF_FFFF
+
+        field = when mask_field(mask, possible & read, is_wide) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.code = Encoder::code(AndNumber, is_wide) | field
+        plan.after = result.after
+        plan.first = Uses::need(work, first, max([min([result.inner, size_in_bits(mask)]), 1]))
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    mask_field(mask: u64, read: u64, is_wide: bool) = Maybe<u32> {
+        whole = Immediates::ones(Encoder::width_of(is_wide))
+
+        when Immediates::logic_field(mask & whole, is_wide) {
+            Some(field) -> Some(field)
+            Nothing -> Immediates::logic_field(mask & read & whole, is_wide)
+        }
+    } $ {
+        public
+    }
+
+    with_lifted(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        mask: u64,
+        result: Uses::Outcome,
+    ) = bool {
+        size = Immediates::low_ones(mask)
+        value = Shape::source(work, first)
+        held = work.program.operations[value]
+        is_right = held.kind == ShiftRight or held.kind == ShiftRightSigned
+
+        when size > 0 and is_right and Uses::may_absorb(work, value, number) {
+            true -> none
+            false -> ret false
+        }
+
+        by = when Operands::number_of(work, held.second) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        when by +| size <= 64 and result.after == 0 {
+            true -> none
+            false -> ret false
+        }
+
+        end: u32 = wrap(by, u32) +% size
+
+        when Uses::reads(work, held.first, end) {
+            true -> none
+            false -> ret false
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.code = Encoder::lift_field(end > 32, wrap(by, u32), size, false)
+        plan.first = Uses::need_inside(work, held.first, end)
+        Uses::absorb(work, value)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    with_number(
+        change work: Work::Tables,
+        number: u32,
+        kind: Program::OperationKind,
+        first: u32,
+        value: u64,
+        result: Uses::Outcome,
+    ) = bool {
+        whole = Immediates::ones(Encoder::width_of(result.is_wide))
+
+        when (value & Immediates::ones(result.inner)) == 0 and result.after == 0 {
+            true -> when Uses::become(work, number, first) {
+                true -> ret true
+                false -> none
+            }
+            false -> none
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.after = result.after
+        is_all = (value & whole) == whole
+
+        when (kind, is_all) {
+            (XorBits, true) -> {
+                plan.code = Encoder::code(OrNot, result.is_wide)
+                plan.first = 0
+                plan.second = Uses::need(work, first, result.inner)
+                Uses::set_plan(work, number, plan)
+
+                ret true
+            }
+            _ -> none
+        }
+
+        field = when Immediates::logic_field(value & whole, result.is_wide) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        plan.code = Encoder::code(number_code(kind), result.is_wide) | field
+        plan.first = Uses::need(work, first, result.inner)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    with_opposite(
+        change work: Work::Tables,
+        number: u32,
+        kind: Program::OperationKind,
+        first: u32,
+        second: u32,
+        result: Uses::Outcome,
+    ) = bool {
+        value = Shape::source(work, second)
+        held = work.program.operations[value]
+
+        when held.kind == XorBits and Uses::may_absorb(work, value, number) {
+            true -> none
+            false -> ret false
+        }
+
+        (inside, turned) = SecondOperands::in_order(work, held)
+
+        mask = when Operands::number_of(work, turned) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        matters = when kind {
+            AndBits -> possible_bits(work.program.operations[first])
+            _ -> Immediates::all_ones
+        }
+
+        lost = matters & Immediates::ones(result.inner) & (mask ^ Immediates::all_ones)
+
+        when lost == 0 and Uses::reads(work, inside, result.inner) {
+            true -> none
+            false -> ret false
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.after = result.after
+        plan.code = Encoder::code(opposite_code(kind), result.is_wide)
+        plan.second = Uses::need_inside(work, inside, result.inner)
+        plan.first = Uses::need(work, first, result.inner)
+        Uses::absorb(work, value)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    with_shifted(
+        change work: Work::Tables,
+        number: u32,
+        kind: Program::OperationKind,
+        first: u32,
+        second: u32,
+        result: Uses::Outcome,
+    ) = bool {
+        when Operands::is_number(work, first) or Operands::is_number(work, second) {
+            true -> ret false
+            false -> none
+        }
+
+        found = when FieldPlans::turned(work, second, number, result.inner) {
+            Some(turned) -> turned
+            Nothing -> when SecondOperands::shifted(work, second, number, result.inner) {
+                Some(shifted) -> shifted
+                Nothing -> ret false
+            }
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.after = result.after
+        plan.code = Encoder::code(plain_code(kind), result.is_wide) | found.extra
+        plan.second = SecondOperands::fold(work, second, found)
+        plan.first = Uses::need(work, first, result.inner)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+}

@@ -1,0 +1,291 @@
+module Check::Evaluation::WideProducts {
+    use Base::Wide
+    use Check::Evaluation::Expressions
+    use Check::Evaluation::Operators
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    product_under(work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            GroupNode -> product_under(work, item.first)
+            BinaryNode -> when item.word {
+                ^Words::mark_star -> node
+                _ -> 0
+            }
+            _ -> 0
+        }
+    } $ {
+        public
+        depth 512
+    }
+
+    shifted(change work: Work::Tables, node: u32, product_node: u32, expected: u32) = Terms::Term {
+        item = work.tree.nodes[node]
+        product_item = work.tree.nodes[product_node]
+        (left, right) = Operators::both(work, product_item, 0)
+        by = Expressions::value(work, item.second, 0)
+
+        when left.form == NeverTerm or right.form == NeverTerm or by.form == NeverTerm {
+            true -> ret Terms::ended
+            false -> none
+        }
+
+        are_numbers = (Operators::is_number(work, left, product_item.first) and
+            Operators::is_number(work, right, product_item.second) and
+            Operators::is_number(work, by, item.second))
+
+        when are_numbers {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        (low, high) = Operators::product_ends(work, left.value, right.value)
+        count = work.program.operations[by.value]
+        is_wide = not Program::fits(low, high)
+        is_known = count.kind == Constant and count.constant < 128
+        is_plain = left.scale == 0 and right.scale == 0
+
+        when is_wide and is_known and is_plain {
+            true -> none
+            false -> {
+                whole = Operators::product(work, product_node, left, right)
+
+                ret when whole.form {
+                    ValueTerm -> Operators::shift(work, node, whole, by, expected, false)
+                    _ -> whole
+                }
+            }
+        }
+
+        step = Wide::power_of_two(count.constant as u32)
+        least = Wide::divide_down(low, step)
+        most = Wide::divide_down(high, step)
+
+        when Program::fits(least, most) {
+            true -> none
+            false -> {
+                Operators::too_wide(work, node, least, most, 0)
+
+                ret Terms::broken
+            }
+        }
+
+        one = work.types.list[left.kind]
+        two = work.types.list[right.kind]
+
+        kind = when low.negative {
+            true -> Types::signed_64
+            false -> Types::unsigned_64
+        }
+
+        marks = (one.marks | two.marks) & 3
+        value = shift_whole(work, left.value, right.value, (low, high), count.constant as u32)
+        shown = Builder::narrowed(work, value, least, most)
+
+        Terms::value_of(Types::with_marks(work.types, kind, marks), shown)
+    } $ {
+        public
+    }
+
+    half: Wide::Wide = Wide::Wide { high = 1, low = 0, negative = false }
+
+    shift_whole(
+        change work: Work::Tables,
+        first: u32,
+        second: u32,
+        ends: (Wide::Wide, Wide::Wide),
+        count: u32,
+    ) = u32 {
+        (low, high) = ends
+        top_low = Wide::divide_down(low, half)
+        top_high = Wide::divide_down(high, half)
+        top = high_half(work, first, second, top_low, top_high)
+
+        shift_kind: Program::OperationKind = when low.negative {
+            true -> ShiftRightSigned
+            false -> ShiftRight
+        }
+
+        when count {
+            0..63 -> {
+                bottom = low_half(work, first, second)
+                rest = right_by(work, ShiftRight, bottom, count)
+                left_count = Builder::number(work, 64 - count)
+                raised = wrapped_bits(work, ShiftLeft, top, left_count)
+                joined = wrapped_bits(work, OrBits, raised, rest)
+                in_sign(work, joined, low.negative)
+            }
+            64 -> top
+            _ -> {
+                step = Wide::power_of_two(count -| 64)
+                by = Builder::number(work, count -| 64)
+                least = Wide::divide_down(top_low, step)
+                most = Wide::divide_down(top_high, step)
+                Builder::binary(work, shift_kind, top, by, least, most)
+            }
+        }
+    }
+
+    all_bits: Wide::Wide = Wide::Wide { high = 0, low = 0xFFFF_FFFF_FFFF_FFFF, negative = false }
+
+    right_by(
+        change work: Work::Tables,
+        kind: Program::OperationKind,
+        value: u32,
+        count: u32,
+    ) = u32 {
+        by = Builder::number(work, count)
+        most = Wide::divide_down(all_bits, Wide::power_of_two(count))
+
+        Builder::binary(work, kind, value, by, Wide::zero, most)
+    }
+
+    wrapped_bits(
+        change work: Work::Tables,
+        kind: Program::OperationKind,
+        first: u32,
+        second: u32,
+    ) = u32 {
+        left = work.program.operations[first]
+        right = work.program.operations[second]
+
+        when left.kind == Constant and right.kind == Constant {
+            true -> ret Builder::binary(work, kind, first, second, Wide::zero, all_bits)
+            false -> none
+        }
+
+        var made: Program::Operation = Builder::ranged(kind, Wide::zero, all_bits)
+        made.first = first
+        made.second = second
+        made.third = 1
+        made.width = 8
+
+        Builder::pure(work, made)
+    }
+
+    in_sign(change work: Work::Tables, value: u32, negative: bool) = u32 {
+        when negative {
+            true -> {
+                least = Wide::negate(Wide::power_of_two(63))
+                most = Wide::subtract(Wide::power_of_two(63), Wide::one)
+                var made: Program::Operation = Builder::ranged(Add, least, most)
+                made.first = value
+                made.second = Builder::number(work, 0)
+                made.third = 1
+                made.width = 8
+                Builder::pure(work, made)
+            }
+            false -> value
+        }
+    }
+
+    low_half(change work: Work::Tables, first: u32, second: u32) = u32 {
+        wrapped_bits(work, Multiply, first, second)
+    }
+
+    fits_signed(work: Work::Tables, value: u32) = bool {
+        most = Wide::subtract(Wide::power_of_two(63), Wide::one)
+
+        Wide::is_at_most(Builder::high(work, value), most)
+    }
+
+    high_half(
+        change work: Work::Tables,
+        first: u32,
+        second: u32,
+        low: Wide::Wide,
+        high: Wide::Wide,
+    ) = u32 {
+        when work.settings.address_bits < 64 {
+            true -> ret by_quarters(work, first, second, low, high)
+            false -> none
+        }
+
+        one_negative = Builder::low(work, first).negative
+        two_negative = Builder::low(work, second).negative
+
+        when one_negative or two_negative {
+            true -> when fits_signed(work, first) and fits_signed(work, second) {
+                true -> Builder::binary(work, MultiplyHighSigned, first, second, low, high)
+                false -> {
+                    whole = wrapped_bits(work, MultiplyHigh, first, second)
+                    signed = less_sign(work, less_sign(work, whole, first, second), second, first)
+                    Builder::narrowed(work, in_sign(work, signed, true), low, high)
+                }
+            }
+            false -> Builder::binary(work, MultiplyHigh, first, second, low, high)
+        }
+    }
+
+    less_sign(change work: Work::Tables, whole: u32, signed: u32, other: u32) = u32 {
+        when Builder::low(work, signed).negative {
+            true -> none
+            false -> ret whole
+        }
+
+        by = Builder::number(work, 63)
+        minus_one = Wide::negate(Wide::one)
+        mask = Builder::binary(work, ShiftRightSigned, signed, by, minus_one, Wide::zero)
+        taken = wrapped_bits(work, AndBits, mask, other)
+
+        wrapped_bits(work, Subtract, whole, taken)
+    }
+
+    quarter: Wide::Wide = Wide::Wide { high = 0, low = 0xFFFF_FFFF, negative = false }
+
+    largest_square: Wide::Wide = Wide::Wide {
+        high = 0,
+        low = 0xFFFF_FFFE_0000_0001,
+        negative = false,
+    }
+
+    lower_part(change work: Work::Tables, value: u32) = u32 {
+        mask = Builder::constant(work, quarter)
+
+        Builder::binary(work, AndBits, value, mask, Wide::zero, quarter)
+    }
+
+    small_product(change work: Work::Tables, first: u32, second: u32) = u32 {
+        Builder::binary(work, Multiply, first, second, Wide::zero, largest_square)
+    }
+
+    by_quarters(
+        change work: Work::Tables,
+        first: u32,
+        second: u32,
+        low: Wide::Wide,
+        high: Wide::Wide,
+    ) = u32 {
+        one_bits = in_plain(work, first)
+        two_bits = in_plain(work, second)
+        one_low = lower_part(work, one_bits)
+        one_high = right_by(work, ShiftRight, one_bits, 32)
+        two_low = lower_part(work, two_bits)
+        two_high = right_by(work, ShiftRight, two_bits, 32)
+        lowest = small_product(work, one_low, two_low)
+        carried = right_by(work, ShiftRight, lowest, 32)
+        side_one = wrapped_bits(work, Add, small_product(work, one_high, two_low), carried)
+        side_low = lower_part(work, side_one)
+        side_two = wrapped_bits(work, Add, small_product(work, one_low, two_high), side_low)
+        top = small_product(work, one_high, two_high)
+        half_sum = wrapped_bits(work, Add, top, right_by(work, ShiftRight, side_one, 32))
+        whole = wrapped_bits(work, Add, half_sum, right_by(work, ShiftRight, side_two, 32))
+        signed = less_sign(work, less_sign(work, whole, first, second), second, first)
+
+        Builder::narrowed(work, in_sign(work, signed, low.negative), low, high)
+    }
+
+    in_plain(change work: Work::Tables, value: u32) = u32 {
+        when Builder::low(work, value).negative {
+            true -> wrapped_bits(work, Add, value, Builder::number(work, 0))
+            false -> value
+        }
+    }
+}

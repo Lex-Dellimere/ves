@@ -1,0 +1,387 @@
+@module """
+What the firmware of a PC tells before the program takes over the machine: which memory is free,
+where the screen lies in memory, and where the ACPI tables begin. The build calls take_over before
+the first reaction. A program that starts from UEFI gets all three, one that starts through PVH gets
+the memory and the tables, and one that another program of Ves starts with Boot::jump gets what that
+one had.
+"""
+module Firmware {
+    from_firmware: usize = 1
+    from_program: usize = 3
+
+    @doc """
+    A program leaves the address of its notes here for the next one, behind the three jumps that a
+    program begins with. The build fills these bytes with 0xCC.
+    """
+    place_of_notes: usize = 24
+
+    no_notes: usize = 0xCCCC_CCCC_CCCC_CCCC
+
+    @doc """
+    Stands in the last note, so no program takes notes of another form.
+    """
+    form_of_notes: usize = 0x3153_4554_4F4E
+
+    @type """
+    A range of memory. A free one is RAM that nothing uses but the program itself, which may lie in
+    one.
+    """
+    type Range: record {
+        start: u64
+        size: u64
+        is_free: bool
+    } $ {
+        public
+    }
+
+    @type """
+    The screen: 4 bytes for each point, and line points from the start of one line to the next. The
+    first byte of a point is blue, or red when is_red_first.
+    """
+    type Screen: record {
+        start: u64
+        width: u32
+        height: u32
+        line: u32
+        is_red_first: bool
+    } $ {
+        public
+    }
+
+    ranges: [u64; 2048] $ {
+        zeroed
+    }
+
+    @doc """
+    How the program started, the size of the list of ranges, the size of one, the address of the
+    list, the address of the ACPI tables, the screen with its start, its size, its lines and the
+    order of its colours, and the form of the notes.
+    """
+    notes: [u64; 10] $ {
+        zeroed
+    }
+
+    kind: usize = 0
+    bytes: usize = 1
+    step: usize = 2
+    list: usize = 3
+    tables: usize = 4
+    screen_start: usize = 5
+    screen_size: usize = 6
+    screen_line: usize = 7
+    screen_order: usize = 8
+    form: usize = 9
+
+    note_place(index: usize) = usize -> bits(ref notes, usize) +% index *% 8
+    note(index: usize) = usize -> Native::load_word(note_place(index))
+    set(index: usize, value: usize) = none -> Native::store_word(note_place(index), value)
+
+    asked: [u64; 5] $ {
+        zeroed
+    }
+
+    answered: [u64; 4] $ {
+        zeroed
+    }
+
+    answer_place(index: usize) = usize -> bits(ref answered, usize) +% index *% 8
+
+    @function """
+    Calls a function of the firmware, which takes its arguments as Windows does and wants a stack
+    at a multiple of 16.
+    """
+    call(function: usize, arguments: [usize; 5]) = usize {
+        place = bits(ref asked, usize)
+        each(0..4, (index) -> Native::store_word(place +% index *% 8, arguments[index]))
+
+        stack: usize = Native::x86("48 89 E0")
+
+        when stack % 16 {
+            0 -> Native::x86(
+                "4883EC30 4C8B5A20 4C895C2420 488B0A 4C8B4210 4C8B4A18 488B5208 FFD0 4883C430",
+                function,
+                place,
+            )
+            _ -> Native::x86(
+                "4883EC38 4C8B5A20 4C895C2420 488B0A 4C8B4210 4C8B4A18 488B5208 FFD0 4883C438",
+                function,
+                place,
+            )
+        }
+    }
+
+    screen_name: [u64; 2] = [0x4A38_23DC_9042_A9DE, 0x6A51_80D0_DE7A_FB96]
+    tables_low: usize = 0x11D3_E4F1_8868_E871
+    tables_high: usize = 0x8188_3CC7_8000_22BC
+
+    find_screen(services: usize) = none {
+        find = Native::load_word(services +% 320)
+        name = bits(ref screen_name, usize)
+
+        when call(find, [name, 0, answer_place(0), 0, 0]) {
+            0 -> none
+            _ -> ret
+        }
+
+        mode = Native::load_word(Native::load_word(answer_place(0)) +% 24)
+        facts = Native::load_word(mode +% 8)
+        order = Native::load_32(facts +% 12)
+
+        when order <= 1 {
+            true -> none
+            false -> ret
+        }
+
+        set(screen_start, Native::load_word(mode +% 24))
+        set(screen_size, Native::load_word(facts +% 4))
+        set(screen_line, Native::load_32(facts +% 32))
+        set(screen_order, order)
+    }
+
+    find_tables(system: usize) = none {
+        count = Native::load_word(system +% 104)
+        first = Native::load_word(system +% 112)
+
+        for index in 1..min([count, 1024]) {
+            place = first +% (index -% 1) *% 24
+            is_low = Native::load_word(place) == tables_low
+
+            when is_low and Native::load_word(place +% 8) == tables_high {
+                true -> set(tables, Native::load_word(place +% 16))
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Reads the list of memory and ends the services of the firmware, which works only with the
+    newest list.
+    """
+    end_services(handle: usize, services: usize) = none {
+        place = bits(ref ranges, usize)
+        set(list, place)
+
+        for _ in 1..8 {
+            Native::store_word(note_place(bytes), 16_384)
+
+            read = call(
+                Native::load_word(services +% 56),
+                [note_place(bytes), place, answer_place(1), note_place(step), answer_place(2)],
+            )
+
+            when read {
+                0 -> none
+                _ -> set(bytes, 0)
+            }
+
+            key = Native::load_word(answer_place(1))
+
+            when call(Native::load_word(services +% 232), [handle, key, 0, 0, 0]) {
+                0 -> ret
+                _ -> none
+            }
+        }
+    }
+
+    @doc """
+    A loader that starts the program through PVH gives ranges of 3 numbers each, and the list has
+    room for 682 of them.
+    """
+    most_given: u64 = 682
+
+    @function """
+    Copies the list of a loader, since it may lie in a page that the program leaves out.
+    """
+    copy_list(given: usize, count: u64) = none {
+        place = bits(ref ranges, usize)
+        copied = min([count, most_given])
+
+        for index in 1..(copied *% 3) {
+            distance = (index -% 1) *% 8
+            Native::store_word(place +% distance, Native::load_word(given +% distance))
+        }
+
+        set(list, place)
+        set(step, 24)
+        set(bytes, copied *% 24)
+    }
+
+    @function """
+    Marks the notes as whole and gives their address, for the program that runs next.
+    """
+    hand_over() = usize {
+        set(form, form_of_notes)
+
+        note_place(0)
+    }
+
+    copy_words(to: usize, from: usize, count: usize) = none {
+        for index in 1..count {
+            distance = (index -% 1) *% 8
+            Native::store_word(to +% distance, Native::load_word(from +% distance))
+        }
+    }
+
+    @doc """
+    The notes take 10 words, and the list of memory follows them at this distance.
+    """
+    size_of_notes: usize = 80
+
+    size_of_list: usize = 2048
+
+    @function """
+    Copies the notes and the list of memory to an address outside of this program, and gives it.
+    """
+    copy_out(place: usize) = usize {
+        copy_words(place +% size_of_notes, note(list), size_of_list)
+        copy_words(place, hand_over(), 10)
+        Native::store_word(place +% list *% 8, place +% size_of_notes)
+
+        place
+    }
+
+    @function """
+    Copies the notes of the program that ran before, and its list of memory.
+    """
+    copy_notes() = none {
+        given = Native::load_word(Native::code_start() +% place_of_notes)
+        _ = given != no_notes or ret
+        _ = Native::load_word(given +% form *% 8) == form_of_notes or ret
+
+        each(0..8, (index) -> set(index, Native::load_word(given +% index *% 8)))
+        from = note(list)
+        place = bits(ref ranges, usize)
+
+        copy_words(place, from, size_of_list)
+        set(list, place)
+    }
+
+    @function """
+    Runs once on the stack of the firmware, before the program has its own.
+    """
+    take_over(from: usize, first: usize, system: usize) = none {
+        set(kind, from)
+
+        when from {
+            ^from_program -> copy_notes()
+            ^from_firmware -> {
+                services = Native::load_word(system +% 96)
+                find_screen(services)
+                find_tables(system)
+                end_services(first, services)
+            }
+            _ -> {
+                set(tables, Native::load_word(first +% 32))
+                copy_list(Native::load_word(first +% 40), Native::load_32(first +% 48))
+            }
+        }
+    }
+
+    @function """
+    How many ranges of memory the firmware has told of.
+    """
+    range_count() = u32 {
+        clamp(note(bytes) / max([note(step), 1]), u32)
+    } $ {
+        public
+    }
+
+    @function """
+    The range with a number, from 0 on.
+    """
+    range(number: u32) = Maybe<Range> {
+        when number < range_count() {
+            true -> none
+            false -> ret Nothing
+        }
+
+        place = note(list) +% (number as usize) *% note(step)
+
+        when note(kind) {
+            ^from_firmware -> {
+                use_of = Native::load_32(place)
+
+                Some(Range {
+                    start = Native::load_word(place +% 8),
+                    size = Native::load_word(place +% 24) *% 4096,
+                    is_free = use_of == 3 or use_of == 4 or use_of == 7,
+                })
+            }
+            _ -> Some(Range {
+                start = Native::load_word(place),
+                size = Native::load_word(place +% 8),
+                is_free = Native::load_32(place +% 16) == 1,
+            })
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    How far the free memory at an address reaches in its range, or 0 when it is not free.
+    """
+    free_behind(address: u64) = u64 {
+        for number in 1..range_count() {
+            when range(number -% 1) {
+                Some(found) if found.is_free and address -% found.start < found.size -> {
+                    ret found.size -% (address -% found.start)
+                }
+                _ -> none
+            }
+        }
+
+        0
+    }
+
+    @function """
+    Tells whether all of a stretch of memory is free. Look before you put a program there.
+    """
+    is_free(start: u64, size: u64) = bool {
+        _ = size <= 0xFFFF_FFFF_FFFF_FFFF - start or ret false
+        end: u64 = start +% size
+        var here: u64 = start
+
+        for _ in 0..682 {
+            _ = here < end or ret true
+
+            here = when free_behind(here) {
+                0 -> ret false
+                more -> here +| more
+            }
+        }
+
+        here >= end
+    } $ {
+        public
+    }
+
+    @function """
+    The screen, when the firmware has set one up.
+    """
+    screen() = Maybe<Screen> {
+        when note(screen_start) {
+            0 -> Nothing
+            start -> Some(Screen {
+                start = start,
+                width = wrap(note(screen_size), u32),
+                height = wrap(note(screen_size) >> 32, u32),
+                line = wrap(note(screen_line), u32),
+                is_red_first = note(screen_order) == 0,
+            })
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The address of the first ACPI table, the RSDP.
+    """
+    acpi_tables() = Maybe<u64> {
+        when note(tables) {
+            0 -> Nothing
+            place -> Some(place)
+        }
+    } $ {
+        public
+    }
+}

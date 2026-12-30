@@ -1,0 +1,347 @@
+module Debug::Stopping::Conditions {
+    use Debug::Data::Changing
+    use Debug::Stopping::ConditionWords
+    use Debug::Target::Memory
+    use Debug::Symbols::Names
+    use Debug::Symbols::Naming
+    use Debug::Target::Registers
+    use Debug::Data::Showing
+    use Debug::State
+    use Debug::Data::Values
+    use Live::Session
+
+    type Verdict: choice -> u8 {
+        Met
+        Unmet
+        Unknown
+    }
+
+    type Order: choice -> u8 {
+        Before
+        Same
+        After
+        Apart
+    }
+
+    type Operand: record {
+        kind: u32
+        value: u64
+    }
+
+    explain_problem(change debug: State::Table, words: [u8; ..256]) = none {
+        Bounded::clear(debug.condition_problem)
+        Session::say(debug.condition_problem, words)
+    }
+
+    is_simple(debug: State::Table, held: State::Handle) = bool {
+        when Values::get_form(debug, held.kind) {
+            ^Values::bool_form -> not held.is_view
+            ^Values::integer_form -> not held.is_view
+            ^Values::fraction_form -> not held.is_view
+            ^Values::float_form -> not held.is_view
+            ^Values::choice_form -> not held.is_view
+            _ -> false
+        }
+    }
+
+    read_number(change debug: State::Table, held: State::Handle) = Maybe<u64> {
+        width = Changing::find_width(debug, held.kind)
+
+        Registers::open_device(debug, held.device)
+        found = Memory::read_number(debug, held.address, width)
+        Registers::close_device(debug)
+
+        value = when found {
+            Some(number) -> number
+            Nothing -> ret Nothing
+        }
+
+        when Values::is_signed(debug, held.kind) {
+            true -> Some(wrap(Values::widen(value, width), u64))
+            false -> Some(value)
+        }
+    }
+
+    read_operand(change debug: State::Table, held: State::Handle) = Maybe<Operand> {
+        when (is_simple(debug, held), Values::is_secret(debug, held.kind)) {
+            (true, false) -> none
+            (false, _) -> {
+                explain_problem(
+                    debug,
+                    "only a number, a bool and a case of a choice can be compared",
+                )
+
+                ret Nothing
+            }
+            (true, true) -> {
+                explain_problem(debug, "a secret can't be asked for")
+
+                ret Nothing
+            }
+        }
+
+        when held.is_number {
+            true -> ret Some(Operand { kind = held.kind, value = held.address })
+            false -> none
+        }
+
+        when read_number(debug, held) {
+            Some(value) -> Some(Operand { kind = held.kind, value = value })
+            Nothing -> {
+                explain_problem(debug, "the memory of the value can't be read")
+                Nothing
+            }
+        }
+    }
+
+    read_named(change debug: State::Table, name: Bounded<u8, 252>) = Maybe<Operand> {
+        when Naming::find(debug, name) {
+            Holds(held) -> read_operand(debug, held)
+            Fails(problem) -> {
+                explain_problem(debug, name)
+                Session::say(debug.condition_problem, ": ")
+                Session::say(debug.condition_problem, Showing::explain_problem(problem))
+                Nothing
+            }
+        }
+    }
+
+    find_case(debug: State::Table, kind: u32, name: Bounded<u8, 252>) = Maybe<u64> {
+        first = Values::get_first_member(debug, kind)
+
+        for index in 1..Values::count_members(debug, kind) {
+            member = first +| index -| 1
+
+            when Names::is_named(debug.names, Names::member_table, member, name) {
+                true -> ret Some(Values::get_member_value(debug, member))
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    is_written_value(text: Bounded<u8, 252>) = bool {
+        when Session::is_same(text, "true") or Session::is_same(text, "false") {
+            true -> ret true
+            false -> none
+        }
+
+        when length(text) {
+            0 -> false
+            _ -> (text[0] >= 0x30 and text[0] <= 0x39) or text[0] == 0x2D
+        }
+    }
+
+    read_written(change debug: State::Table, kind: u32, text: Bounded<u8, 252>) = Maybe<Operand> {
+        when Changing::encode(debug, kind, text) {
+            Number(value) -> ret Some(Operand { kind = kind, value = value })
+            Refused -> Bounded::clear(debug.condition_problem)
+        }
+
+        for letter in debug.text {
+            when length(debug.condition_problem) < 256 {
+                true -> Bounded::append(debug.condition_problem, letter)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    read_right_side(
+        change debug: State::Table,
+        kind: u32,
+        text: Bounded<u8, 252>,
+    ) = Maybe<Operand> {
+        when Values::is_choice(debug, kind) {
+            true -> when find_case(debug, kind, text) {
+                Some(value) -> ret Some(Operand { kind = kind, value = value })
+                Nothing -> none
+            }
+            false -> none
+        }
+
+        when is_written_value(text) {
+            true -> read_written(debug, kind, text)
+            false -> read_named(debug, text)
+        }
+    }
+
+    order_signed(left: i64, right: i64) = Order {
+        when (left < right, left == right) {
+            (true, _) -> Before
+            (false, true) -> Same
+            (false, false) -> After
+        }
+    }
+
+    order_unsigned(left: u64, right: u64) = Order {
+        when (left < right, left == right) {
+            (true, _) -> Before
+            (false, true) -> Same
+            (false, false) -> After
+        }
+    }
+
+    order_floats(size: u64, left: u64, right: u64) = Order {
+        sign: u64 = when size {
+            4 -> 0x8000_0000
+            _ -> 0x8000_0000_0000_0000
+        }
+
+        infinity: u64 = when size {
+            4 -> 0x7F80_0000
+            _ -> 0x7FF0_0000_0000_0000
+        }
+
+        when (left & (sign -% 1)) > infinity or (right & (sign -% 1)) > infinity {
+            true -> Apart
+            false -> order_signed(
+                Changing::order_float(left, sign),
+                Changing::order_float(right, sign),
+            )
+        }
+    }
+
+    is_negative(debug: State::Table, operand: Operand) = bool {
+        Values::is_signed(debug, operand.kind) and wrap(operand.value, i64) < 0
+    }
+
+    order_integers(debug: State::Table, left: Operand, right: Operand) = Order {
+        when (is_negative(debug, left), is_negative(debug, right)) {
+            (true, false) -> Before
+            (false, true) -> After
+            _ -> order_unsigned(left.value, right.value)
+        }
+    }
+
+    can_compare(debug: State::Table, left: Operand, right: Operand) = bool {
+        form = Values::get_form(debug, left.kind)
+        is_same_form = Values::get_form(debug, right.kind) == form
+
+        left.kind == right.kind or (form == Values::integer_form and is_same_form)
+    }
+
+    order_operands(debug: State::Table, left: Operand, right: Operand) = Order {
+        when Values::get_form(debug, left.kind) {
+            ^Values::float_form -> {
+                order_floats(Values::get_size(debug, left.kind), left.value, right.value)
+            }
+            _ -> order_integers(debug, left, right)
+        }
+    }
+
+    is_met(sign: ConditionWords::Sign, order: Order) = bool {
+        when sign {
+            Equal -> order == Same
+            Unequal -> order != Same
+            Less -> order == Before
+            LessEqual -> order == Before or order == Same
+            More -> order == After
+            MoreEqual -> order == After or order == Same
+            NoSign -> false
+        }
+    }
+
+    judge(is_true: bool) = Verdict {
+        when is_true {
+            true -> Met
+            false -> Unmet
+        }
+    }
+
+    judge_bool(change debug: State::Table, held: Operand) = Verdict {
+        when Values::get_form(debug, held.kind) == Values::bool_form {
+            true -> judge(held.value != 0)
+            false -> {
+                explain_problem(debug, "a name alone has to be a bool; compare it, as rung == 1600")
+
+                Unknown
+            }
+        }
+    }
+
+    judge_sides(
+        change debug: State::Table,
+        left: Operand,
+        comparison: ConditionWords::Comparison,
+    ) = Verdict {
+        right = when read_right_side(debug, left.kind, comparison.right) {
+            Some(found) -> found
+            Nothing -> ret Unknown
+        }
+
+        when can_compare(debug, left, right) {
+            true -> judge(is_met(comparison.sign, order_operands(debug, left, right)))
+            false -> {
+                explain_problem(debug, "the two sides have different types")
+                Unknown
+            }
+        }
+    }
+
+    judge_comparison(change debug: State::Table, comparison: ConditionWords::Comparison) = Verdict {
+        left = when read_named(debug, comparison.name) {
+            Some(found) -> found
+            Nothing -> ret Unknown
+        }
+
+        verdict = when comparison.sign {
+            NoSign -> judge_bool(debug, left)
+            _ -> judge_sides(debug, left, comparison)
+        }
+
+        when (verdict, comparison.is_turned) {
+            (Met, true) -> Unmet
+            (Unmet, true) -> Met
+            _ -> verdict
+        }
+    }
+
+    judge_condition(change debug: State::Table, text: State::Condition) = Verdict {
+        parsed = when ConditionWords::parse_condition(text, debug.condition_problem) {
+            Some(found) -> found
+            Nothing -> ret Unknown
+        }
+
+        var met: usize = 0
+
+        for comparison in parsed.comparisons {
+            when judge_comparison(debug, comparison) {
+                Met -> met = met +| 1
+                Unmet -> none
+                Unknown -> ret Unknown
+            }
+        }
+
+        when parsed.needs_all {
+            true -> judge(met == length(parsed.comparisons))
+            false -> judge(met > 0)
+        }
+    }
+
+    count_pass(change debug: State::Table, number: usize) = bool {
+        met = debug.stops[number].met +| 1
+        debug.stops[number].met = met
+
+        met > debug.stops[number].filter.after
+    }
+
+    decide_hold(change debug: State::Table, number: usize) = bool {
+        condition = debug.stops[number].filter.condition
+
+        verdict = when length(condition) {
+            0 -> Met
+            _ -> judge_condition(debug, condition)
+        }
+
+        when verdict {
+            Met -> count_pass(debug, number)
+            Unmet -> false
+            Unknown -> true
+        }
+    } $ {
+        public
+    }
+}

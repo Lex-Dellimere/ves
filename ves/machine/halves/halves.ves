@@ -1,0 +1,526 @@
+module Machine::Halves::Halves {
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::HalfCalls
+    use Machine::Halves::HalfCompares
+    use Machine::Halves::HalfInstructions
+    use Machine::Halves::HalfNumbers
+    use Machine::Halves::HalfValues
+    use Machine::Halves::HalfVectors
+    use Machine::Halves::WordCalls
+    use Work
+
+    open(change work: Work::Tables, function: u32) = none {
+        held = work.program.functions[function]
+        work.halves.function = function
+        work.halves.kept = held
+        work.halves.is_open = needs_split(work, held)
+
+        when work.halves.is_open {
+            true -> none
+            false -> ret
+        }
+
+        operations: u32 = length(work.program.operations)
+        blocks: u32 = length(work.program.blocks)
+        work.halves.operations = operations
+        work.halves.blocks = blocks
+        work.halves.operands = length(work.program.operands)
+        work.halves.parameter = 0
+        prepare(work, held)
+        work.building = Builder::nowhere
+        work.building.function = function
+        Bounded::clear(work.known)
+        copy_fixed(work, held)
+        copy_blocks(work, held)
+        fill_merges(work)
+        count = length(work.program.operations) -| operations
+        work.program.functions[function].first_operation = operations
+        work.program.functions[function].operation_count = wrap(count, u32)
+        work.program.functions[function].block_start = blocks
+        work.program.functions[function].first_block = block_of(work, held.first_block)
+        work.program.functions[function].last_block = block_of(work, held.last_block)
+    } $ {
+        public
+    }
+
+    close(change work: Work::Tables) = none {
+        when work.halves.is_open {
+            true -> none
+            false -> ret
+        }
+
+        work.halves.is_open = false
+        Bounded::shorten(work.program.operations, work.halves.operations)
+        Bounded::shorten(work.program.blocks, work.halves.blocks)
+        Bounded::shorten(work.program.operands, work.halves.operands)
+        work.program.functions[work.halves.function] = work.halves.kept
+    } $ {
+        public
+    }
+
+    needs_split(work: Work::Tables, function: Program::Function) = bool {
+        when HalfValues::gives_wide(function) {
+            true -> ret true
+            false -> none
+        }
+
+        for index in 1..function.operation_count {
+            held = work.program.operations[(function.first_operation +% index) -% 1]
+
+            when is_settled(work, held) {
+                true -> none
+                false -> ret true
+            }
+        }
+
+        false
+    }
+
+    is_settled(work: Work::Tables, held: Program::Operation) = bool {
+        when HalfValues::is_wide(held) {
+            true -> ret false
+            false -> none
+        }
+
+        _ = not WordCalls::lacks(work, held) or ret false
+
+        when held.kind {
+            VectorLoop -> false
+            MultiplyHigh -> false
+            Load -> held.second <= 4
+            Store -> held.width <= 4
+            Call -> not HalfCalls::takes_wide(work, wrap(held.constant, u32))
+            Compare -> compares_words(work, held)
+            DivideUnsigned -> reads_words(work, held, false)
+            RemainderUnsigned -> reads_words(work, held, false)
+            DivideSigned -> reads_words(work, held, true)
+            RemainderSigned -> reads_words(work, held, true)
+            ShiftRight -> not work.program.operations[held.first].negative
+            ShiftRightSigned -> {
+                HalfValues::fits_signed(work.program.operations[held.first])
+            }
+            _ -> true
+        }
+    }
+
+    compares_words(work: Work::Tables, held: Program::Operation) = bool {
+        one = work.program.operations[held.first]
+        two = work.program.operations[held.second]
+
+        when HalfCompares::form_for(held, one, two) {
+            Some(condition) -> condition == held.condition
+            Nothing -> false
+        }
+    }
+
+    reads_words(work: Work::Tables, held: Program::Operation, is_signed: bool) = bool {
+        one = work.program.operations[held.first]
+        two = work.program.operations[held.second]
+
+        when is_signed {
+            true -> HalfValues::fits_signed(one) and HalfValues::fits_signed(two)
+            false -> HalfValues::fits_unsigned(one) and HalfValues::fits_unsigned(two)
+        }
+    }
+
+    block_of(work: Work::Tables, block: u32) = u32 {
+        when block {
+            0 -> 0
+            _ -> (block -% work.halves.kept.block_start) +% work.halves.blocks
+        }
+    }
+
+    prepare(change work: Work::Tables, held: Program::Function) = none {
+        Bounded::clear(work.halves.pairs)
+        Bounded::clear(work.halves.merges)
+        Bounded::clear(work.halves.reached)
+        Bounded::clear(work.halves.pending)
+
+        for _ in 1..held.operation_count {
+            Bounded::append(work.halves.pairs, HalfValues::Pair { low = 0, high = 0 })
+        }
+
+        for index in 1..held.block_count {
+            old = work.program.blocks[(held.block_start +% index) -% 1]
+            next = block_of(work, old.next)
+
+            var made: Program::Block = Program::empty_block
+            made.next = next
+            made.is_target = old.is_target
+            Bounded::append(work.program.blocks, made)
+            Bounded::append(work.halves.reached, false)
+        }
+    }
+
+    copy_fixed(change work: Work::Tables, function: Program::Function) = none {
+        for index in 1..function.operation_count {
+            number = (function.first_operation +% index) -% 1
+            held = work.program.operations[number]
+
+            when held.kind {
+                Constant -> HalfNumbers::copy_constant(work, number, held)
+                StaticAddress -> keep_same(work, number, held)
+                FrameAddress -> keep_same(work, number, held)
+                _ -> none
+            }
+        }
+    }
+
+    reach(change work: Work::Tables, block: u32) = none {
+        index = block -% work.halves.kept.block_start
+
+        when work.halves.reached[index] {
+            true -> none
+            false -> {
+                work.halves.reached[index] = true
+                Bounded::append(work.halves.pending, block)
+            }
+        }
+    }
+
+    copy_blocks(change work: Work::Tables, held: Program::Function) = none {
+        reach(work, held.first_block)
+
+        for _ in 1..1_000_000 {
+            count = length(work.halves.pending)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            block = work.halves.pending[count - 1]
+            Bounded::shorten(work.halves.pending, count - 1)
+            Bounded::clear(work.known)
+            work.building.block = block_of(work, block)
+            copy_block(work, work.program.blocks[block].first)
+        }
+    }
+
+    copy_block(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            var held: Program::Operation = work.program.operations[at]
+            next = held.next
+            held.next = 0
+            work.building.node = held.node
+            work.building.word = held.word
+            copy_operation(work, at, held)
+            next
+        }
+    }
+
+    copy_operation(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.kind {
+            Constant -> when held.second {
+                1 -> keep_same(work, number, held)
+                _ -> HalfNumbers::copy_constant(work, number, held)
+            }
+            Parameter -> HalfCalls::parameter(work, number, held)
+            Merge -> merge(work, number, held)
+            Known -> known(work, number, held)
+            ExtendSign -> HalfNumbers::extend_sign(work, number, held)
+            TurnBytes -> HalfNumbers::turn_bytes(work, number, held)
+            Compare -> HalfCompares::write(work, number, held)
+            Select -> select(work, number, held)
+            Load -> load(work, number, held)
+            Store -> store(work, held)
+            Call -> HalfCalls::call(work, number, held)
+            Native -> HalfCalls::native(work, number, held)
+            Instruction -> HalfInstructions::write(work, number, held)
+            AtomicAdd -> HalfInstructions::change_shared(work, number, held)
+            AtomicSwap -> HalfInstructions::change_shared(work, number, held)
+            Return -> HalfCalls::give_back(work, held)
+            Jump -> {
+                var made: Program::Operation = held
+                made.first = block_of(work, held.first)
+                _ = Builder::emit(work, made)
+                reach(work, held.first)
+            }
+            Branch -> {
+                var made: Program::Operation = held
+                made.first = HalfValues::low(work, held.first)
+                made.second = block_of(work, held.second)
+                made.third = block_of(work, held.third)
+                _ = Builder::emit(work, made)
+                reach(work, held.second)
+                reach(work, held.third)
+            }
+            _ -> copy_other(work, number, held)
+        }
+    }
+
+    copy_other(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.kind {
+            FaultWhen -> keep_first(work, number, held)
+            ClearMemory -> keep_first(work, number, held)
+            StaticAddress -> keep_same(work, number, held)
+            FrameAddress -> keep_same(work, number, held)
+            Unreachable -> keep_same(work, number, held)
+            FloatAdd -> copy_float(work, number, held)
+            FloatSubtract -> copy_float(work, number, held)
+            FloatMultiply -> copy_float(work, number, held)
+            FloatDivide -> copy_float(work, number, held)
+            FloatCompare -> copy_float(work, number, held)
+            FloatFromInteger -> keep_first(work, number, held)
+            FloatToInteger -> keep_first(work, number, held)
+            FloatRoot -> keep_first(work, number, held)
+            VectorLoop -> HalfVectors::write(work, number, held)
+            VectorTotal -> HalfVectors::take_total(work, number, held)
+            _ -> HalfNumbers::write(work, number, held)
+        }
+    }
+
+    copy_float(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        var made: Program::Operation = held
+        made.first = HalfValues::low(work, held.first)
+        made.second = HalfValues::low(work, held.second)
+        keep_same(work, number, made)
+    }
+
+    keep_same(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        copied = Builder::emit(work, held)
+        HalfValues::keep(work, number, copied, 0)
+    }
+
+    keep_first(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        var made: Program::Operation = held
+        made.first = HalfValues::low(work, held.first)
+        keep_same(work, number, made)
+    }
+
+    marked_half(change work: Work::Tables, held: Program::Operation, half: u32) = u32 {
+        when (held.is_secret, Builder::is_secret(work, half)) {
+            (false, true) -> Builder::opened(work, half)
+            (true, false) -> Builder::closed(work, half)
+            _ -> half
+        }
+    }
+
+    known(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        origin = Builder::source_of(work, number)
+        source = work.program.operations[origin]
+        low_half = HalfValues::low(work, origin)
+
+        when HalfValues::is_wide(held) {
+            true -> {
+                high_half = HalfValues::high(work, origin)
+                low_marked = marked_half(work, held, low_half)
+                high_marked = marked_half(work, held, high_half)
+                HalfValues::keep(work, number, low_marked, high_marked)
+
+                ret
+            }
+            false -> none
+        }
+
+        high_half = when HalfValues::is_wide(source) and held.negative {
+            true -> HalfValues::high(work, origin)
+            false -> 0
+        }
+
+        var made: Program::Operation = held
+        made.first = low_half
+        made.second = 0
+
+        made.constant = when (held.is_secret, Builder::is_secret(work, low_half)) {
+            (false, true) -> 1
+            (true, false) -> 2
+            _ -> 0
+        }
+
+        copied = Builder::emit(work, made)
+        HalfValues::keep(work, number, copied, high_half)
+    }
+
+    select(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        test = HalfValues::low(work, held.first)
+        var made: Program::Operation = held
+        made.first = test
+        made.second = HalfValues::low(work, held.second)
+        made.third = HalfValues::low(work, held.third)
+
+        when HalfValues::is_wide(held) {
+            true -> none
+            false -> {
+                keep_same(work, number, made)
+
+                ret
+            }
+        }
+
+        one_high = HalfValues::high(work, held.second)
+        two_high = HalfValues::high(work, held.third)
+        made.negative = false
+        made.low = 0
+        made.high = HalfValues::word_end
+        made.width = 4
+        low_half = chosen(work, made)
+        made.second = one_high
+        made.third = two_high
+        HalfValues::read_as_high(made, held)
+        high_half = chosen(work, made)
+        HalfValues::keep(work, number, low_half, high_half)
+    }
+
+    chosen(change work: Work::Tables, made: Program::Operation) = u32 {
+        when made.second == made.third {
+            true -> made.second
+            false -> Builder::emit(work, made)
+        }
+    }
+
+    load(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        var made: Program::Operation = held
+        made.first = HalfValues::low(work, held.first)
+
+        when held.second {
+            0..4 -> {
+                keep_same(work, number, made)
+
+                ret
+            }
+            _ -> none
+        }
+
+        is_wide = HalfValues::is_wide(held)
+        made.second = 4
+
+        when is_wide {
+            true -> {
+                made.negative = false
+                made.low = 0
+                made.high = HalfValues::word_end
+                made.width = 4
+            }
+            false -> none
+        }
+
+        low_half = Builder::emit(work, made)
+
+        when is_wide or held.device {
+            true -> {
+                made.constant = held.constant +% 4
+                HalfValues::read_as_high(made, held)
+                high_half = Builder::emit(work, made)
+                HalfValues::keep(work, number, low_half, high_half)
+            }
+            false -> HalfValues::keep(work, number, low_half, 0)
+        }
+    }
+
+    store(change work: Work::Tables, held: Program::Operation) = none {
+        var made: Program::Operation = held
+        made.first = HalfValues::low(work, held.first)
+        made.second = HalfValues::low(work, held.second)
+
+        when held.width {
+            0..4 -> {
+                _ = Builder::emit(work, made)
+
+                ret
+            }
+            _ -> none
+        }
+
+        high_half = HalfValues::high(work, held.second)
+        made.width = 4
+        _ = Builder::emit(work, made)
+        made.second = high_half
+        made.constant = held.constant +% 4
+        _ = Builder::emit(work, made)
+    }
+
+    empty_ways(change work: Work::Tables, count: u32) = u32 {
+        first: u32 = length(work.program.operands)
+
+        for _ in 1..count {
+            Bounded::append(work.program.operands, 0)
+            Bounded::append(work.program.operands, 0)
+        }
+
+        first
+    }
+
+    merge(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        Bounded::append(work.halves.merges, number)
+        var made: Program::Operation = held
+        made.constant = 0
+        made.first = empty_ways(work, held.second)
+
+        when HalfValues::is_wide(held) {
+            true -> none
+            false -> {
+                keep_same(work, number, made)
+
+                ret
+            }
+        }
+
+        made.negative = false
+        made.low = 0
+        made.high = HalfValues::word_end
+        made.width = 4
+        low_half = Builder::emit(work, made)
+        made.first = empty_ways(work, held.second)
+        HalfValues::read_as_high(made, held)
+        high_half = Builder::emit(work, made)
+        HalfValues::keep(work, number, low_half, high_half)
+    }
+
+    fill_merges(change work: Work::Tables) = none {
+        work.building.block = 0
+
+        for index in 1..length(work.halves.merges) {
+            number = work.halves.merges[index -% 1]
+            held = work.program.operations[number]
+            pair = work.halves.pairs[number -% work.halves.kept.first_operation]
+            each(1..held.second, (way) -> fill_way(work, held, pair, (way -% 1) *% 2))
+        }
+    }
+
+    fill_way(
+        change work: Work::Tables,
+        held: Program::Operation,
+        pair: HalfValues::Pair,
+        distance: u32,
+    ) = none {
+        block = work.program.operands[held.first +% distance]
+        is_reached = block != 0 and work.halves.reached[block -% work.halves.kept.block_start]
+
+        when is_reached {
+            true -> none
+            false -> ret
+        }
+
+        value = work.program.operands[(held.first +% distance) +% 1]
+        low_half = HalfValues::low(work, value)
+        way = block_of(work, block)
+        put_way(work, pair.low, distance, way, low_half)
+
+        when HalfValues::is_wide(held) {
+            true -> {
+                high_half = HalfValues::high(work, value)
+                put_way(work, pair.high, distance, way, high_half)
+            }
+            false -> none
+        }
+    }
+
+    put_way(
+        change work: Work::Tables,
+        merge_number: u32,
+        distance: u32,
+        block: u32,
+        value: u32,
+    ) = none {
+        place = work.program.operations[merge_number].first +% distance
+        work.program.operands[place] = block
+        work.program.operands[place +% 1] = value
+    }
+}

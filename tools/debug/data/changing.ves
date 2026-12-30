@@ -1,0 +1,629 @@
+module Debug::Data::Changing {
+    use Debug::Engine
+    use Debug::Data::Fields
+    use Debug::Target::Machine
+    use Debug::Target::Memory
+    use Debug::Symbols::Names
+    use Debug::Symbols::Naming
+    use Debug::Data::Showing
+    use Debug::State
+    use Debug::Data::Values
+    use Debug::Runs::Watching
+    use Live::Telling::Sending
+    use Live::Session
+    use LSP::Desk
+    use LSP::Protocol::JSON
+    use LSP::Protocol::Page
+    use Text::NumberText
+
+    type Coded: choice -> u8 {
+        Number: u64
+        Refused
+    }
+
+    type Result: choice -> u8 {
+        Written: State::Handle
+        Waits: State::Handle
+        WaitsThere: State::Handle
+        Wrong: Sending::Problem
+    }
+
+    explain(change debug: State::Table, words: [u8; ..256]) = Coded {
+        Bounded::clear(debug.text)
+        Values::say(debug, words)
+
+        Refused
+    }
+
+    cut(change debug: State::Table, kind: u32, text: Bounded<u8, 252>) = Bounded<u8, 252> {
+        var number: Bounded<u8, 252> = Bounded()
+        var rest: Bounded<u8, 252> = Bounded()
+
+        _ = for letter in text, reduce is_behind: bool = false {
+            when is_behind {
+                true -> {
+                    Bounded::append(rest, letter)
+                    true
+                }
+                false -> when letter {
+                    0x20 -> true
+                    0x5F -> false
+                    _ -> {
+                        Bounded::append(number, letter)
+                        false
+                    }
+                }
+            }
+        }
+
+        var unit: Bounded<u8, 252> = Bounded()
+        Names::add_field(debug.names, Names::type_table, kind, 14, unit)
+        is_unit = length(rest) == 0 or Session::is_same(rest, unit)
+
+        when is_unit {
+            true -> number
+            false -> Bounded()
+        }
+    }
+
+    find_low(debug: State::Table, kind: u32) = u64 {
+        Names::get_long(debug.names, Names::type_table, kind, 8)
+    }
+
+    find_high(debug: State::Table, kind: u32) = u64 {
+        Names::get_long(debug.names, Names::type_table, kind, 10)
+    }
+
+    encode_within(change debug: State::Table, kind: u32, value: u64) = Coded {
+        first = find_low(debug, kind)
+        last = find_high(debug, kind)
+
+        is_in = when Values::is_signed(debug, kind) {
+            true -> {
+                number = wrap(value, i64)
+                number >= wrap(first, i64) and number <= wrap(last, i64)
+            }
+            false -> value >= first and value <= last
+        }
+
+        when is_in {
+            true -> ret Number(value)
+            false -> none
+        }
+
+        Bounded::clear(debug.text)
+        Values::say_name(debug, Names::type_table, kind)
+        Values::say(debug, " holds ")
+        Values::say_number(debug, kind, first)
+        Values::say(debug, "..")
+        Values::say_number(debug, kind, last)
+
+        Refused
+    }
+
+    encode_whole(change debug: State::Table, kind: u32, text: Bounded<u8, 252>) = Coded {
+        is_based = length(text) > 2 and text[0] == 0x30 and text[1] == 0x78
+
+        when is_based {
+            true -> {
+                var digits: Bounded<u8, 252> = Bounded()
+                each(2..(length(text) - 1), (at) -> Bounded::append(digits, text[at]))
+
+                when NumberText::to_hexadecimal(digits) {
+                    Some(value) -> ret encode_within(debug, kind, value)
+                    Nothing -> none
+                }
+            }
+            false -> none
+        }
+
+        when Values::is_signed(debug, kind) {
+            true -> when NumberText::to_i64(text) {
+                Some(value) -> ret encode_within(debug, kind, wrap(value, u64))
+                Nothing -> none
+            }
+            false -> when NumberText::to_u64(text) {
+                Some(value) -> ret encode_within(debug, kind, value)
+                Nothing -> none
+            }
+        }
+
+        is_negative = length(text) > 0 and text[0] == 0x2D
+
+        when is_negative {
+            true -> encode_within(debug, kind, u64::high)
+            false -> explain(debug, "a whole number is wanted here")
+        }
+    }
+
+    encode_fraction(change debug: State::Table, kind: u32, text: Bounded<u8, 252>) = Coded {
+        steps: i64 = when Values::get_scale(debug, kind) {
+            16 -> when NumberText::to_fixed32(text) {
+                Some(value) -> bits(value, i32)
+                Nothing -> ret explain(debug, "a number that fits fixed32 is wanted here")
+            }
+            15 -> when NumberText::to_fraction16(text) {
+                Some(value) -> bits(value, i16)
+                Nothing -> ret explain(debug, "a number from -1.0 to just below 1.0 is wanted here")
+            }
+            31 -> when NumberText::to_fraction32(text) {
+                Some(value) -> bits(value, i32)
+                Nothing -> ret explain(debug, "a number from -1.0 to just below 1.0 is wanted here")
+            }
+            _ -> ret explain(debug, "a number of this type can't be written")
+        }
+
+        encode_within(debug, kind, wrap(steps, u64))
+    }
+
+    order_float(value: u64, sign: u64) = i64 {
+        when value & sign {
+            0 -> wrap(value, i64)
+            _ -> wrap(0 -% (value ^ sign), i64)
+        }
+    } $ {
+        public
+    }
+
+    restore_float(order: u64, sign: u64) = u64 {
+        when wrap(order, i64) < 0 {
+            true -> (0 -% order) | sign
+            false -> order
+        }
+    }
+
+    encode_float_within(change debug: State::Table, kind: u32, value: u64, sign: u64) = Coded {
+        first = find_low(debug, kind)
+        last = find_high(debug, kind)
+        order = order_float(value, sign)
+        is_in = order >= wrap(first, i64) and order <= wrap(last, i64)
+
+        when is_in {
+            true -> ret Number(value)
+            false -> none
+        }
+
+        Bounded::clear(debug.text)
+        Values::say_name(debug, Names::type_table, kind)
+        Values::say(debug, " holds ")
+        Values::say_number(debug, kind, restore_float(first, sign))
+        Values::say(debug, "..")
+        Values::say_number(debug, kind, restore_float(last, sign))
+
+        Refused
+    }
+
+    encode_float(change debug: State::Table, kind: u32, text: Bounded<u8, 252>) = Coded {
+        when Values::get_size(debug, kind) {
+            4 -> when NumberText::to_f32(text) {
+                Some(value) -> ret encode_float_within(debug, kind, bits(value, u32), 0x8000_0000)
+                Nothing -> none
+            }
+            _ -> when NumberText::to_f64(text) {
+                Some(value) -> {
+                    ret encode_float_within(debug, kind, bits(value, u64), 0x8000_0000_0000_0000)
+                }
+                Nothing -> none
+            }
+        }
+
+        explain(debug, "a number is wanted here")
+    }
+
+    encode_case(change debug: State::Table, kind: u32, text: Bounded<u8, 252>) = Coded {
+        first = Values::get_first_member(debug, kind)
+
+        for index in 1..Values::count_members(debug, kind) {
+            member = first +| index -| 1
+
+            when Names::is_named(debug.names, Names::member_table, member, text) {
+                true -> ret when Values::get_member_kind(debug, member) {
+                    0 -> Number(Values::get_member_value(debug, member))
+                    _ -> explain(debug, "this case holds a value, and only one without can be set")
+                }
+                false -> none
+            }
+        }
+
+        explain(debug, "the choice has no case of this name")
+    }
+
+    encode(change debug: State::Table, kind: u32, given: Bounded<u8, 252>) = Coded {
+        when Values::is_secret(debug, kind) {
+            true -> ret explain(debug, "a secret can't be set from outside")
+            false -> none
+        }
+
+        text = cut(debug, kind, given)
+
+        when Values::get_form(debug, kind) {
+            ^Values::bool_form -> encode_truth(debug, text)
+            ^Values::integer_form -> encode_whole(debug, kind, text)
+            ^Values::fraction_form -> encode_fraction(debug, kind, text)
+            ^Values::float_form -> encode_float(debug, kind, text)
+            ^Values::choice_form -> encode_case(debug, kind, given)
+            _ -> explain(debug, "only a number, a bool and a case of a choice can be set")
+        }
+    } $ {
+        public
+    }
+
+    encode_truth(change debug: State::Table, text: Bounded<u8, 252>) = Coded {
+        when (Session::is_same(text, "true"), Session::is_same(text, "false")) {
+            (true, _) -> Number(1)
+            (false, true) -> Number(0)
+            (false, false) -> explain(debug, "true or false is wanted here")
+        }
+    }
+
+    find_width(debug: State::Table, kind: u32) = u64 {
+        when Values::get_form(debug, kind) {
+            ^Values::choice_form -> Values::get_size(debug, Values::get_item(debug, kind))
+            _ -> Values::get_size(debug, kind)
+        }
+    } $ {
+        public
+    }
+
+    find(change debug: State::Table, name: Bounded<u8, 252>) = Naming::Answer {
+        (row, size) = when Naming::find_value(debug, name) {
+            Some(found) -> found
+            Nothing -> ret Fails(NoSuchName)
+        }
+
+        flags = Names::get_word(debug.names, Names::value_table, row, 5)
+
+        when flags & 3 {
+            2 -> none
+            _ -> ret Fails(NoSuchName)
+        }
+
+        Naming::follow(debug, Naming::hold_value(debug, row), name, size)
+    }
+
+    fits_field(change debug: State::Table, held: State::Handle, value: u64) = bool {
+        field = held.field
+
+        when field.counts and value > field.room {
+            true -> {
+                Bounded::clear(debug.text)
+                Values::say(debug, "it counts a list with room for ")
+                Values::say_digits(debug, field.room)
+
+                ret false
+            }
+            false -> none
+        }
+
+        above = value & (u64::high ^ Fields::make_mask(field.width))
+
+        is_narrow = when Values::is_signed(debug, held.kind) {
+            true -> {
+                rest = value & (u64::high ^ Fields::make_mask(field.width -| 1))
+                rest == 0 or rest == (u64::high ^ Fields::make_mask(field.width -| 1))
+            }
+            false -> above == 0
+        }
+
+        when is_narrow {
+            true -> ret true
+            false -> none
+        }
+
+        Bounded::clear(debug.text)
+        Values::say(debug, "the field has only ")
+        Values::say_digits(debug, field.width)
+        Values::say(debug, " bits")
+
+        false
+    }
+
+    write_whole(change debug: State::Table, place: u64, value: u64, count: u64) = bool {
+        var letters: Bounded<u8, 8> = Bounded()
+
+        for index in 1..min([count, 8]) {
+            Bounded::append(letters, wrap(value >> ((index -| 1) * 8), u8))
+        }
+
+        Machine::write(debug, place, letters)
+    }
+
+    write_bits(change debug: State::Table, field: State::Field, value: u64) = bool {
+        old = when Memory::read_byte(debug, field.home) {
+            Some(byte) -> byte
+            Nothing -> ret false
+        }
+
+        own = Fields::make_mask(field.width) << clamp(field.bit, Bit)
+        placed = (value << clamp(field.bit, Bit)) & own
+
+        write_whole(debug, field.home, (old & (0xFF ^ own)) | placed, 1)
+    }
+
+    type Bit: u32 ? 0..7
+
+    write_value(change debug: State::Table, held: State::Handle, value: u64) = bool {
+        field = held.field
+        is_whole = field.bit == 0 and field.width % 8 == 0
+        count: u64 = field.width / 8
+
+        when field.width {
+            0 -> ret write_whole(debug, held.address, value, find_width(debug, held.kind))
+            _ -> none
+        }
+
+        when (is_whole, field.is_big) {
+            (true, true) -> write_whole(debug, field.home, Fields::turn_bytes(value, count), count)
+            (true, false) -> write_whole(debug, field.home, value, count)
+            (false, true) -> write_bits(debug, field, value)
+            (false, false) -> write_bits(debug, field, value)
+        }
+    }
+
+    may_write_bits(change debug: State::Table, field: State::Field) = bool {
+        is_whole = field.bit == 0 and field.width % 8 == 0
+        crosses = field.bit +| field.width > 8
+
+        when (is_whole, crosses) {
+            (true, _) -> ret true
+            (false, true) -> {
+                _ = explain(debug, "a field that crosses a byte can't be set from outside")
+
+                ret false
+            }
+            (false, false) -> none
+        }
+
+        when debug.way {
+            Cable -> {
+                _ = explain(debug, "a field that shares its byte can't be set over the cable")
+                false
+            }
+            _ -> true
+        }
+    }
+
+    explain_failure(change debug: State::Table) = Result {
+        _ = explain(
+            debug,
+            when debug.way {
+                Cable -> "the board refused the value; another change may still wait there"
+                _ -> "the memory of the value can't be written"
+            },
+        )
+
+        Wrong(SystemRefused)
+    }
+
+    explain_name(change debug: State::Table, problem: Naming::Problem) = Result {
+        _ = when problem {
+            NoSuchName -> explain(debug, "only what a reactor keeps can be changed")
+            _ -> explain(debug, Showing::explain_problem(problem))
+        }
+
+        Wrong(NoSuchThing)
+    }
+
+    perform(change debug: State::Table, write: State::Write) = Result {
+        held = when find(debug, write.name) {
+            Holds(found) -> found
+            Fails(problem) -> ret explain_name(debug, problem)
+        }
+
+        when held.has_rule or Values::has_rule(debug, held.kind) {
+            true -> {
+                _ = explain(debug, "its type has a rule that only the program can test")
+
+                ret Wrong(BadParameters)
+            }
+            false -> none
+        }
+
+        value = when encode(debug, held.kind, write.text) {
+            Number(found) -> found
+            Refused -> ret Wrong(BadParameters)
+        }
+
+        is_field = held.field.width != 0
+
+        when (is_field and
+            not (fits_field(debug, held, value) and may_write_bits(debug, held.field))) {
+            true -> ret Wrong(BadParameters)
+            false -> none
+        }
+
+        var shown: State::Handle = held
+        shown.is_number = true
+        shown.address = value
+
+        when debug.way != Cable and Engine::is_amid_own(debug) {
+            true -> ret Waits(shown)
+            false -> none
+        }
+
+        debug.is_left_there = false
+
+        when write_value(debug, held, value) {
+            true -> when debug.is_left_there {
+                true -> WaitsThere(shown)
+                false -> Written(shown)
+            }
+            false -> explain_failure(debug)
+        }
+    }
+
+    answer(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        write: State::Write,
+        result: Result,
+    ) = none {
+        var id: Bounded<u8, 4096> = Bounded()
+        Session::say(id, write.id)
+
+        (held, waits) = when result {
+            Written(found) -> (found, false)
+            Waits(found) -> (found, true)
+            WaitsThere(found) -> (found, true)
+            Wrong(problem) -> {
+                var words: Bounded<u8, 1024> = Bounded()
+                each(debug.text, (letter) -> add_letter(words, letter))
+                Sending::refuse(desk.page, session, id, problem, words)
+
+                ret
+            }
+        }
+
+        Sending::start_answer(desk.page, id)
+        Page::name(desk.page, "value")
+        Page::open_object(desk.page)
+        Bounded::clear(debug.text)
+        Values::say(debug, write.name)
+        Showing::write_letters(desk, debug, "name")
+        Showing::write_entry(desk, debug, "type", Names::type_table, held.kind)
+        Bounded::clear(debug.text)
+        Naming::write(debug, held, 120)
+        Showing::write_letters(desk, debug, "text")
+        Showing::write_place(desk, debug, held.range)
+        Page::close_object(desk.page)
+        Page::name(desk.page, "waits")
+        Page::truth(desk.page, waits)
+        Sending::finish(desk.page, session)
+    }
+
+    add_letter(change words: Bounded<u8, 1024>, letter: u8) = none {
+        when length(words) < 1024 {
+            true -> Bounded::append(words, letter)
+            false -> none
+        }
+    }
+
+    perform_all(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+    ) = none {
+        when length(debug.writes) {
+            0 -> ret
+            _ -> none
+        }
+
+        Memory::forget(debug)
+
+        kept = for index in 1..length(debug.writes), reduce kept: usize = 0 {
+            var write: State::Write = debug.writes[index -| 1]
+            result = perform(debug, write)
+
+            when write.is_answered {
+                true -> none
+                false -> answer(desk, session, debug, write, result)
+            }
+
+            write.is_answered = true
+
+            when result {
+                Waits(_) -> {
+                    debug.writes[kept] = write
+                    kept +| 1
+                }
+                _ -> kept
+            }
+        }
+
+        Bounded::shorten(debug.writes, kept)
+
+        when kept > 0 and Engine::is_going(debug) {
+            true -> Engine::wait_for_end(debug)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    find_refusal(debug: State::Table) = Bounded<u8, 128> {
+        var words: Bounded<u8, 128> = Bounded()
+
+        has_program = (debug.phase != Off and debug.phase != Joining and
+            length(debug.writes) < State::most_writes)
+
+        when (has_program, debug.trace.mode == Records) {
+            (false, _) -> Session::say(words, "no program runs that can be changed")
+            (true, true) -> Session::say(
+                words,
+                "a trace is being made, and it can't hold a change from outside",
+            )
+            (true, false) -> none
+        }
+
+        words
+    }
+
+    take_write(change desk: Desk::Table, change made: State::Write, params: u32) = bool {
+        id = desk.id
+        is_named = Watching::take_letters(desk, JSON::child(desk.json, params, "name"), made.name)
+        is_given = Watching::take_letters(desk, JSON::child(desk.json, params, "text"), made.text)
+
+        is_named and is_given and length(id) <= 252
+    }
+
+    write(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        params: u32,
+    ) = none {
+        id = desk.id
+
+        var made: State::Write = State::Write {
+            id = Bounded(),
+            name = Bounded(),
+            text = Bounded(),
+            is_answered = false,
+        }
+
+        when take_write(desk, made, params) {
+            true -> none
+            false -> {
+                sentence = "write needs a name and a text"
+                Sending::refuse(desk.page, session, id, BadParameters, sentence)
+
+                ret
+            }
+        }
+
+        refusal = find_refusal(debug)
+        _ = length(refusal) == 0 or ret Sending::refuse(desk.page, session, id, NotNow, refusal)
+        Session::say(made.id, id)
+        Bounded::append(debug.writes, made)
+
+        when debug.phase == Stands or (debug.phase == Going and debug.way == Cable) {
+            true -> perform_all(desk, session, debug)
+            false -> Engine::visit(debug)
+        }
+    } $ {
+        public
+    }
+
+    drop_all(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+    ) = none {
+        for index in 1..length(debug.writes) {
+            write = debug.writes[index -| 1]
+
+            when write.is_answered {
+                true -> none
+                false -> {
+                    _ = explain(debug, "the program ended before")
+                    answer(desk, session, debug, write, Wrong(NotNow))
+                }
+            }
+        }
+
+        Bounded::clear(debug.writes)
+    } $ {
+        public
+    }
+}

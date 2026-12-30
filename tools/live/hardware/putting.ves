@@ -1,0 +1,348 @@
+module Live::Hardware::Putting {
+    use Linux::Children
+    use Linux::Devices
+    use Linux::Handles
+    use Live::Telling::Callers
+    use Live::Hardware::Drives
+    use Live::Hardware::Loaders
+    use Live::Telling::Notes
+    use Live::Hardware::Ports
+    use Live::Session
+    use Live::Starting
+
+    taken_sentence: text = "The board took the program and started it." $ {
+        public
+    }
+
+    block_size: usize = 512
+    looks_a_second: u32 = 5
+    look_time: u32 = 200
+
+    word_at(session: Session::Table, place: usize) = u32 {
+        (byte_at(session, place) | (byte_at(session, place +% 1) << 8) |
+            (byte_at(session, place +% 2) << 16) | (byte_at(session, place +% 3) << 24))
+    }
+
+    byte_at(session: Session::Table, place: usize) = u32 {
+        when place < length(session.lines) {
+            true -> session.lines[place]
+            false -> 0
+        }
+    }
+
+    is_right_block(session: Session::Table, start: usize, number: u32, count: u32) = bool {
+        is_marked = (word_at(session, start) == 0x0A32_4655 and
+            word_at(session, start +% 4) == 0x9E5D_5157 and
+            word_at(session, start +% 508) == 0x0AB1_6F30)
+
+        (is_marked and word_at(session, start +% 20) == number and
+            word_at(session, start +% 24) == count)
+    }
+
+    family_at(session: Session::Table, block: usize) = u32 {
+        word_at(session, (block *% block_size) +% 28)
+    }
+
+    find_loader(session: Session::Table, count: u32) = Maybe<Loaders::Loader> {
+        loader = when Loaders::of_family(family_at(session, 0)) {
+            Some(found) -> found
+            Nothing -> ret Nothing
+        }
+
+        fits = all(0..(count - 1), (block) -> Loaders::takes(loader, family_at(session, block)))
+
+        when fits {
+            true -> Some(loader)
+            false -> Nothing
+        }
+    }
+
+    read_program(
+        change session: Session::Table,
+        disk: Files,
+        path: Bounded<u8, 4096>,
+        change errors: Stdout,
+    ) = Maybe<Loaders::Loader> {
+        Bounded::clear(session.lines)
+
+        when Children::is_plain_file(path) and Linux::read_file(disk, path, session.lines) {
+            true -> none
+            false -> {
+                Notes::say_with(errors, "The file ", path, " can't be read.")
+
+                ret Nothing
+            }
+        }
+
+        size = length(session.lines)
+        count: u32 = wrap(size / block_size, u32)
+
+        is_right = (count > 0 and size % block_size == 0 and
+            all(
+                0..(count - 1),
+                (number) -> is_right_block(session, number *% block_size, wrap(number, u32), count),
+            ))
+
+        found = when is_right {
+            true -> find_loader(session, count)
+            false -> Nothing
+        }
+
+        when found {
+            Some(_) -> none
+            Nothing -> Notes::say_with(
+                errors,
+                "",
+                path,
+                " is no program for the RP2350 or the RP2040.",
+            )
+        }
+
+        found
+    }
+
+    ask_for_loader(
+        change session: Session::Table,
+        disk: Files,
+        loader: Loaders::Loader,
+        change errors: Stdout,
+    ) = bool {
+        port = Ports::find_product(session, disk, loader.product)
+
+        when port.state {
+            Ready -> none
+            NoPort -> ret false
+            OtherProgram -> {
+                Notes::say_with(
+                    errors,
+                    "The board at ",
+                    port.path,
+                    " runs a program that Ves did not make, so it is left alone.",
+                )
+
+                ret false
+            }
+            SeveralPorts -> {
+                Notes::say(errors, "More than one board runs a Ves program, so none is touched.")
+
+                ret false
+            }
+        }
+
+        when Devices::open_port(port.path) {
+            Open(opened) -> {
+                var handle: usize = opened
+                Notes::say(errors, "The board runs a Ves program and goes into BOOTSEL by itself.")
+                Devices::ask_for_loader(handle)
+                true
+            }
+            NotAllowed -> {
+                refuse_port(errors, port.path)
+                false
+            }
+            _ -> false
+        }
+    }
+
+    refuse_port(change errors: Stdout, path: Bounded<u8, 4096>) = none {
+        Notes::say_with(
+            errors,
+            "You may not use ",
+            path,
+            ". Type sudo usermod -aG dialout $USER and log in again. On Arch the group is uucp.",
+        )
+    } $ {
+        public
+    }
+
+    mount(change session: Session::Table, loader: Loaders::Loader) = none {
+        Bounded::clear(session.path)
+
+        when Children::find_program("udisksctl", session.path) {
+            true -> none
+            false -> ret
+        }
+
+        Bounded::clear(session.command.letters)
+        Bounded::clear(session.command.starts)
+        session.command.overfull = false
+        Children::add_word(session.command, session.path)
+        Children::add_word(session.command, "mount")
+        Children::add_word(session.command, "--no-user-interaction")
+        Children::add_word(session.command, "-b")
+        Children::add_word(session.command, Drives::label_path(loader))
+        pipe = Handles::make_pipe()
+        var plan: Children::Plan = Starting::empty_plan
+        plan.is_apart = false
+        plan.reads_from = 0
+        plan.writes_to = pipe.writing
+        plan.reports_to = pipe.writing
+        reason = Children::start(session.child, session.command, plan)
+        var writing: usize = pipe.writing
+        Handles::close(writing)
+
+        when reason {
+            0 -> {
+                _ = Children::finish(session.child)
+            }
+            _ -> none
+        }
+
+        var reading: usize = pipe.reading
+        Handles::close(reading)
+    }
+
+    wait_for_drive(
+        change session: Session::Table,
+        disk: Files,
+        loader: Loaders::Loader,
+        seconds: u32,
+        change errors: Stdout,
+    ) = Drives::Drive {
+        var seen: u32 = 0
+        var drive: Drives::Drive = Drives::no_drive
+
+        for _ in 1..(seconds * looks_a_second) {
+            Callers::end_without_caller(session)
+            drive = Drives::find(session, disk, loader)
+
+            when drive.state {
+                Ready -> ret drive
+                SeveralDrives -> ret drive
+                Unmounted -> seen = seen +| 1
+                NoDrive -> seen = 0
+            }
+
+            when seen {
+                8 -> mount(session, loader)
+                12 -> say_drive(
+                    errors,
+                    "Nothing has mounted the drive ",
+                    loader,
+                    ". Open it in the file manager.",
+                )
+                _ -> none
+            }
+
+            Notes::rest_for(look_time)
+        }
+
+        drive
+    }
+
+    say_drive(
+        change errors: Stdout,
+        start: [u8; ..256],
+        loader: Loaders::Loader,
+        end: [u8; ..256],
+    ) = none {
+        var name: Bounded<u8, 4096> = Bounded()
+        Session::say(name, loader.drive)
+        Notes::say_with(errors, start, name, end)
+    }
+
+    find_board(
+        change session: Session::Table,
+        disk: Files,
+        loader: Loaders::Loader,
+        change errors: Stdout,
+    ) = Drives::Drive {
+        first = Drives::find(session, disk, loader)
+
+        when first.state {
+            NoDrive -> none
+            _ -> ret wait_for_drive(session, disk, loader, 60, errors)
+        }
+
+        when ask_for_loader(session, disk, loader, errors) {
+            true -> {
+                drive = wait_for_drive(session, disk, loader, 10, errors)
+
+                when drive.state {
+                    NoDrive -> none
+                    _ -> ret drive
+                }
+            }
+            false -> none
+        }
+
+        var board: Bounded<u8, 4096> = Bounded()
+        Session::say(board, loader.board)
+
+        Notes::say_with(
+            errors,
+            "Hold BOOTSEL, plug the ",
+            board,
+            " in, and let go. Waiting for 60 s.",
+        )
+
+        wait_for_drive(session, disk, loader, 60, errors)
+    }
+
+    tell_missing_drive(
+        state: Drives::State,
+        loader: Loaders::Loader,
+        change errors: Stdout,
+    ) = none {
+        when state {
+            Ready -> none
+            NoDrive -> Notes::say(errors, "No board came.")
+            Unmounted -> say_drive(
+                errors,
+                "Nothing mounted the drive ",
+                loader,
+                ", so the program is not on the board.",
+            )
+            SeveralDrives -> {
+                say_drive(errors, "Two boards show a drive ", loader, ". Unplug one of them.")
+            }
+        }
+    }
+
+    waits_for_start(drive: Drives::Drive) = bool {
+        for _ in 1..(15 * looks_a_second) {
+            when Drives::is_gone(drive) {
+                true -> ret true
+                false -> Notes::rest_for(look_time)
+            }
+        }
+
+        false
+    }
+
+    put(
+        change session: Session::Table,
+        disk: Files,
+        path: Bounded<u8, 4096>,
+        change errors: Stdout,
+    ) = bool {
+        loader = when read_program(session, disk, path, errors) {
+            Some(loader) -> loader
+            Nothing -> ret false
+        }
+
+        drive = find_board(session, disk, loader, errors)
+        tell_missing_drive(drive.state, loader, errors)
+        _ = drive.state == Ready or ret false
+        Notes::say_with(errors, "Copying the program to ", drive.place, ".")
+        var target: Bounded<u8, 4096> = drive.place
+        Session::say(target, "/program.uf2")
+        taken = Devices::write_through(target, session.lines)
+
+        when (waits_for_start(drive), taken < length(session.lines)) {
+            (true, _) -> {
+                Notes::say(errors, taken_sentence)
+
+                ret true
+            }
+            (false, true) -> Notes::say(errors, "The drive did not take the whole program.")
+            (false, false) -> {
+                Notes::say(errors, "The drive took the program, and the board did not start it.")
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+}

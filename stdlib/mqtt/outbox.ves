@@ -1,0 +1,224 @@
+@module """
+The messages that a client keeps until the broker has them.
+"""
+module MQTT::Outbox {
+    use MQTT::Packet
+
+    @type """
+    Where a packet stands that waits in the client.
+    """
+    type Place: choice -> u8 {
+        Free
+        Waiting
+        Sent
+    } $ {
+        public
+    }
+
+    @type """
+    Which of the slots, counted from 0.
+    """
+    type SlotNumber<kept: usize>: usize ? 0..(kept - 1) $ {
+        public
+    }
+
+    @type """
+    One packet, and its number, which is 0 when the broker doesn't confirm it.
+    """
+    type Slot<room: usize>: record {
+        place: Place
+        number: u16
+        bytes: Bounded<u8, room>
+    }
+
+    @type """
+    The packets stand in a ring, so they go out again in the order in which they came. first is the
+    oldest one, and held counts the places from there to the newest one.
+    """
+    type Outbox<room: usize, kept: usize>: record {
+        slots: [Slot<room>; kept]
+        first: SlotNumber<kept>
+        held: usize
+    } $ {
+        public
+    }
+
+    @doc """
+    The bits of a first byte that say that it begins a message, and that the message may have come
+    before.
+    """
+    kind_bits: u8 = 0xF0
+
+    message_kind: u8 = 0x30
+
+    again_bit: u8 = 0x08
+
+    @function """
+    Frees every place.
+    """
+    clear(change outbox: Outbox<room, kept>) = none {
+        for index in 0..(kept - 1) {
+            outbox.slots[index].place = Free
+            outbox.slots[index].number = 0
+            Bounded::clear(outbox.slots[index].bytes)
+        }
+
+        outbox.first = 0
+        outbox.held = 0
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether another message can be kept.
+    """
+    has_room(outbox: Outbox<room, kept>) = bool {
+        outbox.held < kept
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether at least half of the places are free.
+    """
+    is_half_free(outbox: Outbox<room, kept>) = bool {
+        outbox.held <= kept / 2
+    } $ {
+        public
+    }
+
+    @function """
+    Counts the messages that are kept.
+    """
+    count_packets(outbox: Outbox<room, kept>) = usize {
+        count(outbox.slots, (slot) -> slot.place != Free)
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a message with this number is kept.
+    """
+    has_number(outbox: Outbox<room, kept>, number: u16) = bool {
+        any(outbox.slots, (slot) -> slot.place != Free and slot.number == number)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the place for the next message, or Nothing when all are taken.
+    """
+    free_place(outbox: Outbox<room, kept>) = Maybe<SlotNumber<kept>> {
+        when outbox.held < kept {
+            true -> Some((outbox.first + outbox.held) % kept)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Lets the packet that stands in the free place wait for the line.
+    """
+    hold(change outbox: Outbox<room, kept>, place: SlotNumber<kept>, number: u16) = none {
+        outbox.slots[place].number = number
+        outbox.slots[place].place = Waiting
+        outbox.held = outbox.held +| 1
+    } $ {
+        public
+    }
+
+    @function """
+    Frees a packet, and lets the ring begin at the oldest one that is still there.
+    """
+    free(change outbox: Outbox<room, kept>, place: SlotNumber<kept>) = none {
+        outbox.slots[place].place = Free
+
+        for _ in 1..kept {
+            when outbox.held > 0 and outbox.slots[outbox.first].place == Free {
+                true -> {
+                    outbox.first = (outbox.first + 1) % kept
+                    outbox.held = outbox.held -| 1
+                }
+                false -> ret
+            }
+        }
+    }
+
+    @function """
+    Frees the packet that was sent with a number. Gives false when there is none.
+    """
+    settle(change outbox: Outbox<room, kept>, number: u16) = bool {
+        for index in 0..(kept - 1) {
+            slot_number = outbox.slots[index].number
+
+            when outbox.slots[index].place == Sent and slot_number == number {
+                true -> {
+                    free(outbox, index)
+
+                    ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    @function """
+    Lets each packet without an answer wait again. A bit in its first byte says that it may have
+    come before (MQTT 3.1.1, 3.3.1.1).
+    """
+    send_all_again(change outbox: Outbox<room, kept>) = none {
+        for index in 0..(kept - 1) {
+            when outbox.slots[index].place {
+                Sent -> {
+                    outbox.slots[index].place = Waiting
+                    mark_again(outbox.slots[index].bytes)
+                }
+                _ -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    mark_again(change bytes: Bounded<u8, room>) = none {
+        when bytes {
+            [first, ..] -> when first & kind_bits {
+                ^message_kind -> bytes[0] = first | again_bit
+                _ -> none
+            }
+            _ -> none
+        }
+    }
+
+    @function """
+    Adds the oldest packet that waits to a line. Gives false when none does.
+    """
+    write_next(change outbox: Outbox<room, kept>, change line: Bounded<u8, space>) = bool {
+        for distance in 0..(kept - 1) {
+            place: SlotNumber<kept> = (outbox.first + distance) % kept
+
+            when distance < outbox.held and outbox.slots[place].place == Waiting {
+                true -> {
+                    Packet::put_all(line, outbox.slots[place].bytes)
+
+                    when outbox.slots[place].number {
+                        0 -> free(outbox, place)
+                        _ -> outbox.slots[place].place = Sent
+                    }
+
+                    ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+}

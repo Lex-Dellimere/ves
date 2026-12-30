@@ -1,0 +1,309 @@
+module Thumb::Lanes::VectorLoops {
+    use Figures::Counting::Costs
+    use Figures::Reading::Reader
+    use Figures::Counting::VectorRounds
+    use IR::Program
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorSteps
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Lanes::LaneCodes
+    use Thumb::Lanes::LaneMasks
+    use Thumb::Lanes::LaneSteps
+    use Thumb::Lanes::LaneTotals
+    use Thumb::Selection::Moves
+    use Thumb::Encoding::Registers
+    use Thumb::Calls::State
+    use Thumb::Selection::Sums
+    use Thumb::Lanes::VectorNumbers
+    use Thumb::Lanes::VectorPlaces
+    use Thumb::Lanes::VectorState
+    use Work
+
+    type Mark: record {
+        code: u32
+        fixups: u32
+        sites: u32
+        uses: u32
+        literals: u32
+        pushed: u32
+        most_pushed: u32
+    }
+
+    most_groups: u32 = 4
+    least_saving: u64 = 12
+
+    mark(work: Work::Tables) = Mark {
+        Mark {
+            code = length(work.image.code),
+            fixups = length(work.image.fixups),
+            sites = length(work.thumb.sites),
+            uses = length(work.thumb.literal_uses),
+            literals = length(work.thumb.literals),
+            pushed = work.thumb.pushed,
+            most_pushed = work.thumb.most_pushed,
+        }
+    }
+
+    go_back_to(change work: Work::Tables, start: Mark) = none {
+        Bounded::shorten(work.image.code, start.code)
+        Bounded::shorten(work.image.fixups, start.fixups)
+        Bounded::shorten(work.thumb.sites, start.sites)
+        Bounded::shorten(work.thumb.literal_uses, start.uses)
+        Bounded::shorten(work.thumb.literals, start.literals)
+        work.thumb.pushed = start.pushed
+        work.thumb.most_pushed = start.most_pushed
+    }
+
+    try(change work: Work::Tables, loop_number: u32, items: u32) = bool {
+        start = mark(work)
+        work.thumb_vectors.is_trial = true
+        work.thumb.pass = 0
+        work.thumb_vectors.operands = 0
+        work.thumb_vectors.operand_count = length(work.vectors.operands)
+        good = write_twice(work, loop_number, items)
+        go_back_to(work, start)
+        work.thumb_vectors.is_trial = false
+
+        good and is_worth(work, items)
+    } $ {
+        public
+    }
+
+    is_worth(change work: Work::Tables, items: u32) = bool {
+        best = work.thumb_vectors.best
+        inside = work.thumb_vectors.inside
+        is_first = best.items == 0
+        saves = inside *% least_saving <= (best.inside *% 2) *% (least_saving -% 1)
+
+        when is_first or (best.items *% 2 == items and saves) {
+            true -> {
+                work.thumb_vectors.best = VectorState::Best { items = items, inside = inside }
+                true
+            }
+            false -> false
+        }
+    }
+
+    write(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        loop_number: u32 = wrap(operation.constant, u32)
+        work.thumb_vectors.is_trial = false
+        work.thumb_vectors.operands = operation.first
+        work.thumb_vectors.operand_count = operation.second / 2
+        good = write_twice(work, loop_number, work.vectors.loops[loop_number].items)
+
+        when good {
+            true -> LaneTotals::keep_all(work, number)
+            false -> work.thumb.failed = true
+        }
+    } $ {
+        public
+    }
+
+    write_twice(change work: Work::Tables, loop_number: u32, items: u32) = bool {
+        start = mark(work)
+        work.thumb_vectors.saved = 0
+        work.thumb_vectors.number_count = 0
+
+        for _ in 1..12 {
+            go_back_to(work, start)
+            work.thumb_vectors.failed = false
+            work.thumb_vectors.wanted = 0
+            write_once(work, loop_number, items)
+            more = work.thumb_vectors.wanted | work.thumb_vectors.saved
+            is_settled = more == work.thumb_vectors.saved and not work.thumb_vectors.has_news
+
+            when work.thumb_vectors.failed or is_settled {
+                true -> ret not work.thumb_vectors.failed
+                false -> work.thumb_vectors.saved = more
+            }
+        }
+
+        false
+    }
+
+    prepare(change work: Work::Tables, held: VectorSteps::Loop, items: u32) = none {
+        work.thumb_vectors.items = items
+        work.thumb_vectors.first_step = held.first_step
+        work.thumb_vectors.step_count = held.step_count
+        work.thumb_vectors.most_items = held.most_items
+        work.thumb_vectors.repeats = work.thumb_vectors.is_trial or not held.is_once
+        work.thumb_vectors.group = LaneSteps::group_size(work)
+        work.thumb_vectors.turn = 0
+        work.thumb_vectors.step = 0
+        work.thumb_vectors.busy = 0
+        work.thumb_vectors.owned = owned_registers(work)
+        work.thumb_vectors.counter = VectorState::gone
+        work.thumb_vectors.begin = VectorState::gone
+        work.thumb_vectors.has_news = false
+        work.thumb_vectors.pointer_count = 0
+
+        for index in 0..7 {
+            work.thumb_vectors.pointers[index] = VectorState::no_pointer
+            work.thumb_vectors.totals[index] = VectorState::no_total
+        }
+
+        Bounded::clear(work.thumb_vectors.homes)
+        Bounded::clear(work.thumb_vectors.last_uses)
+
+        for number in 0..held.step_count {
+            last_use = when number {
+                0 -> 0
+                _ -> VectorState::step_of(work, number).last_use
+            }
+
+            Bounded::append(work.thumb_vectors.homes, VectorState::no_home)
+            Bounded::append(work.thumb_vectors.last_uses, last_use)
+        }
+
+        LaneMasks::hold_back(work)
+    }
+
+    owned_registers(work: Work::Tables) = u32 {
+        when work.thumb_vectors.is_trial {
+            true -> ret 0
+            false -> none
+        }
+
+        for register in 4..11, reduce found: u32 = 0 {
+            number: u8 = register as u8
+
+            when Registers::is_free(work, number) {
+                true -> found | Registers::bit(number)
+                false -> found
+            }
+        }
+    }
+
+    has_room(work: Work::Tables) = bool {
+        group = work.thumb_vectors.group
+        items = work.thumb_vectors.items
+
+        group > 1 and items >= group and items <= group *% most_groups
+    }
+
+    write_once(change work: Work::Tables, loop_number: u32, items: u32) = none {
+        held = work.vectors.loops[loop_number]
+        prepare(work, held, items)
+
+        when has_room(work) and LaneSteps::knows_all(work) {
+            true -> none
+            false -> {
+                VectorState::fail(work)
+
+                ret
+            }
+        }
+
+        start: u32 = length(work.image.code)
+        push(work, work.thumb_vectors.saved)
+        LaneTotals::open_all(work)
+        VectorPlaces::open_all(work)
+        LaneTotals::write_starts(work)
+        LaneSteps::write_outside(work)
+        VectorNumbers::load_all(work)
+        LaneSteps::fill_numbers(work)
+
+        when work.thumb_vectors.failed {
+            true -> ret
+            false -> none
+        }
+
+        inner: u32 = length(work.image.code)
+        note_rounds(work, held, inner)
+        write_groups(work)
+        go_round(work, inner)
+        after: u32 = length(work.image.code)
+        LaneTotals::fold_all(work)
+        pop(work, work.thumb_vectors.saved)
+
+        when work.thumb_vectors.is_trial {
+            true -> count_costs(work, start, inner, after)
+            false -> none
+        }
+    }
+
+    note_rounds(change work: Work::Tables, held: VectorSteps::Loop, place: u32) = none {
+        when work.thumb_vectors.is_trial or not work.thumb_vectors.repeats {
+            true -> none
+            false -> VectorRounds::note(work, place, held.most_passes)
+        }
+    }
+
+    write_groups(change work: Work::Tables) = none {
+        groups: u32 = work.thumb_vectors.items / max([work.thumb_vectors.group, 1])
+
+        for turn in 0..(groups - 1) {
+            work.thumb_vectors.turn = turn
+
+            for number in 1..work.thumb_vectors.step_count {
+                step = VectorState::step_of(work, number)
+                work.thumb_vectors.step = number
+
+                when VectorSteps::is_outside(step.kind) or work.thumb_vectors.failed {
+                    true -> none
+                    false -> LaneSteps::write(work, number, step)
+                }
+            }
+        }
+
+        work.thumb_vectors.step = 0
+    }
+
+    go_round(change work: Work::Tables, start: u32) = none {
+        when work.thumb_vectors.repeats {
+            true -> none
+            false -> ret
+        }
+
+        VectorPlaces::advance_all(work)
+        counter = work.thumb_vectors.counter
+        Sums::add_flagged(work, counter, counter, 0 -% work.thumb_vectors.items)
+        LaneCodes::go_back(work, start)
+    }
+
+    count_costs(change work: Work::Tables, start: u32, inner: u32, after: u32) = none {
+        end: u32 = length(work.image.code)
+        inside = cost_between(work, inner, after) +% Costs::taken
+        before = cost_between(work, start, inner)
+        work.thumb_vectors.inside = inside
+        work.thumb_vectors.outside = (before +% cost_between(work, after, end)) +% Costs::passed
+    }
+
+    cost_between(work: Work::Tables, start: u32, end: u32) = u64 {
+        (_, whole) = for _ in 1..100_000, reduce state: (u32, u64) = (start, 0) {
+            (place, total) = state
+
+            when place >= end {
+                true -> ret total
+                false -> none
+            }
+
+            cost = Costs::find(work, place)
+            (place +% Reader::read(work, place).size, total +% cost.base)
+        }
+
+        whole
+    }
+
+    push(change work: Work::Tables, registers: u32) = none {
+        when registers {
+            0 -> ret
+            0x10..0xFF -> Encoder::half(work, 0xB400 | registers)
+            _ -> Frame::push_long(work, registers)
+        }
+
+        Registers::note_pushed(work, Frame::count_registers(registers) *% 4)
+    }
+
+    pop(change work: Work::Tables, registers: u32) = none {
+        when registers {
+            0 -> ret
+            0x10..0xFF -> Encoder::half(work, 0xBC00 | registers)
+            _ -> Frame::pop_long(work, registers)
+        }
+
+        size = Frame::count_registers(registers) *% 4
+        work.thumb.pushed = work.thumb.pushed -% size
+    }
+}

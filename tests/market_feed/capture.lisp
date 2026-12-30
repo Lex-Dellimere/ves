@@ -1,0 +1,260 @@
+;;;; Writes a capture of MoldUDP64 packets with ITCH messages, and the bytes its replay must write.
+;;;; sbcl --script capture.lisp SEED PACKETS PATH [runts] [clean] [wire]
+
+(defvar *state* 0)
+
+(defun next-word ()
+  "Splitmix64, so a seed gives the same capture on every Lisp."
+  (setf *state* (ldb (byte 64 0) (+ *state* #x9E3779B97F4A7C15)))
+  (let ((word *state*))
+    (setf word (ldb (byte 64 0) (* (logxor word (ash word -30)) #xBF58476D1CE4E5B9)))
+    (setf word (ldb (byte 64 0) (* (logxor word (ash word -27)) #x94D049BB133111EB)))
+    (logxor word (ash word -31))))
+
+(defun random-below (limit)
+  (mod (next-word) limit))
+
+(defun random-between (low high)
+  (+ low (random-below (- high low))))
+
+(defun has-chance (probability)
+  (< (/ (next-word) 18446744073709551616d0) probability))
+
+(defun make-bytes ()
+  (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+
+(defun add-big (bytes number count)
+  (loop for shift from (* 8 (1- count)) downto 0 by 8
+        do (vector-push-extend (ldb (byte 8 shift) number) bytes)))
+
+(defun add-little (bytes number count)
+  (loop for shift from 0 below (* 8 count) by 8
+        do (vector-push-extend (ldb (byte 8 shift) number) bytes)))
+
+(defun add-all (bytes more)
+  (loop for byte across more
+        do (vector-push-extend byte bytes)))
+
+(defun add-random-bytes (bytes count)
+  (dotimes (i count)
+    (vector-push-extend (random-below 256) bytes)))
+
+(defun read-big (bytes first count)
+  (loop with number = 0
+        for place from first below (+ first count)
+        do (setf number (logior (ash number 8) (aref bytes place)))
+        finally (return number)))
+
+(defparameter *stocks* '("AAPL    " "MSFT    " "NVDA    " "QQQ     " "ZVZZT   "))
+
+(defparameter *other-kinds*
+  '((#\F . 40) (#\E . 31) (#\X . 23) (#\D . 19) (#\U . 35) (#\S . 12)
+    (#\P . 44) (#\A . 35) (#\A . 37) (#\Q . 36) (#\a . 36)))
+
+(defun make-add-order ()
+  (let ((message (make-bytes)))
+    (vector-push-extend (char-code #\A) message)
+    (add-big message (random-below 65536) 2)
+    (add-big message (random-below 65536) 2)
+    (add-big message (random-below (expt 2 48)) 6)
+    (add-big message (next-word) 8)
+    (vector-push-extend (char-code (if (has-chance 0.5) #\B #\S)) message)
+    (add-big message (random-below (expt 2 32)) 4)
+    (add-all message (map 'vector #'char-code (nth (random-below 5) *stocks*)))
+    (add-big message (random-below (expt 2 32)) 4)
+    message))
+
+(defun make-other ()
+  (let* ((kind (nth (random-below (length *other-kinds*)) *other-kinds*))
+         (message (make-bytes)))
+    (vector-push-extend (char-code (car kind)) message)
+    (add-random-bytes message (1- (cdr kind)))
+    message))
+
+(defun make-messages (count)
+  (let ((messages (make-array count)))
+    (dotimes (i count messages)
+      (setf (aref messages i) (if (has-chance 0.6) (make-add-order) (make-other))))))
+
+(defun make-packet (first messages &optional stated)
+  (let ((packet (make-bytes)))
+    (add-all packet (map 'vector #'char-code "20261224A1"))
+    (add-big packet first 8)
+    (add-big packet (or stated (length messages)) 2)
+    (loop for message across messages
+          do (add-big packet (length message) 2)
+             (add-all packet message))
+    packet))
+
+(defun make-fuzz (next)
+  (let ((packet (make-bytes)))
+    (add-all packet (map 'vector #'char-code "20261224A1"))
+    (add-big packet (max 0 (- next (random-below 4))) 8)
+    (add-big packet (random-below 65536) 2)
+    (add-random-bytes packet (random-below 200))
+    packet))
+
+(defun make-runt ()
+  (let ((packet (make-bytes)))
+    (add-random-bytes packet (random-between 1 20))
+    packet))
+
+(defun take-part (messages first count)
+  (subseq messages (min (1- first) (length messages)) (min (+ first -1 count) (length messages))))
+
+;;; The receiver as the C version and the Ves version keep it: next, the ring and its two counts.
+
+(defvar *next* 1)
+(defvar *head* 0)
+(defvar *tail* 0)
+(defvar *ring* (make-array 4096))
+(defvar *stops-at-full-ring* 0)
+
+(defun decode-order (packet body)
+  "The 32 bytes that the C version stores for an Add Order message, low byte first."
+  (let ((order (make-bytes)))
+    (add-little order (read-big packet (+ body 11) 8) 8)
+    (add-little order (logior (read-big packet (+ body 5) 6) (ash (aref packet (+ body 19)) 56)) 8)
+    (add-all order (subseq packet (+ body 24) (+ body 32)))
+    (add-little order (read-big packet (+ body 20) 4) 4)
+    (add-little order (read-big packet (+ body 32) 4) 4)
+    order))
+
+(defun receive-packet (packet)
+  (let ((size (length packet)))
+    (when (< size 20)
+      (return-from receive-packet nil))
+    (let* ((sequence (read-big packet 10 8))
+           (last (ldb (byte 64 0) (+ sequence (read-big packet 18 2))))
+           (limit (+ *tail* 4096))
+           (place 20))
+      (loop while (and (<= sequence *next*) (< *next* last) (<= (+ place 2) size))
+            do (let ((length (read-big packet place 2))
+                     (body (+ place 2)))
+                 (when (= *head* limit)
+                   (incf *stops-at-full-ring*))
+                 (when (or (> length (- size body)) (= *head* limit))
+                   (loop-finish))
+                 (let ((is-new (= sequence *next*)))
+                   (when (and is-new (= length 36) (= (aref packet body) (char-code #\A)))
+                     (setf (aref *ring* (mod *head* 4096)) (decode-order packet body))
+                     (incf *head*))
+                   (when is-new
+                     (incf *next*)))
+                 (incf sequence)
+                 (setf place (+ body length))))
+      (>= *next* last))))
+
+(defun write-state (output is-caught-up)
+  (vector-push-extend (if is-caught-up 1 0) output)
+  (add-little output *head* 8)
+  (add-little output *next* 8))
+
+(defun take-orders (output count)
+  (loop repeat count
+        while (< *tail* *head*)
+        do (add-all output (aref *ring* (mod *tail* 4096)))
+           (incf *tail*)))
+
+;;; The feed, whose network loses, repeats, reorders and damages some packets.
+
+(defun send-damaged-feed (total has-runts emit)
+  (let ((messages (make-messages (* total 40)))
+        (sent 1)
+        (kept '())
+        (held '()))
+    (dotimes (i total)
+      (let* ((roll (/ (next-word) 18446744073709551616d0))
+             (count (if (has-chance 0.9) (random-between 1 40) (random-between 40 230)))
+             (part (take-part messages sent count)))
+        (when (zerop (length part))
+          (return))
+        (let ((packet (make-packet sent part)))
+          (cond ((and (< *next* sent) (has-chance 0.3))
+                 (let ((part (take-part messages *next* (random-between 1 120))))
+                   (funcall emit (make-packet *next* part))))
+                ((and (< roll 0.06) kept)
+                 (funcall emit (nth (random-below (length kept)) kept)))
+                ((< roll 0.11)
+                 (setf held (append held (list packet)))
+                 (incf sent (length part)))
+                ((and (< roll 0.16) held)
+                 (funcall emit (pop held)))
+                ((and (< roll 0.20) (> sent 5))
+                 (let ((start (- sent (random-between 1 5))))
+                   (funcall emit
+                            (make-packet start (take-part messages start (+ (- sent start) count))))
+                   (incf sent count)))
+                ((< roll 0.23)
+                 (funcall emit (make-packet sent #() 0)))
+                ((< roll 0.24)
+                 (funcall emit (make-packet sent #() #xFFFF)))
+                ((< roll 0.29)
+                 (funcall emit (subseq packet 0 (random-between 20 (length packet))))
+                 (push packet kept))
+                ((< roll 0.32)
+                 (let ((damaged (copy-seq packet)))
+                   (setf (aref damaged (random-between 20 (1- (length packet)))) (random-below 256))
+                   (funcall emit damaged)
+                   (push packet kept)))
+                ((< roll 0.35)
+                 (funcall emit (make-fuzz sent)))
+                ((and (< roll 0.37) has-runts)
+                 (funcall emit (make-runt)))
+                (t
+                 (funcall emit packet)
+                 (push packet kept)
+                 (incf sent (length part))))
+          (setf kept (subseq kept 0 (min 20 (length kept)))))))))
+
+(defun send-clean-feed (total emit)
+  (let ((messages (make-messages (* total 40)))
+        (sent 1))
+    (dotimes (i total)
+      (let ((part (take-part messages sent (random-between 1 40))))
+        (funcall emit (make-packet sent part))
+        (incf sent (length part))))))
+
+(defun write-file (path bytes)
+  (with-open-file (file path :direction :output :element-type '(unsigned-byte 8)
+                             :if-exists :supersede)
+    (write-sequence bytes file)))
+
+(defun main (arguments)
+  (destructuring-bind (seed total path &rest flags) arguments
+    (setf *state* (parse-integer seed))
+    (let ((is-clean (member "clean" flags :test #'string=))
+          (is-wire (member "wire" flags :test #'string=))
+          (has-runts (member "runts" flags :test #'string=))
+          (records (make-bytes))
+          (expected (make-bytes))
+          (stall 0)
+          (packets 0)
+          (messages 0))
+      (flet ((emit (packet)
+               (when (<= 1 (length packet) (if is-wire 1472 9000))
+                 (setf stall (if (and (zerop stall) (has-chance 0.004))
+                                 (random-between 100 400)
+                                 (max 0 (1- stall))))
+                 (let ((taken (cond ((or is-clean is-wire) 65535)
+                                    ((plusp stall) 0)
+                                    ((has-chance 0.1) 0)
+                                    ((has-chance 0.05) 65535)
+                                    (t (random-below 60)))))
+                   (add-little records (length packet) 2)
+                   (add-little records taken 2)
+                   (add-all records packet)
+                   (write-state expected (receive-packet packet))
+                   (take-orders expected taken)
+                   (incf packets)
+                   (when (>= (length packet) 20)
+                     (incf messages (read-big packet 18 2)))))))
+        (if is-clean
+            (send-clean-feed (parse-integer total) #'emit)
+            (send-damaged-feed (parse-integer total) has-runts #'emit)))
+      (write-file path records)
+      (write-file (concatenate 'string path ".expected") expected)
+      (format t "~D packets, ~D messages stated, ~D stops at a full ring~%"
+              packets messages *stops-at-full-ring*))))
+
+(main (rest sb-ext:*posix-argv*))

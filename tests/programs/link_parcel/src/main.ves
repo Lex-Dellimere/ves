@@ -1,0 +1,320 @@
+use Link
+use Link::Parcel
+use Random
+
+largest: usize = 5000
+
+most_time: u32 = 11_500
+
+edges: [u32; 4] = [0, 48, 49, 1]
+
+type Side: record {
+    end: Link::End<64, 4>
+    wire: Bounded<u8, 512>
+    run: u32
+}
+
+type World: record {
+    sends: Side
+    takes: Side
+    sender: Parcel::Sender
+    taker: Parcel::Taker
+    content: [u8; largest]
+    store: [u8; largest]
+    size: u32
+    name: u32
+    now: u32
+    lose: u32
+    reset: u32
+    chatter: u32
+    forgets: bool
+    delivered: u32
+    wrong_content: u32
+    wrong_places: u32
+    started_again: u32
+    resets: u32
+    pieces: u32
+    broken: u32
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+pace: Link::Pace = Link::Pace { patience = 30, longest = 240, idle = 200 }
+
+run_of(count: u32) = Link::Run -> clamp(count, Link::Run)
+
+start_sender(change world: World) = none {
+    world.sends.run = world.sends.run +% 1
+    Link::open(world.sends.end, 1, run_of(world.sends.run), pace, world.now)
+
+    offer(world)
+}
+
+offer(change world: World) = none {
+    sum = Parcel::make_sum(world.size, (place) -> world.content[place % largest])
+
+    Parcel::offer(world.sender, world.name, world.size, sum, 2000)
+}
+
+start_taker(change world: World) = none {
+    world.takes.run = world.takes.run +% 1
+    Link::open(world.takes.end, 2, run_of(world.takes.run), pace, world.now)
+
+    when world.forgets {
+        true -> Parcel::clear(world.taker)
+        false -> none
+    }
+}
+
+begin_parcel(change world: World, change source: Random::Source) = none {
+    world.size = when world.name {
+        0..3 -> edges[world.name]
+        _ -> Random::take_below(source, 5001)
+    }
+
+    world.name = world.name +% 1
+
+    for place in 0..(largest - 1) {
+        world.content[place] = wrap(Random::take_next(source), u8)
+        world.store[place] = 0
+    }
+
+    offer(world)
+}
+
+is_delivered(sender: Parcel::Sender) = bool {
+    when sender.progress {
+        Delivered -> true
+        _ -> false
+    }
+}
+
+check_content(change world: World) = none {
+    is_same = for place in 0..(largest - 1), reduce same: bool = true {
+        same and (place >= world.size or world.content[place] == world.store[place])
+    }
+
+    when is_same {
+        true -> none
+        false -> world.wrong_content = world.wrong_content +% 1
+    }
+}
+
+hear_taker(change world: World, byte: u8) = none {
+    when Link::receive(world.takes.end, byte, world.now) {
+        Message -> none
+        _ -> ret
+    }
+
+    when Parcel::hear_piece(world.taker, world.takes.end.arrived.message) {
+        NoParcel -> none
+        NewParcel(size) -> when size {
+            0 -> arrive(world, Parcel::finish_writing(world.taker))
+            _ -> none
+        }
+        Piece(first) -> {
+            world.pieces = world.pieces +% 1
+
+            for (index, value) in enumerate(world.takes.end.arrived.message) {
+                place = (first +% wrap(index, u32)) as usize
+
+                when place < largest {
+                    true -> world.store[place] = value
+                    false -> world.wrong_places = world.wrong_places +% 1
+                }
+            }
+
+            arrive(world, Parcel::finish_writing(world.taker))
+        }
+        Whole -> none
+        Broken -> none
+    }
+}
+
+arrive(change world: World, arrival: Parcel::Arrival) = none {
+    when arrival {
+        Whole -> check_content(world)
+        Broken -> world.broken = world.broken +% 1
+        _ -> none
+    }
+}
+
+hear_sender(change world: World, byte: u8) = none {
+    when Link::receive(world.sends.end, byte, world.now) {
+        Message -> {
+            _ = Parcel::hear(world.sender, world.sends.end.arrived.message)
+        }
+        Opened(_) -> Parcel::renew(world.sender)
+        _ -> none
+    }
+}
+
+put(
+    change wire: Bounded<u8, 512>,
+    line: Bounded<u8, 64>,
+    change source: Random::Source,
+    lose: u32,
+) = none {
+    for byte in line {
+        is_lost = Random::take_below(source, 1000) < lose
+
+        when length(wire) < 512 and not is_lost {
+            true -> Bounded::append(wire, byte)
+            false -> none
+        }
+    }
+}
+
+send_piece(change world: World) = none {
+    var message: Bounded<u8, 57> = Bounded()
+    var sender: Parcel::Sender = world.sender
+    now = world.now
+    has_piece = Parcel::transmit(sender, message, now, (place) -> world.content[place % largest])
+    world.sender = sender
+
+    when has_piece {
+        true -> {
+            _ = Link::send(world.sends.end, message)
+        }
+        false -> none
+    }
+}
+
+send_answer(change world: World) = none {
+    var message: Bounded<u8, 57> = Bounded()
+
+    when Parcel::reply(world.taker, message) {
+        true -> {
+            _ = Link::send(world.takes.end, message)
+        }
+        false -> none
+    }
+}
+
+carry(change world: World, change source: Random::Source) = none {
+    var line: Bounded<u8, 64> = Bounded()
+    _ = Link::transmit(world.sends.end, world.now, line)
+    put(world.sends.wire, line, source, world.lose)
+    Bounded::clear(line)
+    _ = Link::transmit(world.takes.end, world.now, line)
+    put(world.takes.wire, line, source, world.lose)
+    to_taker = world.sends.wire
+    to_sender = world.takes.wire
+    Bounded::clear(world.sends.wire)
+    Bounded::clear(world.takes.wire)
+    each(to_taker, (byte) -> hear_taker(world, byte))
+    each(to_sender, (byte) -> hear_sender(world, byte))
+}
+
+reset_one(change world: World, change source: Random::Source) = none {
+    world.resets = world.resets +% 1
+
+    when Random::take_below(source, 2) {
+        0 -> start_sender(world)
+        _ -> start_taker(world)
+    }
+}
+
+step(change world: World, change source: Random::Source) = none {
+    world.now = world.now +% 1
+
+    when Link::count_waiting(world.sends.end) < 3 {
+        true -> send_piece(world)
+        false -> none
+    }
+
+    when Link::has_room(world.takes.end) {
+        true -> send_answer(world)
+        false -> none
+    }
+
+    carry(world, source)
+    word: [u8; 2] = [1, 2]
+
+    when Random::take_below(source, 100) < world.chatter {
+        true -> for _ in 1..4 {
+            _ = Link::send(world.takes.end, word)
+        }
+        false -> none
+    }
+
+    when Random::take_below(source, 100_000) < world.reset {
+        true -> reset_one(world, source)
+        false -> none
+    }
+}
+
+carry_parcel(change world: World, change source: Random::Source) = bool {
+    for _ in 1..60_000 {
+        when is_delivered(world.sender) {
+            true -> ret true
+            false -> step(world, source)
+        }
+    }
+
+    false
+}
+
+run_round(change world: World, change source: Random::Source, count: u32) = none {
+    for _ in 1..count {
+        begin_parcel(world, source)
+
+        when carry_parcel(world, source) {
+            true -> {
+                world.delivered = world.delivered +% 1
+                check_content(world)
+            }
+            false -> none
+        }
+    }
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns given: Arguments = arguments
+    owns world: World = world_store
+
+    on start {
+        var source: Random::Source = Random::Source { state = 21 }
+        Parcel::clear(world.taker)
+        start_sender(world)
+        start_taker(world)
+        run_round(world, source, 10)
+        world.lose = 5
+        run_round(world, source, 10)
+        world.reset = 1000
+        run_round(world, source, 10)
+        time = world.now
+        world.forgets = true
+        run_round(world, source, 10)
+        world.reset = 0
+        world.chatter = 20
+        run_round(world, source, 10)
+        Show::words(out, "goes on after a reset ")
+        Show::truth(out, time < most_time)
+        Show::words(out, "delivered ")
+        Show::unsigned(out, world.delivered)
+        Show::words(out, "wrong content ")
+        Show::unsigned(out, world.wrong_content)
+        Show::words(out, "wrong places ")
+        Show::unsigned(out, world.wrong_places)
+        Show::words(out, "broken ")
+        Show::unsigned(out, world.broken)
+        Show::line(out)
+
+        when Linux::argument_count(given) {
+            0..1 -> none
+            _ -> {
+                Show::unsigned(out, world.pieces)
+                Show::unsigned(out, world.resets)
+                Show::unsigned(out, time)
+                Show::unsigned(out, world.now)
+                Show::line(out)
+            }
+        }
+
+        Linux::exit(0)
+    }
+}

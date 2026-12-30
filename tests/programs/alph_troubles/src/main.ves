@@ -1,0 +1,434 @@
+use Alph::Cluster
+use Alph::Cluster::Notes
+use Alph::Cluster::Plan
+use Alph::Cluster::Work
+use Dice
+
+plan: [Plan::Duty<4>; 1] = [Plan::Duty { boards = [0, 1, 2, 3], kind = Exclusive, load = 30 }]
+
+pace: Cluster::Pace = Cluster::Pace { beat = 50, silence = 200, settle = 250, lease = 300 }
+
+type Board: record {
+    cluster: Cluster::Cluster<4, 1>
+    notes: Notes::Notes<1, 4>
+    work: Work::Work<200, 4>
+    is_on: bool
+    busy_until: u32
+    piece: usize
+    is_busy: bool
+    done: u32
+}
+
+type World: record {
+    boards: [Board; 4]
+    now: u32
+    lose: u32
+    packets: u32
+    has_second_list: bool
+    side: u32
+    restarts: u32
+    job: u16
+    count: usize
+    wrong: u32
+    terms: [u32; 4]
+    counts: [u16; 4]
+    went_back: u32
+    differs: u32
+    handed: u32
+    holder: u8
+    seen: u32
+    back: u32
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+say(change out: Stdout, words: [u8; ..128], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+make_result(job: u16, piece: usize) = [u8; 4] {
+    value: u32 = (wrap(piece, u32) *% 2_654_435_761) ^ job
+
+    map(0..3, (index) -> wrap(value >> (index * 8), u8))
+}
+
+begin(change world: World, job: u16, count: usize, boards: usize, lose: u32) = none {
+    world.now = 0
+    world.lose = lose
+    world.packets = 0
+
+    for board in 0..3 {
+        world.boards[board].is_on = board < boards
+        world.boards[board].is_busy = false
+        world.boards[board].done = 0
+        Cluster::begin(world.boards[board].cluster, plan, board as u8, 1, pace, 0)
+        Notes::clear(world.boards[board].notes)
+
+        Work::begin(world.boards[board].work, job, count, 0)
+    }
+}
+
+@function """
+Gives a packet to all other boards, one packet in each millisecond at most.
+"""
+tell(change world: World, change dice: Dice::Source, from: usize, packet: [u8; ..32]) = none {
+    world.packets = world.packets +% 1
+
+    when packet {
+        [0xD3, _, _, _, _, _, 128, ..] -> world.has_second_list = true
+        _ -> none
+    }
+
+    now = world.now
+
+    for board in 0..3 {
+        is_apart = (((world.side >> (from as u8)) ^ (world.side >> (board as u8))) & 1) == 1
+        is_lost = is_apart or Dice::take_below(dice, 1000) < world.lose
+
+        when board != from and world.boards[board].is_on and not is_lost {
+            true -> {
+                _ = Cluster::hear(world.boards[board].cluster, packet, now)
+                cluster = world.boards[board].cluster
+                _ = Notes::hear(world.boards[board].notes, cluster, packet)
+                _ = Work::hear(world.boards[board].work, cluster, packet)
+            }
+            false -> none
+        }
+    }
+}
+
+speak(change world: World, change dice: Dice::Source, board: usize) = none ? board <= 3 {
+    now = world.now
+    var packet: Bounded<u8, 32> = Bounded()
+    has_beat = Cluster::transmit(world.boards[board].cluster, plan, now, packet)
+    cluster = world.boards[board].cluster
+
+    has_note = (not has_beat and
+        Notes::transmit(world.boards[board].notes, cluster, plan, now, packet))
+
+    is_free = not has_beat and not has_note
+    has_work = is_free and Work::transmit(world.boards[board].work, cluster, now, packet)
+
+    when has_beat or has_note or has_work {
+        true -> tell(world, dice, board, packet)
+        false -> none
+    }
+}
+
+@function """
+Each piece takes a board 20 milliseconds.
+"""
+compute(change world: World, board: usize) = none ? board <= 3 {
+    now = world.now
+    cluster = world.boards[board].cluster
+
+    when world.boards[board].is_busy {
+        true -> when now == world.boards[board].busy_until {
+            true -> {
+                piece = world.boards[board].piece
+                result = make_result(world.boards[board].work.job, piece)
+                Work::finish(world.boards[board].work, cluster, piece, result)
+                world.boards[board].is_busy = false
+                world.boards[board].done = world.boards[board].done +% 1
+            }
+            false -> ret
+        }
+        false -> none
+    }
+
+    when Work::choose(world.boards[board].work, cluster, now) {
+        Some(piece) -> {
+            world.boards[board].is_busy = true
+            world.boards[board].piece = piece
+            world.boards[board].busy_until = now +% 20
+        }
+        Nothing -> none
+    }
+}
+
+step(change world: World, change dice: Dice::Source) = none {
+    world.now = world.now +% 1
+    turn: usize = world.now % 4
+
+    when world.boards[turn].is_on {
+        true -> speak(world, dice, turn)
+        false -> none
+    }
+}
+
+is_right(world: World, job: u16, count: usize) = bool {
+    all(
+        0..3,
+        (board) -> (not world.boards[board].is_on or
+            all(
+                0..199,
+                (piece) -> (piece >= count or
+                    world.boards[board].work.results[piece] == make_result(job, piece)),
+            )),
+    )
+}
+
+@function """
+The board that has the duty counts up in its note. Whoever takes over must go on near that count,
+and the count must never go back.
+"""
+count_up(change world: World, change dice: Dice::Source, turns: usize) = none {
+    for _ in 1..turns {
+        step(world, dice)
+        now = world.now
+
+        for board in 0..3 {
+            cluster = world.boards[board].cluster
+            is_on = world.boards[board].is_on
+
+            when is_on and now % 10 == 0 and Cluster::holds(cluster, plan, 0, now) {
+                true -> {
+                    note = Notes::read(world.boards[board].notes, 0)
+
+                    known: u32 = when note {
+                        [low, middle, high, _] -> low + (middle * 256) + (high * 65_536)
+                        _ -> 0
+                    }
+
+                    count = known +% 1
+
+                    when known +% 40 < world.seen {
+                        true -> world.back = world.back +% 1
+                        false -> none
+                    }
+
+                    world.seen = max([world.seen, count])
+                    bytes: [u8; 4] = map(0..3, (index) -> wrap(count >> (index * 8), u8))
+                    _ = Notes::write(world.boards[board].notes, cluster, plan, 0, bytes, now)
+                }
+                false -> none
+            }
+        }
+    }
+}
+
+restart(change world: World, board: usize) = none ? board <= 3 {
+    now = world.now
+    world.boards[board].is_on = true
+    world.boards[board].is_busy = false
+    Cluster::begin(world.boards[board].cluster, plan, board as u8, world.restarts, pace, now)
+    Notes::clear(world.boards[board].notes)
+
+    Work::begin(world.boards[board].work, world.job, world.count, now)
+}
+
+make_trouble(change world: World, change dice: Dice::Source) = none {
+    for board in 0..3 {
+        when Dice::take_below(dice, 10_000) < 5 {
+            true -> {
+                world.restarts = world.restarts +% 1
+
+                when Dice::take_below(dice, 3) {
+                    0 -> world.boards[board].is_on = false
+                    _ -> restart(world, board)
+                }
+            }
+            false -> none
+        }
+    }
+
+    when Dice::take_below(dice, 10_000) < 8 {
+        true -> world.side = when Dice::take_below(dice, 2) {
+            0 -> 0
+            _ -> Dice::take_below(dice, 16)
+        }
+        false -> none
+    }
+}
+
+look(change world: World) = none {
+    for board in 0..3 {
+        for piece in 0..199 {
+            has_own = ((world.boards[board].work.has[piece] >> (board as u8)) & 1) == 1
+            is_true = world.boards[board].work.results[piece] == make_result(world.job, piece)
+
+            when piece < world.count and world.boards[board].is_on and has_own and not is_true {
+                true -> world.wrong = world.wrong +% 1
+                false -> none
+            }
+        }
+    }
+}
+
+is_all_over(world: World) = bool {
+    all(
+        0..3,
+        (board) -> (world.boards[board].is_on and
+            Work::is_over(world.boards[board].work, world.boards[board].cluster)),
+    )
+}
+
+compute_on(change world: World, board: usize) = none ? board <= 3 {
+    when world.boards[board].is_on {
+        true -> compute(world, board)
+        false -> none
+    }
+}
+
+@function """
+A job that goes on while boards restart and lose each other. In the end every board has every
+result. Gives the milliseconds that took once all was calm, or 0 when it never came to an end.
+"""
+do_job(change world: World, change dice: Dice::Source, turn: u32) = u32 {
+    world.job = wrap(turn, u16)
+    world.count = 1 + Dice::take_below(dice, 200) % 200
+    lose = Dice::take_below(dice, 300)
+    world.side = 0
+    begin(world, world.job, world.count, 4, lose)
+
+    for _ in 1..(200 + Dice::take_below(dice, 5000)) {
+        step(world, dice)
+        make_trouble(world, dice)
+        each(0..3, (board) -> compute_on(world, board))
+    }
+
+    look(world)
+    world.side = 0
+    world.lose = 0
+
+    for board in 0..3 {
+        when world.boards[board].is_on {
+            true -> none
+            false -> restart(world, board)
+        }
+    }
+
+    for elapsed in 1..12_000 {
+        step(world, dice)
+        each(0..3, (board) -> compute_on(world, board))
+
+        when is_all_over(world) and is_right(world, world.job, world.count) {
+            true -> ret elapsed as u32
+            false -> none
+        }
+    }
+
+    look(world)
+
+    0
+}
+
+@function """
+No note may be older than the last one that a board had since its start.
+"""
+watch_notes(change world: World) = none {
+    for board in 0..3 {
+        note = world.boards[board].notes.notes[0]
+        is_known = note.board != Plan::nobody
+
+        is_older = (Cluster::is_newer_clock(world.terms[board], note.term) or
+            (note.term == world.terms[board] and note.count < world.counts[board]))
+
+        when world.boards[board].is_on and is_known {
+            true -> {
+                when is_older and world.counts[board] != 0xFFFF {
+                    true -> world.went_back = world.went_back +% 1
+                    false -> none
+                }
+
+                world.terms[board] = note.term
+                world.counts[board] = note.count
+            }
+            false -> world.counts[board] = 0xFFFF
+        }
+
+        when (world.boards[board].is_on and
+            Cluster::holds(world.boards[board].cluster, plan, 0, world.now)) {
+            true -> when world.holder == board as u8 {
+                true -> none
+                false -> {
+                    world.holder = board as u8
+                    world.handed = world.handed +% 1
+                }
+            }
+            false -> none
+        }
+    }
+}
+
+forget(change world: World, board: usize) = none ? board <= 3 {
+    world.counts[board] = 0xFFFF
+}
+
+is_equal(one: Notes::Note<4>, two: Notes::Note<4>) = bool {
+    (one.term == two.term and one.count == two.count and one.board == two.board and
+        one.bytes == two.bytes)
+}
+
+@function """
+A duty that is handed on while boards restart and lose each other. In the end all have one note.
+"""
+hand_on(change world: World, change dice: Dice::Source, turn: u32) = bool {
+    world.job = wrap(turn, u16)
+    world.count = 0
+    lose = Dice::take_below(dice, 300)
+    world.side = 0
+    begin(world, world.job, 0, 4, lose)
+    each(0..3, (board) -> forget(world, board))
+
+    for _ in 1..(200 + Dice::take_below(dice, 9000)) {
+        count_up(world, dice, 1)
+        watch_notes(world)
+        make_trouble(world, dice)
+
+        for board in 0..3 {
+            when world.boards[board].notes.notes[0].board == Plan::nobody {
+                true -> world.counts[board] = 0xFFFF
+                false -> none
+            }
+        }
+    }
+
+    world.side = 0
+    world.lose = 0
+
+    for board in 0..3 {
+        when world.boards[board].is_on {
+            true -> none
+            false -> {
+                restart(world, board)
+                forget(world, board)
+            }
+        }
+    }
+
+    for _ in 1..2000 {
+        count_up(world, dice, 1)
+
+        watch_notes(world)
+    }
+
+    each(1..500, (_) -> step(world, dice))
+    first = world.boards[0].notes.notes[0]
+    is_same = all(1..3, (board) -> is_equal(world.boards[board].notes.notes[0], first))
+
+    is_same and first.board == 0
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 3 }
+        jobs = count(1..4, (turn) -> do_job(world, dice, turn as u32) > 0)
+        say(out, "each job comes to its end through restarts and splits ", jobs == 4)
+        say(out, "and no result is wrong ", world.wrong == 0)
+        notes = count(1..4, (turn) -> hand_on(world, dice, turn as u32))
+        say(out, "each time all boards have the same note in the end ", notes == 4)
+        say(out, "and none goes back to an older one ", world.went_back == 0)
+        say(out, "all tried ", world.restarts > 20 and world.handed > 1)
+
+        Linux::exit(0)
+    }
+}

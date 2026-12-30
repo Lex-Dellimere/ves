@@ -1,0 +1,321 @@
+use Crypto::CBOR
+use Crypto::ChaCha20Poly1305
+use Crypto::Counters
+use Crypto::HKDF
+use Crypto::HMAC
+use Crypto::Noise
+use Crypto::Nonces
+use Crypto::Parts::ChaCha20
+use Crypto::Parts::Poly1305
+use Crypto::Replay
+use Crypto::SHA256
+use Questions
+
+type Size: usize ? 0..200_000
+
+type KeySize: usize ? 0..8160
+
+type Flash: record {
+    limit: u64
+    works: bool
+}
+
+read_byte(field: Bounded<u8, 65536>, place: usize) = u8 {
+    when place < length(field) {
+        true -> field[place]
+        false -> 0
+    }
+}
+
+read_number(field: Bounded<u8, 65536>, place: usize) = u64 {
+    reduce(0..7, 0, (number, index) -> (number << 8) | read_byte(field, (place *% 8) +% index))
+}
+
+add_all(change given: Bounded<u8, 65536>, bytes: [u8; ..65536]) = none {
+    each(bytes, (byte) -> Bounded::append(given, byte))
+}
+
+add_number(change given: Bounded<u8, 65536>, value: u64) = none {
+    each(0..7, (index) -> Bounded::append(given, wrap(value >> (56 - (index * 8)), u8)))
+}
+
+refuse(change given: Bounded<u8, 65536>) = none -> Bounded::append(given, 0x2D)
+
+authenticate(change question: Questions::Question) = none {
+    key: secret [u8; 32] = map(0..31, (index) -> read_byte(question.first, index))
+    var mac = Poly1305::start(key)
+    var place: usize = 0
+
+    for size in question.third {
+        next: usize = min([place +% size, length(question.second)])
+        Poly1305::add(mac, question.second[place..(next - 1)])
+        place = next
+    }
+
+    Poly1305::add(mac, question.second[place..(length(question.second) - 1)])
+
+    add_all(question.sixth, declassify(Poly1305::finish(mac)))
+}
+
+hash(change question: Questions::Question) = none {
+    var hasher = SHA256::start()
+    var place: usize = 0
+
+    for size in question.third {
+        next: usize = min([place +% size, length(question.second)])
+        SHA256::add(hasher, question.second[place..(next - 1)])
+        place = next
+    }
+
+    SHA256::add(hasher, question.second[place..(length(question.second) - 1)])
+
+    add_all(question.sixth, declassify(SHA256::finish(hasher)))
+}
+
+encrypt(change question: Questions::Question) = none {
+    key: secret [u8; 32] = map(0..31, (index) -> read_byte(question.first, index))
+    nonce: [u8; 12] = map(0..11, (index) -> read_byte(question.second, index))
+    first_block = wrap(read_number(question.third, 0), u32)
+    ChaCha20::apply(key, nonce, first_block, question.fourth)
+
+    add_all(question.sixth, question.fourth)
+}
+
+seal_long(change question: Questions::Question, change message: [u8; 200_000]) = none {
+    key: secret [u8; 32] = map(0..31, (index) -> read_byte(question.first, index))
+    nonce: [u8; 12] = map(0..11, (index) -> read_byte(question.second, index))
+    size: usize = clamp(read_number(question.third, 0), Size)
+
+    for index in 0..199_999 {
+        message[index] = wrap(index *% 7, u8)
+    }
+
+    seal = ChaCha20Poly1305::seal(
+        ChaCha20Poly1305::make_key(key),
+        Nonces::make_from_protocol(nonce),
+        question.fourth,
+        message[0..(size - 1)],
+    )
+
+    add_all(question.sixth, seal.tag)
+
+    add_all(question.sixth, declassify(SHA256::hash(message[0..(size - 1)])))
+}
+
+derive(change question: Questions::Question) = none {
+    root = HKDF::extract(question.second, question.first)
+    size: usize = clamp(read_number(question.fourth, 0), KeySize)
+    var filled: secret [u8; 8160] = map(0..8159, (_) -> 0)
+    HKDF::expand(root, question.third, filled[0..(size - 1)])
+
+    add_all(question.sixth, declassify(filled)[0..(size - 1)])
+}
+
+make_code(change question: Questions::Question) = none {
+    key = HMAC::make_key(question.first)
+    given: [u8; 32] = map(0..31, (index) -> read_byte(question.third, index))
+    add_all(question.sixth, declassify(HMAC::make_code(key, question.second)))
+    is_right = HMAC::is_right(key, question.second, given)
+
+    Bounded::append(question.sixth, bits(is_right, u8))
+}
+
+keep(change flash: Flash, limit: u64) = bool {
+    when flash.works {
+        true -> flash.limit = limit
+        false -> none
+    }
+
+    flash.limit == limit
+}
+
+make_counter(stored: u64, step: Counters::Step) = Counters::Counter {
+    when Counters::resume(stored, step) {
+        Some(counter) -> counter
+        Nothing -> Counters::start_for_new_key(0, step)
+    }
+}
+
+add_given(
+    change given: Bounded<u8, 65536>,
+    take taken: Maybe<Counters::Number>,
+    stored: u64,
+) = none {
+    when taken {
+        Some(number) -> {
+            value = Counters::spend(number)
+            add_number(given, value)
+            Bounded::append(given, bits(value < stored, u8))
+        }
+        Nothing -> refuse(given)
+    }
+}
+
+is_resumed(stored: u64, step: Counters::Step) = bool {
+    when Counters::resume(stored, step) {
+        Some(counter) -> {
+            Counters::retire(counter)
+            true
+        }
+        Nothing -> false
+    }
+}
+
+count(change question: Questions::Question) = none {
+    step = clamp(read_number(question.second, 1), Counters::Step)
+    largest_jump = read_number(question.second, 2)
+    var flash = Flash { limit = read_number(question.second, 0), works = true }
+    Bounded::append(question.sixth, bits(is_resumed(flash.limit, step), u8))
+    var counter = make_counter(flash.limit, step)
+
+    for (index, event) in enumerate(question.first) {
+        least = read_number(question.third, index)
+
+        when event {
+            0x6E -> {
+                taken = Counters::take_next_from(
+                    counter,
+                    least,
+                    largest_jump,
+                    (limit) -> keep(flash, limit),
+                )
+
+                add_given(question.sixth, taken, flash.limit)
+            }
+            0x71 -> add_given(question.sixth, Counters::take_prepared(counter), flash.limit)
+            0x70 -> {
+                is_ready = Counters::prepare(counter, (limit) -> keep(flash, limit))
+                Bounded::append(question.sixth, bits(is_ready, u8))
+            }
+            0x72 -> {
+                Counters::retire(counter)
+                counter = make_counter(flash.limit, step)
+            }
+            0x62 -> flash.works = false
+            _ -> flash.works = true
+        }
+    }
+}
+
+receive(change question: Questions::Question) = none {
+    var window = when length(question.second) {
+        0 -> Replay::start()
+        _ -> Replay::resume(read_number(question.second, 0))
+    }
+
+    for index in 0..((length(question.first) / 8) - 1) {
+        number = read_number(question.first, index)
+        Bounded::append(question.sixth, bits(Replay::would_accept(window, number), u8))
+        Bounded::append(question.sixth, bits(Replay::accept(window, number), u8))
+    }
+}
+
+listen(change question: Questions::Question) = none {
+    quality: usize = length(question.second)
+
+    limits = when length(question.third) {
+        0 -> Noise::make_word_limits(clamp(quality, Noise::WordQuality))
+        _ -> Noise::make_bit_limits(clamp(quality, Noise::BitQuality))
+    }
+
+    var health = Noise::start(limits)
+
+    for index in 0..((length(question.first) / 8) - 1) {
+        sample = wrap(read_number(question.first, index), u32)
+        Bounded::append(question.sixth, bits(Noise::test(health, sample), u8))
+    }
+}
+
+name_message(change question: Questions::Question) = none {
+    sender: [u8; 4] = map(0..3, (index) -> read_byte(question.first, index))
+    number = read_number(question.second, 0)
+    var counter = Counters::start_for_new_key(0, 1)
+
+    when Counters::take_next_from(counter, number, number, (_) -> true) {
+        Some(taken) -> {
+            nonce = Nonces::spend(Nonces::make_from_number(sender, taken))
+            add_all(question.sixth, nonce)
+            add_all(question.sixth, Nonces::read_sender(nonce))
+            add_number(question.sixth, Nonces::read_number(nonce))
+        }
+        Nothing -> refuse(question.sixth)
+    }
+}
+
+encode(change question: Questions::Question) = none {
+    var sheet: Bounded<u8, 128> = Bounded()
+    whole = clamp(read_number(question.second, 0), u32)
+    value = wrap(whole, u16)
+    var letters: Bounded<u8, 128> = Bounded()
+
+    for byte in question.third {
+        when length(letters) < 128 {
+            true -> Bounded::append(letters, byte)
+            false -> none
+        }
+    }
+
+    when read_byte(question.first, 0) {
+        0 -> CBOR::add_number(sheet, whole)
+        1 -> CBOR::add_list(sheet, value)
+        2 -> CBOR::add_bytes(sheet, letters)
+        3 -> CBOR::add_text(sheet, letters)
+        4 -> CBOR::add_nothing(sheet)
+        5 -> CBOR::add_map(sheet, value)
+        _ -> CBOR::add_negative(sheet, max([whole, 1]))
+    }
+
+    each(sheet, (byte) -> Bounded::append(question.sixth, byte))
+}
+
+solve(
+    change question: Questions::Question,
+    change message: [u8; 200_000],
+    change out: Stdout,
+) = none {
+    when question.work {
+        1 -> authenticate(question)
+        2 -> encrypt(question)
+        3 -> seal_long(question, message)
+        4 -> derive(question)
+        5 -> make_code(question)
+        6 -> count(question)
+        7 -> receive(question)
+        8 -> listen(question)
+        9 -> name_message(question)
+        10 -> hash(question)
+        11 -> encode(question)
+        _ -> Linux::exit(2)
+    }
+
+    Questions::answer(out, question.sixth)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+    var message: [u8; 200_000] = map(0..199_999, (_) -> 0)
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> solve(question, message, out)
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

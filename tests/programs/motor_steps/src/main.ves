@@ -1,0 +1,466 @@
+use Claims
+use Dice
+use Math::Float32
+use Motor::Home
+use Motor::Ramp
+use Motor::Stepper
+use Rail
+
+fastest: Ramp::Speed = 8000
+
+gain: Ramp::Gain = 40_000
+
+type World: record {
+    stepper: Stepper::Stepper
+    rail: Rail::Rail
+    now: Stepper::Moment
+}
+
+@function """
+A driver with 16 microsteps, and a motor with three times the strength that its ramp needs.
+"""
+make_world(start: Rail::Size) = World {
+    World {
+        stepper = Stepper::make_stepper(fastest, gain),
+        rail = Rail::make_rail(16.0, 120_000.0, start),
+        now = 1_000_000,
+    }
+}
+
+@function """
+One call of the timer, which comes later than it should when late is above 0.
+"""
+pass_tick(change world: World, late: u32) = none {
+    for _ in 1..(late +| 1) {
+        world.now = world.now +% Rail::tick
+        Rail::pass_time(world.rail, world.now)
+    }
+
+    Rail::take_levels(world.rail, Stepper::update(world.stepper, world.now), world.now)
+}
+
+@function """
+Gives the milliseconds until the motor rests, or 60,000 when it never does.
+"""
+pass_move(change world: World) = u32 {
+    began = world.now
+
+    for _ in 1..3_000_000 {
+        pass_tick(world, 0)
+
+        when Stepper::is_resting(world.stepper) {
+            true -> ret clamp((world.now -% began) / 1_000_000, u32)
+            false -> none
+        }
+    }
+
+    60_000
+}
+
+type Part: f32 ? 0.0..0.5
+
+type Time: f32 ? 0.0..1_000_000.0
+
+is_near(value: Time, wanted: Time, part: Part) = bool {
+    value > wanted * (1.0 - part) and value < wanted * (1.0 + part)
+}
+
+@function """
+From rest to rest by so many steps: the steps have to come out, and the motor has to be there.
+"""
+goes_by(steps: Ramp::Place, milliseconds: Time) = bool {
+    var world: World = make_world(0.0)
+    Ramp::stand_at(world.stepper.ramp, 0)
+    _ = Ramp::go_to(world.stepper.ramp, clamp(steps, Ramp::Place))
+    passed: f32 = pass_move(world) as f32
+    wanted = max([steps, 0 -| steps])
+    is_there = world.rail.held == steps and world.rail.steps == wanted and world.rail.lost == 0
+
+    is_there and passed > milliseconds * 0.98 - 1.0 and passed < milliseconds * 1.02 + 1.0
+}
+
+try_moves(change out: Stdout) = none {
+    is_small = (goes_by(0, 0.0) and goes_by(1, 7.07) and goes_by(2, 14.1) and goes_by(3, 17.7) and
+        goes_by(-7, 26.5))
+
+    Claims::claim(out, "moves of 0 to 7 steps end on the wanted step ", is_small)
+    Claims::claim(out, "one too short for full speed takes 200 ms ", goes_by(400, 200.0))
+    Claims::claim(out, "and a long one 700 ms ", goes_by(-4000, 700.0))
+}
+
+@function """
+The pauses of a ramp without any timer: after so many steps the time is the root of 2 n / a.
+"""
+try_ramp(change out: Stdout) = none {
+    var ramp: Ramp::Ramp = Ramp::make_ramp(fastest, gain)
+    Ramp::stand_at(ramp, 0)
+    _ = Ramp::go_to(ramp, 1600)
+    var passed: Time = 0.0
+    var right: u32 = 0
+
+    for count in 1..800 {
+        pause: u32 = when Ramp::take_step(ramp) {
+            Some(step) -> step.pause
+            Nothing -> 0
+        }
+
+        passed = clamp(passed + (pause as f32) / 1_000_000_000.0, Time)
+        ideal = clamp(Float32::square_root((count as f32) * 2.0 / 40_000.0), Time)
+
+        when is_near(passed, ideal, 0.001) {
+            true -> right = right +% 1
+            false -> none
+        }
+    }
+
+    Claims::claim(out, "each step of a ramp comes in time ", right == 800)
+}
+
+@function """
+Whether a step follows the one before: the motor may climb or fall by one, and turn only at rest.
+"""
+follows(before: Ramp::Ramp, after: Ramp::Ramp) = bool {
+    is_even = after.climb <= before.climb + 1 and before.climb <= after.climb + 1
+    is_same_way = before.is_forward == after.is_forward
+
+    is_even and (is_same_way or before.climb == 0)
+}
+
+type Square: f32 ? 0.0..10_000_000_000.0
+
+@function """
+Over one step the square of the speed changes by twice the gain, and at most by twice as much where
+a ramp begins.
+"""
+is_gentle(before: Ramp::Pause, after: Ramp::Pause) = bool {
+    first: Square = find_square(before)
+    second: Square = find_square(after)
+
+    max([first, second]) - min([first, second]) < 170_000.0
+}
+
+find_square(pause: Ramp::Pause) = Square {
+    speed = clamp(1_000_000_000.0 / (pause as f32), Time)
+
+    clamp(speed * speed, Square)
+}
+
+@function """
+The full speed becomes a tenth in the middle of a move.
+"""
+try_lower_speed(change out: Stdout) = none {
+    var ramp: Ramp::Ramp = Ramp::make_ramp(fastest, gain)
+    Ramp::stand_at(ramp, 0)
+    _ = Ramp::go_to(ramp, 5000)
+    var last: Ramp::Pause = Ramp::Pause::high
+    var hard: u32 = 0
+
+    for count in 1..5000 {
+        when count {
+            2000 -> Ramp::set_fastest(ramp, fastest / 10, gain)
+            _ -> none
+        }
+
+        pause = when Ramp::take_step(ramp) {
+            Some(step) -> step.pause
+            Nothing -> last
+        }
+
+        when is_gentle(last, pause) {
+            true -> none
+            false -> hard = hard +% 1
+        }
+
+        last = pause
+    }
+
+    is_there = Ramp::is_resting(ramp) and ramp.place == 5000
+    Claims::claim(out, "a lower full speed comes by the ramp as well ", hard == 0 and is_there)
+}
+
+@function """
+Targets that change in the middle of a move, many of them behind the motor.
+"""
+try_new_targets(change out: Stdout) = none {
+    var ramp: Ramp::Ramp = Ramp::make_ramp(fastest, gain)
+    var dice: Dice::Source = Dice::Source { state = 12 }
+    Ramp::stand_at(ramp, 0)
+    var wrong: u32 = 0
+    var arrived: u32 = 0
+
+    for _ in 1..2000 {
+        target: i32 = clamp(Dice::take_below(dice, 4001), i32) - 2000
+        _ = Ramp::go_to(ramp, clamp(target, Ramp::Place))
+
+        for _ in 1..Dice::take_below(dice, 900) {
+            before = ramp
+            has_step = is_step(Ramp::take_step(ramp))
+
+            when has_step and not follows(before, ramp) {
+                true -> wrong = wrong +% 1
+                false -> none
+            }
+        }
+
+        when Ramp::is_resting(ramp) and ramp.place == target {
+            true -> arrived = arrived +% 1
+            false -> none
+        }
+    }
+
+    each(1..5000, (_) -> drop_step(ramp))
+    is_there = Ramp::is_resting(ramp) and ramp.place == ramp.target
+    Claims::claim(out, "a new target on the way breaks no ramp ", wrong == 0 and arrived > 100)
+    Claims::claim(out, "and the motor ends at the last one ", is_there)
+}
+
+is_step(step: Maybe<Ramp::Step>) = bool {
+    when step {
+        Some(_) -> true
+        Nothing -> false
+    }
+}
+
+drop_step(change ramp: Ramp::Ramp) = none {
+    _ = Ramp::take_step(ramp)
+}
+
+@function """
+A timer that comes 300 microseconds late once in 50 calls.
+"""
+try_late_timer(change out: Stdout) = none {
+    var world: World = make_world(0.0)
+    Ramp::stand_at(world.stepper.ramp, 0)
+    _ = Ramp::go_to(world.stepper.ramp, 6000)
+
+    for count in 1..80_000 {
+        late: u32 = when count % 50 {
+            0 -> 15
+            _ -> 0
+        }
+
+        pass_tick(world, late)
+    }
+
+    is_there = Stepper::is_resting(world.stepper) and world.rail.held == 6000
+    is_calm = world.rail.lost == 0 and world.rail.shortest_gap >= 90_000
+    Claims::claim(out, "a late timer makes no steps that catch up ", is_there and is_calm)
+}
+
+try_wires(change out: Stdout) = none {
+    var world: World = make_world(0.0)
+    var dice: Dice::Source = Dice::Source { state = 5 }
+    Ramp::stand_at(world.stepper.ramp, 0)
+    var wrong: u32 = 0
+
+    for _ in 1..60 {
+        target: i32 = clamp(Dice::take_below(dice, 401), i32) - 200
+        _ = Ramp::go_to(world.stepper.ramp, clamp(target, Ramp::Place))
+
+        for _ in 1..Dice::take_below(dice, 3000) {
+            pass_tick(world, 0)
+
+            when Stepper::find_place(world.stepper) == world.rail.held {
+                true -> none
+                false -> wrong = wrong +% 1
+            }
+        }
+    }
+
+    _ = pass_move(world)
+    is_right = world.rail.held == world.stepper.ramp.target and world.rail.lost == 0
+    Claims::claim(out, "the direction is steady around each step ", world.rail.hasty == 0)
+    Claims::claim(out, "and the motor stands where the ramp says ", is_right)
+    Claims::claim(out, "its place counts a step once it has gone out ", wrong == 0)
+}
+
+try_unknown_place(change out: Stdout) = none {
+    var ramp: Ramp::Ramp = Ramp::make_ramp(fastest, gain)
+    is_refused = not Ramp::go_to(ramp, 100) and Ramp::is_resting(ramp)
+    Ramp::stand_at(ramp, 40)
+    is_taken = Ramp::go_to(ramp, 100) and not Ramp::is_resting(ramp)
+    Ramp::let_go(ramp)
+    is_forgotten = not Ramp::go_to(ramp, 100) and Ramp::is_resting(ramp)
+    is_right = is_refused and is_taken and is_forgotten
+    Claims::claim(out, "a motor without a known place goes to none ", is_right)
+}
+
+@function """
+Slows down and stops in the middle of a move.
+"""
+try_halt(change out: Stdout) = none {
+    var ramp: Ramp::Ramp = Ramp::make_ramp(fastest, gain)
+    Ramp::stand_at(ramp, 0)
+    _ = Ramp::go_to(ramp, 100_000)
+    each(1..2000, (_) -> drop_step(ramp))
+    is_fast = ramp.climb == 800
+    Ramp::set_fastest(ramp, 2000, gain)
+    each(1..2000, (_) -> drop_step(ramp))
+    is_slow = ramp.climb == 50 and ramp.place == 4000
+    Ramp::halt(ramp)
+    each(1..1000, (_) -> drop_step(ramp))
+    is_still = Ramp::is_resting(ramp) and ramp.place == 4050
+
+    Claims::claim(
+        out,
+        "a lower speed and a halt keep to the ramp ",
+        is_fast and is_slow and is_still,
+    )
+}
+
+search_settings: Home::Settings = Home::Settings {
+    longest = 20_000,
+    away = 300,
+    fast = 6000,
+    slow = 400,
+    gain = 40_000,
+}
+
+@function """
+Searches with a switch that says something wrong for one reading in noise, and gives the search.
+Somebody wants to send the motor away in each tenth of a second.
+"""
+find_home(change world: World, change dice: Dice::Source, noise: u32) = Home::Home {
+    var home: Home::Home = Home::make_search(search_settings)
+
+    for count in 1..4_000_000 {
+        pass_tick(world, 0)
+
+        when count % 50 {
+            0 -> {
+                is_wrong = Dice::take_below(dice, noise) == 0 and noise > 1
+                is_pressed = Rail::is_pressed(world.rail)
+                Home::search(home, world.stepper, is_pressed != is_wrong)
+            }
+            _ -> none
+        }
+
+        when count % 5000 == 0 and home.stage != Found {
+            true -> {
+                _ = Ramp::go_to(world.stepper.ramp, 5000)
+            }
+            false -> none
+        }
+
+        when home.stage {
+            Found -> ret home
+            Failed -> ret home
+            BackingOff -> Rail::shake_switch(world.rail)
+            _ -> none
+        }
+    }
+
+    home
+}
+
+@function """
+Whether place 0 lies so close to where the slide presses the switch, in steps.
+"""
+finds_from(start: Rail::Size, noise: u32, room: i32) = bool {
+    var world: World = make_world(start)
+    var dice: Dice::Source = Dice::Source { state = 9 }
+    home = find_home(world, dice, noise)
+    _ = Ramp::go_to(world.stepper.ramp, 0)
+    _ = pass_move(world)
+    is_there = world.rail.held <= room and world.rail.held >= 0 -| room
+
+    home.stage == Found and is_there and world.rail.lost == 0
+}
+
+try_home(change out: Stdout) = none {
+    Claims::claim(out, "the motor finds its switch from far away ", finds_from(9000.0, 1, 1))
+    Claims::claim(out, "and when it stands on it already ", finds_from(-200.0, 1, 1))
+    Claims::claim(out, "also with noise in one of 20 readings ", finds_from(5000.0, 20, 10))
+}
+
+has_trouble(home: Home::Home, wanted: Home::Trouble) = bool {
+    is_told = when home.trouble {
+        Some(trouble) -> trouble == wanted
+        Nothing -> false
+    }
+
+    is_told and home.stage == Failed
+}
+
+try_broken_switch(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 2 }
+    var open: World = make_world(3000.0)
+    open.rail.works = Never
+    Ramp::stand_at(open.stepper.ramp, 3000)
+    first = find_home(open, dice, 1)
+    is_limited = has_trouble(first, NoSwitch) and open.rail.steps == 20_000
+    Claims::claim(out, "a switch that never comes ends the search ", is_limited)
+    is_unknown = not Ramp::go_to(open.stepper.ramp, 0)
+    Claims::claim(out, "and the place is unknown after it ", is_unknown)
+    var stuck: World = make_world(3000.0)
+    stuck.rail.works = Ever
+    second = find_home(stuck, dice, 1)
+    is_told = has_trouble(second, StuckSwitch) and stuck.rail.steps == 600
+    Claims::claim(out, "and so does one that is always pressed ", is_told)
+    var loose: World = make_world(3000.0)
+    loose.rail.works = Loose
+    is_noticed = has_trouble(find_home(loose, dice, 1), NoisySwitch)
+    Claims::claim(out, "two visits to a loose switch don't agree ", is_noticed)
+    var found: u32 = 0
+
+    for seed in 1..20 {
+        var noise: Dice::Source = Dice::Source { state = seed }
+        var world: World = make_world(3000.0)
+        third = find_home(world, noise, 5)
+        _ = Ramp::go_to(world.stepper.ramp, 0)
+        _ = pass_move(world)
+        is_wrong = world.rail.held > 20 or world.rail.held < -20
+
+        when third.stage == Found and is_wrong {
+            true -> found = found +% 1
+            false -> none
+        }
+    }
+
+    Claims::claim(out, "noise in one of 5 readings never finds a wrong place ", found == 0)
+}
+
+@function """
+Somebody pushes the slide by a full step while the driver has power.
+"""
+try_lost_steps(change out: Stdout) = none {
+    var world: World = make_world(2000.0)
+    var dice: Dice::Source = Dice::Source { state = 4 }
+    first = find_home(world, dice, 1)
+    _ = Ramp::go_to(world.stepper.ramp, 1000)
+    _ = pass_move(world)
+    world.rail.held = world.rail.held +% 64
+    world.rail.rotor = clamp(world.rail.held as f32, Rail::Size)
+    second = find_home(world, dice, 1)
+
+    is_new = when first.lost {
+        Some(_) -> false
+        Nothing -> true
+    }
+
+    is_told = when second.lost {
+        Some(steps) -> steps <= -62 and steps >= -66
+        Nothing -> false
+    }
+
+    Claims::claim(out, "a second search tells how many steps were lost ", is_new and is_told)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+
+    on start {
+        try_moves(out)
+        try_ramp(out)
+        try_lower_speed(out)
+        try_new_targets(out)
+        try_late_timer(out)
+        try_wires(out)
+        try_unknown_place(out)
+        try_halt(out)
+        try_home(out)
+        try_broken_switch(out)
+        try_lost_steps(out)
+        Linux::exit(0)
+    }
+}

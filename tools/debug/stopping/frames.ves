@@ -1,0 +1,369 @@
+module Debug::Stopping::Frames {
+    use Debug::Target::Memory
+    use Debug::Symbols::Names
+    use Debug::State
+
+    type Below: choice -> u8 {
+        Nobody
+        Interrupted
+        Unknown
+    }
+
+    read_code_byte(change debug: State::Table, address: u64) = u8 {
+        when Memory::read_byte(debug, address) {
+            Some(value) -> value
+            Nothing -> 0
+        }
+    }
+
+    pushes(change debug: State::Table, start: u64, end: u64, size: u64) = (u64, u64) {
+        for _ in 1..20, reduce state: (u64, u64) = (start, 0) {
+            (at, depth) = state
+
+            when at >= end or depth >= size {
+                true -> ret state
+                false -> none
+            }
+
+            first = read_code_byte(debug, at)
+            second = read_code_byte(debug, at +% 1)
+
+            when (first, second) {
+                (0x50..0x57, _) -> (at +% 1, depth +% 8)
+                (0x41, 0x50..0x57) -> (at +% 2, depth +% 8)
+                _ -> ret (at, size)
+            }
+        }
+    }
+
+    pops(change debug: State::Table, address: u64) = Maybe<u64> {
+        _ = for _ in 1..20, reduce state: (u64, u64) = (address, 0) {
+            (at, depth) = state
+            first = read_code_byte(debug, at)
+            second = read_code_byte(debug, at +% 1)
+
+            when (first, second) {
+                (0xC3, _) -> ret Some(depth)
+                (0x58..0x5F, _) -> (at +% 1, depth +% 8)
+                (0x41, 0x58..0x5F) -> (at +% 2, depth +% 8)
+                _ -> ret Nothing
+            }
+        }
+
+        Nothing
+    }
+
+    find_depth(change debug: State::Table, placed: State::Placed, address: u64) = u64 {
+        size: u64 = Names::get_word(debug.names, Names::function_table, placed.row, 6)
+
+        when pops(debug, address) {
+            Some(depth) -> depth
+            Nothing -> {
+                (_, depth) = pushes(debug, placed.start, address, size)
+                depth
+            }
+        }
+    }
+
+    find_first_depth(
+        change debug: State::Table,
+        placed: State::Placed,
+        counter: u64,
+        size: u64,
+    ) = u64 {
+        when debug.processor {
+            X86 -> find_depth(debug, placed, counter)
+            _ -> when counter == placed.start {
+                true -> 0
+                false -> size
+            }
+        }
+    }
+
+    add_place(change frame: State::Frame, debug: State::Table, counter: u64) = none {
+        when Names::find_line(debug.names, frame.function, counter) {
+            Some(row) -> {
+                frame.range = Names::get_range(debug.names, Names::line_table, row, 1)
+                frame.has_place = Names::has_file(debug.names, frame.range.file)
+                frame.statement = Names::get_word(debug.names, Names::line_table, row, 6)
+            }
+            Nothing -> none
+        }
+    }
+
+    make(
+        change debug: State::Table,
+        number: u32,
+        counter: u64,
+        pointer: u64,
+        is_first: bool,
+    ) = State::Frame {
+        placed = debug.names.placed[number]
+        size: u64 = Names::get_word(debug.names, Names::function_table, placed.row, 6)
+
+        pushed: u64 = when debug.processor {
+            X86 -> 8
+            _ -> 0
+        }
+
+        (depth, looked) = when is_first {
+            true -> (find_first_depth(debug, placed, counter, size), counter)
+            false -> (size, counter -| 1)
+        }
+
+        top = pointer +% depth +% pushed
+
+        var frame: State::Frame = State::Frame {
+            function = number,
+            counter = counter,
+            pointer = pointer,
+            base = top -% pushed -% size,
+            top = top,
+            has_place = false,
+            range = State::no_range,
+            statement = 0,
+            is_library = Names::is_passed(placed),
+            is_entered = not is_first or counter != placed.start,
+        }
+
+        add_place(frame, debug, looked)
+
+        frame
+    }
+
+    find_first(change debug: State::Table) = Maybe<State::Frame> {
+        counter = debug.counter
+        pointer = debug.pointer
+
+        when Names::find_function(debug.names, counter) {
+            Some(number) -> Some(make(debug, number, counter, pointer, true))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    clear_low_bit(debug: State::Table, address: u64) = u64 {
+        when debug.processor {
+            Thumb -> address -| (address & 1)
+            _ -> address
+        }
+    }
+
+    find_caller_address(change debug: State::Table, frame: State::Frame) = u64 {
+        when frame.is_entered or debug.processor == X86 {
+            true -> none
+            false -> ret clear_low_bit(debug, debug.link)
+        }
+
+        word: u64 = debug.names.address_bits / 8
+
+        when Memory::read_word(debug, frame.top -% word) {
+            Some(address) -> clear_low_bit(debug, address)
+            Nothing -> 0
+        }
+    } $ {
+        public
+    }
+
+    is_written(debug: State::Table, number: u32) = bool {
+        placed = debug.names.placed[number]
+        file = Names::get_word(debug.names, Names::function_table, placed.row, 7)
+
+        Names::has_file(debug.names, file) and (placed.is_library or placed.entry != 0)
+    }
+
+    leave_interrupt(change debug: State::Table, link: u64, top: u64) = none {
+        status = read_word_or_zero(debug, top +% 28)
+
+        saved: u64 = when link & 0x10 {
+            0 -> 104
+            _ -> 32
+        }
+
+        padding: u64 = when status & 0x200 {
+            0 -> 0
+            _ -> 4
+        }
+
+        debug.link = read_word_or_zero(debug, top +% 20)
+        debug.counter = read_word_or_zero(debug, top +% 24)
+        debug.pointer = top +% saved +% padding
+    }
+
+    read_word_or_zero(change debug: State::Table, address: u64) = u64 {
+        when Memory::read_word(debug, address) {
+            Some(value) -> value
+            Nothing -> 0
+        }
+    }
+
+    leave_link(change debug: State::Table) = none {
+        Memory::forget(debug)
+
+        var frame: State::Frame = when find_first(debug) {
+            Some(found) -> found
+            Nothing -> ret
+        }
+
+        for _ in 1..64 {
+            link = find_caller_address(debug, frame)
+
+            when link >= 0xFFFF_FF00 {
+                true -> ret leave_interrupt(debug, link, frame.top)
+                false -> none
+            }
+
+            pointer = frame.top
+
+            when Names::find_function(debug.names, link -| 1) {
+                Some(number) -> frame = make(debug, number, link, pointer, false)
+                Nothing -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    find(change debug: State::Table) = none {
+        Bounded::clear(debug.frames)
+        debug.is_cut = false
+        debug.chosen = 0
+        Memory::forget(debug)
+
+        var frame: State::Frame = when find_first(debug) {
+            Some(found) -> found
+            Nothing -> ret
+        }
+
+        for _ in 1..100_000 {
+            is_shown = is_written(debug, frame.function)
+
+            when (is_shown, length(debug.frames) < State::most_frames) {
+                (true, true) -> Bounded::append(debug.frames, frame)
+                (true, false) -> {
+                    debug.is_cut = true
+
+                    ret
+                }
+                (false, _) -> none
+            }
+
+            address = find_caller_address(debug, frame)
+            pointer = frame.top
+
+            when Names::find_function(debug.names, address -| 1) {
+                Some(number) -> frame = make(debug, number, address, pointer, false)
+                Nothing -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    leave_trap(change debug: State::Table, top: u64) = none {
+        word: u64 = debug.names.address_bits / 8
+
+        size: u64 = when word {
+            8 -> 144
+            _ -> 80
+        }
+
+        debug.link = read_word_or_zero(debug, top)
+        debug.counter = read_word_or_zero(debug, top +% word *% 16)
+        debug.pointer = top +% size
+    }
+
+    leave_x86_trap(change debug: State::Table, top: u64) = none {
+        debug.counter = read_word_or_zero(debug, top +% 600)
+        debug.pointer = read_word_or_zero(debug, top +% 624)
+    }
+
+    leave_handler(change debug: State::Table, change lowest: State::Lowest) = Below {
+        var frame: State::Frame = when find_first(debug) {
+            Some(found) -> found
+            Nothing -> ret Unknown
+        }
+
+        for _ in 1..100_000 {
+            address = find_caller_address(debug, frame)
+            pointer = frame.top
+
+            when is_written(debug, frame.function) and not frame.is_library {
+                true -> {
+                    lowest.has_own = true
+                    lowest.address = address
+                    lowest.top = pointer
+                }
+                false -> none
+            }
+
+            when debug.processor == Thumb and address >= 0xFFFF_FF00 {
+                true -> {
+                    leave_interrupt(debug, address, pointer)
+
+                    ret Interrupted
+                }
+                false -> none
+            }
+
+            row = debug.names.placed[frame.function].row
+            entry: text = "Bare::take_interrupt"
+            is_entry = Names::is_named(debug.names, Names::function_table, row, entry)
+
+            when (is_entry, debug.processor) {
+                (true, RISCV) -> {
+                    leave_trap(debug, pointer)
+
+                    ret Interrupted
+                }
+                (true, X86) -> {
+                    leave_x86_trap(debug, pointer)
+
+                    ret Interrupted
+                }
+                _ -> none
+            }
+
+            when Names::find_function(debug.names, address -| 1) {
+                Some(number) -> frame = make(debug, number, address, pointer, false)
+                Nothing -> ret Nobody
+            }
+        }
+
+        Unknown
+    }
+
+    find_lowest_own(change debug: State::Table) = State::Lowest {
+        counter = debug.counter
+        pointer = debug.pointer
+        link = debug.link
+
+        var lowest: State::Lowest = State::Lowest {
+            is_known = false,
+            has_own = false,
+            address = 0,
+            top = 0,
+        }
+
+        below = for _ in 1..64, reduce below: Below = Interrupted {
+            when below {
+                Interrupted -> leave_handler(debug, lowest)
+                _ -> below
+            }
+        }
+
+        debug.counter = counter
+        debug.pointer = pointer
+        debug.link = link
+
+        lowest.is_known = when below {
+            Nobody -> true
+            _ -> false
+        }
+
+        lowest
+    } $ {
+        public
+    }
+}

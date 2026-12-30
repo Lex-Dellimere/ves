@@ -1,0 +1,252 @@
+@module """
+The BMP388 and the BMP390, barometers that measure 50 times a second over I2C or SPI. Over SPI they
+send one byte before the first register.
+"""
+module Sensor::BMP388 {
+    use Sensor::Air
+    use Sensor::BMP388::Numbers
+    use Sensor::Order
+    use Time
+
+    @doc """
+    The address while the pin SDO is low.
+    """
+    usual_address: u8 = 0x76 $ {
+        public
+    }
+
+    @doc """
+    The address while SDO is high.
+    """
+    other_address: u8 = 0x77 $ {
+        public
+    }
+
+    @type """
+    NoAnswer stands for a wire, the supply, or the other address. OtherChip holds what the chip says
+    in place of 0x50 or 0x60. Damaged means that its numbers from the factory can't be right, and
+    Impossible that the last value was one which no air has.
+    """
+    type Trouble: choice -> u8 {
+        NoAnswer
+        OtherChip: u8
+        Damaged
+        Impossible
+    } $ {
+        public
+    }
+
+    type Stage: choice -> u8 {
+        Asleep
+        Restarting
+        Learning
+        SettingUp
+        Measuring
+    }
+
+    type SettingNumber: usize ? 0..2
+
+    @type """
+    since is the moment in which the stage began, or in which the last measurement came. trouble
+    says why none comes.
+    """
+    type Sensor: record {
+        stage: Stage
+        since: Time::Moment
+        setting: SettingNumber
+        numbers: Numbers::Numbers
+        trouble: Maybe<Trouble>
+    } $ {
+        public
+    }
+
+    restart: [u8; 2] = [0x7E, 0xB6]
+
+    identity: Order::Place = Order::Place { first = 0x00, count = 1 }
+
+    factory_numbers: Order::Place = Order::Place { first = 0x31, count = 21 }
+
+    @doc """
+    The state, then three bytes of pressure and three of warmth.
+    """
+    measurement: Order::Place = Order::Place { first = 0x03, count = 7 }
+
+    @doc """
+    Each value is the mean of 8 measurements of the pressure and one of the warmth. They take 19 of
+    the 20 milliseconds between two values.
+    """
+    settings: [[u8; 2]; 3] = [[0x1C, 0x03], [0x1D, 0x02], [0x1B, 0x33]]
+
+    @doc """
+    Set in the state when a value waits that nobody has read.
+    """
+    both_ready: u8 = 0x60
+
+    resting_time: Time::Span = 100
+
+    restart_time: Time::Span = 10
+
+    @doc """
+    A sensor that has no value for so long sleeps, and is started again.
+    """
+    longest_silence: Time::Span = 200
+
+    @function """
+    Gives a sensor that sleeps and has given no answer yet.
+    """
+    make_sensor() = Sensor {
+        Sensor {
+            stage = Asleep,
+            since = 0,
+            setting = 0,
+            numbers = Numbers::unknown,
+            trouble = Some(NoAnswer),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says what to do on the bus. Give the answer to hear.
+    """
+    find_order(sensor: Sensor, now: Time::Moment) = Order::Order {
+        when sensor.stage {
+            Asleep -> order_after(sensor, now, resting_time, Write(restart))
+            Restarting -> order_after(sensor, now, restart_time, Read(identity))
+            Learning -> Read(factory_numbers)
+            SettingUp -> Write(settings[sensor.setting])
+            Measuring -> Read(measurement)
+        }
+    } $ {
+        public
+    }
+
+    order_after(
+        sensor: Sensor,
+        now: Time::Moment,
+        span: Time::Span,
+        order: Order::Order,
+    ) = Order::Order {
+        when Time::is_over(sensor.since, now, span) {
+            true -> order
+            false -> Wait
+        }
+    }
+
+    @function """
+    Takes the answer to the last order, and gives each measurement once. Call both every 10
+    milliseconds or more often.
+    """
+    hear(change sensor: Sensor, answer: Order::Answer, now: Time::Moment) = Maybe<Air::Air> {
+        when answer {
+            Unasked -> Nothing
+            Silent -> {
+                fail(sensor, NoAnswer, now)
+
+                Nothing
+            }
+            Taken -> {
+                go_on(sensor, now)
+
+                Nothing
+            }
+            Heard(bytes) -> take_bytes(sensor, bytes, now)
+        }
+    } $ {
+        public
+    }
+
+    fail(change sensor: Sensor, trouble: Trouble, now: Time::Moment) = none {
+        sensor.trouble = Some(trouble)
+        go_to(sensor, Asleep, now)
+    }
+
+    go_to(change sensor: Sensor, stage: Stage, now: Time::Moment) = none {
+        sensor.stage = stage
+        sensor.since = now
+    }
+
+    go_on(change sensor: Sensor, now: Time::Moment) = none {
+        when sensor.stage {
+            Asleep -> go_to(sensor, Restarting, now)
+            SettingUp -> when sensor.setting < 2 {
+                true -> sensor.setting = min([sensor.setting, 1]) + 1
+                false -> go_to(sensor, Measuring, now)
+            }
+            _ -> none
+        }
+    }
+
+    take_bytes(change sensor: Sensor, bytes: Order::Bytes, now: Time::Moment) = Maybe<Air::Air> {
+        when sensor.stage {
+            Restarting -> {
+                meet(sensor, bytes[0], now)
+
+                Nothing
+            }
+            Learning -> {
+                learn(sensor, bytes, now)
+
+                Nothing
+            }
+            Measuring -> take_measurement(sensor, bytes, now)
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    The BMP388 says 0x50, and the BMP390 0x60.
+    """
+    meet(change sensor: Sensor, name: u8, now: Time::Moment) = none {
+        when name {
+            0x50 -> go_to(sensor, Learning, now)
+            0x60 -> go_to(sensor, Learning, now)
+            0x00 -> fail(sensor, NoAnswer, now)
+            0xFF -> fail(sensor, NoAnswer, now)
+            _ -> fail(sensor, OtherChip(name), now)
+        }
+    }
+
+    learn(change sensor: Sensor, bytes: Order::Bytes, now: Time::Moment) = none {
+        when Numbers::read_numbers(bytes) {
+            Some(numbers) -> {
+                sensor.numbers = numbers
+                sensor.setting = 0
+                go_to(sensor, SettingUp, now)
+            }
+            Nothing -> fail(sensor, Damaged, now)
+        }
+    }
+
+    take_measurement(
+        change sensor: Sensor,
+        bytes: Order::Bytes,
+        now: Time::Moment,
+    ) = Maybe<Air::Air> {
+        is_new = (bytes[0] & both_ready) == both_ready and bytes[0] != 0xFF
+
+        when is_new {
+            true -> none
+            false -> {
+                when Time::is_over(sensor.since, now, longest_silence) {
+                    true -> fail(sensor, NoAnswer, now)
+                    false -> none
+                }
+
+                ret Nothing
+            }
+        }
+
+        sensor.since = now
+        pressure = Numbers::join_bytes(bytes[1], bytes[2], bytes[3])
+        warmth = Numbers::join_bytes(bytes[4], bytes[5], bytes[6])
+        air = Numbers::convert(sensor.numbers, pressure, warmth)
+
+        sensor.trouble = when air {
+            Some(_) -> Nothing
+            Nothing -> Some(Impossible)
+        }
+
+        air
+    }
+}

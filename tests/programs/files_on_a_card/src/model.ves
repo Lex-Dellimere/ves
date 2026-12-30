@@ -1,0 +1,501 @@
+@module """
+A card that hears and says one byte at a time, as the SD specification has it, and can make trouble.
+"""
+module Model {
+    use Store
+
+    type Kind: choice -> u8 {
+        First
+        Second
+        High
+    } $ {
+        public
+    }
+
+    @type """
+    What goes wrong, as many times as the model is told.
+    """
+    type Trouble: choice -> u8 {
+        NoTrouble
+        SilentCommand
+        SlowStart
+        HarmedCommand
+        HarmedRead
+        RefusedRead
+        MissingBlock
+        HarmedWrite
+        RefusedWrite
+        EndlessWrite
+        LostWrite
+        WrongVoltage
+        LockedCard
+    } $ {
+        public
+    }
+
+    type Phase: choice -> u8 {
+        Hearing
+        AwaitingBlock
+        TakingBlock
+    }
+
+    @type """
+    said holds what the card will say, from place on. writes counts the blocks that it kept, and
+    the power goes at the one with the number cut_at: before it is kept, or right after.
+    """
+    type Model: record {
+        store: Store::Store
+        kind: Kind
+        blocks: u32
+        trouble: Trouble
+        times: u32
+        phase: Phase
+        command: Bounded<u8, 6>
+        taken: Bounded<u8, 514>
+        said: Bounded<u8, 520>
+        place: usize ? 0..520
+        number: u32
+        busy: u32
+        opens: u32
+        is_idle: bool
+        is_announced: bool
+        checks_sums: bool
+        writes: u32
+        cut_at: u32
+        is_cut_late: bool
+        has_power: bool
+    } $ {
+        public
+    }
+
+    turn_on(change model: Model) = none {
+        model.has_power = true
+        model.phase = Hearing
+        Bounded::clear(model.command)
+        Bounded::clear(model.said)
+        model.place = 0
+        model.busy = 0
+        model.is_idle = true
+        model.checks_sums = false
+        model.is_announced = false
+        model.opens = 3
+        model.cut_at = 0
+    } $ {
+        public
+    }
+
+    make_trouble(change model: Model, trouble: Trouble, times: u32) = none {
+        model.trouble = trouble
+        model.times = times
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a trouble comes now, and counts it.
+    """
+    is_troubled(change model: Model, trouble: Trouble) = bool {
+        is_now = model.trouble == trouble and model.times > 0
+
+        when is_now {
+            true -> model.times = model.times -| 1
+            false -> none
+        }
+
+        is_now
+    }
+
+    say(change model: Model, bytes: [u8; ..8]) = none {
+        when model.place == length(model.said) {
+            true -> {
+                Bounded::clear(model.said)
+                model.place = 0
+            }
+            false -> none
+        }
+
+        each(bytes, (byte) -> add_byte(model, byte))
+    }
+
+    add_byte(change model: Model, byte: u8) = none {
+        when length(model.said) < 520 {
+            true -> Bounded::append(model.said, byte)
+            false -> none
+        }
+    }
+
+    @function """
+    Moves one byte each way. A card that is not selected keeps what it wants to say.
+    """
+    trade(change model: Model, is_selected: bool, byte: u8) = u8 {
+        when (model.has_power, is_selected) {
+            (true, true) -> none
+            _ -> {
+                Bounded::clear(model.command)
+
+                ret 0xFF
+            }
+        }
+
+        place = model.place
+
+        when place < length(model.said) and place < 520 {
+            true -> {
+                model.place = place + 1
+
+                ret model.said[place]
+            }
+            false -> none
+        }
+
+        when model.busy {
+            0 -> hear(model, byte)
+            _ -> {
+                model.busy = model.busy -| 1
+
+                ret 0
+            }
+        }
+
+        0xFF
+    } $ {
+        public
+    }
+
+    hear(change model: Model, byte: u8) = none {
+        when model.phase {
+            Hearing -> hear_command(model, byte)
+            AwaitingBlock -> when byte {
+                0xFE -> {
+                    Bounded::clear(model.taken)
+                    model.phase = TakingBlock
+                }
+                _ -> none
+            }
+            TakingBlock -> {
+                when length(model.taken) < 514 {
+                    true -> Bounded::append(model.taken, byte)
+                    false -> none
+                }
+
+                when length(model.taken) {
+                    514 -> keep_block(model)
+                    _ -> none
+                }
+            }
+        }
+    }
+
+    hear_command(change model: Model, byte: u8) = none {
+        is_first = length(model.command) == 0
+
+        when is_first and (byte & 0xC0) != 0x40 {
+            true -> ret
+            false -> none
+        }
+
+        when length(model.command) < 6 {
+            true -> Bounded::append(model.command, byte)
+            false -> none
+        }
+
+        when length(model.command) {
+            6 -> {
+                obey(model)
+                Bounded::clear(model.command)
+            }
+            _ -> none
+        }
+    }
+
+    type Width: u8 ? 7..16
+
+    @function """
+    Divides bits by a polynomial, one after the other, for sums of 7 and of 16 bits.
+    """
+    divide(bytes: [u8; ..514], width: Width, polynomial: u32) = u32 {
+        var rest: u32 = 0
+        top: u32 = (1 as u32) << (width - 1)
+
+        for byte in bytes {
+            for bit in 0..7 {
+                is_one = ((byte >> (7 - bit)) & 1) != 0
+                is_over = (rest & top) != 0
+
+                rest = when is_one != is_over {
+                    true -> (rest << 1) ^ polynomial
+                    false -> rest << 1
+                }
+
+                rest = rest & ((top << 1) - 1)
+            }
+        }
+
+        rest
+    }
+
+    read_byte(model: Model, place: usize) = u8 {
+        when place < length(model.command) {
+            true -> model.command[place]
+            false -> 0
+        }
+    }
+
+    read_argument(model: Model) = u32 {
+        reduce(1..4, 0, (total, place) -> (total << 8) | read_byte(model, place))
+    }
+
+    has_right_sum(model: Model) = bool {
+        when length(model.command) {
+            6 -> divide(model.command[0..4], 7, 0x09) == (read_byte(model, 5) >> 1)
+            _ -> false
+        }
+    }
+
+    @function """
+    Does what a command says. The reply comes one byte after it.
+    """
+    obey(change model: Model) = none {
+        order = read_byte(model, 0) & 0x3F
+        argument = read_argument(model)
+        needs_sum = model.checks_sums or order == 0 or order == 8
+
+        idle: u8 = when model.is_idle {
+            true -> 1
+            false -> 0
+        }
+
+        when is_troubled(model, SilentCommand) {
+            true -> ret
+            false -> none
+        }
+
+        is_harmed = needs_sum and not has_right_sum(model)
+
+        when is_harmed or (order == 17 and is_troubled(model, HarmedCommand)) {
+            true -> ret say(model, [0xFF, 0x08 | idle])
+            false -> none
+        }
+
+        was_announced = model.is_announced
+        model.is_announced = order == 55
+
+        when (order, model.is_idle) {
+            (0, _) -> {
+                model.is_idle = true
+                model.checks_sums = false
+                say(model, [0xFF, 1])
+            }
+            (8, true) -> greet(model, argument)
+            (59, _) -> {
+                model.checks_sums = argument == 1
+                say(model, [0xFF, idle])
+            }
+            (55, _) -> say(model, [0xFF, idle])
+            (41, _) if was_announced -> open(model, argument)
+            (58, _) -> say_voltages(model, idle)
+            (16, false) -> say(model, [0xFF, 0])
+            (9, false) -> describe(model)
+            (13, false) -> say_state(model)
+            (17, false) -> read(model, argument)
+            (24, false) -> begin_write(model, argument)
+            _ -> say(model, [0xFF, 0x04 | idle])
+        }
+    }
+
+    greet(change model: Model, argument: u32) = none {
+        when model.kind {
+            First -> say(model, [0xFF, 0x05])
+            _ -> say(model, [0xFF, 1, 0, 0, wrap(argument >> 8, u8) & 0x0F, wrap(argument, u8)])
+        }
+    }
+
+    @function """
+    Opens after some tries. A card of many blocks opens only for those who know them.
+    """
+    open(change model: Model, argument: u32) = none {
+        knows_high = (argument & 0x4000_0000) != 0
+        model.opens = model.opens -| 1
+
+        is_open = when is_troubled(model, SlowStart) {
+            true -> false
+            false -> model.opens == 0 and (knows_high or model.kind != High)
+        }
+
+        when is_open {
+            true -> model.is_idle = false
+            false -> none
+        }
+
+        say(
+            model,
+            [
+                0xFF,
+                when is_open {
+                    true -> 0
+                    false -> 1
+                },
+            ],
+        )
+    }
+
+    say_voltages(change model: Model, idle: u8) = none {
+        first: u8 = when model.kind {
+            High -> 0xC0
+            _ -> 0x80
+        }
+
+        when is_troubled(model, WrongVoltage) {
+            true -> say(model, [0xFF, idle, first, 0x00, 0x80, 0x00])
+            false -> say(model, [0xFF, idle, first, 0xFF, 0x80, 0x00])
+        }
+    }
+
+    say_state(change model: Model) = none {
+        when is_troubled(model, LostWrite) {
+            true -> say(model, [0xFF, 0, 0x04])
+            false -> say(model, [0xFF, 0, 0])
+        }
+    }
+
+    say_block(change model: Model, block: [u8; ..512], is_harmed: bool) = none {
+        sum = divide(block, 16, 0x1021)
+        say(model, [0xFF, 0, 0xFF, 0xFF, 0xFE])
+
+        each(block, (byte) -> add_byte(model, byte))
+        add_byte(model, wrap(sum >> 8, u8))
+
+        add_byte(
+            model,
+            when is_harmed {
+                true -> wrap(sum, u8) ^ 1
+                false -> wrap(sum, u8)
+            },
+        )
+    }
+
+    describe(change model: Model) = none {
+        var told: [u8; 16] = map(0..15, (_) -> 0)
+
+        when model.kind {
+            High -> {
+                size: u32 = (model.blocks / 1024) -| 1
+                told[0] = 0x40
+                told[8] = wrap(size >> 8, u8)
+                told[9] = wrap(size, u8)
+            }
+            _ -> {
+                size: u32 = (model.blocks / 4) -| 1
+                told[5] = 9
+                told[6] = wrap(size >> 10, u8) & 3
+                told[7] = wrap(size >> 2, u8)
+                told[8] = wrap(size << 6, u8)
+            }
+        }
+
+        when is_troubled(model, LockedCard) {
+            true -> told[14] = 0x10
+            false -> none
+        }
+
+        say_block(model, told, false)
+    }
+
+    @function """
+    Gives the block that an address means, or Nothing for one that the card does not have.
+    """
+    find_block(model: Model, argument: u32) = Maybe<u32> {
+        number = when model.kind {
+            High -> argument
+            _ -> argument / 512
+        }
+
+        is_even = model.kind == High or argument % 512 == 0
+
+        when is_even and number < model.blocks {
+            true -> Some(number)
+            false -> Nothing
+        }
+    }
+
+    read(change model: Model, argument: u32) = none {
+        number = when find_block(model, argument) {
+            Some(number) -> number
+            Nothing -> ret say(model, [0xFF, 0x40])
+        }
+
+        when is_troubled(model, RefusedRead) {
+            true -> ret say(model, [0xFF, 0, 0xFF, 0x08])
+            false -> none
+        }
+
+        when is_troubled(model, MissingBlock) {
+            true -> ret say(model, [0xFF, 0])
+            false -> none
+        }
+
+        is_harmed = is_troubled(model, HarmedRead)
+        say_block(model, Store::read(model.store, number), is_harmed)
+    }
+
+    begin_write(change model: Model, argument: u32) = none {
+        when find_block(model, argument) {
+            Some(number) -> {
+                model.number = number
+                model.phase = AwaitingBlock
+                say(model, [0xFF, 0])
+            }
+            Nothing -> say(model, [0xFF, 0x40])
+        }
+    }
+
+    @function """
+    Keeps a block that came with the right sum, unless the power goes first.
+    """
+    keep_block(change model: Model) = none {
+        model.phase = Hearing
+        is_harmed = divide(model.taken, 16, 0x1021) != 0
+
+        when is_harmed or is_troubled(model, HarmedWrite) {
+            true -> ret say(model, [0xEB])
+            false -> none
+        }
+
+        when is_troubled(model, RefusedWrite) {
+            true -> ret say(model, [0xED])
+            false -> none
+        }
+
+        model.writes = model.writes +| 1
+        is_last = model.writes == model.cut_at
+
+        when is_last and not model.is_cut_late {
+            true -> none
+            false -> store_block(model)
+        }
+
+        model.has_power = not is_last
+        say(model, [0xE5])
+
+        model.busy = when is_troubled(model, EndlessWrite) {
+            true -> 0xFFFF_FFFF
+            false -> 30
+        }
+    }
+
+    store_block(change model: Model) = none {
+        when length(model.taken) {
+            514 -> Store::write(model.store, model.number, drop_sum(model.taken))
+            _ -> none
+        }
+    }
+
+    drop_sum(taken: [u8; ..514]) = [u8; 512] {
+        for place in 0..511, collect {
+            when place < length(taken) {
+                true -> taken[place]
+                false -> 0
+            }
+        }
+    }
+}

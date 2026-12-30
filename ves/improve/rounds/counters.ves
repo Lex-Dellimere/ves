@@ -1,0 +1,236 @@
+module Improve::Rounds::Counters {
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::Settling
+    use Improve::Rounds::Threading
+    use Improve::Flow::Uses
+    use IR::Arithmetic
+    use IR::Program
+    use IR::Reaching
+    use Work
+
+    run(change work: Work::Tables) = none {
+        each(work.improve.order, (block) -> count_on(work, block))
+    } $ {
+        public
+    }
+
+    count_on(change work: Work::Tables, block: u32) = none {
+        end = work.program.operations[work.program.blocks[block].last]
+
+        when end.kind {
+            Branch -> none
+            _ -> ret
+        }
+
+        test = work.program.operations[end.first]
+
+        is_equality = (test.kind == Compare and
+            (test.condition == Equal or test.condition == NotEqual))
+
+        when is_equality and not test.is_secret {
+            true -> none
+            false -> ret
+        }
+
+        counter = Folding::plain_source(work, test.first)
+
+        for target in [end.second, end.third] {
+            next = next_of(work, counter, target, block)
+
+            when next {
+                0 -> none
+                _ -> {
+                    when comes_first(work, next, end.first) {
+                        true -> test_next(work, end, next)
+                        false -> none
+                    }
+
+                    ret
+                }
+            }
+        }
+    }
+
+    next_of(work: Work::Tables, counter: u32, header: u32, block: u32) = u32 {
+        first = work.program.blocks[header].first
+
+        way = when work.program.operations[first].kind {
+            Merge -> block
+            Jump -> header
+            _ -> ret 0
+        }
+
+        held = work.program.operations[counter]
+
+        when held.kind {
+            Merge -> none
+            _ -> ret 0
+        }
+
+        next = Folding::plain_source(work, Threading::way_value(work, held, way))
+        made = work.program.operations[next]
+        is_step = made.kind == Add and Folding::is_number(work, made.second)
+
+        when next != 0 and is_step and Folding::plain_source(work, made.first) == counter {
+            true -> next
+            false -> 0
+        }
+    }
+
+    comes_first(work: Work::Tables, one: u32, two: u32) = bool {
+        upper = Graph::home_of(work, one)
+        lower = Graph::home_of(work, two)
+
+        when upper == 0 or lower == 0 {
+            true -> ret false
+            false -> none
+        }
+
+        when upper == lower {
+            true -> none
+            false -> ret Graph::dominates(work, upper, lower)
+        }
+
+        _ = for _ in 1..10_000_000, reduce at: u32 = one {
+            when at == two or at == 0 {
+                true -> ret at == two
+                false -> work.program.operations[at].next
+            }
+        }
+
+        false
+    }
+
+    test_next(change work: Work::Tables, end: Program::Operation, next: u32) = none {
+        test_number = end.first
+        test = work.program.operations[test_number]
+        made = work.program.operations[next]
+
+        when keeps_width(work, test.second, made) {
+            true -> none
+            false -> ret
+        }
+
+        when goes_one_past(work, end, next) {
+            true -> {
+                last = Folding::bits_of(work, test.second)
+                go_one_past(work, test_number, next, last +% Folding::bits_of(work, made.second))
+
+                ret
+            }
+            false -> none
+        }
+
+        limit = when Folding::is_number(work, test.second) {
+            true -> {
+                last = Folding::bits_of(work, test.second)
+                whole = last +% Folding::bits_of(work, made.second)
+                bits = Arithmetic::cut(whole, made.width, made.negative)
+                Folding::number(work, bits, made.negative)
+            }
+            false -> raised_limit(work, test_number, test, made)
+        }
+
+        work.program.operations[test_number].first = next
+        work.program.operations[test_number].second = limit
+    }
+
+    goes_one_past(work: Work::Tables, end: Program::Operation, next: u32) = bool {
+        test_number = end.first
+        test = work.program.operations[test_number]
+        made = work.program.operations[next]
+        counter = Folding::plain_source(work, test.first)
+        held = work.program.operations[counter]
+        is_short = made.third == 1 and made.width < 4 and not (made.negative or held.negative)
+        _ = (is_short and Folding::is_number(work, test.second)) or ret false
+        last = Folding::bits_of(work, test.second)
+        by = Folding::bits_of(work, made.second)
+        whole = last +% by
+        _ = Arithmetic::cut(whole, made.width, false) != whole or ret false
+        header = Graph::home_of(work, counter)
+        _ = (by == 1 and Reaching::leaves_when_equal(work, end, test, header)) or ret false
+
+        (held.high <= last and whole <= 0xFFFF_FFFF and
+            Uses::only_by(work, next, counter, test_number))
+    }
+
+    go_one_past(change work: Work::Tables, test_number: u32, next: u32, whole: u64) = none {
+        by = Folding::bits_of(work, work.program.operations[next].second)
+        work.program.operations[next].third = 0
+        work.program.operations[next].low = by
+        work.program.operations[next].high = whole
+        work.program.operations[next].width = 4
+        work.program.operations[test_number].first = next
+        work.program.operations[test_number].second = Folding::number(work, whole, false)
+    }
+
+    keeps_width(work: Work::Tables, operand: u32, made: Program::Operation) = bool {
+        when Folding::is_number(work, operand) {
+            true -> {
+                bits = Folding::bits_of(work, operand)
+
+                ret Arithmetic::cut(bits, made.width, made.negative) == bits
+            }
+            false -> none
+        }
+
+        held = work.program.operations[operand]
+        same_sign = held.negative == made.negative or made.negative
+
+        (same_sign and Arithmetic::cut(held.low, made.width, made.negative) == held.low and
+            Arithmetic::cut(held.high, made.width, made.negative) == held.high)
+    }
+
+    raised_limit(
+        change work: Work::Tables,
+        test_number: u32,
+        test: Program::Operation,
+        made: Program::Operation,
+    ) = u32 {
+        var step: Program::Operation = made
+
+        half: u64 = when made.width {
+            1 -> 0x80
+            2 -> 0x8000
+            4 -> 0x8000_0000
+            _ -> 0x8000_0000_0000_0000
+        }
+
+        step.first = test.second
+        step.third = 1
+
+        step.low = when made.negative {
+            true -> 0 -% half
+            false -> 0
+        }
+
+        step.high = when made.negative {
+            true -> half -% 1
+            false -> (half *% 2) -% 1
+        }
+
+        last = work.program.operations[test.second]
+        by = Folding::bits_of(work, made.second)
+
+        most: u64 = when made.width {
+            8 -> u64::high
+            _ -> (half *% 2) -% 1
+        }
+
+        when not last.negative and not made.negative and last.high <= most -| by {
+            true -> {
+                step.third = 0
+                step.low = last.low +% by
+                step.high = last.high +% by
+            }
+            false -> none
+        }
+
+        step.node = test.node
+        number = Folding::float(work, step)
+        Settling::put_before(work, Graph::home_of(work, test_number), test_number, number)
+
+        number
+    }
+}

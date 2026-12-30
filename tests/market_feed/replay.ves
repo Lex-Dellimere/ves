@@ -1,0 +1,132 @@
+use Feed
+use ITCH
+use Ring
+
+type CapturePlace: usize ? 0..16MiB
+
+type Slot: layout {
+    id: u64 little
+    time_and_side: u64 little
+    stock: [u8; 8]
+    shares: u32 little
+    price: u32 little
+}
+
+read_two(bytes: [u8; ..16MiB], place: CapturePlace) = usize ? place + 1 < length(bytes) {
+    (bytes[place] as usize) | ((bytes[place + 1] as usize) << 8)
+}
+
+write_number(change out: Stdout, number: u64) = none {
+    Linux::write_bytes(out, map(0..7, (index) -> wrap(number >> (index * 8), u8)))
+}
+
+write_state(change out: Stdout, is_caught_up: bool, head: u64, next: u64) = none {
+    when is_caught_up {
+        true -> Linux::write(out, 1)
+        false -> Linux::write(out, 0)
+    }
+
+    write_number(out, head)
+    write_number(out, next)
+}
+
+write_order(change out: Stdout, order: ITCH::Order) = none {
+    slot = Slot {
+        id = order.id,
+        time_and_side = order.time_and_side,
+        stock = order.stock,
+        shares = order.shares,
+        price = order.price,
+    }
+
+    Linux::write_bytes(out, Slot::pack(slot))
+}
+
+take_orders(change out: Stdout, change ring: Ring::Ring, count: usize) = none {
+    for _ in 1..count {
+        when Ring::take_oldest(ring) {
+            Some(order) -> write_order(out, order)
+            Nothing -> ret
+        }
+    }
+}
+
+@function """
+Keeps the feed in a function of its own, as the C replay does with a pointer, so that a count of
+instructions can find it. The replay calls it from two places, since the compiler inlines a function
+with one call.
+"""
+receive_packet(
+    change ring: Ring::Ring,
+    change next: u64,
+    packet: [u8; ..Feed::largest_packet],
+) = bool {
+    Feed::receive(ring, next, packet)
+}
+
+replay_capture(
+    change out: Stdout,
+    change ring: Ring::Ring,
+    change next: u64,
+    capture: [u8; ..16MiB],
+) = none {
+    var place: CapturePlace = 0
+
+    for _ in 0..(length(capture) / 4) {
+        when place + 4 <= length(capture) {
+            true -> none
+            false -> ret
+        }
+
+        size = read_two(capture, place)
+        start: usize = place + 4
+
+        when size >= 1 and size <= Feed::largest_packet and size <= length(capture) - start {
+            true -> none
+            false -> ret
+        }
+
+        var packet: Bounded<u8, Feed::largest_packet> = Bounded()
+        Bounded::append_all(packet, capture[start..(start + size - 1)])
+
+        is_caught_up = when size == Feed::largest_packet {
+            true -> receive_packet(ring, next, packet)
+            false -> receive_packet(ring, next, packet)
+        }
+
+        write_state(out, is_caught_up, ring.head, next)
+        take_orders(out, ring, read_two(capture, place + 2))
+        place = start + size
+    }
+}
+
+@doc """
+Replays a capture of a feed. Each record holds the size of a packet in two bytes, the number of
+orders that the reader takes after it in two more, both with the low byte first, and the packet.
+For each packet it writes whether the feed is caught up, head and next, and the orders taken, with
+the bytes that the C version keeps in memory.
+"""
+reactor Replay {
+    owns given: Arguments = arguments
+    owns disk: Files = files
+    owns out: Stdout = stdout
+    var path: Bounded<u8, 4096> = Bounded()
+    var capture: Bounded<u8, 16MiB> = Bounded()
+    var ring: Ring::Ring = Ring::start()
+    var next: u64 = 1
+
+    on start {
+        found = Linux::argument(given, 1, path)
+
+        when found and Linux::read_file(disk, path, capture) {
+            true -> none
+            false -> {
+                Log::error("give one capture of at most 16 MB")
+                Linux::exit(1)
+            }
+        }
+
+        replay_capture(out, ring, next, capture)
+        Linux::exit(0)
+    }
+}

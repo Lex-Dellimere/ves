@@ -1,0 +1,154 @@
+@module """
+The key wrap AES-KW of RFC 3394 and NIST SP 800-38F, for keys that lie in flash under another key.
+"""
+module Crypto::KeyWrap {
+    use Crypto::Parts::AES
+    use Crypto::Parts::AESInverse
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    @type """
+    A key of 16 or 32 bytes that wraps other keys and does nothing else. The build erases it where
+    its owner's path ends.
+    """
+    type Key<key_size: usize>: record {
+        schedule: secret [u32; key_size + 28]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @function """
+    Makes a wrapping key from 16 or 32 secret bytes.
+    """
+    make_key(
+        bytes: secret [u8; key_size],
+    ) = Key<key_size> ? length(bytes) == 16 or length(bytes) == 32 {
+        var made: Key<key_size> = Key { schedule = map(0..(key_size + 27), (_) -> 0) }
+        AES::expand(made.schedule, bytes)
+
+        made
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a wrapping key that is not wanted any more.
+    """
+    forget(take key: Key<key_size>) = none {
+        key.schedule = map(0..(key_size + 27), (_) -> 0)
+    } $ {
+        public
+    }
+
+    seal_word: u32 = 0xA6A6_A6A6
+
+    read_pair(
+        change block: secret [u32; 4],
+        bytes: secret [u8; ..520],
+        place: Words::Place,
+    ) = none ? place + 7 < length(bytes) {
+        block[2] = Words::read_big_word(bytes, place)
+        block[3] = Words::read_big_word(bytes, place + 4)
+    }
+
+    put_pair(
+        change bytes: secret [u8; ..520],
+        place: Words::Place,
+        block: secret [u32; 4],
+    ) = none ? place + 7 < length(bytes) {
+        Words::put_big_word(bytes, place, block[2])
+        Words::put_big_word(bytes, place + 4, block[3])
+    }
+
+    wrap_in_place(
+        key: Key<key_size>,
+        change bytes: secret [u8; ..520],
+    ) = none ? length(bytes) >= 24 and length(bytes) % 8 == 0 {
+        var block: Secrets::Held<u32, 4> = Secrets::Held { items = [seal_word, seal_word, 0, 0] }
+        var step: u32 = 0
+        pairs: usize = (length(bytes) / 8) - 1
+
+        for _ in 1..6 {
+            for pair in 1..pairs {
+                read_pair(block.items, bytes, pair * 8)
+                AES::encrypt_one(key.schedule, block.items)
+                step = step +% 1
+                block.items[1] = block.items[1] ^ step
+                put_pair(bytes, pair * 8, block.items)
+            }
+        }
+
+        Words::put_big_word(bytes, 0, block.items[0])
+
+        Words::put_big_word(bytes, 4, block.items[1])
+    }
+
+    unwrap_in_place(
+        key: Key<key_size>,
+        change bytes: secret [u8; ..520],
+    ) = bool ? length(bytes) >= 24 and length(bytes) % 8 == 0 {
+        var block: Secrets::Held<u32, 4> = Secrets::Held {
+            items = [Words::read_big_word(bytes, 0), Words::read_big_word(bytes, 4), 0, 0],
+        }
+
+        pairs: usize = (length(bytes) / 8) - 1
+        var step: u32 = wrap(pairs, u32) * 6
+
+        for _ in 1..6 {
+            for done in 0..(pairs - 1) {
+                place: usize = (pairs - done) * 8
+                read_pair(block.items, bytes, place)
+                block.items[1] = block.items[1] ^ step
+                step = step -% 1
+                AESInverse::decrypt_one(key.schedule, block.items)
+                put_pair(bytes, place, block.items)
+            }
+        }
+
+        declassify(((block.items[0] ^ seal_word) | (block.items[1] ^ seal_word)) == 0)
+    }
+
+    @function """
+    Wraps a secret of 16 to 512 bytes, a multiple of 8. The result is 8 bytes longer and may lie in
+    flash. The same secret under the same key gives the same bytes.
+    """
+    wrap_secret(
+        key: Key<key_size>,
+        bytes: secret [u8; size],
+    ) = [u8; size + 8] ? size >= 16 and size <= 512 and size % 8 == 0 {
+        var held: Secrets::Held<u8, size + 8> = Secrets::Held {
+            items = for at in 0..(size + 7), collect {
+                when at >= 8 {
+                    true -> bytes[at - 8]
+                    false -> 0
+                }
+            },
+        }
+
+        wrap_in_place(key, held.items)
+
+        declassify(held.items)
+    } $ {
+        public
+    }
+
+    @function """
+    Unwraps a secret. Gives Nothing when the bytes were changed or wrapped under another key.
+    """
+    unwrap_secret(
+        key: Key<key_size>,
+        wrapped: [u8; size],
+    ) = Maybe<Secrets::Held<u8, size - 8>> ? size >= 24 and size <= 520 and size % 8 == 0 {
+        var held: Secrets::Held<u8, size> = Secrets::Held { items = wrapped }
+
+        when unwrap_in_place(key, held.items) {
+            true -> Some(Secrets::Held { items = held.items[8..(size - 1)] })
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+}

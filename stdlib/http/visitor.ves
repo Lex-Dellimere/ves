@@ -1,0 +1,169 @@
+@module """
+One visitor of a web server: what it asks, what it gets, and how long it may take for both.
+"""
+module HTTP::Visitor {
+    use HTTP
+    use HTTP::Answer
+    use Net::TCP
+    use Time
+
+    @type """
+    Asked: the question is whole, and the program has not seen it. Waiting: the program has it.
+    """
+    type Stage: choice -> u8 {
+        Asking
+        Asked
+        Waiting
+        Leaving
+    } $ {
+        public
+    }
+
+    @type """
+    number tells a visitor from others that had the same place before.
+    """
+    type Visitor<room: TCP::Room, body: usize>: record {
+        stream: TCP::Stream<room>
+        question: HTTP::Question<body>
+        stage: Stage
+        number: u32
+    } $ {
+        public
+    }
+
+    @doc """
+    Browsers open streams ahead and leave them silent, so a visitor has to ask within this time.
+    """
+    longest_question: Time::Span = 5000
+
+    @doc """
+    How long after its beginning a stream ends, also when the program or the visitor is slow.
+    """
+    longest_visit: Time::Span = 15_000
+
+    @function """
+    Makes a place ready for the next visitor, who may come to this port. start is as for TCP::open.
+    """
+    begin(
+        change visitor: Visitor<room, body>,
+        number: u32,
+        port: u16,
+        start: u32,
+        now: Time::Moment,
+    ) = none {
+        TCP::listen(visitor.stream, port, start, now)
+        HTTP::clear(visitor.question)
+        visitor.stage = Asking
+        visitor.number = number
+    } $ {
+        public
+    }
+
+    @function """
+    Reads what a visitor with an open stream has sent, and cuts off one who takes too long.
+    """
+    go_on(change visitor: Visitor<room, body>, now: Time::Moment) = none {
+        limit = when visitor.stage {
+            Asking -> longest_question
+            _ -> longest_visit
+        }
+
+        when (TCP::measure_open_time(visitor.stream, now) > limit, visitor.stage) {
+            (true, _) -> TCP::cut(visitor.stream)
+            (false, Asking) -> read_question(visitor)
+            (false, Leaving) -> skip_bytes(visitor)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    read_question(change visitor: Visitor<room, body>) = none {
+        var bytes: Bounded<u8, 128> = Bounded()
+        _ = TCP::read(visitor.stream, bytes)
+
+        for byte in bytes {
+            when HTTP::receive(visitor.question, byte) {
+                NoNews -> none
+                Asked -> {
+                    visitor.stage = Asked
+
+                    ret
+                }
+                Broken -> {
+                    _ = answer(visitor, BadQuestion, "text/plain", "")
+
+                    ret
+                }
+            }
+        }
+
+        when TCP::has_ended(visitor.stream) {
+            true -> TCP::close(visitor.stream)
+            false -> none
+        }
+    }
+
+    @function """
+    Bytes that nobody reads would close the window of the visitor, and its end would never come.
+    """
+    skip_bytes(change visitor: Visitor<room, body>) = none {
+        var bytes: Bounded<u8, 128> = Bounded()
+
+        _ = TCP::read(visitor.stream, bytes)
+    }
+
+    @function """
+    Writes an answer and ends the stream behind it. Gives false when the answer has no room, and the
+    visitor gets Failed then.
+    """
+    answer(
+        change visitor: Visitor<room, body>,
+        status: HTTP::Status,
+        kind: [u8; ..64],
+        page: [u8; ..65_535],
+    ) = bool {
+        is_written = write(visitor, status, kind, page)
+
+        when is_written {
+            true -> none
+            false -> {
+                _ = write(visitor, Failed, "text/plain", "")
+            }
+        }
+
+        visitor.stage = Leaving
+        TCP::close(visitor.stream)
+
+        is_written
+    } $ {
+        public
+    }
+
+    write(
+        change visitor: Visitor<room, body>,
+        status: HTTP::Status,
+        kind: [u8; ..64],
+        page: [u8; ..65_535],
+    ) = bool {
+        method = visitor.question.method
+        var front: Bounded<u8, 256> = Bounded()
+
+        count = when method {
+            Head -> 0
+            _ -> length(page)
+        }
+
+        is_front = Answer::write_front(front, status, kind, length(page))
+        has_room = length(front) +| count <= TCP::count_free_bytes(visitor.stream)
+
+        when is_front and has_room {
+            true -> none
+            false -> ret false
+        }
+
+        is_begun = TCP::write(visitor.stream, front)
+
+        is_begun and (count == 0 or TCP::write(visitor.stream, page))
+    }
+}

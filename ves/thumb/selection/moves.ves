@@ -1,0 +1,310 @@
+module Thumb::Selection::Moves {
+    use Machine::Secrecy::SecretCalls
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Selection::Operands
+    use Thumb::Encoding::Registers
+    use Thumb::Calls::State
+    use Thumb::Encoding::UnitCodes
+    use Work
+
+    is_number(work: Work::Tables, value: u32) = bool {
+        is_fixed = Operands::is_fixed(work.program.operations[value])
+
+        is_fixed or Shape::role_of(work, value) != Plain
+    } $ {
+        public
+    }
+
+    add(change work: Work::Tables, operand: u32, to: State::Spot) = none {
+        value = Shape::source(work, operand)
+
+        is_number = (Operands::is_fixed(work.program.operations[value]) or
+            Shape::role_of(work, value) != Plain)
+
+        Bounded::append(
+            work.thumb.moves,
+            State::Move {
+                to = to,
+                from = when is_number {
+                    true -> State::in_register(16)
+                    false -> Frame::spot(work, value)
+                },
+                value = when is_number {
+                    true -> value
+                    false -> 0
+                },
+                is_done = false,
+            },
+        )
+    } $ {
+        public
+    }
+
+    add_place(change work: Work::Tables, to: State::Spot, from: State::Spot) = none {
+        Bounded::append(
+            work.thumb.moves,
+            State::Move { to = to, from = from, value = 0, is_done = false },
+        )
+    } $ {
+        public
+    }
+
+    is_same(one: State::Spot, two: State::Spot) = bool {
+        when (one.is_memory, two.is_memory) {
+            (true, true) -> one.distance == two.distance
+            (false, false) -> one.register == two.register
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    is_blocked(work: Work::Tables, number: usize) = bool {
+        target = work.thumb.moves[number].to
+
+        for (index, other) in enumerate(work.thumb.moves) {
+            reads = not other.is_done and other.value == 0
+
+            when index != number and reads and is_same(target, other.from) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables) = none {
+        take_all(work)
+        fill_memory(work)
+        run_in_order(work)
+        Bounded::clear(work.thumb.moves)
+    } $ {
+        public
+    }
+
+    take_all(change work: Work::Tables) = none {
+        for index in 1..length(work.thumb.moves) {
+            move = work.thumb.moves[index -% 1]
+
+            when move.to.is_memory {
+                true -> none
+                false -> Registers::hold(work, move.to.register)
+            }
+
+            when move.from.is_memory or move.value != 0 {
+                true -> none
+                false -> Registers::hold(work, move.from.register)
+            }
+        }
+    }
+
+    fill_memory(change work: Work::Tables) = none {
+        for index in 1..length(work.thumb.moves) {
+            number = index -% 1
+            move = work.thumb.moves[number]
+
+            when move.to.is_memory and not is_blocked(work, number) {
+                true -> {
+                    write_move(work, move)
+                    work.thumb.moves[number].is_done = true
+                }
+                false -> none
+            }
+        }
+    }
+
+    waiting_register(work: Work::Tables) = u8 {
+        for candidate in 0..3 {
+            register: u8 = candidate as u8
+            spot = State::in_register(register)
+
+            is_read = any(
+                work.thumb.moves,
+                (move) -> not move.is_done and move.value == 0 and is_same(move.from, spot),
+            )
+
+            is_written = any(
+                work.thumb.moves,
+                (move) -> not move.is_done and is_same(move.to, spot),
+            )
+
+            when is_written and not is_read {
+                true -> ret register
+                false -> none
+            }
+        }
+
+        Encoder::spare_register
+    }
+
+    run_in_order(change work: Work::Tables) = none {
+        for _ in 0..(length(work.thumb.moves) *% 3) {
+            when run_free(work) {
+                true -> none
+                false -> when open_cycle(work) {
+                    true -> none
+                    false -> ret
+                }
+            }
+        }
+    }
+
+    run_free(change work: Work::Tables) = bool {
+        var moved: bool = false
+
+        for index in 1..length(work.thumb.moves) {
+            number = index -% 1
+
+            when work.thumb.moves[number].is_done or is_blocked(work, number) {
+                true -> none
+                false -> {
+                    move = work.thumb.moves[number]
+                    write_move(work, move)
+                    work.thumb.moves[number].is_done = true
+                    moved = true
+                }
+            }
+        }
+
+        moved
+    }
+
+    swap_two(change work: Work::Tables) = bool {
+        for index in 1..length(work.thumb.moves) {
+            move = work.thumb.moves[index -% 1]
+            in_registers = not (move.from.is_memory or move.to.is_memory)
+
+            when move.is_done or move.value != 0 or not in_registers {
+                true -> none
+                false -> {
+                    exchange_registers(work, move.from.register, move.to.register)
+                    trade_sources(work, move.from, move.to)
+
+                    ret true
+                }
+            }
+        }
+
+        false
+    }
+
+    exchange_registers(change work: Work::Tables, one: u8, other: u8) = none {
+        turn_into(work, one, other)
+        turn_into(work, other, one)
+        turn_into(work, one, other)
+    }
+
+    turn_into(change work: Work::Tables, to: u8, with: u8) = none {
+        exclusive_or: u32 = 0xEA80
+        Encoder::pair(work, (to as u32) | exclusive_or, ((to as u32) *% 256) | (with as u32))
+    }
+
+    trade_sources(change work: Work::Tables, one: State::Spot, other: State::Spot) = none {
+        for index in 1..length(work.thumb.moves) {
+            number = index -% 1
+            move = work.thumb.moves[number]
+            is_open = not move.is_done and move.value == 0
+
+            source = when (is_open and is_same(move.from, one), is_open) {
+                (true, _) -> other
+                (false, true) if is_same(move.from, other) -> one
+                _ -> move.from
+            }
+
+            work.thumb.moves[number].from = source
+
+            work.thumb.moves[number].is_done = (move.is_done or
+                (is_open and is_same(source, move.to)))
+        }
+    }
+
+    open_cycle(change work: Work::Tables) = bool {
+        when SecretCalls::holds(work, work.shape.function) and swap_two(work) {
+            true -> ret true
+            false -> none
+        }
+
+        for index in 1..length(work.thumb.moves) {
+            number = index -% 1
+
+            when work.thumb.moves[number].is_done {
+                true -> none
+                false -> {
+                    source = work.thumb.moves[number].from
+
+                    held = when not source.is_memory and UnitCodes::is_unit(source.register) {
+                        true -> UnitCodes::first
+                        false -> {
+                            Registers::hold(work, Encoder::link)
+                            work.thumb.uses_link = true
+                            Encoder::link
+                        }
+                    }
+
+                    read(work, held, source)
+                    work.thumb.moves[number].from = State::in_register(held)
+
+                    ret true
+                }
+            }
+        }
+
+        false
+    }
+
+    read(change work: Work::Tables, to: u8, from: State::Spot) = none {
+        when (from.is_memory, UnitCodes::is_unit(to)) {
+            (true, false) -> Operands::load_stack(work, to, from.distance)
+            (true, true) -> Operands::load_unit(work, to, from.distance)
+            (false, _) -> UnitCodes::move(work, to, from.register)
+        }
+    }
+
+    write_move(change work: Work::Tables, move: State::Move) = none {
+        when move.to.is_memory {
+            true -> {
+                move_to_memory(work, move)
+
+                ret
+            }
+            false -> none
+        }
+
+        when move.value {
+            0 -> read(work, move.to.register, move.from)
+            _ -> Operands::make(work, move.value, move.to.register)
+        }
+    }
+
+    move_to_memory(change work: Work::Tables, move: State::Move) = none {
+        when (move.value, move.from.is_memory) {
+            (0, false) -> {
+                when UnitCodes::is_unit(move.from.register) {
+                    true -> Operands::store_unit(work, move.from.register, move.to.distance)
+                    false -> Operands::store_stack(work, move.from.register, move.to.distance)
+                }
+
+                ret
+            }
+            (0, true) -> when move.from.distance == move.to.distance {
+                true -> ret
+                false -> none
+            }
+            _ -> none
+        }
+
+        held = waiting_register(work)
+
+        when move.value {
+            0 -> read(work, held, move.from)
+            _ -> Operands::make(work, move.value, held)
+        }
+
+        Operands::store_stack(work, held, move.to.distance)
+    }
+}

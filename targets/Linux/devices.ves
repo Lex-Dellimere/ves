@@ -1,0 +1,160 @@
+@module """
+Serial ports and drives of boards that are plugged in, for a tool that loads them.
+"""
+module Linux::Devices {
+    use Linux::Handles
+    use SystemCalls
+    use ToolCalls
+
+    word_size: usize = when usize::high > 0xFFFF_FFFF {
+        true -> 8
+        false -> 4
+    }
+
+    call_3(number: usize, first: usize, second: usize, third: usize) = i64 {
+        Native::system_call(number, first, second, third, 0, 0, 0)
+    }
+
+    open_with(copy path: Bounded<u8, 4096>, flags: usize) = i64 {
+        when length(path) < 4096 {
+            true -> Bounded::append(path, 0)
+            false -> ret -2
+        }
+
+        address = bits(ref path, usize) +% word_size
+        here: usize = 0xFFFF_FF9C
+
+        Native::system_call(SystemCalls::open_call, here, address, flags, 0x1A4, 0, 0)
+    }
+
+    @type """
+    What came of opening a port: its handle, no right to use it, another program that keeps it to
+    itself, or no port at this path.
+    """
+    type Opened: choice -> u8 {
+        Open: usize
+        NotAllowed
+        InUse
+        NotThere
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a serial port for reading and writing. No read and no write of its handle waits.
+    """
+    open_port(path: Bounded<u8, 4096>) = Opened {
+        reads_and_writes: usize = 0x8_0902
+        opened = open_with(path, reads_and_writes)
+
+        when opened {
+            0..0x7FFF_FFFF -> Open(wrap(opened, usize))
+            -1 -> NotAllowed
+            -13 -> NotAllowed
+            -16 -> InUse
+            _ -> NotThere
+        }
+    } $ {
+        public
+    }
+
+    @doc """
+    8 bits, no parity, and the lines of the port go down when it is closed.
+    """
+    plain_bytes: u32 = 0xCB0
+
+    speed_1200: u32 = 9
+    speed_115200: u32 = 0x1002
+
+    set_speed(handle: usize, speed: u32) = none {
+        waits_for_one_byte: u32 = 0x100_0000
+
+        var settings: [u32; 16] = for index in 0..15, collect {
+            when index {
+                2 -> plain_bytes | speed
+                5 -> waits_for_one_byte
+                _ -> 0
+            }
+        }
+
+        set_settings: usize = 0x5402
+        _ = call_3(ToolCalls::device_call, handle, set_settings, bits(ref settings, usize))
+    }
+
+    set_lines(handle: usize, request: usize) = none {
+        var ready_lines: [u32; 1] = [6]
+        _ = call_3(ToolCalls::device_call, handle, request, bits(ref ready_lines, usize))
+    }
+
+    @function """
+    Makes a port pass every byte on as it is, and tells the board that a program listens.
+    """
+    listen(handle: usize) = none {
+        raise_lines: usize = 0x5416
+        set_speed(handle, speed_115200)
+        set_lines(handle, raise_lines)
+    } $ {
+        public
+    }
+
+    @function """
+    Opens and closes the port at 1200 baud, which asks a board to start its loader. The system keeps
+    the speed for the next board at this path, so the port is left at 115200 baud and closed.
+    """
+    ask_for_loader(change handle: usize) = none {
+        raise_lines: usize = 0x5416
+        drop_lines: usize = 0x5417
+        set_speed(handle, speed_1200)
+        set_lines(handle, raise_lines)
+        var nothing: Bounded<Handles::Watched, 32> = Bounded()
+        Handles::wait_for_any(nothing, 100)
+        set_lines(handle, drop_lines)
+        set_speed(handle, speed_115200)
+        Handles::close(handle)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a file and waits for the drive after each part, so nothing stays behind in memory. Gives
+    the number of bytes the drive took.
+    """
+    write_through(path: Bounded<u8, 4096>, contents: [u8; ..1_073_741_824]) = usize {
+        makes_and_waits: usize = 0x18_1241
+        opened = open_with(path, makes_and_waits)
+
+        when opened < 0 {
+            true -> ret 0
+            false -> none
+        }
+
+        var handle: usize = wrap(opened, usize)
+
+        taken = for _ in 0..1_000_000, reduce taken: usize = 0 {
+            when taken >= length(contents) {
+                true -> {
+                    Handles::close(handle)
+
+                    ret taken
+                }
+                false -> none
+            }
+
+            when Handles::write(handle, contents, taken, 65_536) {
+                Bytes(size) -> taken +% size
+                NotNow -> taken
+                Ended -> {
+                    Handles::close(handle)
+
+                    ret taken
+                }
+            }
+        }
+
+        Handles::close(handle)
+
+        taken
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,229 @@
+module ConstantTime::Walk {
+    use ConstantTime::Arm64Effects
+    use ConstantTime::Cores
+    use ConstantTime::Effects
+    use ConstantTime::FarSlots
+    use ConstantTime::Findings
+    use ConstantTime::HelperCalls
+    use ConstantTime::Places
+    use ConstantTime::RISCVEffects
+    use ConstantTime::Spans
+    use ConstantTime::State
+    use ConstantTime::ThumbEffects
+    use ConstantTime::X86Effects
+    use Figures::Reading::Reader
+    use Figures::Counting::Steps
+    use Figures::Counting::Walk
+    use IR::Program
+    use Machine::Secrecy::SecretCalls
+    use Work
+
+    inspect(change work: Work::Tables, function: u32) = none {
+        when work.constant_time.is_watched {
+            true -> none
+            false -> ret
+        }
+
+        work.constant_time.is_watched = false
+        placed = work.image.functions[function]
+        State::open(work, placed.start, placed.size, work.image.stacks[function])
+        Places::enter_function(work)
+        State::join(work, placed.start)
+
+        for _ in 1..100_000_000 {
+            count = length(work.constant_time.waiting)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            number = work.constant_time.waiting[count - 1]
+            Bounded::shorten(work.constant_time.waiting, count - 1)
+            State::enter(work, number)
+            follow(work, work.constant_time.points[number].place)
+        }
+    } $ {
+        public
+    }
+
+    is_inside(work: Work::Tables, place: u32) = bool {
+        place -% work.constant_time.start < work.constant_time.size
+    }
+
+    follow(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 1..100_000_000, reduce place: u32 = first {
+            has_point = is_inside(work, place) and State::point_of(work, place) != 0
+
+            when has_point and place != first {
+                true -> {
+                    State::join(work, place)
+
+                    ret
+                }
+                false -> none
+            }
+
+            step = step_at(work, place)
+            goes_on = is_inside(work, place) and take_step(work, place, step)
+
+            when goes_on {
+                true -> place +% step.size
+                false -> ret
+            }
+        }
+    }
+
+    step_at(work: Work::Tables, place: u32) = Steps::Step {
+        when Reader::plain_size(work, place) {
+            0 -> Reader::read(work, place)
+            size -> Steps::passing(size)
+        }
+    }
+
+    effect_at(work: Work::Tables, place: u32) = Effects::Effect {
+        when work.settings.machine {
+            X86Machine -> X86Effects::read(work, place)
+            RISCVMachine -> RISCVEffects::read(work, place)
+            ThumbMachine -> ThumbEffects::read(work, place)
+            Arm64Machine -> Arm64Effects::read(work, place)
+            _ -> Effects::unread()
+        }
+    }
+
+    take_step(change work: Work::Tables, place: u32, step: Steps::Step) = bool {
+        operation = Spans::operation_at(work, place)
+
+        when operation {
+            ^Spans::no_code -> ret false
+            _ -> none
+        }
+
+        when operation == work.constant_time.opened_for {
+            true -> none
+            false -> Spans::open_for(work, operation)
+        }
+
+        Spans::enter_merges(work, place)
+        effect = FarSlots::settle(work, place, effect_at(work, place))
+
+        when effect.cost == Unread or step.kind == Unread {
+            true -> {
+                Findings::unread(work, operation)
+
+                ret false
+            }
+            false -> none
+        }
+
+        is_chosen = work.constant_time.chosen > 0
+
+        when is_chosen {
+            true -> State::enter_arm(work)
+            false -> none
+        }
+
+        judge(work, operation, effect, step, is_chosen)
+        Places::carry(work, operation, effect, is_chosen)
+        move_stack(work, step)
+        goes_on = go_on(work, operation, place, step, is_chosen)
+
+        when (is_chosen, step.kind == Chooses) {
+            (true, _) -> State::leave_arm(work)
+            (false, true) -> State::choose(work, Steps::half_at(work, place), step.number)
+            (false, false) -> none
+        }
+
+        goes_on
+    }
+
+    go_on(
+        change work: Work::Tables,
+        operation: u32,
+        place: u32,
+        step: Steps::Step,
+        is_chosen: bool,
+    ) = bool {
+        when step.kind {
+            Branches -> {
+                State::join(work, step.target)
+                true
+            }
+            Jumps -> {
+                go_to(work, place, step)
+                is_chosen
+            }
+            Calls -> call(work, operation, place, step)
+            AsksSystem -> {
+                Places::take_answer(work)
+                true
+            }
+            Returns -> is_chosen
+            Stops -> false
+            _ -> true
+        }
+    }
+
+    go_to(change work: Work::Tables, place: u32, step: Steps::Step) = none {
+        is_call = Walk::called_at(work, place, step.size) != 0
+
+        when is_call or not is_inside(work, step.target) {
+            true -> none
+            false -> State::join(work, step.target)
+        }
+    }
+
+    call(change work: Work::Tables, operation: u32, place: u32, step: Steps::Step) = bool {
+        callee = Walk::called_at(work, place, step.size)
+        HelperCalls::judge(work, operation, callee)
+        Places::take_result(work, operation, SecretCalls::holds(work, callee))
+
+        work.program.functions[callee].ends
+    }
+
+    move_stack(change work: Work::Tables, step: Steps::Step) = none {
+        by = when (step.by_register == Steps::no_register, step.takes_away) {
+            (true, _) -> step.pushed
+            (false, true) -> Places::frame_size(work)
+            (false, false) -> 0 -% Places::frame_size(work)
+        }
+
+        work.constant_time.depth = work.constant_time.depth +% by
+    }
+
+    judge(
+        change work: Work::Tables,
+        operation: u32,
+        effect: Effects::Effect,
+        step: Steps::Step,
+        is_chosen: bool,
+    ) = none {
+        stack = Places::whole(work, Effects::bit(Places::stack_register(work)))
+        address = effect.address & (stack ^ 0xFFFF_FFFF_FFFF_FFFF)
+
+        when State::holds_any(work, address) {
+            true -> Findings::address(work, operation)
+            false -> none
+        }
+
+        reads_secret = Places::reads_secret(work, operation, effect)
+
+        when reads_secret and effect.is_test {
+            true -> Findings::branch(work, operation)
+            false -> none
+        }
+
+        when reads_secret and Cores::varies(Cores::core_of(work), effect.cost) {
+            true -> Findings::varying(work, operation)
+            false -> none
+        }
+
+        is_even = Cores::takes_one_cycle(Cores::core_of(work), effect.cost)
+        is_uneven = effect.access != NoAccess or not is_even or step.kind != Passes
+
+        when is_chosen and is_uneven and State::holds_any(work, Effects::flags) {
+            true -> Findings::branch(work, operation)
+            false -> none
+        }
+    }
+}

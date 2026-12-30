@@ -1,0 +1,290 @@
+@module """
+Reads the bytes of a file, and puts more behind them.
+"""
+module FAT::Contents {
+    use FAT
+    use FAT::Entry
+    use FAT::Growth
+    use FAT::Shape
+    use FAT::Stage
+    use FAT::Stamp
+    use FAT::Table
+
+    type Taken: usize ? 0..512
+
+    @type """
+    How far a job is. taken counts the bytes of volume.text that are in the file, and hops the
+    clusters up to its end.
+    """
+    type Progress: record {
+        taken: Taken
+        hops: u32
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a file that the search has found. To append, it goes along the clusters to the last one.
+    """
+    open(change volume: FAT::Volume, details: Entry::Details, slot: Entry::Slot) = Stage::Want {
+        volume.found = details
+
+        volume.file = FAT::File {
+            mode = ToRead,
+            size = details.size,
+            place = 0,
+            first = details.cluster,
+            cluster = 0,
+            entry_block = volume.buffer.number,
+            entry_slot = slot,
+            is_changed = false,
+        }
+
+        when volume.job.aim {
+            OpeningToAppend -> none
+            _ -> ret Finish(Finished)
+        }
+
+        _ = not details.is_locked or ret refuse(volume)
+
+        volume.file.mode = ToAppend
+        volume.file.place = details.size
+
+        when details.size {
+            0 -> ret Finish(Finished)
+            _ -> none
+        }
+
+        volume.file.cluster = details.cluster
+        volume.progress.hops = (details.size - 1) >> (9 + volume.shape.shift)
+
+        walk_on(volume)
+    } $ {
+        public
+    }
+
+    refuse(change volume: FAT::Volume) = Stage::Want {
+        volume.file.mode = Closed
+
+        Finish(Locked)
+    }
+
+    @function """
+    Opens a file whose entry is new.
+    """
+    begin_file(change volume: FAT::Volume, slot: Entry::Slot) = none {
+        volume.file = FAT::File {
+            mode = ToAppend,
+            size = 0,
+            place = 0,
+            first = 0,
+            cluster = 0,
+            entry_block = volume.buffer.number,
+            entry_slot = slot,
+            is_changed = false,
+        }
+    } $ {
+        public
+    }
+
+    walk_on(change volume: FAT::Volume) = Stage::Want {
+        when volume.progress.hops {
+            0 -> {
+                volume.growth.hint = volume.file.cluster +| 1
+
+                Finish(Finished)
+            }
+            _ -> look_at_table(volume, FileWalk)
+        }
+    }
+
+    look_at_table(change volume: FAT::Volume, stage: Stage::Stage) = Stage::Want {
+        Stage::go(volume, stage, Load(Table::find_block(volume.shape, volume.file.cluster)))
+    }
+
+    walk(change volume: FAT::Volume) = Stage::Want {
+        when Table::follow(volume.shape, volume.block, volume.file.cluster) {
+            Next(cluster) -> {
+                volume.file.cluster = cluster
+                volume.progress.hops = volume.progress.hops -| 1
+
+                walk_on(volume)
+            }
+            _ -> {
+                volume.file.mode = Closed
+
+                Finish(Damaged)
+            }
+        }
+    } $ {
+        public
+    }
+
+    begin_read(change volume: FAT::Volume) = none {
+        _ = Stage::begin(volume, Reading) or ret
+        Bounded::clear(volume.text)
+
+        volume.job.want = when volume.file.place < volume.file.size {
+            true -> go_to_place(volume)
+            false -> Finish(AtEnd)
+        }
+    } $ {
+        public
+    }
+
+    begin_append(change volume: FAT::Volume, bytes: [u8; ..512]) = none {
+        _ = Stage::begin(volume, Appending) or ret
+        Bounded::clear(volume.text)
+        Bounded::append_all(volume.text, bytes)
+        volume.progress.taken = 0
+
+        volume.job.want = when volume.file.size <= 0xFFFF_FFFF - length(bytes) {
+            true -> go_on(volume)
+            false -> Finish(NoRoom)
+        }
+    } $ {
+        public
+    }
+
+    go_on(change volume: FAT::Volume) = Stage::Want {
+        when volume.progress.taken < length(volume.text) {
+            true -> go_to_place(volume)
+            false -> Finish(Finished)
+        }
+    }
+
+    @function """
+    Goes to the block of the next byte. At the start of a cluster the table says which one it is.
+    """
+    go_to_place(change volume: FAT::Volume) = Stage::Want {
+        passed = volume.file.place >> (9 + volume.shape.shift)
+        is_start = (passed << (9 + volume.shape.shift)) == volume.file.place
+
+        when volume.file.place {
+            0 -> when volume.file.first {
+                0 -> Growth::begin(volume, 0, false)
+                first -> begin_cluster(volume, first)
+            }
+            _ -> when is_start {
+                true -> look_at_table(volume, FileLink)
+                false -> go_to_block(volume)
+            }
+        }
+    }
+
+    follow(change volume: FAT::Volume) = Stage::Want {
+        when (Table::follow(volume.shape, volume.block, volume.file.cluster), volume.job.aim) {
+            (Next(cluster), _) -> begin_cluster(volume, cluster)
+            (Last, Appending) -> Growth::begin(volume, volume.file.cluster, false)
+            _ -> Finish(Damaged)
+        }
+    } $ {
+        public
+    }
+
+    begin_cluster(change volume: FAT::Volume, cluster: u32) = Stage::Want {
+        volume.file.cluster = cluster
+
+        when volume.file.first {
+            0 -> volume.file.first = cluster
+            _ -> none
+        }
+
+        go_to_block(volume)
+    } $ {
+        public
+    }
+
+    @function """
+    A new block behind the file is not read, since nothing in it counts.
+    """
+    go_to_block(change volume: FAT::Volume) = Stage::Want {
+        step = (volume.file.place >> 9) & (Shape::count_blocks(volume.shape) - 1)
+        block = Shape::find_cluster(volume.shape, volume.file.cluster) +% step
+
+        when volume.job.aim {
+            Appending -> when volume.file.place & 511 {
+                0 -> Stage::go(volume, Tail, Renew(block))
+                _ -> Stage::go(volume, Tail, Load(block))
+            }
+            _ -> Stage::go(volume, Piece, Load(block))
+        }
+    }
+
+    take_piece(change volume: FAT::Volume) = Stage::Want {
+        first: usize = volume.file.place & 511
+        left = volume.file.size -| volume.file.place
+        count = min([512 - first, left])
+        Bounded::clear(volume.text)
+        Bounded::append_all(volume.text, volume.block[first..(first + count - 1)])
+        volume.file.place = volume.file.place +| count
+
+        Finish(Finished)
+    } $ {
+        public
+    }
+
+    fill_tail(change volume: FAT::Volume) = Stage::Want {
+        first: usize = volume.file.place & 511
+        taken = volume.progress.taken
+        count = min([512 - first, length(volume.text) -| taken])
+
+        _ = taken + count <= length(volume.text) or ret Finish(Damaged)
+
+        copy_bytes(volume.block, first, volume.text[taken..(taken + count - 1)])
+        Stage::note_change(volume)
+        volume.progress.taken = clamp(taken + count, Taken)
+        volume.file.place = volume.file.place +| wrap(count, u32)
+        volume.file.size = volume.file.place
+        volume.file.is_changed = true
+
+        go_on(volume)
+    } $ {
+        public
+    }
+
+    copy_bytes(change block: [u8; 512], first: usize, bytes: [u8; ..512]) = none {
+        for (index, byte) in enumerate(bytes) {
+            when first +| index {
+                0..511 -> block[first +| index] = byte
+                _ -> none
+            }
+        }
+    }
+
+    @function """
+    Writes the bytes first and the size behind them, so that no size counts bytes that are missing.
+    """
+    begin_save(change volume: FAT::Volume, aim: Stage::Aim) = none {
+        _ = Stage::begin(volume, aim) or ret
+
+        volume.job.want = when volume.file.is_changed {
+            true -> Stage::go(volume, Size, Load(volume.file.entry_block))
+            false -> Settle(Finished)
+        }
+    } $ {
+        public
+    }
+
+    write_size(change volume: FAT::Volume) = Stage::Want {
+        is_there = Entry::write_size(
+            volume.block,
+            volume.file.entry_slot,
+            volume.file.size,
+            volume.file.first,
+            Stamp::fill_empty(volume.now),
+        )
+
+        when is_there {
+            true -> none
+            false -> ret Finish(Damaged)
+        }
+
+        volume.file.is_changed = false
+        Stage::note_change(volume)
+
+        Settle(Finished)
+    } $ {
+        public
+    }
+}

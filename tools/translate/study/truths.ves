@@ -1,0 +1,209 @@
+module Translate::Study::Truths {
+    use Translate::Reading::BasicTypes
+    use Translate::Source::CMarks
+    use Translate::Reading::CTypes
+    use Translate::Reading::Nodes
+    use Translate::Study::Ranges
+    use Translate::Store
+    use Translate::Study::Walking
+
+    type Truth: choice -> u8 {
+        Open
+        AlwaysTrue
+        NeverTrue
+    } $ {
+        public
+    }
+
+    truth_of(holds: bool) = Truth {
+        when holds {
+            true -> AlwaysTrue
+            false -> NeverTrue
+        }
+    }
+
+    find(store: Store::Table, number: u32) = Truth {
+        node = store.nodes[number]
+        second = store.nodes[node.first].next
+        held = Nodes::evaluate(store, number)
+
+        when held.is_good and held.decimal == 0 {
+            true -> ret truth_of(held.value != 0)
+            false -> none
+        }
+
+        when node.kind {
+            NotNode -> when find(store, node.first) {
+                Open -> Open
+                AlwaysTrue -> NeverTrue
+                NeverTrue -> AlwaysTrue
+            }
+            LogicNode -> find_joined(store, node, second)
+            CompareNode -> find_compared(store, node, second)
+            CastNode if CTypes::kind_of(store, node.c_type) == TruthType -> find(store, node.first)
+            _ -> when Walking::is_address(store, node.c_type) and is_kept(store, number) {
+                true -> AlwaysTrue
+                false -> Open
+            }
+        }
+    } $ {
+        public
+        depth 1024
+    }
+
+    is_fixed(store: Store::Table, number: u32) = bool {
+        when store.nodes[number].kind {
+            CompareNode -> find(store, number) != Open
+            LogicNode -> find(store, number) != Open
+            NotNode -> find(store, number) != Open
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    find_joined(store: Store::Table, node: Store::Node, second: u32) = Truth {
+        one = find(store, node.first)
+
+        when one == Open and Walking::has_effect(store, node.first) {
+            true -> Open
+            false -> join(node.mark == BothHold, one, find(store, second))
+        }
+    } $ {
+        depth 1024
+    }
+
+    find_kept(store: Store::Table, node: Store::Node) = u32 {
+        yes = store.nodes[node.first].next
+
+        when find(store, node.first) {
+            Open -> 0
+            AlwaysTrue -> yes
+            NeverTrue -> store.nodes[yes].next
+        }
+    } $ {
+        public
+    }
+
+    join(is_both: bool, one: Truth, two: Truth) = Truth {
+        when is_both {
+            true -> when (
+                one == NeverTrue or two == NeverTrue,
+                one == AlwaysTrue and two == AlwaysTrue,
+            ) {
+                (true, _) -> NeverTrue
+                (false, true) -> AlwaysTrue
+                (false, false) -> Open
+            }
+            false -> when (
+                one == AlwaysTrue or two == AlwaysTrue,
+                one == NeverTrue and two == NeverTrue,
+            ) {
+                (true, _) -> AlwaysTrue
+                (false, true) -> NeverTrue
+                (false, false) -> Open
+            }
+        }
+    }
+
+    may_be_nothing(store: Store::Table, node: Store::Node) = bool {
+        symbol = store.symbols[node.symbol]
+        is_variable = symbol.kind == GlobalSymbol or symbol.is_left_out
+
+        is_variable and Walking::is_pointer(store, node.c_type)
+    }
+
+    is_kept(store: Store::Table, number: u32) = bool {
+        node = store.nodes[number]
+
+        when node.kind {
+            NameNode -> not may_be_nothing(store, node)
+            AddressNode -> true
+            CastNode -> is_kept(store, node.first)
+            _ -> false
+        }
+    } $ {
+        depth 64
+    }
+
+    is_nothing(store: Store::Table, number: u32) = bool {
+        held = Nodes::evaluate(store, skip_casts(store, number))
+
+        held.is_good and held.value == 0
+    }
+
+    skip_casts(store: Store::Table, number: u32) = u32 {
+        for _ in 1..16, reduce held: u32 = number {
+            when store.nodes[held].kind {
+                CastNode -> store.nodes[held].first
+                _ -> ret held
+            }
+        }
+    }
+
+    find_compared(store: Store::Table, node: Store::Node, second: u32) = Truth {
+        is_left = Walking::is_address(store, store.nodes[node.first].c_type)
+        is_right = Walking::is_address(store, store.nodes[second].c_type)
+
+        is_test = ((is_left and is_nothing(store, second) and is_kept(store, node.first)) or
+            (is_right and is_nothing(store, node.first) and is_kept(store, second)))
+
+        when (is_test, node.mark) {
+            (true, Same) -> NeverTrue
+            (true, Different) -> AlwaysTrue
+            _ -> when is_left or is_right {
+                true -> Open
+                false -> compare_ranges(store, node, second)
+            }
+        }
+    }
+
+    is_number(basic: u32) = bool -> BasicTypes::is_whole(basic) or basic == BasicTypes::truth_type
+
+    compare_ranges(store: Store::Table, node: Store::Node, second: u32) = Truth {
+        one_type = CTypes::basic_of(store, store.nodes[node.first].c_type)
+        two_type = CTypes::basic_of(store, store.nodes[second].c_type)
+        is_whole = is_number(one_type) and is_number(two_type)
+
+        when is_whole and not Walking::has_effect(store, node.first) {
+            true -> none
+            false -> ret Open
+        }
+
+        joined = CTypes::joined(store, one_type, two_type)
+        one = Ranges::in_type(Ranges::range_of(store, node.first), joined, node.mark)
+        two = Ranges::in_type(Ranges::range_of(store, second), joined, node.mark)
+
+        compare(node.mark, one, two)
+    }
+
+    compare(mark: CMarks::Mark, one: Ranges::Range, two: Ranges::Range) = Truth {
+        when mark {
+            Less -> order(is_below(one, two), is_at_least(one, two))
+            AtMost -> order(is_at_least(two, one), is_below(two, one))
+            Greater -> order(is_below(two, one), is_at_least(two, one))
+            AtLeast -> order(is_at_least(one, two), is_below(one, two))
+            Same -> order(false, is_below(one, two) or is_below(two, one))
+            Different -> order(is_below(one, two) or is_below(two, one), false)
+            _ -> Open
+        }
+    } $ {
+        public
+    }
+
+    is_below(one: Ranges::Range, two: Ranges::Range) = bool {
+        not one.is_wide and one.high < two.low
+    }
+
+    is_at_least(one: Ranges::Range, two: Ranges::Range) = bool {
+        not two.is_wide and one.low >= two.high
+    }
+
+    order(is_always: bool, is_never: bool) = Truth {
+        when (is_always, is_never) {
+            (true, _) -> AlwaysTrue
+            (false, true) -> NeverTrue
+            (false, false) -> Open
+        }
+    }
+}

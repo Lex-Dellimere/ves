@@ -1,0 +1,212 @@
+@module """
+The message code AES-CMAC of NIST SP 800-38B for keys of 16 and 32 bytes.
+"""
+module Crypto::CMAC {
+    use Crypto::Parts::AES
+    use Crypto::Parts::Blocks
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    @type """
+    How many bytes of a code are sent. AUTOSAR SecOC sends 3 on a CAN bus, and one forged message in
+    16 million gets through then, so count the refused ones and stop a sender that has too many.
+    """
+    type TagSize: usize ? 3..16 $ {
+        public
+    }
+
+    @type """
+    A key for this code and no other, with the size of the tags that are right under it.
+    The build erases it where its owner's path ends.
+    """
+    type Key<key_size: usize>: record {
+        tag_size: TagSize
+        schedule: secret [u32; key_size + 28]
+        subkey: secret [u32; 4]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    A message code that is still taking bytes. finish ends it, and any other path erases it.
+    """
+    type MAC: record {
+        total: secret [u32; 4]
+        held: Held
+    } $ {
+        public
+        sealed
+        linear
+        release drop
+    }
+
+    type Held: usize ? 0..16
+
+    double(change block: secret [u32; 4]) = none {
+        carried = (0 -% (block[0] >> 31)) & 0x87
+
+        for index in 0..2 {
+            block[index] = (block[index] << 1) | (block[index + 1] >> 31)
+        }
+
+        block[3] = (block[3] << 1) ^ carried
+    }
+
+    @function """
+    Makes a key from 16 or 32 secret bytes. SP 800-38B allows one tag size for each key.
+    """
+    make_key(
+        bytes: secret [u8; key_size],
+        tag_size: TagSize,
+    ) = Key<key_size> ? length(bytes) == 16 or length(bytes) == 32 {
+        var made: Key<key_size> = Key {
+            tag_size = tag_size,
+            schedule = map(0..(key_size + 27), (_) -> 0),
+            subkey = map(0..3, (_) -> 0),
+        }
+
+        AES::expand(made.schedule, bytes)
+        AES::encrypt_one(made.schedule, made.subkey)
+        double(made.subkey)
+
+        Key { tag_size = tag_size, schedule = made.schedule, subkey = made.subkey }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: Key<key_size>) = none {
+        key.schedule = map(0..(key_size + 27), (_) -> 0)
+        key.subkey = map(0..3, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a message code that is not wanted any more.
+    """
+    drop(take mac: MAC) = none {
+        mac.total = map(0..3, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Starts a message code.
+    """
+    start() = MAC {
+        MAC { total = map(0..3, (_) -> 0), held = 0 }
+    } $ {
+        public
+    }
+
+    find_free_place(change mac: MAC, key: Key<key_size>) = Blocks::Place {
+        when mac.held {
+            16 -> {
+                AES::encrypt_one(key.schedule, mac.total)
+                0
+            }
+            held -> held
+        }
+    }
+
+    add_bytes(change mac: MAC, key: Key<key_size>, bytes: secret [u8; ..1_073_741_824]) = none {
+        for byte in bytes {
+            place = find_free_place(mac, key)
+            Blocks::add_byte(mac.total, place, byte)
+            mac.held = place + 1
+        }
+    }
+
+    @function """
+    Adds bytes to a message code. Every call for one message takes the same key.
+    """
+    add(change mac: MAC, key: Key<key_size>, message: secret [u8; ..1_073_741_824]) = none {
+        first: usize = min([length(message), (16 - mac.held) & 15])
+        add_bytes(mac, key, message[0..(first - 1)])
+        blocks: usize = (length(message) - first) / 16
+
+        for number in 0..(blocks - 1) {
+            _ = find_free_place(mac, key)
+
+            for index in 0..3 {
+                word = Words::read_big_word(message, first + (number * 16) + (index * 4))
+                mac.total[index] = mac.total[index] ^ word
+            }
+
+            mac.held = 16
+        }
+
+        add_bytes(mac, key, message[(first + (blocks * 16))..(length(message) - 1)])
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a message code and gives its 16 bytes. It takes the key that add had.
+    """
+    finish(take mac: MAC, key: Key<key_size>) = secret [u8; 16] {
+        var subkey: Secrets::Held<u32, 4> = Secrets::Held { items = key.subkey }
+
+        when mac.held {
+            16 -> none
+            held -> {
+                double(subkey.items)
+                Blocks::add_byte(mac.total, held, 0x80)
+            }
+        }
+
+        Blocks::add_block(mac.total, subkey.items)
+        AES::encrypt_one(key.schedule, mac.total)
+
+        map(0..15, (place) -> Blocks::read_byte(mac.total, place))
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a message code and tells whether a tag is its beginning and has the size of the key. It
+    takes the key that add had.
+    """
+    finish_check(take mac: MAC, key: Key<key_size>, tag: [u8; ..16]) = bool {
+        when length(tag) == key.tag_size {
+            true -> none
+            false -> ret false
+        }
+
+        code: Secrets::Held<u8, 16> = Secrets::Held { items = finish(mac, key) }
+
+        Secrets::is_equal(code.items[0..(length(tag) - 1)], tag)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the code of a whole message.
+    """
+    make_code(key: Key<key_size>, message: secret [u8; ..1_073_741_824]) = secret [u8; 16] {
+        var mac = start()
+        add(mac, key, message)
+
+        finish(mac, key)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a tag is the beginning of the code of a whole message and has the size of the key.
+    """
+    check_tag(key: Key<key_size>, message: secret [u8; ..1_073_741_824], tag: [u8; ..16]) = bool {
+        var mac = start()
+        add(mac, key, message)
+
+        finish_check(mac, key, tag)
+    } $ {
+        public
+    }
+}

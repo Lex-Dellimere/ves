@@ -1,0 +1,200 @@
+@module """
+Serial ports, one byte at a time. A byte has 8 bits, and with start no parity and one stop bit.
+
+    owns port: USART = Board::console
+    owns clock: Clock = apb1_clock
+
+    on start {
+        port = UART::start(port, clock, 115_200)
+        _ = UART::send_text(port, "ready\r\n")
+    }
+"""
+module UART {
+    @type """
+    The bit behind the 8 bits of a byte that makes the count of ones even or odd.
+    """
+    type Parity: choice -> u8 {
+        NoParity
+        Even
+        Odd
+    } $ {
+        public
+    }
+
+    @type """
+    How a byte stands on the line, such as Form { parity = Even, stop_bits = 1 } for Modbus.
+    """
+    type Form: record {
+        parity: Parity
+        stop_bits: u8 ? 1..2
+    } $ {
+        public
+    }
+
+    @doc """
+    No parity and one stop bit.
+    """
+    usual: Form = Form { parity = NoParity, stop_bits = 1 } $ {
+        public
+    }
+
+    @function """
+    Turns a port on in both directions, with the usual form of a byte. The divisor is rounded to the
+    nearest one, so the speed is at most 4 percent off when the clock is 16 times the speed or more.
+    """
+    start(take port: USART in Off, clock: Clock, baud: u32) = USART in On ? baud > 0 {
+        start_with(port, clock, baud, usual)
+    } $ {
+        public
+    }
+
+    @function """
+    Does what start does, with another form of a byte.
+    """
+    start_with(
+        take port: USART in Off,
+        clock: Clock,
+        baud: u32,
+        form: Form,
+    ) = USART in On ? baud > 0 {
+        half: u32 = baud / 2
+        divisor: u64 = (Clock::hertz(clock) + half) / baud
+        port.baud = clamp(divisor, u16)
+        port.stop_bits = (form.stop_bits - 1) * 2
+
+        port.control = USARTControl {
+            send_break = false,
+            receive = true,
+            transmit = true,
+            idle_interrupt = false,
+            receive_interrupt = false,
+            sent_interrupt = false,
+            ready_interrupt = false,
+            odd_parity = form.parity == Odd,
+            parity = form.parity != NoParity,
+            nine_bits = form.parity != NoParity,
+            enable = true,
+        }
+
+        port
+    } $ {
+        public
+    }
+
+    @function """
+    Sends a byte. It gives false when the port does not transmit, or was not ready within 200,000 cycles,
+    which is longer than a byte takes at 1200 bits per second and 16 MHz.
+    """
+    send(change port: USART in On, byte: u8) = bool {
+        when port.control.transmit {
+            true -> none
+            false -> ret false
+        }
+
+        when wait port.status.ready within 200_000 cycles {
+            Done(_) -> {
+                port.outgoing = byte
+                true
+            }
+            Late -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends bytes in order. It stops and gives false at the first one that can't go out.
+    """
+    send_text(change port: USART in On, message: [u8; ..256]) = bool {
+        for byte in message {
+            when send(port, byte) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Waits for a byte, as long as send waits.
+    """
+    receive(change port: USART in On) = Waited<untrusted u8> {
+        when wait port.status.received within 200_000 cycles {
+            Done(_) -> Done(port.data)
+            Late -> Late
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Lets the port ask for an interrupt for each byte that comes in. The reactor then takes the byte in its
+    reaction on the interrupt line of the port.
+    """
+    listen(change port: USART in On) = none {
+        port.control.receive_interrupt = true
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the byte that has come in, or gives Nothing at once when there is none. After an overrun it
+    gives the byte before the lost one, and reading it clears the overrun.
+    """
+    take_byte(change port: USART in On) = Maybe<untrusted u8> {
+        when port.status.received {
+            true -> Some(port.data)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether send has room for a byte now, so it won't wait.
+    """
+    has_room(port: USART in On) = bool {
+        port.status.ready
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a byte is still on its way out, its last stop bit included. A driver of a line
+    with two wires, such as RS-485, lets the line go when it gives false.
+    """
+    is_sending(port: USART in On) = bool {
+        not port.status.sent
+    } $ {
+        public
+    }
+
+    @type """
+    What went wrong on the line. lost means that a byte came while another one waited for the
+    program. damaged means a byte without its stop bit or with the wrong parity, from noise, another
+    speed or a line that was cut.
+    """
+    type Trouble: record {
+        lost: bool
+        damaged: bool
+    } $ {
+        public
+    }
+
+    @function """
+    Tells what went wrong up to the byte that waits. Ask before take_byte, which makes the port
+    forget it.
+    """
+    trouble(port: USART in On) = Trouble {
+        is_lost = port.status.overrun
+        has_bad_frame = port.status.framing_error
+        has_bad_parity = port.status.parity_error
+
+        Trouble { lost = is_lost, damaged = has_bad_frame or has_bad_parity }
+    } $ {
+        public
+    }
+}

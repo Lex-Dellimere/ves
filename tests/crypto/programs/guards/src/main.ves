@@ -1,0 +1,178 @@
+use Crypto::Counters
+use Crypto::Noise
+use Crypto::Nonces
+use Crypto::Replay
+use Questions
+
+type Flash: record {
+    limit: u64
+    works: bool
+}
+
+read_number(field: Bounded<u8, 65536>, place: usize) = u64 {
+    for index in 0..7, reduce number: u64 = 0 {
+        at = (place *% 8) +% index
+
+        when at < length(field) {
+            true -> (number << 8) | field[at]
+            false -> number << 8
+        }
+    }
+}
+
+keep(change flash: Flash, limit: u64) = bool {
+    when flash.works {
+        true -> flash.limit = limit
+        false -> none
+    }
+
+    flash.limit == limit
+}
+
+add_nonce(change given: Bounded<u8, 65536>, take number: Counters::Number) = none {
+    for byte in Nonces::spend(Nonces::make_from_number([0xA1, 0xA2, 0xA3, 0xA4], number)) {
+        Bounded::append(given, byte)
+    }
+}
+
+make_nonce(
+    change given: Bounded<u8, 65536>,
+    field: Bounded<u8, 65536>,
+    blank: [u8; sender_size],
+) = none {
+    sender: [u8; sender_size] = map(blank, (_) -> 0)
+    var named: [u8; sender_size] = sender
+
+    for (index, byte) in enumerate(field) {
+        when index < length(named) {
+            true -> named[index] = byte
+            false -> none
+        }
+    }
+
+    var counter = Counters::start_for_new_clock(0x0102_0304_0506_0708, 1)
+
+    when Counters::take_next(counter, (_) -> true) {
+        Some(number) -> {
+            for byte in Nonces::spend(Nonces::make_from_name(named, number)) {
+                Bounded::append(given, byte)
+            }
+        }
+        Nothing -> none
+    }
+}
+
+name_number(change question: Questions::Question) = none {
+    of_1: [u8; 1] = [0]
+    of_4: [u8; 4] = [0, 0, 0, 0]
+    of_5: [u8; 5] = [0, 0, 0, 0, 0]
+    of_8: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+
+    when length(question.first) {
+        1 -> make_nonce(question.third, question.first, of_1)
+        4 -> make_nonce(question.third, question.first, of_4)
+        5 -> make_nonce(question.third, question.first, of_5)
+        8 -> make_nonce(question.third, question.first, of_8)
+        _ -> Linux::exit(3)
+    }
+}
+
+make_counter(stored: u64) = Counters::Counter {
+    when Counters::resume(stored, 5) {
+        Some(counter) -> counter
+        Nothing -> Counters::start_for_new_key(0, 5)
+    }
+}
+
+run_counter(change question: Questions::Question) = none {
+    var flash = Flash { limit = read_number(question.second, 0), works = true }
+    var counter = make_counter(flash.limit)
+
+    for event in question.first {
+        when event {
+            0x6E -> when Counters::take_next(counter, (limit) -> keep(flash, limit)) {
+                Some(number) -> add_nonce(question.third, number)
+                Nothing -> Bounded::append(question.third, 0x2D)
+            }
+            0x72 -> {
+                Counters::retire(counter)
+                counter = make_counter(flash.limit)
+            }
+            0x62 -> flash.works = false
+            _ -> flash.works = true
+        }
+    }
+}
+
+run_window(change question: Questions::Question) = none {
+    var window = when length(question.second) {
+        0 -> Replay::start()
+        _ -> Replay::resume(read_number(question.second, 0))
+    }
+
+    for index in 0..((length(question.first) / 8) - 1) {
+        accepted = Replay::accept(window, read_number(question.first, index))
+        Bounded::append(question.third, bits(accepted, u8))
+    }
+}
+
+run_rising(change question: Questions::Question) = none {
+    var rising = Replay::follow(0, read_number(question.second, 0))
+
+    for index in 0..((length(question.first) / 8) - 1) {
+        accepted = Replay::accept_next(rising, read_number(question.first, index))
+        Bounded::append(question.third, bits(accepted, u8))
+    }
+}
+
+run_noise(change question: Questions::Question, limits: Noise::Limits) = none {
+    var health = Noise::start(limits)
+
+    for byte in question.first {
+        Bounded::append(question.third, bits(Noise::test(health, byte), u8))
+    }
+}
+
+solve(change question: Questions::Question, change out: Stdout) = none {
+    quality: usize = length(question.second)
+
+    when question.work {
+        1 -> run_counter(question)
+        2 -> run_window(question)
+        3 -> run_rising(question)
+        4 -> run_noise(question, Noise::make_bit_limits(clamp(quality, Noise::BitQuality)))
+        6 -> name_number(question)
+        5 -> run_noise(question, Noise::make_word_limits(clamp(quality, Noise::WordQuality)))
+        _ -> Linux::exit(2)
+    }
+
+    Questions::answer(out, question.third)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> solve(question, out)
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

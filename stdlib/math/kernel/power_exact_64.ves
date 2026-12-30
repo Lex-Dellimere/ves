@@ -1,0 +1,173 @@
+@module """
+The second phase of x^y on f64: y * log2(x) to 128 bits, and the side of a tie that it lies on.
+"""
+module Math::Kernel::PowerExact64 {
+    use Math::Kernel::LogarithmBase64
+    use Math::Kernel::LogarithmExact64
+    use Math::Kernel::Wide
+    use Processor
+
+    @type """
+    The size of half of a logarithm, size * 2^(exponent - 128), where size has its highest bit set.
+    Flip is all ones for a logarithm below 0.
+    """
+    type Half: record {
+        size: Wide::Wide
+        exponent: i64
+        flip: u64
+    }
+
+    @type """
+    The number whole + part * 2^-128.
+    """
+    type Power: record {
+        whole: i64
+        part: Wide::Wide
+    } $ {
+        public
+    }
+
+    one: i64 = 0x3FF0_0000_0000_0000
+
+    @doc """
+    Every power past this one lies outside of the f64 numbers.
+    """
+    outside: i64 = 2048
+
+    @function """
+    Gives y * log2(x). The size of y is factor * 2^(place - 64), and flip is all ones for y below 0.
+    X is not 1, and its bits may have an exponent below that of an f64.
+    """
+    find_power(base: i64, factor: u64, place: i64, flip: u64) = Power {
+        half = find_half(base)
+        size = multiply_wide(half.size, factor)
+        exponent = (half.exponent +% place) +% 1
+
+        found = when exponent {
+            -63..0 -> Power { whole = 0, part = Wide::lower_by(size, wrap(0 - exponent, u32)) }
+            1..12 -> Power {
+                whole = wrap(size.high >> (64 - exponent), i64),
+                part = Wide::raise_by(size, wrap(exponent, u32)),
+            }
+            _ -> when exponent > 0 {
+                true -> Power { whole = outside, part = size }
+                false -> Power { whole = 0, part = Wide::Wide { high = 0, low = 1 } }
+            }
+        }
+
+        when half.flip ^ flip {
+            0 -> found
+            _ -> turn_sign(found)
+        }
+    } $ {
+        public
+    }
+
+    turn_sign(value: Power) = Power {
+        part = Wide::subtract(Wide::Wide { high = 0, low = 0 }, value.part)
+
+        whole = when part.high | part.low {
+            0 -> 0 -% value.whole
+            _ -> -1 -% value.whole
+        }
+
+        Power { whole = whole, part = part }
+    }
+
+    @function """
+    Gives left * right / 2^64, up to 2 less.
+    """
+    multiply_wide(left: Wide::Wide, right: u64) = Wide::Wide {
+        middle = left.high *% right
+        low = middle +% ((left.low * right) >> 64)
+
+        Wide::Wide { high = ((left.high * right) >> 64) +% Wide::carry(low, middle), low = low }
+    }
+
+    @function """
+    Beside 1 the logarithm needs an error relative to its size.
+    """
+    find_half(base: i64) = Half {
+        when base {
+            0x3FEF_C000_0000_0001..0x3FF0_1FFF_FFFF_FFFF -> find_half_near(base -% one)
+            _ -> find_half_far(base)
+        }
+    }
+
+    find_half_near(distance: i64) = Half {
+        part = LogarithmExact64::measure_from_one(distance)
+        size = LogarithmExact64::find_near(part, LogarithmBase64::two)
+        zeros = Processor::zeros_above_64(size.high) & 63
+        place: i64 = part.exponent
+
+        Half { size = Wide::raise_by(size, zeros), exponent = place + 3 - zeros, flip = part.flip }
+    }
+
+    find_half_far(base: i64) = Half {
+        fraction = ((wrap(base, u64) & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000) << 11
+        total = LogarithmExact64::find_total(base >> 52, fraction, 0, LogarithmBase64::two)
+        flip = wrap(wrap(total.whole, i64) >> 63, u64)
+
+        size = when flip {
+            0 -> Power { whole = wrap(total.whole, i64), part = total.part }
+            _ -> turn_sign(Power { whole = wrap(total.whole, i64), part = total.part })
+        }
+
+        level: i64 = 64 - Processor::zeros_above_64(wrap(size.whole, u64))
+
+        when level {
+            1..63 -> {
+                lower = Wide::lower_by(size.part, wrap(level, u32))
+                high = lower.high | (wrap(size.whole, u64) << (64 - level))
+                full = Wide::Wide { high = high, low = lower.low }
+
+                Half { size = full, exponent = level, flip = flip }
+            }
+            _ -> {
+                zeros = Processor::zeros_above_64(size.part.high) & 63
+
+                Half { size = Wide::raise_by(size.part, zeros), exponent = 0 - zeros, flip = flip }
+            }
+        }
+    }
+
+    @type """
+    Where a power lies.
+    """
+    type Side: choice -> u8 {
+        Below
+        Above
+        Open
+    } $ {
+        public
+    }
+
+    @doc """
+    More than the error of half of a power and of the logarithm of a tie, in units of 2^-128.
+    """
+    margin: u64 = 0x10_0000
+
+    @function """
+    Says on which side of tie * 2^(whole - 63) the number 2^power lies, for a power close to the
+    logarithm of the tie. The highest bit of the tie is set.
+    """
+    compare_with_tie(power: Power, whole: i64, tie: u64) = Side {
+        total = LogarithmExact64::find_total(1023, tie, 0, LogarithmBase64::two)
+        lowered = Wide::lower_by(power.part, 1)
+        steps = wrap(power.whole -% whole, u64) << 63
+
+        half = Wide::Wide { high = lowered.high +% steps, low = lowered.low }
+        distance = Wide::subtract(half, total.part)
+        moved = Wide::add(distance, Wide::Wide { high = 0, low = margin })
+
+        when moved.high >> 63 {
+            0 -> when moved.high == 0 and moved.low < margin *% 2 {
+                true -> Open
+                false -> Above
+            }
+            _ -> Below
+        }
+    } $ {
+        public
+    }
+}

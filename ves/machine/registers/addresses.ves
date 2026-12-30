@@ -1,0 +1,294 @@
+module Machine::Registers::Addresses {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    type Place: u32 ? 0..31
+
+    type Reach: record {
+        forward: u32
+        backward: u32
+        word: u8
+        leaves_bases: bool
+    } $ {
+        public
+    }
+
+    type Table: record {
+        offsets: Bounded<u32, 2_000_000>
+        seen: Bounded<u32, 2_000_000>
+        reach: Reach
+    } $ {
+        public
+    }
+
+    find(change work: Work::Tables, reach: Reach) = none {
+        work.addresses.reach = reach
+        Bounded::clear(work.addresses.offsets)
+        count: u32 = length(work.shape.values)
+
+        for index in 1..count {
+            offset = offset_inside(work, work.shape.first +% index -% 1)
+            Bounded::append(work.addresses.offsets, offset)
+        }
+
+        each(1..count, (index) -> refuse_far(work, work.shape.first +% index -% 1))
+
+        for index in 1..count {
+            when work.addresses.offsets[index -% 1] {
+                0 -> none
+                _ -> take_out(work, work.shape.first +% index -% 1)
+            }
+        }
+
+        each(1..count, (index) -> add_offset(work, work.shape.first +% index -% 1))
+        each(work.shape.order, (block) -> share_sums(work, work.program.blocks[block].first))
+    } $ {
+        public
+    }
+
+    number_of(work: Work::Tables, operand: u32) = Maybe<u32> {
+        held = work.program.operations[Shape::source(work, operand)]
+
+        when held.kind == Constant {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when work.addresses.reach.word == 8 and held.constant > 0xFFFF {
+            true -> Nothing
+            false -> Some(wrap(held.constant, u32))
+        }
+    }
+
+    may_wrap(work: Work::Tables, held: Program::Operation) = bool {
+        held.third == 1 and held.width < work.addresses.reach.word
+    }
+
+    keeps_range(work: Work::Tables, held: Program::Operation) = bool {
+        when work.addresses.reach.word {
+            8 -> {
+                inner = work.program.operations[Shape::source(work, held.first)]
+                held.kind == Add and not held.negative and not inner.negative
+            }
+            _ -> true
+        }
+    }
+
+    is_single(work: Work::Tables, value: u32) = bool {
+        held = work.shape.values[Shape::index_of(work, value)]
+
+        held.role == Plain and held.use_count == 1
+    }
+
+    is_address(work: Work::Tables, value: u32) = bool {
+        held = work.shape.values[Shape::index_of(work, value)]
+
+        held.role == Plain and held.use_count > 0 and held.address_uses == held.use_count
+    }
+
+    step_of(work: Work::Tables, value: u32) = u32 {
+        held = work.program.operations[value]
+        is_step = (held.kind == Add or held.kind == Subtract) and not may_wrap(work, held)
+
+        when is_step and is_single(work, value) and keeps_range(work, held) {
+            true -> none
+            false -> ret 0
+        }
+
+        when (number_of(work, held.second), held.kind == Add) {
+            (Some(number), true) -> number
+            (Some(number), false) -> 0 -% number
+            _ -> 0
+        }
+    }
+
+    scale_of(work: Work::Tables, value: u32) = u32 {
+        held = work.program.operations[value]
+        is_plain = held.kind == Multiply and not may_wrap(work, held)
+        is_shift = held.kind == ShiftLeft and held.width == work.addresses.reach.word
+
+        by = when number_of(work, held.second) {
+            Some(number) -> number
+            Nothing -> ret 0
+        }
+
+        most: u32 = when work.addresses.reach.word {
+            8 -> 16
+            _ -> 32
+        }
+
+        when (is_plain, is_shift and by < most) {
+            (true, _) -> by
+            (false, true) -> 1 << by as Place
+            (false, false) -> 0
+        }
+    }
+
+    home_of(work: Work::Tables, number: u32) = u32 {
+        work.shape.values[Shape::index_of(work, number)].home
+    }
+
+    is_ready_base(work: Work::Tables, index: u32, number: u32) = bool {
+        work.addresses.reach.leaves_bases and home_of(work, index) != home_of(work, number)
+    }
+
+    offset_inside(work: Work::Tables, number: u32) = u32 {
+        held = work.program.operations[number]
+
+        when held.kind == Add and is_address(work, number) and not may_wrap(work, held) {
+            true -> none
+            false -> ret 0
+        }
+
+        index = Shape::source(work, held.second)
+        _ = not is_ready_base(work, index, number) or ret 0
+
+        when step_of(work, index) {
+            0 -> none
+            step -> ret step
+        }
+
+        scale = scale_of(work, index)
+
+        when scale > 0 and is_single(work, index) {
+            true -> {
+                inner = Shape::source(work, work.program.operations[index].first)
+                step_of(work, inner) *% scale
+            }
+            false -> 0
+        }
+    }
+
+    reaches(work: Work::Tables, offset: u32) = bool {
+        reach = work.addresses.reach
+
+        offset < reach.forward or 0 -% offset < reach.backward
+    }
+
+    address_offset(work: Work::Tables, number: u32) = u32 {
+        held = work.program.operations[number]
+        is_access = held.kind == Load or held.kind == Store
+
+        when is_access and work.shape.values[Shape::index_of(work, number)].role == Plain {
+            true -> work.addresses.offsets[Shape::index_of(work, Shape::source(work, held.first))]
+            false -> 0
+        }
+    }
+
+    refuse_far(change work: Work::Tables, number: u32) = none {
+        held = work.program.operations[number]
+        offset = address_offset(work, number)
+
+        when offset == 0 or reaches(work, offset +% wrap(held.constant, u32)) {
+            true -> none
+            false -> work.addresses.offsets[Shape::index_of(
+                work,
+                Shape::source(work, held.first),
+            )] = 0
+        }
+    }
+
+    take_out(change work: Work::Tables, number: u32) = none {
+        index = Shape::source(work, work.program.operations[number].second)
+
+        when step_of(work, index) {
+            0 -> {
+                inner = Shape::source(work, work.program.operations[index].first)
+                base = work.program.operations[inner].first
+                work.program.operations[index].first = base
+            }
+            _ -> {
+                base = work.program.operations[index].first
+                work.program.operations[number].second = base
+            }
+        }
+    }
+
+    add_offset(change work: Work::Tables, number: u32) = none {
+        offset = address_offset(work, number)
+
+        when offset {
+            0 -> none
+            _ -> {
+                whole = offset +% wrap(work.program.operations[number].constant, u32)
+                work.program.operations[number].constant = whole
+            }
+        }
+    }
+
+    makes_pair(work: Work::Tables, held: Program::Operation) = bool {
+        when work.program.operations[held.next].kind {
+            AddCarry -> true
+            MultiplyHigh -> true
+            MultiplyHighSigned -> true
+            _ -> false
+        }
+    }
+
+    is_shared_kind(kind: Program::OperationKind) = bool {
+        kind == Add or kind == Multiply or kind == ShiftLeft
+    }
+
+    is_same_operand(work: Work::Tables, one: u32, two: u32) = bool {
+        left = Shape::source(work, one)
+        right = Shape::source(work, two)
+
+        when (number_of(work, left), number_of(work, right)) {
+            (Some(first), Some(second)) -> first == second
+            _ -> left == right
+        }
+    }
+
+    is_same(work: Work::Tables, one: u32, two: u32) = bool {
+        left = work.program.operations[one]
+        right = work.program.operations[two]
+
+        (left.kind == right.kind and left.third == right.third and left.width == right.width and
+            left.negative == right.negative and is_same_operand(work, left.first, right.first) and
+            is_same_operand(work, left.second, right.second))
+    }
+
+    share_sums(change work: Work::Tables, first: u32) = none {
+        Bounded::clear(work.addresses.seen)
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            role = work.shape.values[Shape::index_of(work, at)].role
+            is_free = is_shared_kind(held.kind) and not makes_pair(work, held)
+
+            when role == Plain and is_free {
+                true -> share(work, at)
+                false -> none
+            }
+
+            held.next
+        }
+    }
+
+    share(change work: Work::Tables, number: u32) = none {
+        count = length(work.addresses.seen)
+
+        for back in 1..min([count, 32]) {
+            earlier = work.addresses.seen[count -% back]
+
+            when is_same(work, earlier, number) {
+                true -> {
+                    work.program.operations[number].kind = Known
+                    work.program.operations[number].first = earlier
+                    work.program.operations[number].second = earlier
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        Bounded::append(work.addresses.seen, number)
+    }
+}

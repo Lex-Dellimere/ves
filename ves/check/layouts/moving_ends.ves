@@ -1,0 +1,237 @@
+module Check::Layouts::MovingEnds {
+    use Base::Wide
+    use Check::Calling::BoundedCalls
+    use Check::Calling::Calls
+    use Check::Layouts::LayoutChecks
+    use Check::Layouts::ListCounts
+    use Check::Naming::Lookup
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Layouts::Views
+    use Check::Typing::Wanted
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    most_pieces: usize = 256 $ {
+        public
+    }
+
+    most_lists: u32 = 127
+
+    type Piece: record {
+        start: u64
+        size: u64
+        list: u32
+        wire: u32
+    } $ {
+        public
+    }
+
+    is_list(work: Work::Tables, member: Types::Member) = bool {
+        work.types.list[member.kind].form == ViewForm
+    }
+
+    ends_layout(work: Work::Tables, kind: u32, index: u32) = bool {
+        end = Types::member(work.types, kind, index).offset
+
+        all(
+            0..(work.types.list[kind].member_count - 1),
+            (other) -> Types::member(work.types, kind, other as u32).offset <= end,
+        )
+    }
+
+    moves(work: Work::Tables, kind: u32, index: u32) = bool {
+        _ = is_list(work, Types::member(work.types, kind, index)) or ret false
+        is_followed = index + 1 < work.types.list[kind].member_count
+
+        next_moves = when is_followed {
+            true -> Types::member(work.types, kind, index +% 1).is_behind
+            false -> false
+        }
+
+        next_moves or ends_layout(work, kind, index)
+    } $ {
+        public
+    }
+
+    has_any(work: Work::Tables, kind: u32) = bool {
+        any(0..(work.types.list[kind].member_count - 1), (index) -> moves(work, kind, index as u32))
+    } $ {
+        public
+    }
+
+    list_pieces(
+        change work: Work::Tables,
+        kind: u32,
+        change pieces: Bounded<Piece, most_pieces>,
+    ) = none {
+        entry = work.types.list[kind]
+
+        begin = for index in 0..(entry.member_count - 1), reduce begin: u64 = 0 {
+            member = Types::member(work.types, kind, index as u32)
+
+            has_room = length(pieces) + 3 <= most_pieces
+
+            when moves(work, kind, index as u32) and not has_room {
+                true -> {
+                    Report::no_room(work, entry.node, "layout", "lists that move", most_lists)
+
+                    ret
+                }
+                false -> none
+            }
+
+            when moves(work, kind, index as u32) {
+                true -> {
+                    start: u64 = member.offset / 8
+                    size: u64 = member.width / 8
+                    add_piece(pieces, begin, start -| begin, 0)
+                    add_piece(pieces, start, size, index as u32 +% 1)
+                    start +% size
+                }
+                false -> begin
+            }
+        }
+
+        add_piece(pieces, begin, entry.layout_size -| begin, 0)
+    } $ {
+        public
+    }
+
+    add_piece(change pieces: Bounded<Piece, most_pieces>, start: u64, size: u64, list: u32) = none {
+        when length(pieces) < most_pieces and size > 0 {
+            true -> Bounded::append(
+                pieces,
+                Piece { start = start, size = size, list = list, wire = 0 },
+            )
+            false -> none
+        }
+    }
+
+    bytes_of(change work: Work::Tables, size: u64) = u32 {
+        Types::make_list(work.types, ArrayForm, Types::unsigned_8, max([size, 1]))
+    } $ {
+        public
+    }
+
+    advanced(change work: Work::Tables, wire: u32, by: u32, end: u64) = u32 {
+        least = Wide::add(Builder::low(work, wire), Builder::low(work, by))
+
+        Builder::binary(work, Add, wire, by, least, Wide::from_unsigned(end))
+    } $ {
+        public
+    }
+
+    address_at(change work: Work::Tables, first: u32, wire: u32) = u32 {
+        Builder::binary(work, Add, first, wire, Wide::zero, Builder::address_end(work))
+    } $ {
+        public
+    }
+
+    run_of(
+        change work: Work::Tables,
+        list: Types::Member,
+        counter: Types::Member,
+        stored: u32,
+    ) = u32 {
+        entry = work.types.list[list.kind]
+        count = ListCounts::items_in(work, counter, stored, entry.count)
+
+        bytes_for(work, list, count)
+    } $ {
+        public
+    }
+
+    bytes_for(change work: Work::Tables, list: Types::Member, count: u32) = u32 {
+        entry = work.types.list[list.kind]
+        size = work.types.list[entry.item].size
+        width = Builder::number(work, size)
+        low = Wide::multiply(Builder::low(work, count), Wide::from_unsigned(size))
+        high = Wide::multiply(Builder::high(work, count), Wide::from_unsigned(size))
+
+        Builder::binary(work, Multiply, count, width, low, high)
+    } $ {
+        public
+    }
+
+    copy_run(change work: Work::Tables, node: u32, to: u32, from: u32, run: u32) = none {
+        most = Builder::high(work, run).low
+        kind = Types::make_list(work.types, ViewForm, Types::unsigned_8, max([most, 1]))
+        items = Terms::view_of(kind, from, run, 0)
+        target = Terms::value_of(Types::size_type, to)
+        source = Terms::value_of(Types::size_type, from)
+
+        BoundedCalls::call_prelude(work, node, Words::word_copy_items, [target, source, items])
+    } $ {
+        public
+    }
+
+    wire_of(change work: Work::Tables, pieces: Bounded<Piece, most_pieces>, place: u64) = u32 {
+        for piece in pieces {
+            is_here = piece.start <= place and place < piece.start +% piece.size
+
+            when is_here {
+                true -> {
+                    by = Builder::number(work, place -% piece.start)
+
+                    ret advanced(work, piece.wire, by, place)
+                }
+                false -> none
+            }
+        }
+
+        Builder::number(work, 0)
+    } $ {
+        public
+    }
+
+    covered(
+        change work: Work::Tables,
+        pieces: Bounded<Piece, most_pieces>,
+        first_byte: u32,
+        member: Types::Member,
+    ) = Terms::Term {
+        place: u64 = member.offset / 8
+        first = wire_of(work, pieces, member.sum_from)
+        end = wire_of(work, pieces, place)
+        most: u64 = place -| member.sum_from
+        size = Builder::binary(work, Subtract, end, first, Wide::zero, Wide::from_unsigned(most))
+        kind = Types::make_list(work.types, ViewForm, Types::unsigned_8, max([most, 1]))
+
+        Terms::view_of(kind, address_at(work, first_byte, first), size, 0)
+    } $ {
+        public
+    }
+
+    sum_over(
+        change work: Work::Tables,
+        node: u32,
+        member: Types::Member,
+        bytes: Terms::Term,
+    ) = Terms::Term {
+        word = Tree::child(work.tree, work.tree.nodes[member.node], LayoutChecks::checksum_child)
+        function = Views::sum_function(work, word)
+
+        when function {
+            0 -> {
+                Lookup::unknown(work, member.node, word)
+
+                ret Terms::broken
+            }
+            _ -> none
+        }
+
+        mark: u32 = length(work.terms)
+        Bounded::append(work.terms, bytes)
+        made = Calls::call_known(work, node, function, mark, Wanted::value(0))
+        Bounded::shorten(work.terms, mark)
+
+        made
+    } $ {
+        public
+    }
+}

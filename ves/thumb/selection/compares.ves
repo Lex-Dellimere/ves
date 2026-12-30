@@ -1,0 +1,510 @@
+module Thumb::Selection::Compares {
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::Numbers
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Thumb::Encoding::Registers
+    use Thumb::Selection::Sums
+    use Thumb::Selection::Units
+    use Work
+
+    equal: u8 = 0
+
+    not_equal: u8 = 1 $ {
+        public
+    }
+
+    code_of(condition: Program::Condition) = u8 {
+        when condition {
+            Equal -> 0
+            NotEqual -> 1
+            AboveOrEqual -> 2
+            Below -> 3
+            Above -> 8
+            BelowOrEqual -> 9
+            GreaterOrEqual -> 10
+            Less -> 11
+            Greater -> 12
+            LessOrEqual -> 13
+        }
+    } $ {
+        public
+    }
+
+    test(change work: Work::Tables, operand: u32) = u8 {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when work.thumb.flags_value == value {
+            true -> ret work.thumb.flags_code
+            false -> none
+        }
+
+        is_wide = held.kind == CompareWide
+
+        when (Shape::role_of(work, value), is_wide) {
+            (Joined, true) -> compare_wide(work, held)
+            (Joined, false) -> compare(work, held)
+            _ -> {
+                register = Operands::in_register(work, value)
+
+                when has_open_flags(work, value, register) {
+                    true -> none
+                    false -> Sums::compare_number(work, register, 0)
+                }
+
+                not_equal
+            }
+        }
+    } $ {
+        public
+    }
+
+    compare(change work: Work::Tables, held: Program::Operation) = u8 {
+        when held.kind {
+            FloatCompare -> ret Units::compare(work, held)
+            _ -> none
+        }
+
+        is_swapped = Patterns::faces_other_way(work, held)
+
+        (first, second, condition) = when is_swapped {
+            true -> (held.second, held.first, Patterns::mirrored(held.condition))
+            false -> (held.first, held.second, held.condition)
+        }
+
+        when Operands::number_of(work, second) {
+            Some(number) -> {
+                value = number +% wrap(held.constant, u32)
+
+                ret compare_known(work, first, second, value, condition)
+            }
+            Nothing -> none
+        }
+
+        left = Operands::in_register(work, first)
+
+        when Operands::is_joined(work, second) {
+            true -> {
+                inner = Operands::inner(work, second)
+
+                when Patterns::shifted(work, inner) {
+                    Some(shift) -> {
+                        right = Operands::in_register(work, shift.value)
+
+                        Encoder::logic_shifted(
+                            work,
+                            SubtractLogic,
+                            true,
+                            15,
+                            left,
+                            right,
+                            shift.kind,
+                            shift.by,
+                        )
+                    }
+                    Nothing -> work.thumb.failed = true
+                }
+            }
+            false -> {
+                right = Operands::in_register(work, second)
+
+                when known_order(work, left, right, condition) {
+                    Some(code) -> ret code
+                    Nothing -> Encoder::compare_registers(work, left, right)
+                }
+            }
+        }
+
+        code_of(condition)
+    } $ {
+        public
+    }
+
+    known_order(
+        work: Work::Tables,
+        left: u8,
+        right: u8,
+        condition: Program::Condition,
+    ) = Maybe<u8> {
+        to = work.thumb.flags_register
+        _ = (Encoder::has_flags(work, to) and right != to) or ret Nothing
+        first = work.thumb.flags_first
+        second = work.thumb.flags_second
+
+        when work.thumb.flags_origin {
+            Difference -> when left == first and right == second {
+                true -> Some(code_of(condition))
+                false -> Nothing
+            }
+            Sum -> when left == to and (right == first or right == second) {
+                true -> carry_code(condition)
+                false -> Nothing
+            }
+            OtherResult -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    carry_code(condition: Program::Condition) = Maybe<u8> {
+        when condition {
+            Below -> Some(2)
+            AboveOrEqual -> Some(3)
+            _ -> Nothing
+        }
+    }
+
+    has_open_flags(work: Work::Tables, value: u32, register: u8) = bool {
+        Encoder::has_flags(work, register) and not Builder::is_secret(work, value)
+    }
+
+    flags_for(condition: Program::Condition) = Maybe<u8> {
+        when condition {
+            Equal -> Some(0)
+            BelowOrEqual -> Some(0)
+            NotEqual -> Some(1)
+            Above -> Some(1)
+            Less -> Some(4)
+            GreaterOrEqual -> Some(5)
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    compare_known(
+        change work: Work::Tables,
+        first: u32,
+        second: u32,
+        value: u32,
+        condition: Program::Condition,
+    ) = u8 {
+        when value == 0 and Operands::is_joined(work, first) {
+            true -> ret test_bits(work, Operands::inner(work, first), condition)
+            false -> none
+        }
+
+        when (condition, value) {
+            (Below, 1) -> ret compare_known(work, first, second, 0, Equal)
+            (AboveOrEqual, 1) -> ret compare_known(work, first, second, 0, NotEqual)
+            (BelowOrEqual, 0) -> ret compare_known(work, first, second, 0, Equal)
+            (Above, 0) -> ret compare_known(work, first, second, 0, NotEqual)
+            _ -> none
+        }
+
+        left = Operands::in_register(work, first)
+
+        when value == 0 and has_open_flags(work, first, left) {
+            true -> when flags_for(condition) {
+                Some(code) -> ret code
+                Nothing -> none
+            }
+            false -> none
+        }
+
+        nearer: Program::Condition = when condition {
+            Below -> BelowOrEqual
+            AboveOrEqual -> Above
+            Less -> LessOrEqual
+            GreaterOrEqual -> Greater
+            _ -> condition
+        }
+
+        when value == 256 and nearer != condition {
+            true -> {
+                Sums::compare_number(work, left, 255)
+
+                ret code_of(nearer)
+            }
+            false -> none
+        }
+
+        when Immediates::fits_compare(value) {
+            true -> Sums::compare_number(work, left, value)
+            false -> {
+                right = Operands::in_register(work, second)
+                Encoder::compare_registers(work, left, right)
+            }
+        }
+
+        code_of(condition)
+    } $ {
+        depth 16
+    }
+
+    test_bits(
+        change work: Work::Tables,
+        held: Program::Operation,
+        condition: Program::Condition,
+    ) = u8 {
+        (first, second) = Patterns::ordered(work, held)
+        left = Operands::in_register(work, first)
+
+        when Operands::number_of(work, second) {
+            Some(mask) -> test_mask(work, left, second, mask, condition)
+            Nothing -> {
+                right = Operands::in_register(work, second)
+                test_registers(work, left, right)
+                code_of(condition)
+            }
+        }
+    }
+
+    test_registers(change work: Work::Tables, left: u8, right: u8) = none {
+        when Encoder::is_low(left) and Encoder::is_low(right) {
+            true -> Encoder::short_logic(work, 8, left, right)
+            false -> Encoder::logic_shifted(work, AndLogic, true, 15, left, right, LeftShift, 0)
+        }
+    }
+
+    test_mask(
+        change work: Work::Tables,
+        left: u8,
+        second: u32,
+        mask: u32,
+        condition: Program::Condition,
+    ) = u8 {
+        power = Immediates::power_of(mask)
+        count = Immediates::low_bits(mask)
+        may_shift = Encoder::is_low(left) and (power < 32 or count > 0)
+
+        spare = when may_shift {
+            true -> Registers::low_spare(work)
+            false -> Nothing
+        }
+
+        when spare {
+            Some(held) -> {
+                when power < 32 {
+                    true -> {
+                        Encoder::short_shift(work, LeftShift, held, left, 31 -% power)
+
+                        ret when condition {
+                            Equal -> 5
+                            _ -> 4
+                        }
+                    }
+                    false -> {
+                        Encoder::short_shift(work, LeftShift, held, left, 32 -% count)
+
+                        ret code_of(condition)
+                    }
+                }
+            }
+            Nothing -> none
+        }
+
+        when Immediates::encode(mask) {
+            Some(field) -> Encoder::logic_number(work, AndLogic, true, 15, left, field)
+            Nothing -> {
+                right = Operands::in_register(work, second)
+                test_registers(work, left, right)
+            }
+        }
+
+        code_of(condition)
+    }
+
+    type Side: record {
+        is_number: bool
+        number: u32
+        register: u8
+    }
+
+    side_of(change work: Work::Tables, operand: u32, is_low: bool) = Side {
+        when Operands::number_of(work, operand) {
+            Some(value) -> {
+                fits = Immediates::fits(value) or (is_low and Immediates::fits_compare(value))
+
+                when fits {
+                    true -> ret Side { is_number = true, number = value, register = 0 }
+                    false -> none
+                }
+            }
+            Nothing -> none
+        }
+
+        register = Operands::in_register(work, operand)
+
+        Side { is_number = false, number = 0, register = register }
+    }
+
+    compare_side(change work: Work::Tables, first: u8, second: Side) = none {
+        when second.is_number {
+            true -> Sums::compare_number(work, first, second.number)
+            false -> Encoder::compare_registers(work, first, second.register)
+        }
+    }
+
+    compare_wide(change work: Work::Tables, held: Program::Operation) = u8 {
+        lower = work.program.operations[held.third]
+        low_first = Operands::in_register(work, lower.first)
+        low_second = side_of(work, lower.second, true)
+        high_first = Operands::in_register(work, held.first)
+        high_second = side_of(work, held.second, false)
+        compare_side(work, low_first, low_second)
+
+        when held.condition == Equal or held.condition == NotEqual {
+            true -> {
+                Encoder::choose(work, equal, false)
+                compare_side(work, high_first, high_second)
+
+                ret code_of(held.condition)
+            }
+            false -> none
+        }
+
+        rest = Registers::spare(work)
+
+        when high_second.is_number {
+            true -> when Immediates::encode(high_second.number) {
+                Some(field) -> Encoder::logic_number(
+                    work,
+                    SubtractCarryLogic,
+                    true,
+                    rest,
+                    high_first,
+                    field,
+                )
+                Nothing -> work.thumb.failed = true
+            }
+            false -> Encoder::logic_shifted(
+                work,
+                SubtractCarryLogic,
+                true,
+                rest,
+                high_first,
+                high_second.register,
+                LeftShift,
+                0,
+            )
+        }
+
+        code_of(held.condition)
+    } $ {
+        public
+    }
+
+    write_truth(change work: Work::Tables, number: u32, code: u8) = none {
+        to = Operands::target(work, number)
+        Encoder::choose(work, code, true)
+        work.thumb.in_choice = true
+        Numbers::load(work, to, 1)
+        Numbers::load(work, to, 0)
+        work.thumb.in_choice = false
+        Operands::keep(work, number, to)
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        code = when held.kind {
+            CompareWide -> compare_wide(work, held)
+            _ -> compare(work, held)
+        }
+
+        write_truth(work, number, code)
+    } $ {
+        public
+    }
+
+    select(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when work.thumb.flags_value {
+            0 -> none
+            _ -> work.thumb.keeps_flags = true
+        }
+
+        when Units::select(work, number, held) {
+            true -> ret
+            false -> none
+        }
+
+        test_value = Shape::source(work, held.first)
+
+        early_code = when work.thumb.is_crowded {
+            true -> test(work, held.first)
+            false -> 0
+        }
+
+        when work.thumb.is_crowded {
+            true -> {
+                work.thumb.keeps_flags = true
+                work.thumb.taken = 0
+            }
+            false -> none
+        }
+
+        one = choice_of(work, held.second)
+        two = choice_of(work, held.third)
+
+        code = when work.thumb.is_crowded {
+            true -> early_code
+            false -> test(work, held.first)
+        }
+
+        work.thumb.keeps_flags = true
+        to = Operands::target(work, number)
+        one_there = not one.is_number and one.register == to
+        two_there = not two.is_number and two.register == to
+
+        when (one_there, two_there) {
+            (true, true) -> none
+            (false, true) -> {
+                Encoder::choose(work, code, false)
+                move_choice(work, to, one)
+            }
+            (true, false) -> {
+                Encoder::choose(work, code ^ 1, false)
+                move_choice(work, to, two)
+            }
+            (false, false) -> {
+                Encoder::choose(work, code, true)
+                move_choice(work, to, one)
+                move_choice(work, to, two)
+            }
+        }
+
+        Operands::keep(work, number, to)
+        work.thumb.keeps_flags = false
+        is_joined = Operands::is_joined(work, test_value)
+
+        work.thumb.flags_value = when is_joined and work.thumb.flags_value == 0 {
+            true -> test_value
+            false -> 0
+        }
+
+        work.thumb.flags_code = code
+    } $ {
+        public
+    }
+
+    choice_of(change work: Work::Tables, operand: u32) = Side {
+        when Operands::number_of(work, operand) {
+            Some(value) -> when Immediates::fits_move(value) {
+                true -> ret Side { is_number = true, number = value, register = 0 }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        register = Operands::in_register(work, operand)
+
+        Side { is_number = false, number = 0, register = register }
+    }
+
+    move_choice(change work: Work::Tables, to: u8, from: Side) = none {
+        work.thumb.in_choice = true
+
+        when from.is_number {
+            true -> Numbers::load(work, to, from.number)
+            false -> Encoder::move(work, to, from.register)
+        }
+
+        work.thumb.in_choice = false
+    }
+}

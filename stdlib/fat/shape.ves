@@ -1,0 +1,257 @@
+@module """
+Where the tables, the folders and the files of a volume lie, as its first block tells it.
+"""
+module FAT::Shape {
+    type Kind: choice -> u8 {
+        NoKind
+        FAT16
+        FAT32
+    } $ {
+        public
+    }
+
+    @type """
+    A cluster has 1 << shift blocks, and the first one has the number 2.
+    """
+    type Shift: u8 ? 0..7 $ {
+        public
+    }
+
+    @type """
+    root is a block in FAT16 and a cluster in FAT32. notes is the block with the number of free
+    clusters, or 0. Blocks count from the start of the card.
+    """
+    type Shape: record {
+        kind: Kind
+        shift: Shift
+        tables: u8
+        first_table: u32
+        table_blocks: u32
+        root: u32
+        root_blocks: u32
+        first_data: u32
+        last_cluster: u32
+        notes: u32
+    } $ {
+        public
+    }
+
+    type Start: layout {
+        block_size: u16 at byte 11
+        cluster_blocks: u8 at byte 13
+        reserved: u16 at byte 14
+        tables: u8 at byte 16
+        root_entries: u16 at byte 17
+        small_total: u16 at byte 19
+        small_table: u16 at byte 22
+        total: u32 at byte 32
+        table_blocks: u32 at byte 36
+        flags: u16 at byte 40
+        version: u16 at byte 42
+        root: u32 at byte 44
+        notes: u16 at byte 48
+    }
+
+    @type """
+    What a first block says before anything rests on it. before counts the blocks in front of the
+    files, and clusters those that the volume and its table both have.
+    """
+    type Claim: record {
+        start: Start
+        total: u32
+        table_blocks: u32
+        root_blocks: u32
+        before: u64
+        shift: Shift
+    }
+
+    is_marked(block: [u8; 512]) = bool {
+        block[510] == 0x55 and block[511] == 0xAA
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the first block of a volume that begins at a block of a card with count blocks. Gives
+    Nothing for FAT12, exFAT and all else.
+    """
+    read(block: [u8; 512], first: u32, count: u32) = Maybe<Shape> {
+        _ = is_marked(block) or ret Nothing
+
+        claim = when read_claim(block) {
+            Some(claim) -> claim
+            Nothing -> ret Nothing
+        }
+
+        _ = (first as u64) + claim.total <= count or ret Nothing
+
+        when claim.start.small_table {
+            0 -> shape_fat32(claim, first)
+            _ -> shape_fat16(claim, first)
+        }
+    } $ {
+        public
+    }
+
+    read_claim(block: [u8; 512]) = Maybe<Claim> {
+        start = when Start::view(block[0..49]) {
+            Ok(start) -> start
+            Bad(_) -> ret Nothing
+        }
+
+        shift = when find_shift(start.cluster_blocks) {
+            Some(shift) -> shift
+            Nothing -> ret Nothing
+        }
+
+        total: u32 = when start.small_total {
+            0 -> start.total
+            few -> few
+        }
+
+        table_blocks: u32 = when start.small_table {
+            0 -> start.table_blocks
+            few -> few
+        }
+
+        root_blocks: u32 = (start.root_entries + 15) / 16
+        before: u64 = start.reserved + ((table_blocks as u64) * start.tables) + root_blocks
+        has_tables = start.reserved > 0 and start.tables > 0 and table_blocks > 0
+
+        when has_tables and start.block_size == 512 and before < total {
+            true -> Some(Claim {
+                start = start,
+                total = total,
+                table_blocks = table_blocks,
+                root_blocks = root_blocks,
+                before = before,
+                shift = shift,
+            })
+            false -> Nothing
+        }
+    }
+
+    find_shift(blocks: u8) = Maybe<Shift> {
+        when blocks {
+            1 -> Some(0)
+            2 -> Some(1)
+            4 -> Some(2)
+            8 -> Some(3)
+            16 -> Some(4)
+            32 -> Some(5)
+            64 -> Some(6)
+            128 -> Some(7)
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    Counts the clusters that lie on the volume and have an entry in its table.
+    """
+    count_clusters(claim: Claim, entries: u32) = u32 {
+        on_volume = (claim.total -| clamp(claim.before, u32)) >> claim.shift
+        in_table = clamp((claim.table_blocks as u64) * entries, u32) -| 2
+
+        min([on_volume, in_table])
+    }
+
+    shape_fat16(claim: Claim, first: u32) = Maybe<Shape> {
+        clusters = count_clusters(claim, 256)
+
+        when clusters {
+            4085..65_524 if claim.root_blocks > 0 -> {
+                first_table = first +% claim.start.reserved
+                root = first_table +% (claim.table_blocks *% claim.start.tables)
+
+                Some(Shape {
+                    kind = FAT16,
+                    shift = claim.shift,
+                    tables = claim.start.tables,
+                    first_table = first_table,
+                    table_blocks = claim.table_blocks,
+                    root = root,
+                    root_blocks = claim.root_blocks,
+                    first_data = root +% claim.root_blocks,
+                    last_cluster = clusters +| 1,
+                    notes = 0,
+                })
+            }
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    Bit 7 of the flags says that only one table is in use, and the lowest bits say which.
+    """
+    shape_fat32(claim: Claim, first: u32) = Maybe<Shape> {
+        clusters = min([count_clusters(claim, 128), 0x0FFF_FFF5])
+        is_plain = claim.start.version == 0 and claim.root_blocks == 0
+        is_inside = claim.start.root >= 2 and claim.start.root <= clusters +| 1
+
+        when is_plain and is_inside {
+            true -> none
+            false -> ret Nothing
+        }
+
+        first_table = first +% claim.start.reserved
+        first_data = first_table +% (claim.table_blocks *% claim.start.tables)
+
+        (tables, table) = when claim.start.flags & 0x80 {
+            0 -> (claim.start.tables, 0 as u32)
+            _ -> (1 as u8, (claim.start.flags & 0x0F) as u32)
+        }
+
+        has_notes = claim.start.notes > 0 and claim.start.notes < claim.start.reserved
+
+        notes: u32 = when has_notes {
+            true -> first +% claim.start.notes
+            false -> 0
+        }
+
+        when table < claim.start.tables {
+            true -> Some(Shape {
+                kind = FAT32,
+                shift = claim.shift,
+                tables = tables,
+                first_table = first_table +% (claim.table_blocks *% table),
+                table_blocks = claim.table_blocks,
+                root = claim.start.root,
+                root_blocks = 0,
+                first_data = first_data,
+                last_cluster = clusters +| 1,
+                notes = notes,
+            })
+            false -> Nothing
+        }
+    }
+
+    has_cluster(shape: Shape, cluster: u32) = bool {
+        cluster >= 2 and cluster <= shape.last_cluster
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the first block of a cluster.
+    """
+    find_cluster(shape: Shape, cluster: u32) = u32 {
+        shape.first_data +% ((cluster -% 2) << shape.shift)
+    } $ {
+        public
+    }
+
+    count_blocks(shape: Shape) = u32 ! 1..128 {
+        when shape.shift {
+            0 -> 1
+            1 -> 2
+            2 -> 4
+            3 -> 8
+            4 -> 16
+            5 -> 32
+            6 -> 64
+            7 -> 128
+        }
+    } $ {
+        public
+    }
+}

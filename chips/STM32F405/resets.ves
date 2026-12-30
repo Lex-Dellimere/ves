@@ -1,0 +1,144 @@
+@module """
+What the build writes into the registers of the chip after a fault, before on start runs again. It runs
+at build time, and the program holds only the writes.
+"""
+module Resets {
+    use Wiring
+
+    all: u32 = 0xFFFF_FFFF
+
+    @doc """
+    Registers of a port: at byte 24 one bit for each pin to set and, 16 bits higher, one to clear.
+    """
+    level_changes: u32 = 24
+
+    set_level(change plan: Wiring::Plan, pin: u32, is_high: bool) = none {
+        bit = Wiring::shifted(1, pin & 15)
+
+        set: u32 = when is_high {
+            true -> bit
+            false -> bit << 16
+        }
+
+        address = (pin & 0xFFFF_FFF0) +% level_changes
+        Wiring::add(plan, 0, Wiring::Write { address = address, clear = all, set = set })
+    }
+
+    @function """
+    Where a device has the bit that turns it off. Nothing for a device that has none, or that would
+    reset the board when it is written.
+    """
+    switch_of(device: u32) = Maybe<u32> {
+        when device {
+            0x4001_1000 -> Some(device +% 12)
+            0x4001_1400 -> Some(device +% 12)
+            0x4000_4400..0x4000_53FF -> Some(device +% 12)
+            0x4001_2000..0x4001_22FF -> Some(device +% 8)
+            0x4000_0000..0x4000_23FF -> Some(device)
+            0x4000_3800..0x4000_3FFF -> Some(device)
+            0x4000_5400..0x4000_5FFF -> Some(device)
+            0x4000_7400 -> Some(device)
+            0x4001_0000..0x4001_07FF -> Some(device)
+            0x4001_3000 -> Some(device)
+            0x4001_4000..0x4001_4BFF -> Some(device)
+            0x5006_0800 -> Some(device)
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    Says whether other reactors may use what the reset bit of this device resets: a port of pins, a DMA
+    controller, the three converters, the power controller, and the lines of pins.
+    """
+    is_shared(device: u32) = bool {
+        when device {
+            0x4002_0000..0x4002_23FF -> true
+            0x4002_6000..0x4002_67FF -> true
+            0x4001_2000..0x4001_23FF -> true
+            0x4001_3800..0x4001_3FFF -> true
+            0x4000_7000 -> true
+            _ -> false
+        }
+    }
+
+    @doc """
+    The reset register of a device lies this far before its clock register, with the same bit.
+    """
+    before_clocks: u32 = 0x20
+
+    pulse(change plan: Wiring::Plan, first: u32, device: u32, is_set: bool) = none {
+        when is_shared(device) {
+            true -> ret
+            false -> none
+        }
+
+        when Wiring::clock_of(device) {
+            Some(clock) -> {
+                bit = Wiring::shifted(1, clock.bit)
+                address = clock.register -% before_clocks
+
+                write = when is_set {
+                    true -> Wiring::Write { address = address, clear = 0, set = bit }
+                    false -> Wiring::Write { address = address, clear = bit, set = 0 }
+                }
+
+                Wiring::add(plan, first, write)
+            }
+            Nothing -> none
+        }
+    }
+
+    is_device(given: Wiring::Use) = bool {
+        given.action == Wiring::use_device or given.action == Wiring::use_pulses
+    }
+
+    @function """
+    Gives the writes for the pins and devices of one reactor: each output to its level, each device off,
+    then its reset, and last the start of the timers that make pulses.
+    """
+    recover(uses: [Wiring::Use; ..256]) = Wiring::Plan {
+        var made: Wiring::Plan = Wiring::Plan { writes = Bounded(), refused = 0 }
+
+        for given in uses {
+            when given.action {
+                ^Wiring::use_output -> set_level(made, given.pin, false)
+                ^Wiring::use_output_high -> set_level(made, given.pin, true)
+                ^Wiring::use_open_drain -> set_level(made, given.pin, true)
+                ^Wiring::use_two_way -> Wiring::set_mode(made, 0, given)
+                _ -> none
+            }
+        }
+
+        for given in uses {
+            when (is_device(given), switch_of(given.device)) {
+                (true, Some(address)) -> {
+                    write = Wiring::Write { address = address, clear = all, set = 0 }
+                    Wiring::add(made, 0, write)
+                }
+                _ -> none
+            }
+        }
+
+        for is_set in [true, false] {
+            first: u32 = length(made.writes)
+
+            for given in uses {
+                when is_device(given) {
+                    true -> pulse(made, first, given.device, is_set)
+                    false -> none
+                }
+            }
+        }
+
+        last: u32 = length(made.writes)
+
+        for given in uses {
+            when given.action {
+                ^Wiring::use_pulses -> Wiring::start_pulses(made, last, given.device)
+                _ -> none
+            }
+        }
+
+        made
+    }
+}

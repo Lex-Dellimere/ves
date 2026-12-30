@@ -1,0 +1,267 @@
+module Check::Reactions::Channels {
+    use Check::Memory::Buffers
+    use Check::Calling::Functions
+    use Check::Naming::Scope
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Hold: record {
+        token: u32
+        channel: u32
+    } $ {
+        public
+    }
+
+    is_channel(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        entry.form == HandleForm and entry.word == Words::name_dma_channel
+    } $ {
+        public
+    }
+
+    note(change work: Work::Tables, index: u32, mark: u32, result: u32) = none {
+        held = work.signatures.list[index]
+        word = work.names.list[held.declaration].word
+        is_library = Buffers::is_transfer(work, held.declaration)
+        gives_token = Buffers::is_token(work, Functions::result_kind(work, index))
+        ends = word == Words::word_finish or word == Words::word_abort or word == Words::word_halt
+        is_end = is_library and ends
+
+        when (is_end, gives_token) {
+            (true, _) -> {
+                token = work.terms[mark]
+                free(work, token)
+            }
+            (false, true) -> hold(work, index, mark, (result, is_library))
+            (false, false) -> none
+        }
+    } $ {
+        public
+    }
+
+    hold(change work: Work::Tables, index: u32, mark: u32, given: (u32, bool)) = none {
+        (result, is_library) = given
+        held = work.signatures.list[index]
+        item = work.tree.nodes[work.names.list[held.declaration].node]
+
+        for place in 0..(held.count - 1) {
+            term = work.terms[mark + place]
+            parameter = work.tree.nodes[Functions::parameter_node(work, item, place)]
+            is_given = is_library or parameter.value == Tree::mode_take
+
+            when is_given and term.local != 0 and is_channel(work, term.kind) {
+                true -> {
+                    work.locals[term.local].moved = true
+                    work.locals[term.local].is_transferred = true
+                    token = Builder::source_of(work, result)
+                    Bounded::append(work.holds, Hold { token = token, channel = term.local })
+                }
+                false -> none
+            }
+        }
+    }
+
+    channel_of(work: Work::Tables, value: u32) = u32 {
+        source = Builder::source_of(work, value)
+
+        for index in 1..length(work.holds) {
+            when work.holds[index - 1].token == source {
+                true -> ret work.holds[index - 1].channel
+                false -> none
+            }
+        }
+
+        operation = work.program.operations[source]
+
+        when operation.kind == Merge and operation.second > 0 {
+            true -> none
+            false -> ret 0
+        }
+
+        first = channel_of(work, work.program.operands[operation.first +% 1])
+
+        is_shared = all(
+            1..operation.second,
+            (path) -> (channel_of(
+                    work,
+                    work.program.operands[operation.first +% (2 *% wrap(path, u32)) -% 1],
+                ) == first),
+        )
+
+        when is_shared {
+            true -> first
+            false -> 0
+        }
+    } $ {
+        depth 64
+    }
+
+    free(change work: Work::Tables, token: Terms::Term) = none {
+        when channel_of(work, token.value) {
+            0 -> free_lent(work)
+            channel -> release(work, channel)
+        }
+    }
+
+    several: u32 = 0xFFFF_FFFF
+
+    holds_token(work: Work::Tables, number: usize, owner: u32) = bool {
+        member = work.members[number]
+
+        when member.owner == owner and member.declaration != 0 {
+            true -> none
+            false -> ret false
+        }
+
+        local = work.locals[member.local]
+
+        Buffers::is_token(work, local.kind) and local.form == ValueLocal
+    }
+
+    hold_tokens(change work: Work::Tables, owner: u32) = none {
+        for index in 0..(length(work.members) - 1) {
+            channel = work.members[index].channel
+            is_known = channel != 0 and channel != several
+
+            when is_known and holds_token(work, index, owner) {
+                true -> {
+                    value = work.locals[work.members[index].local].value
+                    token = Builder::source_of(work, value)
+                    held = work.members[channel -% 1].local
+                    Bounded::append(work.holds, Hold { token = token, channel = held })
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_tokens(change work: Work::Tables, owner: u32) = none {
+        for index in 0..(length(work.members) - 1) {
+            when holds_token(work, index, owner) {
+                true -> {
+                    local = work.locals[work.members[index].local]
+
+                    when (local.moved, work.making.is_start) {
+                        (true, _) -> none
+                        (false, true) -> learn_channel(work, index, channel_of(work, local.value))
+                        (false, false) -> inspect_token(work, index, local)
+                    }
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    learn_channel(change work: Work::Tables, number: usize, held: u32) = none {
+        owner = work.members[number].owner
+
+        found = for index in 1..length(work.members), reduce place: u32 = several {
+            member = work.members[index - 1]
+
+            when held != 0 and member.owner == owner and member.local == held {
+                true -> index as u32
+                false -> place
+            }
+        }
+
+        known = work.members[number].channel
+
+        work.members[number].channel = when known == 0 or known == found {
+            true -> found
+            false -> several
+        }
+    }
+
+    inspect_token(change work: Work::Tables, number: usize, local: Scope::Local) = none {
+        member = work.members[number]
+
+        lent = count(
+            work.members,
+            (one) -> (one.owner == member.owner and one.is_lent and
+                is_channel(work, work.locals[one.local].kind)),
+        )
+
+        when member.channel == 0 or member.channel == several or lent < 2 {
+            true -> ret
+            false -> none
+        }
+
+        channel = work.members[member.channel -% 1]
+
+        when channel_of(work, local.value) == channel.local {
+            true -> none
+            false -> {
+                Report::start(work, 1001, work.making.reaction_node)
+                Report::word(work, local.word)
+                Report::add(work, " may hold another channel than ")
+                Report::word(work, work.locals[channel.local].word)
+                Report::add(work, " when this reaction ends")
+                Report::end_title(work)
+                Report::add(work, "help: each transfer of ")
+                Report::word(work, local.word)
+                Report::add(work, " can start on ")
+                Report::word(work, work.locals[channel.local].word)
+                Report::add(work, ", as the one in on start does\n")
+                Report::finish(work)
+            }
+        }
+    }
+
+    release(change work: Work::Tables, number: u32) = none {
+        work.locals[number].moved = false
+        work.locals[number].is_transferred = false
+    }
+
+    free_lent(change work: Work::Tables) = none {
+        lent = count(0..(length(work.locals) - 1), (number) -> is_lent(work, number as u32))
+
+        when lent {
+            1 -> for number in 0..(length(work.locals) - 1) {
+                when is_lent(work, number as u32) {
+                    true -> release(work, number as u32)
+                    false -> none
+                }
+            }
+            _ -> none
+        }
+    }
+
+    is_lent(work: Work::Tables, number: u32) = bool {
+        local = work.locals[number]
+
+        local.was_lent and local.moved and is_channel(work, local.kind)
+    }
+
+    may_stay_away(work: Work::Tables, local: Scope::Local) = bool {
+        when is_channel(work, local.kind) or Buffers::is_buffer(work, local.kind) {
+            true -> local.is_transferred and (work.making.is_start or local.was_lent)
+            false -> local.is_transferred
+        }
+    } $ {
+        public
+    }
+
+    note_member(change work: Work::Tables, number: u32) = none {
+        local = work.locals[work.members[number].local]
+        is_buffer = Buffers::is_buffer(work, local.kind) and local.is_transferred
+        is_away = local.moved and (is_buffer or is_channel(work, local.kind))
+
+        when work.making.is_start and is_away {
+            true -> work.members[number].is_lent = true
+            false -> none
+        }
+    } $ {
+        public
+    }
+}

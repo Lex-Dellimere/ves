@@ -1,0 +1,240 @@
+@module """
+The check of ML-DSA signatures of FIPS 204 for the sets 44, 65 and 87, with a context.
+"""
+module Crypto::MLDSA {
+    use Crypto::MLDSASets
+    use Crypto::Parts::MLDSAChallenge
+    use Crypto::Parts::MLDSAField
+    use Crypto::Parts::MLDSAHints
+    use Crypto::Parts::MLDSAPolynomials
+    use Crypto::Secrets
+    use Crypto::SHAKE256
+
+    @type """
+    A check that is still taking the message. finish ends it.
+    """
+    type Verifier: record {
+        level: MLDSASets::Level
+        digest: [u8; 64]
+        fits: bool
+        hasher: SHAKE256::Message
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @function """
+    Ends a check with no answer.
+    """
+    forget(take verifier: Verifier) = none {
+        Verifier { hasher } = verifier
+
+        SHAKE256::forget_message(hasher)
+    } $ {
+        public
+    }
+
+    hash_key(key: [u8; ..1_073_741_824]) = [u8; 64] {
+        var hasher = SHAKE256::start()
+        SHAKE256::add(hasher, key)
+
+        take_first_64(hasher)
+    }
+
+    @function """
+    Starts the check of a signature under a public key. finish refuses a key of the wrong length and
+    a context of more than 255 bytes.
+    """
+    start(
+        level: MLDSASets::Level,
+        key: [u8; ..1_073_741_824],
+        context: [u8; ..1_073_741_824],
+    ) = Verifier {
+        var verifier = Verifier {
+            level = level,
+            digest = hash_key(key),
+            fits = length(key) == MLDSASets::count_key_bytes(level) and length(context) <= 255,
+            hasher = SHAKE256::start(),
+        }
+
+        SHAKE256::add(verifier.hasher, verifier.digest)
+        SHAKE256::add(verifier.hasher, [0, wrap(length(context), u8)])
+        SHAKE256::add(verifier.hasher, context)
+
+        verifier
+    } $ {
+        public
+    }
+
+    @function """
+    Adds bytes of the message.
+    """
+    add(change verifier: Verifier, message: [u8; ..1_073_741_824]) = none {
+        SHAKE256::add(verifier.hasher, message)
+    } $ {
+        public
+    }
+
+    add_high_parts(
+        change hasher: SHAKE256::Message,
+        total: [MLDSAField::Coefficient; 256],
+        signature: [u8; ..1_073_741_824],
+        level: MLDSASets::Level,
+        row: usize,
+    ) = none ? row <= 7 {
+        var hints = MLDSAHints::read_hints(signature, level, row)
+
+        for group in 0..63 {
+            var word: u32 = 0
+
+            for place in 0..3 {
+                index: usize = (group * 4) + place
+                hinted = MLDSAHints::is_hinted(hints, signature, index)
+                high: u32 = MLDSAHints::find_high_part(total[index], hinted, level)
+                word = word | (high << (place * level.high_width))
+            }
+
+            bytes: [u8; 3] = [wrap(word, u8), wrap(word >> 8, u8), wrap(word >> 16, u8)]
+            SHAKE256::add(hasher, bytes[0..((level.high_width / 2) - 1)])
+        }
+    }
+
+    fill_row(
+        change total: [MLDSAField::Coefficient; 256],
+        change other: [MLDSAField::Coefficient; 256],
+        level: MLDSASets::Level,
+        key: [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+        challenge: MLDSAChallenge::Challenge,
+        row: usize,
+    ) = bool ? row <= 7 and length(key) >= 32 {
+        seed: [u8; 32] = map(0..31, (index) -> key[index])
+        total = map(0..255, (_) -> 0)
+
+        for column in 0..(level.columns - 1) {
+            when MLDSASets::load_response(other, signature, column, level) {
+                true -> none
+                false -> ret false
+            }
+
+            MLDSAPolynomials::transform(other)
+            MLDSAPolynomials::add_entry(total, seed, wrap(column, u8), wrap(row, u8), other)
+        }
+
+        MLDSAPolynomials::turn_back(total)
+
+        when MLDSASets::load_key(other, key, row) {
+            true -> none
+            false -> ret false
+        }
+
+        MLDSAChallenge::subtract_product(total, challenge, other)
+
+        true
+    }
+
+    find_challenge(
+        level: MLDSASets::Level,
+        message: [u8; 64],
+        key: [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+    ) = Maybe<[u8; 64]> ? length(key) >= 32 {
+        challenge = when level.challenge <= length(signature) {
+            true -> {
+                MLDSAChallenge::make_challenge(signature[0..(level.challenge - 1)], level.ones)
+            }
+            false -> ret Nothing
+        }
+
+        var hasher = SHAKE256::start()
+        SHAKE256::add(hasher, message)
+        var total: [MLDSAField::Coefficient; 256] = map(0..255, (_) -> 0)
+        var other: [MLDSAField::Coefficient; 256] = map(0..255, (_) -> 0)
+
+        for row in 0..(level.rows - 1) {
+            when fill_row(total, other, level, key, signature, challenge, row) {
+                true -> add_high_parts(hasher, total, signature, level, row)
+                false -> ret Nothing
+            }
+        }
+
+        Some(take_first_64(hasher))
+    }
+
+    take_first_64(take message: SHAKE256::Message) = [u8; 64] {
+        var stream = SHAKE256::finish(message)
+        var filled: secret [u8; 64] = map(0..63, (_) -> 0)
+        SHAKE256::read(stream, filled)
+
+        declassify(filled)
+    }
+
+    starts_with(bytes: [u8; ..1_073_741_824], wanted: [u8; ..1_073_741_824]) = bool {
+        when length(wanted) <= length(bytes) {
+            true -> Secrets::is_equal(bytes[0..(length(wanted) - 1)], wanted)
+            false -> false
+        }
+    }
+
+    finish_digest(take verifier: Verifier) = [u8; 64] {
+        Verifier { hasher } = verifier
+
+        take_first_64(hasher)
+    }
+
+    @function """
+    Ends a check. Gives true only when the signature is right for the key, the context and the
+    message. Both lists are read several times, so they must lie where nothing else can change them.
+    """
+    finish(
+        take verifier: Verifier,
+        key: [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+    ) = bool {
+        level = verifier.level
+
+        when verifier.fits and length(signature) == MLDSASets::count_signature_bytes(level) {
+            true -> none
+            false -> ret false
+        }
+
+        when hash_key(key) == verifier.digest and MLDSAHints::are_right(signature, level) {
+            true -> none
+            false -> ret false
+        }
+
+        when length(key) >= 32 {
+            true -> none
+            false -> ret false
+        }
+
+        message = finish_digest(verifier)
+
+        when find_challenge(level, message, key, signature) {
+            Some(found) -> starts_with(signature, found[0..(level.challenge - 1)])
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Checks the signature of a whole message.
+    """
+    verify(
+        level: MLDSASets::Level,
+        key: [u8; ..1_073_741_824],
+        message: [u8; ..1_073_741_824],
+        context: [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+    ) = bool {
+        var verifier = start(level, key, context)
+        add(verifier, message)
+
+        finish(verifier, key, signature)
+    } $ {
+        public
+    }
+}

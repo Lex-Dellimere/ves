@@ -1,0 +1,233 @@
+module Translate::Writing::PlaceWriter {
+    use Translate::Reading::BasicTypes
+    use Translate::Writing::CallWriter
+    use Translate::Reading::CTypes
+    use Translate::Writing::ExpressionWriter
+    use Translate::Failing
+    use Translate::Writing::Output
+    use Translate::Writing::PointerWriter
+    use Translate::Reading::Replacing
+    use Translate::Store
+    use Translate::Writing::TypeWriter
+    use Translate::Study::Walking
+
+    write_state(change store: Store::Table, module_number: u32) = none {
+        when module_number == store.module_number {
+            true -> none
+            false -> {
+                Output::write_word(store, store.modules[module_number].word)
+                Output::write(store, "_")
+            }
+        }
+
+        Output::write(store, "state")
+    } $ {
+        public
+    }
+
+    write_symbol(change store: Store::Table, number: u32, token: u32) = none {
+        symbol = store.symbols[number]
+        store.symbols[number].is_used = true
+
+        when symbol.reason {
+            0 -> none
+            _ -> Failing::fail_as(store, token, symbol.reason)
+        }
+
+        when (symbol.kind, symbol.is_state) {
+            (GlobalSymbol, false) if symbol.device != 0 -> Output::write_word(store, symbol.name)
+            (GlobalSymbol, true) -> {
+                write_state(store, symbol.module_number)
+                Output::write(store, ".")
+                Output::write_word(store, symbol.name)
+            }
+            (GlobalSymbol, false) if symbol.device == 0 -> {
+                when symbol.is_defined {
+                    true -> none
+                    false -> Failing::fail(
+                        store,
+                        token,
+                        "nothing in this folder gives this name a value",
+                    )
+                }
+
+                TypeWriter::write_module(store, symbol.module_number)
+                Output::write_word(store, symbol.name)
+            }
+            (ConstantSymbol, _) -> {
+                TypeWriter::write_module(store, symbol.module_number)
+                Output::write_word(store, symbol.name)
+            }
+            (FunctionSymbol, _) -> Failing::fail(store, token, Failing::function_reason)
+            _ -> Output::write_word(store, symbol.name)
+        }
+    } $ {
+        public
+    }
+
+    is_single(store: Store::Table, pointer: u32) = bool {
+        node = store.nodes[Replacing::strip(store, pointer)]
+
+        when node.kind {
+            NameNode -> {
+                symbol = store.symbols[node.symbol]
+
+                when symbol.kind {
+                    LocalSymbol -> symbol.is_single
+                    ParameterSymbol -> not symbol.is_list
+                    _ -> false
+                }
+            }
+            AddressNode -> store.nodes[node.first].kind != IndexNode
+            CastNode -> is_single(store, node.first)
+            _ -> false
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    write_target(change store: Store::Table, pointer: u32, index: u32) = none {
+        number = Replacing::strip(store, pointer)
+        node = store.nodes[number]
+
+        when is_single(store, number) {
+            true -> {
+                write_single(store, number, node)
+
+                when index {
+                    0 -> none
+                    _ -> Failing::fail(
+                        store,
+                        node.token,
+                        "this pointer points to one value and is used as a list",
+                    )
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        var terms: PointerWriter::Terms = PointerWriter::find_terms(store, number)
+
+        when index {
+            0 -> none
+            _ -> PointerWriter::add_term(
+                store,
+                terms,
+                PointerWriter::Term {
+                    symbol = 0,
+                    node = index,
+                    word = 0,
+                    value = 0,
+                    is_hex = false,
+                    is_less = false,
+                },
+                node.token,
+            )
+        }
+
+        PointerWriter::add_numbers(store, terms)
+        write_base(store, terms.base)
+        Output::write(store, "[")
+        PointerWriter::write_index(store, terms)
+        Output::write(store, "]")
+    } $ {
+        public
+    }
+
+    write_single(change store: Store::Table, number: u32, node: Store::Node) = none {
+        when node.kind {
+            NameNode -> {
+                symbol = store.symbols[node.symbol]
+
+                when symbol.kind {
+                    LocalSymbol -> {
+                        base = store.nodes[symbol.base]
+                        write_place(store, base.first)
+                    }
+                    _ -> write_symbol(store, node.symbol, node.token)
+                }
+            }
+            AddressNode -> write_place(store, node.first)
+            CastNode -> {
+                PointerWriter::refuse_view(store, number)
+                write_target(store, node.first, 0)
+            }
+            _ -> Failing::fail(store, store.nodes[number].token, "this pointer has no place")
+        }
+    } $ {
+        depth 256
+    }
+
+    write_base(change store: Store::Table, base: u32) = none {
+        node = store.nodes[base]
+
+        is_kept_pointer = node.kind == FieldNode and Walking::is_pointer(store, node.c_type)
+
+        is_address = CTypes::kind_of(store, node.c_type) == WholeType
+
+        when (is_kept_pointer, is_address) {
+            (true, _) -> {
+                reason = TypeWriter::reason_of_pointer(store, CTypes::item_of(store, node.c_type))
+                Failing::fail(store, node.token, reason)
+            }
+            (false, true) -> Failing::fail(store, node.token, Failing::register_reason)
+            (false, false) -> write_place(store, base)
+        }
+    } $ {
+        public
+    }
+
+    write_place(change store: Store::Table, given: u32) = none {
+        number = Replacing::strip(store, given)
+        node = store.nodes[number]
+
+        when node.kind {
+            NameNode -> write_symbol(store, node.symbol, node.token)
+            FieldNode -> {
+                write_place(store, node.first)
+                Output::write(store, ".")
+                field = store.fields[node.symbol]
+
+                when field.is_bits {
+                    true -> Failing::fail(store, node.token, Failing::bits_reason)
+                    false -> none
+                }
+
+                when field.has_gap and not field.is_bits {
+                    true -> Failing::fail(
+                        store,
+                        node.token,
+                        "this line uses a field that has a gap",
+                    )
+                    false -> none
+                }
+
+                Output::write_word(store, field.name)
+            }
+            StarNode -> write_target(store, node.first, 0)
+            IndexNode -> {
+                index = store.nodes[node.first].next
+
+                when Walking::is_pointer(store, store.nodes[node.first].c_type) {
+                    true -> write_target(store, node.first, index)
+                    false -> {
+                        write_place(store, node.first)
+                        Output::write(store, "[")
+                        wanted = PointerWriter::index_type(store, index)
+                        _ = ExpressionWriter::write_fitting(store, index, wanted, 0)
+                        Output::write(store, "]")
+                    }
+                }
+            }
+            CallNode -> CallWriter::write_call(store, number)
+            GapNode -> Failing::fail_as(store, node.token, node.word)
+            _ -> Failing::fail(store, node.token, "this line changes something that has no place")
+        }
+    } $ {
+        public
+        depth 1024
+    }
+}

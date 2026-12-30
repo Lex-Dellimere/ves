@@ -1,0 +1,427 @@
+module Improve::Flow::Choosing {
+    use Base::Wide
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::Threading
+    use IR::Program
+    use Machine::Registers::Backend
+    use Work
+
+    type Fork: record {
+        block: u32
+        test: u32
+        first: u32
+        second: u32
+        after: u32
+        first_way: u32
+        second_way: u32
+        keeps_first: bool
+        keeps_second: bool
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables) = bool {
+        for index in 1..length(work.improve.order), reduce changed: bool = false {
+            block = work.improve.order[length(work.improve.order) - index]
+            chosen = Graph::is_reached(work, block) and choose(work, block)
+
+            changed or chosen
+        }
+    } $ {
+        public
+    }
+
+    end_of(work: Work::Tables, block: u32) = Program::Operation {
+        work.program.operations[work.program.blocks[block].last]
+    }
+
+    way_count(work: Work::Tables, block: u32) = u32 {
+        work.improve.places[Graph::index_of(work, block)].way_count
+    }
+
+    is_arm(work: Work::Tables, block: u32, after: u32) = bool {
+        end = end_of(work, block)
+        is_own = way_count(work, block) == 1 or is_empty(work, block)
+
+        is_own and end.kind == Jump and end.first == after
+    }
+
+    is_empty(work: Work::Tables, block: u32) = bool {
+        held = work.program.blocks[block]
+
+        held.first == held.last
+    }
+
+    is_shared(work: Work::Tables, arm: u32, after: u32) = bool {
+        arm != after and way_count(work, arm) != 1
+    }
+
+    meeting_place(work: Work::Tables, first: u32, second: u32) = u32 {
+        one = end_of(work, first)
+        two = end_of(work, second)
+
+        when one.kind == Jump and is_arm(work, first, one.first) {
+            true -> when one.first == second or is_arm(work, second, one.first) {
+                true -> ret one.first
+                false -> none
+            }
+            false -> none
+        }
+
+        when two.kind == Jump and is_arm(work, second, two.first) and two.first == first {
+            true -> first
+            false -> 0
+        }
+    }
+
+    way_from(block: u32, arm: u32, after: u32) = u32 {
+        when arm == after {
+            true -> block
+            false -> arm
+        }
+    }
+
+    fork_at(work: Work::Tables, block: u32) = Maybe<Fork> {
+        end = end_of(work, block)
+        is_open = end.kind == Branch and end.second != end.third
+        _ = (is_open and not work.program.operations[end.first].is_secret) or ret Nothing
+        after = meeting_place(work, end.second, end.third)
+        _ = (after != 0 and after != block) or ret Nothing
+        keeps_first = is_shared(work, end.second, after)
+        keeps_second = is_shared(work, end.third, after)
+        _ = not (keeps_first and keeps_second) or ret Nothing
+
+        fork = Fork {
+            block = block,
+            test = end.first,
+            first = end.second,
+            second = end.third,
+            after = after,
+            first_way = way_from(block, end.second, after),
+            second_way = way_from(block, end.third, after),
+            keeps_first = keeps_first,
+            keeps_second = keeps_second,
+        }
+
+        Some(fork)
+    } $ {
+        public
+    }
+
+    is_plain(kind: Program::OperationKind) = bool {
+        when kind {
+            Add -> true
+            Subtract -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            ShiftLeft -> true
+            ShiftRight -> true
+            ShiftRightSigned -> true
+            ExtendSign -> true
+            _ -> false
+        }
+    }
+
+    bits_filled(high: u64) = u64 {
+        for by in 0..63, reduce filled: u64 = 0 {
+            when high >> by {
+                0 -> filled
+                _ -> (filled *% 2) | 1
+            }
+        }
+    }
+
+    stays_in_range(work: Work::Tables, held: Program::Operation) = bool {
+        left = work.program.operations[Folding::plain_source(work, held.first)]
+        right = work.program.operations[Folding::plain_source(work, held.second)]
+        whole = Program::high_of(held)
+        least = Program::low_of(held)
+        has_sign = held.negative or left.negative or right.negative
+        by_number = right.kind == Constant
+
+        when held.kind {
+            Add -> {
+                low = Wide::add(Program::low_of(left), Program::low_of(right))
+                high = Wide::add(Program::high_of(left), Program::high_of(right))
+                Wide::is_at_most(least, low) and Wide::is_at_most(high, whole)
+            }
+            Subtract -> {
+                low = Wide::subtract(Program::low_of(left), Program::high_of(right))
+                high = Wide::subtract(Program::high_of(left), Program::low_of(right))
+                Wide::is_at_most(least, low) and Wide::is_at_most(high, whole)
+            }
+            AndBits -> not has_sign and (left.high <= held.high or right.high <= held.high)
+            OrBits -> not has_sign and bits_filled(left.high | right.high) <= held.high
+            XorBits -> not has_sign and bits_filled(left.high | right.high) <= held.high
+            ShiftRight -> (not has_sign and by_number and right.constant < 64 and
+                (left.high >> right.constant as Place) <= held.high)
+            _ -> false
+        }
+    }
+
+    type Place: u64 ? 0..63
+
+    fills_its_width(held: Program::Operation) = bool {
+        when (held.width, held.negative) {
+            (1, false) -> held.low == 0 and held.high == 0xFF
+            (2, false) -> held.low == 0 and held.high == 0xFFFF
+            (4, false) -> held.low == 0 and held.high == 0xFFFF_FFFF
+            (8, false) -> held.low == 0 and held.high == u64::high
+            _ -> false
+        }
+    }
+
+    may_move(work: Work::Tables, held: Program::Operation) = bool {
+        _ = (is_plain(held.kind) and not held.is_secret and not held.is_float) or ret false
+        is_cut = held.third == 1 or held.kind == ShiftLeft or held.kind == ExtendSign
+
+        when is_cut {
+            true -> fills_its_width(held)
+            false -> stays_in_range(work, held)
+        }
+    }
+
+    count_moved(work: Work::Tables, block: u32, after: u32) = u32 {
+        _ = block != after or ret 0
+
+        (_, count) = for _ in 0..64, reduce state: (u32, u32) = (
+            work.program.blocks[block].first,
+            0,
+        ) {
+            (at, count) = state
+            held = work.program.operations[at]
+
+            when held.kind {
+                Jump -> ret count
+                Known -> when held.constant {
+                    0 -> (held.next, count)
+                    _ -> ret 1000
+                }
+                _ -> when may_move(work, held) {
+                    true -> (held.next, count +% 1)
+                    false -> ret 1000
+                }
+            }
+        }
+
+        1000 +| count
+    }
+
+    count_merges(work: Work::Tables, fork: Fork) = u32 {
+        (_, count) = for _ in 0..64, reduce state: (u32, u32) = (
+            work.program.blocks[fork.after].first,
+            0,
+        ) {
+            (at, count) = state
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Merge) or ret count
+            one = Folding::plain_source(work, Threading::way_value(work, held, fork.first_way))
+            two = Folding::plain_source(work, Threading::way_value(work, held, fork.second_way))
+            _ = (one != 0 and two != 0 and not held.is_float) or ret 1000
+
+            when one == two {
+                true -> (held.next, count)
+                false -> (held.next, count +% 1)
+            }
+        }
+
+        1000 +| count
+    }
+
+    is_worth(work: Work::Tables, fork: Fork) = bool {
+        first = count_moved(work, fork.first, fork.after)
+        second = count_moved(work, fork.second, fork.after)
+        merges = count_merges(work, fork)
+        limit = Backend::most_chosen(work)
+
+        merges <= 1 and first +| second <= limit and is_hard_to_guess(work, fork.test)
+    }
+
+    is_hard_to_guess(work: Work::Tables, test: u32) = bool {
+        held = work.program.operations[Folding::plain_source(work, test)]
+        _ = held.kind == Compare or ret false
+        left = work.program.operations[Folding::plain_source(work, held.first)]
+        right = work.program.operations[Folding::plain_source(work, held.second)]
+
+        left.kind == AndBits or (left.kind != Constant and right.kind != Constant)
+    }
+
+    bare(change work: Work::Tables, value: u32) = u32 {
+        when work.program.operations[value].kind {
+            Known -> Folding::plain_source(work, value)
+            _ -> value
+        }
+    }
+
+    move_arm(change work: Work::Tables, block: u32, fork: Fork, before: u32) = u32 {
+        _ = block != fork.after or ret before
+
+        (_, last) = for _ in 0..64, reduce state: (u32, u32) = (
+            work.program.blocks[block].first,
+            before,
+        ) {
+            (at, last) = state
+            held = work.program.operations[at]
+            next = held.next
+
+            when held.kind {
+                Jump -> ret last
+                Known -> (next, last)
+                _ -> {
+                    first = bare(work, held.first)
+
+                    second = when held.kind {
+                        ExtendSign -> held.second
+                        _ -> bare(work, held.second)
+                    }
+
+                    work.program.operations[at].first = first
+                    work.program.operations[at].second = second
+                    link_behind(work, fork.block, last, at)
+                    (next, at)
+                }
+            }
+        }
+
+        last
+    }
+
+    link_behind(change work: Work::Tables, block: u32, before: u32, number: u32) = none {
+        work.program.operations[number].next = 0
+
+        when before {
+            0 -> work.program.blocks[block].first = number
+            _ -> work.program.operations[before].next = number
+        }
+    }
+
+    last_before_end(work: Work::Tables, block: u32) = u32 {
+        last = work.program.blocks[block].last
+
+        (_, before) = for _ in 0..10_000_000, reduce state: (u32, u32) = (
+            work.program.blocks[block].first,
+            0,
+        ) {
+            (at, before) = state
+
+            when at == last {
+                true -> ret before
+                false -> (work.program.operations[at].next, at)
+            }
+        }
+
+        before
+    }
+
+    join_merges(change work: Work::Tables, fork: Fork, before: u32) = u32 {
+        (_, last) = for _ in 0..64, reduce state: (u32, u32) = (
+            work.program.blocks[fork.after].first,
+            before,
+        ) {
+            (at, last) = state
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Merge) or ret last
+            one = bare(work, Threading::way_value(work, held, fork.first_way))
+            two = bare(work, Threading::way_value(work, held, fork.second_way))
+
+            (value, end) = when one == two {
+                true -> (one, last)
+                false -> {
+                    number = pick(work, fork, held, (one, two))
+                    link_behind(work, fork.block, last, number)
+                    (number, number)
+                }
+            }
+
+            give_way(work, held, fork, value)
+            (held.next, end)
+        }
+
+        last
+    }
+
+    pick(
+        change work: Work::Tables,
+        fork: Fork,
+        merge: Program::Operation,
+        sides: (u32, u32),
+    ) = u32 {
+        (one, two) = sides
+        var made: Program::Operation = merge
+        made.kind = Select
+        made.first = fork.test
+        made.second = one
+        made.third = two
+        made.constant = 0
+
+        Folding::float(work, made)
+    }
+
+    give_way(change work: Work::Tables, merge: Program::Operation, fork: Fork, value: u32) = none {
+        (own, other) = when fork.keeps_first {
+            true -> (fork.second_way, fork.first_way)
+            false -> (fork.first_way, fork.second_way)
+        }
+
+        for way in 1..merge.second {
+            place = merge.first +% ((way -% 1) *% 2)
+            from = work.program.operands[place]
+            is_dropped = from == other and not (fork.keeps_first or fork.keeps_second)
+
+            when (from == own, is_dropped) {
+                (true, _) -> {
+                    work.program.operands[place] = fork.block
+                    work.program.operands[place +% 1] = value
+                }
+                (false, true) -> {
+                    work.program.operands[place] = 0
+                    work.program.operands[place +% 1] = 0
+                }
+                (false, false) -> none
+            }
+        }
+    }
+
+    leave(change work: Work::Tables, arm: u32, after: u32) = none {
+        when arm {
+            ^after -> none
+            _ -> work.improve.places[Graph::index_of(work, arm)].is_reached = false
+        }
+    }
+
+    choose(change work: Work::Tables, block: u32) = bool {
+        fork = when fork_at(work, block) {
+            Some(fork) -> fork
+            Nothing -> ret false
+        }
+
+        _ = is_worth(work, fork) or ret false
+        end = work.program.blocks[block].last
+        var last: u32 = last_before_end(work, block)
+        last = move_arm(work, fork.first, fork, last)
+        last = move_arm(work, fork.second, fork, last)
+        last = join_merges(work, fork, last)
+        var jump: Program::Operation = Program::empty
+        jump.kind = Jump
+        jump.first = fork.after
+        jump.node = work.program.operations[end].node
+        work.program.operations[end] = jump
+
+        when fork.keeps_first {
+            true -> none
+            false -> leave(work, fork.first, fork.after)
+        }
+
+        when fork.keeps_second {
+            true -> none
+            false -> leave(work, fork.second, fork.after)
+        }
+
+        link_behind(work, block, last, end)
+        work.program.blocks[block].last = end
+
+        true
+    }
+}

@@ -1,0 +1,330 @@
+@module """
+The check of LMS signatures of RFC 8554 and NIST SP 800-208, with SHA-256.
+"""
+module Crypto::LMS {
+    use Crypto::Parts::LMSSets
+    use Crypto::Parts::SignatureParts
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+    use Crypto::SHA256
+
+    message_mark: u32 = 0x8181
+    chains_mark: u32 = 0x8080
+    leaf_mark: u32 = 0x8282
+    branch_mark: u32 = 0x8383
+
+    @type """
+    A check that is still taking the message. finish ends it.
+    """
+    type Verifier: record {
+        key: LMSSets::Key
+        leaf: u32
+        fits: bool
+        hasher: SHA256::Hasher
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    type Step: record {
+        block: secret [u8; 64]
+        hasher: SHA256::Hasher
+    } $ {
+        linear
+        release forget_step
+    }
+
+    forget_step(take step: Step) = none {
+        step.block = map(0..63, (_) -> 0)
+        Step { hasher } = step
+
+        SHA256::forget(hasher)
+    }
+
+    @function """
+    Ends a check with no answer.
+    """
+    forget(take verifier: Verifier) = none {
+        Verifier { hasher } = verifier
+
+        SHA256::forget(hasher)
+    } $ {
+        public
+    }
+
+    write_prefix(identifier: [u8; 16], number: u32, mark: u32) = [u8; 22] {
+        var prefix: [u8; 22] = map(0..21, (_) -> 0)
+
+        for (index, byte) in enumerate(identifier) {
+            prefix[index] = byte
+        }
+
+        for index in 0..3 {
+            prefix[index + 16] = wrap(number >> (24 - (index * 8)), u8)
+        }
+
+        prefix[20] = wrap(mark >> 8, u8)
+        prefix[21] = wrap(mark, u8)
+
+        prefix
+    }
+
+    @function """
+    Gives a check that finish refuses, whatever the message is.
+    """
+    make_refusal() = Verifier {
+        Verifier { key = LMSSets::no_key, leaf = 0, fits = false, hasher = SHA256::start() }
+    } $ {
+        public
+    }
+
+    @function """
+    Starts the check of a signature under a public key. A key or a signature of the wrong form is
+    refused by finish.
+    """
+    start(key: [u8; ..1_073_741_824], signature: [u8; ..1_073_741_824]) = Verifier {
+        when LMSSets::read_key(key) {
+            Some(known) -> start_with(known, signature)
+            Nothing -> make_refusal()
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Starts the check of a signature under a public key that has been read.
+    """
+    start_with(key: LMSSets::Key, signature: [u8; ..1_073_741_824]) = Verifier {
+        when length(signature) == LMSSets::count_signature_bytes(key.shape) {
+            true -> none
+            false -> ret make_refusal()
+        }
+
+        leaf = SignatureParts::read_number(signature, 0)
+
+        fits = (SignatureParts::read_number(signature, 4) == key.one_time and
+            (leaf >> key.shape.height) == 0)
+
+        var verifier = Verifier { key = key, leaf = leaf, fits = fits, hasher = SHA256::start() }
+        SHA256::add(verifier.hasher, write_prefix(key.identifier, leaf, message_mark))
+        SHA256::add(verifier.hasher, signature[8..(key.shape.size + 7)])
+
+        verifier
+    } $ {
+        public
+    }
+
+    @function """
+    Adds bytes of the message.
+    """
+    add(change verifier: Verifier, message: [u8; ..1_073_741_824]) = none {
+        SHA256::add(verifier.hasher, message)
+    } $ {
+        public
+    }
+
+    find_largest_digit(width: u32) = u32 ? width <= 8 {
+        all_ones: u32 = 0xFF
+
+        all_ones >> (8 - width)
+    }
+
+    read_digit(digits: [u8; 34], width: u32, index: usize) = u32 ? index <= 264 and width <= 8 {
+        first: usize = index * width
+
+        byte: u32 = when first >> 3 {
+            0..33 -> digits[first >> 3]
+            _ -> 0
+        }
+
+        (byte >> ((0 -% first -% width) & 7)) & find_largest_digit(width)
+    }
+
+    find_digits(change verifier: Verifier) = [u8; 34] {
+        shape = verifier.key.shape
+        digest = declassify(SHA256::renew(verifier.hasher))
+        var digits: [u8; 34] = map(0..33, (_) -> 0)
+
+        for index in 0..(shape.size - 1) {
+            digits[index] = digest[index]
+        }
+
+        count: usize = (shape.size * 8) / shape.width
+        var missing: u32 = 0
+
+        for index in 0..(count - 1) {
+            missing = (missing +%
+                (find_largest_digit(shape.width) -% read_digit(digits, shape.width, index)))
+        }
+
+        ending = missing << shape.shift
+        digits[shape.size] = wrap(ending >> 8, u8)
+        digits[shape.size + 1] = wrap(ending, u8)
+
+        digits
+    }
+
+    make_step(verifier: Verifier) = Step {
+        used: u32 = verifier.key.shape.size + 23
+        prefix = write_prefix(verifier.key.identifier, verifier.leaf, 0)
+        var step = Step { block = map(0..63, (_) -> 0), hasher = SHA256::start() }
+
+        for (index, byte) in enumerate(prefix) {
+            step.block[index] = byte
+        }
+
+        step.block[used] = 0x80
+        step.block[62] = wrap(used >> 5, u8)
+        step.block[63] = wrap(used << 3, u8)
+
+        step
+    }
+
+    hash_block(change step: Step, size: usize) = none ? size <= 32 {
+        SHA256::clear(step.hasher)
+        SHA256::add(step.hasher, step.block)
+
+        for index in 0..((size / 4) - 1) {
+            Words::put_big_word(step.block, 23 + (index * 4), step.hasher.state[index])
+        }
+    }
+
+    run_chain(change step: Step, shape: LMSSets::Shape, chain: usize, digit: u32) = none {
+        step.block[20] = wrap(chain >> 8, u8)
+        step.block[21] = wrap(chain, u8)
+
+        for count in digit..(find_largest_digit(shape.width) - 1) {
+            step.block[22] = wrap(count, u8)
+            hash_block(step, shape.size)
+        }
+    }
+
+    end_chains(
+        change verifier: Verifier,
+        signature: [u8; ..1_073_741_824],
+        digits: [u8; 34],
+    ) = bool {
+        shape = verifier.key.shape
+        prefix = write_prefix(verifier.key.identifier, verifier.leaf, chains_mark)
+        SHA256::add(verifier.hasher, prefix)
+        var step = make_step(verifier)
+
+        for chain in 0..(shape.chains - 1) {
+            when SignatureParts::read_hash(signature, 8 + (shape.size * (chain + 1)), shape.size) {
+                Some(hash) -> put_hash(step, hash, shape.size)
+                Nothing -> ret false
+            }
+
+            run_chain(step, shape, chain, read_digit(digits, shape.width, chain))
+            SHA256::add(verifier.hasher, step.block[23..(shape.size + 22)])
+        }
+
+        true
+    }
+
+    put_hash(change step: Step, hash: [u8; 32], size: usize) = none ? size <= 32 {
+        for index in 0..(size - 1) {
+            step.block[index + 23] = hash[index]
+        }
+    }
+
+    hash_leaf(change verifier: Verifier, leaf: u32) = secret [u8; 32] {
+        one_time: secret [u8; 32] = SHA256::renew(verifier.hasher)
+        SHA256::add(verifier.hasher, write_prefix(verifier.key.identifier, leaf, leaf_mark))
+        SHA256::add(verifier.hasher, one_time[0..(verifier.key.shape.size - 1)])
+
+        SHA256::renew(verifier.hasher)
+    }
+
+    hash_pair(
+        change verifier: Verifier,
+        parent: u32,
+        left: secret [u8; 32],
+        right: secret [u8; 32],
+    ) = secret [u8; 32] {
+        last: usize = verifier.key.shape.size - 1
+        SHA256::add(verifier.hasher, write_prefix(verifier.key.identifier, parent, branch_mark))
+        SHA256::add(verifier.hasher, left[0..last])
+        SHA256::add(verifier.hasher, right[0..last])
+
+        SHA256::renew(verifier.hasher)
+    }
+
+    matches_root(change verifier: Verifier, signature: [u8; ..1_073_741_824]) = bool {
+        shape = verifier.key.shape
+        top: u32 = 1
+        leaf = (top << shape.height) | verifier.leaf
+        var node: secret [u8; 32] = hash_leaf(verifier, leaf)
+
+        for level in 0..(shape.height - 1) {
+            first: usize = 12 + (shape.size * (shape.chains + 1 + level))
+
+            beside = when SignatureParts::read_hash(signature, first, shape.size) {
+                Some(hash) -> hash
+                Nothing -> ret false
+            }
+
+            node = when (leaf >> level) & 1 {
+                0 -> hash_pair(verifier, leaf >> (level + 1), node, beside)
+                _ -> hash_pair(verifier, leaf >> (level + 1), beside, node)
+            }
+        }
+
+        last: usize = shape.size - 1
+
+        Secrets::is_equal(node[0..last], verifier.key.root[0..last])
+    }
+
+    names_the_tree(key: LMSSets::Key, signature: [u8; ..1_073_741_824]) = bool {
+        at: usize = 8 + (key.shape.size * (key.shape.chains + 1))
+
+        when at + 4 <= length(signature) {
+            true -> SignatureParts::read_number(signature, at) == key.tree
+            false -> false
+        }
+    }
+
+    @function """
+    Ends a check. Gives true only when the signature is right for the key and the message.
+    """
+    finish(take verifier: Verifier, signature: [u8; ..1_073_741_824]) = bool {
+        size = LMSSets::count_signature_bytes(verifier.key.shape)
+
+        when verifier.fits and length(signature) == size {
+            true -> none
+            false -> ret false
+        }
+
+        digits = find_digits(verifier)
+
+        when end_chains(verifier, signature, digits) {
+            true -> none
+            false -> ret false
+        }
+
+        when names_the_tree(verifier.key, signature) {
+            true -> matches_root(verifier, signature)
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Checks the signature of a whole message.
+    """
+    verify(
+        key: [u8; ..1_073_741_824],
+        message: [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+    ) = bool {
+        var verifier = start(key, signature)
+        add(verifier, message)
+
+        finish(verifier, signature)
+    } $ {
+        public
+    }
+}

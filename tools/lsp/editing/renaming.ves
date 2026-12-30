@@ -1,0 +1,616 @@
+module LSP::Editing::Renaming {
+    use LSP::Protocol::Answers
+    use LSP::Desk
+    use LSP::Protocol::Documents
+    use LSP::Completion::Finding
+    use LSP::Looking::Index
+    use LSP::Protocol::JSON
+    use LSP::Protocol::Locations
+    use LSP::Protocol::Page
+    use LSP::Looking::Pointing
+    use LSP::Analysis::Resolving
+
+    type Refusal: choice -> u8 {
+        NoRefusal
+        NothingThere
+        OfLibrary
+        OfFile
+        BadName
+        ReservedName
+        TakenName
+        OldText
+        UndeclaredType
+        OfBoard
+        InJournal
+        MadeByBuild
+        IsProject
+        NamedInC
+        BadModuleName
+        TakenModuleName
+        LibraryModuleName
+    } $ {
+        public
+    }
+
+    project_name: text = "build"
+
+    is_project(index: Index::Table, symbol: Index::Symbol) = bool {
+        word = symbol.word
+        has_size = word.count as usize == length(project_name)
+
+        (index.files[symbol.file].is_shared and has_size and
+            all(
+                0..(length(project_name) - 1),
+                (at) -> index.letters[word.start +| at as u32] == project_name[at],
+            ))
+    }
+
+    root_of(index: Index::Table, symbol: u32) = u32 {
+        when index.symbols[symbol].twin {
+            0 -> symbol
+            twin -> twin
+        }
+    }
+
+    is_part_of(index: Index::Table, number: u32, root: u32) = bool {
+        number != 0 and (number == root or index.symbols[number].twin == root)
+    }
+
+    may_rename(index: Index::Table, number: u32) = Refusal {
+        symbol = index.symbols[number]
+
+        when symbol.kind {
+            NoSymbol -> ret NothingThere
+            ReactionSymbol -> ret NothingThere
+            ModuleSymbol -> ret OfFile
+            _ -> none
+        }
+
+        when symbol.is_made {
+            true -> ret MadeByBuild
+            false -> none
+        }
+
+        when symbol.is_stored {
+            true -> ret InJournal
+            false -> none
+        }
+
+        when symbol.is_foreign {
+            true -> ret NamedInC
+            false -> none
+        }
+
+        when is_project(index, symbol) {
+            true -> ret IsProject
+            false -> none
+        }
+
+        when index.files[symbol.file].is_library {
+            true -> ret OfLibrary
+            false -> none
+        }
+
+        when index.files[symbol.file].is_board {
+            true -> OfBoard
+            false -> NoRefusal
+        }
+    }
+
+    prepare(change desk: Desk::Table, index: Index::Table, change out: Stdout, params: u32) = none {
+        point = Pointing::find(desk, index, params)
+
+        refusal: Refusal = when desk.is_stale {
+            true -> OldText
+            false -> may_rename(index, point.symbol)
+        }
+
+        mark = index.marks[point.mark]
+        is_bare = point.symbol == 0 and point.mark != 0 and mark.paint == Resolving::paint_type
+
+        when is_bare and not desk.is_stale {
+            true -> {
+                refuse(desk, out, UndeclaredType)
+
+                ret
+            }
+            false -> none
+        }
+
+        when refusal {
+            NoRefusal -> {
+                word = index.symbols[point.symbol].word
+                Answers::start_result(desk.page, desk.id)
+                Locations::forget(desk.cursor)
+                Page::open_object(desk.page)
+                Page::name(desk.page, "range")
+
+                Locations::write_range(
+                    desk.page,
+                    desk.cursor,
+                    index,
+                    desk.documents,
+                    point.file,
+                    mark.start,
+                    mark.start +| mark.count,
+                )
+
+                Page::name(desk.page, "placeholder")
+                Page::letters(desk.page, index.letters, word.start, word.count)
+                Page::close_object(desk.page)
+                Answers::send(desk.page, out)
+            }
+            _ -> refuse(desk, out, refusal)
+        }
+    } $ {
+        public
+    }
+
+    refuse(change desk: Desk::Table, change out: Stdout, refusal: Refusal) = none {
+        when refusal {
+            NoRefusal -> none
+            NothingThere -> fail(desk, out, "no name stands here")
+            OfLibrary -> fail(desk, out, "this name belongs to the library")
+            InJournal -> fail(
+                desk,
+                out,
+                "a journal keeps this name in flash, so a new one would lose what is stored",
+            )
+            MadeByBuild -> fail(desk, out, "the build makes this name")
+            IsProject -> fail(desk, out, "ves looks for the project by the name build")
+            NamedInC -> fail(desk, out, "the C code has this name, so it stays")
+            OfBoard -> fail(desk, out, "this name belongs to the board or its chip")
+            OfFile -> fail(desk, out, "a module is named for its file, so rename the file")
+            BadName -> fail(desk, out, "a name of this kind is not written like that")
+            ReservedName -> fail(desk, out, "this word is a keyword and can't be a name")
+            TakenName -> fail(desk, out, "this name is taken where the old one is used")
+            OldText -> fail(desk, out, "the text can't be checked, so no name can change")
+            UndeclaredType -> fail(
+                desk,
+                out,
+                "this type is built in or stands for any type, so it stays",
+            )
+            BadModuleName -> fail(
+                desk,
+                out,
+                "a module name has letters, digits and underscores, and begins with a letter",
+            )
+            TakenModuleName -> fail(desk, out, "another module has this name already")
+            LibraryModuleName -> fail(
+                desk,
+                out,
+                "the program uses a module of the library or the board with this name",
+            )
+        }
+    } $ {
+        public
+    }
+
+    fail(change desk: Desk::Table, change out: Stdout, message: [u8; ..200]) = none {
+        Answers::fail(desk.page, out, desk.id, 32803, message)
+    }
+
+    is_capital(kind: Index::SymbolKind) = bool {
+        when kind {
+            TypeSymbol -> true
+            TypeParameterSymbol -> true
+            CaseSymbol -> true
+            ReactorSymbol -> true
+            _ -> false
+        }
+    }
+
+    is_well_written(json: JSON::Table, node: JSON::Node, capital: bool) = bool {
+        when node.count {
+            0 -> ret false
+            _ -> none
+        }
+
+        for at in 0..(node.count - 1) {
+            good = when (json.letters[node.start + at], capital) {
+                (0x41..0x5A, true) -> true
+                (0x61..0x7A, true) -> at > 0
+                (0x30..0x39, true) -> at > 0
+                (0x61..0x7A, false) -> true
+                (0x30..0x39, false) -> at > 0
+                (0x5F, false) -> at > 0
+                _ -> false
+            }
+
+            when good {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    is_reserved(index: Index::Table, letters: [u8; ..268_435_456], start: u32, count: u32) = bool {
+        is_listed(index, index.reserved, letters, start, count)
+    }
+
+    is_listed(
+        index: Index::Table,
+        words: Index::Span,
+        letters: [u8; ..268_435_456],
+        start: u32,
+        count: u32,
+    ) = bool {
+        end = words.start +| words.count
+
+        _ = for at in words.start..(end - 1), reduce first: u32 = words.start {
+            when index.letters[at] {
+                0x20 -> {
+                    span = Index::Span { start = first, count = at -| first }
+
+                    when Index::has_word(index, span, letters, start, count) {
+                        true -> ret true
+                        false -> none
+                    }
+
+                    (at + 1) as u32
+                }
+                _ -> first
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    meets(index: Index::Table, one: Index::Symbol, two: Index::Symbol) = bool {
+        is_local = one.scope_end > 0
+        other_local = two.scope_end > 0
+        same_file = one.file == two.file
+        one_field = one.kind == FieldSymbol
+        two_field = two.kind == FieldSymbol
+
+        when one_field or two_field {
+            true -> ret one_field and two_field and one.owner == two.owner
+            false -> none
+        }
+
+        is_parameter = one.kind == TypeParameterSymbol or two.kind == TypeParameterSymbol
+
+        when is_parameter and one.kind != two.kind {
+            true -> ret same_file and is_capital(one.kind) and is_capital(two.kind)
+            false -> none
+        }
+
+        when (is_local, other_local) {
+            (true, true) -> {
+                starts_before = one.whole_start <= two.scope_end
+                same_file and starts_before and two.whole_start <= one.scope_end
+            }
+            (true, false) -> same_file and is_value(two.kind)
+            (false, true) -> same_file and is_value(one.kind)
+            (false, false) -> same_module(index, one, two)
+        }
+    }
+
+    is_value(kind: Index::SymbolKind) = bool -> kind == ValueSymbol or kind == PlacementSymbol
+
+    same_module(index: Index::Table, one: Index::Symbol, two: Index::Symbol) = bool {
+        shared = index.files[one.file].is_shared or index.files[two.file].is_shared
+
+        one.file == two.file or shared
+    }
+
+    stands_in(
+        index: Index::Table,
+        file: u32,
+        start: u32,
+        end: u32,
+        letters: [u8; ..268_435_456],
+        node: JSON::Node,
+    ) = bool {
+        held = index.files[file]
+        first = held.start +| start
+        last = held.start +| min([end, held.count]) as u32
+
+        _ = for at in first..(last - 1), reduce is_start: bool = true {
+            word = Index::Span { start = at as u32, count = node.count }
+
+            is_here = (is_start and at +| node.count <= last and
+                has_bytes(index, word, letters, node))
+
+            after = at +| node.count
+
+            when is_here and (after >= last or not Finding::is_letter(index.bytes[after])) {
+                true -> ret true
+                false -> none
+            }
+
+            not Finding::is_letter(index.bytes[at])
+        }
+
+        false
+    }
+
+    meets_parameter(
+        index: Index::Table,
+        root: u32,
+        letters: [u8; ..268_435_456],
+        node: JSON::Node,
+    ) = bool {
+        renamed = index.symbols[root]
+
+        when renamed.kind == TypeParameterSymbol {
+            true -> {
+                (start, end) = scope_of(index, renamed)
+
+                ret stands_in(index, renamed.file, start, end, letters, node)
+            }
+            false -> none
+        }
+
+        for number in 1..(length(index.symbols) - 1) {
+            symbol = index.symbols[number]
+
+            is_named = (symbol.kind == TypeParameterSymbol and
+                Index::has_word(index, symbol.word, letters, node.start, node.count))
+
+            when is_named and is_used_in(index, root, symbol) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    stands_for_any_type(
+        index: Index::Table,
+        root: u32,
+        letters: [u8; ..268_435_456],
+        node: JSON::Node,
+    ) = bool {
+        renamed = index.symbols[root]
+
+        when is_capital(renamed.kind) {
+            true -> none
+            false -> ret false
+        }
+
+        for number in 0..(length(index.files) - 1) {
+            held = index.files[number]
+            first = held.marks
+            is_shared = index.files[renamed.file].is_shared
+
+            is_near = (number == renamed.file or is_shared or
+                any(
+                    first..((first +| held.mark_count) - 1),
+                    (at) -> is_part_of(index, index.marks[at].symbol, root),
+                ))
+
+            when is_near and not held.is_library {
+                true -> for at in first..((first +| held.mark_count) - 1) {
+                    mark = index.marks[at]
+                    is_bare = mark.symbol == 0 and mark.paint == Resolving::paint_type
+                    start = held.start +| mark.start
+                    word = Index::Span { start = start, count = mark.count }
+
+                    when is_bare and has_bytes(index, word, letters, node) {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    has_bytes(
+        index: Index::Table,
+        word: Index::Span,
+        letters: [u8; ..268_435_456],
+        node: JSON::Node,
+    ) = bool {
+        (word.count == node.count and
+            all(
+                0..(node.count - 1),
+                (at) -> index.bytes[word.start +| at] == letters[node.start + at],
+            ))
+    }
+
+    scope_of(index: Index::Table, parameter: Index::Symbol) = (u32, u32) {
+        owner = index.symbols[parameter.owner]
+
+        (owner.whole_start, owner.whole_end)
+    }
+
+    is_used_in(index: Index::Table, root: u32, parameter: Index::Symbol) = bool {
+        (start, end) = scope_of(index, parameter)
+        held = index.files[parameter.file]
+
+        any(
+            held.marks..((held.marks +| held.mark_count) - 1),
+            (number) -> (index.marks[number].start >= start and index.marks[number].start < end and
+                is_part_of(index, index.marks[number].symbol, root)),
+        )
+    }
+
+    is_taken(change desk: Desk::Table, index: Index::Table, root: u32, node: JSON::Node) = bool {
+        meets_type = stands_for_any_type(index, root, desk.json.letters, node)
+
+        when meets_type or meets_parameter(index, root, desk.json.letters, node) {
+            true -> ret true
+            false -> none
+        }
+
+        for number in 1..(length(index.symbols) - 1) {
+            symbol = index.symbols[number]
+
+            has_word = Index::has_word(
+                index,
+                symbol.word,
+                desk.json.letters,
+                node.start,
+                node.count,
+            )
+
+            when has_word and symbol.kind != ModuleSymbol {
+                true -> when meets_any(index, symbol, root) {
+                    true -> ret true
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    meets_any(index: Index::Table, symbol: Index::Symbol, root: u32) = bool {
+        any(
+            1..(length(index.symbols) - 1),
+            (number) -> (is_part_of(index, number as u32, root) and
+                meets(index, index.symbols[number], symbol)),
+        )
+    }
+
+    rename(change desk: Desk::Table, index: Index::Table, change out: Stdout, params: u32) = none {
+        point = Pointing::find(desk, index, params)
+        node = desk.json.nodes[JSON::child(desk.json, params, "newName")]
+        root = root_of(index, point.symbol)
+        refusal = check_name(desk, index, root, node)
+
+        when refusal {
+            NoRefusal -> none
+            _ -> {
+                refuse(desk, out, refusal)
+
+                ret
+            }
+        }
+
+        Answers::start_result(desk.page, desk.id)
+        Locations::forget(desk.cursor)
+        Page::open_object(desk.page)
+        Page::name(desk.page, "changes")
+        Page::open_object(desk.page)
+
+        for file in 0..(length(index.files) - 1) {
+            when index.files[file].is_library {
+                true -> none
+                false -> write_edits(desk, index, file as u32, root, node)
+            }
+        }
+
+        Page::close_object(desk.page)
+        Page::close_object(desk.page)
+        Answers::send(desk.page, out)
+    } $ {
+        public
+    }
+
+    check_name(
+        change desk: Desk::Table,
+        index: Index::Table,
+        root: u32,
+        node: JSON::Node,
+    ) = Refusal {
+        when desk.is_stale {
+            true -> ret OldText
+            false -> none
+        }
+
+        refusal = may_rename(index, root)
+
+        when refusal {
+            NoRefusal -> none
+            _ -> ret refusal
+        }
+
+        capital = is_capital(index.symbols[root].kind)
+
+        when is_well_written(desk.json, node, capital) {
+            true -> none
+            false -> ret BadName
+        }
+
+        when is_reserved(index, desk.json.letters, node.start, node.count) {
+            true -> ret ReservedName
+            false -> none
+        }
+
+        kind = index.symbols[root].kind
+        is_measure = kind == FrameSymbol or kind == UnitSymbol
+        is_type = is_listed(index, index.small_types, desk.json.letters, node.start, node.count)
+
+        when (is_measure and is_type) or is_taken(desk, index, root, node) {
+            true -> TakenName
+            false -> NoRefusal
+        }
+    }
+
+    write_edits(
+        change desk: Desk::Table,
+        index: Index::Table,
+        file: u32,
+        root: u32,
+        node: JSON::Node,
+    ) = none {
+        held = index.files[file]
+        first = held.marks
+        end = first +| held.mark_count
+
+        found = any(
+            first..(end - 1),
+            (number) -> is_part_of(index, index.marks[number].symbol, root),
+        )
+
+        when found {
+            true -> none
+            false -> ret
+        }
+
+        write_key(desk.page, index, desk.documents, file)
+        Page::open_list(desk.page)
+
+        for number in first..(end - 1) {
+            mark = index.marks[number]
+
+            when is_part_of(index, mark.symbol, root) {
+                true -> {
+                    Page::open_object(desk.page)
+                    Page::name(desk.page, "range")
+
+                    Locations::write_range(
+                        desk.page,
+                        desk.cursor,
+                        index,
+                        desk.documents,
+                        file,
+                        mark.start,
+                        mark.start +| mark.count,
+                    )
+
+                    Page::name(desk.page, "newText")
+                    Page::letters(desk.page, desk.json.letters, node.start, node.count)
+                    Page::close_object(desk.page)
+                }
+                false -> none
+            }
+        }
+
+        Page::close_list(desk.page)
+    }
+
+    write_key(
+        change page: Page::Page,
+        index: Index::Table,
+        documents: Documents::Table,
+        file: u32,
+    ) = none {
+        Locations::write_file(page, index, documents, file)
+        Page::byte(page, 0x3A)
+        page.wants_comma = false
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,664 @@
+module Translate::Reading::ExpressionReader {
+    use Source::Words
+    use Translate::Reading::BasicTypes
+    use Translate::Source::CMarks
+    use Translate::Source::Constants
+    use Translate::Reading::CTypes
+    use Translate::Source::CWords
+    use Translate::Reading::DeclarationReader
+    use Translate::Study::Limits
+    use Translate::Reading::Nodes
+    use Translate::Source::Reading
+    use Translate::Store
+    use Translate::Reading::Symbols
+
+    read(change store: Store::Table) = u32 {
+        token = store.at
+        left = read_assignment(store)
+
+        when Reading::stands(store, Comma) {
+            true -> none
+            false -> ret left
+        }
+
+        Reading::step(store)
+        right = read(store)
+        Nodes::link(store, left, right)
+
+        Nodes::add_over(store, CommaNode, token, left, store.nodes[right].c_type)
+    } $ {
+        public
+        depth 256
+    }
+
+    read_assignment(change store: Store::Table) = u32 {
+        token = store.at
+        left = read_choice(store)
+        held = Reading::now(store)
+
+        is_joined = held.mark == Assign or CMarks::plain_mark(held.mark) != NoMark
+
+        when held.kind == MarkToken and is_joined {
+            true -> none
+            false -> ret left
+        }
+
+        Reading::step(store)
+        right = read_assignment(store)
+        Nodes::link(store, left, right)
+        c_type = store.nodes[left].c_type
+        number = Nodes::add_over(store, AssignNode, token, left, c_type)
+        store.nodes[number].mark = CMarks::plain_mark(held.mark)
+
+        number
+    } $ {
+        public
+        depth 256
+    }
+
+    read_choice(change store: Store::Table) = u32 {
+        token = store.at
+        question = read_level(store, 1)
+
+        when Reading::accept(store, Question) {
+            true -> none
+            false -> ret question
+        }
+
+        yes = read(store)
+        Reading::need(store, Colon)
+        no = read_choice(store)
+        Nodes::link(store, question, yes)
+        Nodes::link(store, yes, no)
+        yes_type = store.nodes[yes].c_type
+        joined = CTypes::joined(store, yes_type, store.nodes[no].c_type)
+
+        c_type = when joined == 0 or yes_type == store.nodes[no].c_type {
+            true -> yes_type
+            false -> joined
+        }
+
+        Nodes::add_over(store, ChooseNode, token, question, c_type)
+    } $ {
+        public
+        depth 256
+    }
+
+    pair_kind(mark: CMarks::Mark) = Store::NodeKind {
+        when CMarks::strength_of(mark) {
+            1..2 -> LogicNode
+            6..7 -> CompareNode
+            _ -> BinaryNode
+        }
+    }
+
+    is_address(store: Store::Table, c_type: u32) = bool {
+        when CTypes::kind_of(store, c_type) {
+            PointerType -> true
+            ListType -> true
+            _ -> false
+        }
+    }
+
+    find_moved_type(change store: Store::Table, c_type: u32) = u32 {
+        held = store.types[c_type]
+
+        when held.kind {
+            ListType -> CTypes::pointer_to(store, held.item, held.keeps_target)
+            _ -> c_type
+        }
+    }
+
+    pair_type(change store: Store::Table, mark: CMarks::Mark, left: u32, right: u32) = u32 {
+        one = store.nodes[left].c_type
+        two = store.nodes[right].c_type
+
+        when (pair_kind(mark), is_address(store, one), is_address(store, two)) {
+            (BinaryNode, false, false) -> when mark == ShiftLeft or mark == ShiftRight {
+                true -> BasicTypes::promote(CTypes::basic_of(store, one))
+                false -> CTypes::joined(store, one, two)
+            }
+            (BinaryNode, true, true) -> BasicTypes::long_type(store.is_wide)
+            (BinaryNode, true, false) -> find_moved_type(store, one)
+            (BinaryNode, false, true) -> find_moved_type(store, two)
+            _ -> BasicTypes::i32_type
+        }
+    }
+
+    add_pair(
+        change store: Store::Table,
+        mark: CMarks::Mark,
+        token: u32,
+        left: u32,
+        right: u32,
+    ) = u32 {
+        c_type = pair_type(store, mark, left, right)
+        both_plain = store.nodes[left].kind == NumberNode and store.nodes[right].kind == NumberNode
+
+        folded = when both_plain {
+            true -> Constants::combine(
+                mark,
+                Nodes::evaluate(store, left),
+                Nodes::evaluate(store, right),
+            )
+            false -> Constants::unknown
+        }
+
+        when folded.is_good {
+            true -> {
+                number = Nodes::add_number(store, token, folded.value, folded.c_type)
+                store.nodes[number].is_hex = folded.is_hex or folded.shift.is_there
+
+                ret number
+            }
+            false -> none
+        }
+
+        Nodes::link(store, left, right)
+        number = Nodes::add_over(store, pair_kind(mark), token, left, c_type)
+        store.nodes[number].mark = mark
+
+        number
+    }
+
+    read_level(change store: Store::Table, least: u8) = u32 {
+        token = store.at
+        var left: u32 = read_front(store)
+
+        for _ in store.at..store.end {
+            held = Reading::now(store)
+            strength = CMarks::strength_of(held.mark)
+
+            when held.kind == MarkToken and strength >= least and strength > 0 {
+                true -> none
+                false -> ret left
+            }
+
+            Reading::step(store)
+            right = read_level(store, strength +| 1)
+            left = add_pair(store, held.mark, token, left, right)
+        }
+
+        left
+    } $ {
+        depth 512
+    }
+
+    starts_type(store: Store::Table, token: Store::Token) = bool {
+        when token.kind {
+            NameToken -> none
+            _ -> ret false
+        }
+
+        when token.word {
+            ^CWords::word_struct -> ret true
+            ^CWords::word_union -> ret true
+            ^CWords::word_enum -> ret true
+            ^CWords::word_const -> ret true
+            ^CWords::word_volatile -> ret true
+            _ -> none
+        }
+
+        symbol = Symbols::find(store, token.word)
+
+        when symbol {
+            0 -> none
+            _ -> ret store.symbols[symbol].kind == TypeSymbol
+        }
+
+        var spelling: BasicTypes::Spelling = BasicTypes::begin_spelling(store.is_wide)
+
+        BasicTypes::add_word(spelling, token.word)
+    } $ {
+        public
+    }
+
+    read_size(change store: Store::Table, token: u32) = u32 {
+        has_type = (Reading::stands(store, OpenRound) and
+            starts_type(store, Reading::after(store, 1)))
+
+        c_type = when has_type {
+            true -> {
+                Reading::step(store)
+                named = DeclarationReader::read_type_name(store)
+                Reading::need(store, CloseRound)
+                named
+            }
+            false -> store.nodes[read_front(store)].c_type
+        }
+
+        size = CTypes::size_of(store, c_type)
+
+        Nodes::add_number(store, token, size, BasicTypes::size_type(store.is_wide))
+    }
+
+    read_cast(change store: Store::Table, token: u32) = u32 {
+        Reading::step(store)
+        c_type = DeclarationReader::read_type_name(store)
+        Reading::need(store, CloseRound)
+
+        when Reading::stands(store, OpenCurly) {
+            true -> {
+                number = DeclarationReader::read_series(store)
+                store.nodes[number].c_type = c_type
+
+                ret number
+            }
+            false -> none
+        }
+
+        inner = read_front(store)
+
+        Nodes::add_over(store, CastNode, token, inner, c_type)
+    }
+
+    add_star(change store: Store::Table, token: u32, inner: u32) = u32 {
+        c_type = CTypes::item_of(store, store.nodes[inner].c_type)
+        node = store.nodes[inner]
+        is_sum = node.kind == BinaryNode and node.mark == Plus
+
+        when is_sum and is_address(store, node.c_type) {
+            true -> none
+            false -> ret Nodes::add_over(store, StarNode, token, inner, c_type)
+        }
+
+        first = node.first
+        second = store.nodes[first].next
+
+        when is_address(store, store.nodes[first].c_type) {
+            true -> Nodes::add_over(store, IndexNode, token, first, c_type)
+            false -> {
+                Nodes::link(store, second, first)
+                Nodes::link(store, first, 0)
+                Nodes::add_over(store, IndexNode, token, second, c_type)
+            }
+        }
+    }
+
+    add_sign(change store: Store::Table, token: u32, mark: CMarks::Mark) = u32 {
+        inner = read_front(store)
+        held = Nodes::evaluate(store, inner)
+        basic = BasicTypes::promote(CTypes::basic_of(store, store.nodes[inner].c_type))
+        is_plain = store.nodes[inner].kind == NumberNode and held.is_good
+
+        when mark {
+            Plus -> inner
+            Minus -> when is_plain {
+                true -> Nodes::add_number(store, token, 0 -% held.value, basic)
+                false -> Nodes::add_over(store, NegateNode, token, inner, basic)
+            }
+            Tilde -> when is_plain {
+                true -> Nodes::add_number(
+                    store,
+                    token,
+                    BasicTypes::trim(held.value ^ u64::high, basic),
+                    basic,
+                )
+                false -> Nodes::add_over(store, InvertNode, token, inner, basic)
+            }
+            _ -> Nodes::add_over(store, NotNode, token, inner, BasicTypes::i32_type)
+        }
+    }
+
+    add_step(
+        change store: Store::Table,
+        token: u32,
+        inner: u32,
+        mark: CMarks::Mark,
+        is_behind: bool,
+    ) = u32 {
+        number = Nodes::add_over(store, StepNode, token, inner, store.nodes[inner].c_type)
+
+        store.nodes[number].mark = when mark {
+            PlusPlus -> Plus
+            _ -> Minus
+        }
+
+        store.nodes[number].is_behind = is_behind
+
+        number
+    }
+
+    read_front(change store: Store::Table) = u32 {
+        token = store.at
+        held = Reading::now(store)
+
+        when held.kind {
+            MarkToken -> none
+            _ -> when Reading::is_word(held, CWords::word_sizeof) {
+                true -> {
+                    Reading::step(store)
+
+                    ret read_size(store, token)
+                }
+                false -> ret read_behind(store, read_atom(store))
+            }
+        }
+
+        when held.mark {
+            OpenRound -> when starts_type(store, Reading::after(store, 1)) {
+                true -> ret read_cast(store, token)
+                false -> ret read_behind(store, read_atom(store))
+            }
+            _ -> Reading::step(store)
+        }
+
+        when held.mark {
+            Star -> {
+                inner = read_front(store)
+                add_star(store, token, inner)
+            }
+            Ampersand -> {
+                inner = read_front(store)
+                pointer = CTypes::pointer_to(store, store.nodes[inner].c_type, false)
+                Nodes::add_over(store, AddressNode, token, inner, pointer)
+            }
+            Minus -> add_sign(store, token, held.mark)
+            Plus -> add_sign(store, token, held.mark)
+            Tilde -> add_sign(store, token, held.mark)
+            Exclamation -> add_sign(store, token, held.mark)
+            PlusPlus -> {
+                inner = read_front(store)
+                add_step(store, token, inner, held.mark, false)
+            }
+            MinusMinus -> {
+                inner = read_front(store)
+                add_step(store, token, inner, held.mark, false)
+            }
+            _ -> {
+                Reading::fail(store, "this line can't be read as C")
+                0
+            }
+        }
+    } $ {
+        depth 512
+    }
+
+    add_name(change store: Store::Table, token: u32, symbol: u32) = u32 {
+        number = Nodes::add(store, NameNode, token)
+        store.nodes[number].symbol = symbol
+        store.nodes[number].word = store.symbols[symbol].word
+        store.nodes[number].c_type = store.symbols[symbol].c_type
+
+        number
+    }
+
+    read_name(change store: Store::Table, token: u32, word: u32) = u32 {
+        symbol = Symbols::find(store, word)
+
+        when symbol {
+            0 -> none
+            _ -> ret add_name(store, token, symbol)
+        }
+
+        when Limits::type_of_constant(word) {
+            0 -> none
+            basic -> ret Nodes::add_over(store, CastNode, token, read_front(store), basic)
+        }
+
+        when Limits::find(store, word) {
+            Some(limit) -> ret Nodes::add_number(store, token, limit.value, limit.c_type)
+            Nothing -> none
+        }
+
+        number = Nodes::add_gap(store, token, "nothing in this folder declares this name")
+        store.nodes[number].value = word
+
+        number
+    }
+
+    constant_symbol(change store: Store::Table, held: Store::Token) = u32 {
+        macro = store.macros[held.macro]
+
+        when macro.symbol {
+            0 -> none
+            _ -> ret macro.symbol
+        }
+
+        constant = Constants::read_macro(store, held.macro)
+        var symbol: Store::Symbol = Symbols::plain
+        symbol.word = macro.word
+        symbol.kind = ConstantSymbol
+        symbol.c_type = constant.c_type
+        symbol.value = constant.value
+        symbol.decimal = constant.decimal
+        symbol.is_hex = constant.is_hex
+        symbol.shift = constant.shift
+        symbol.token = store.at
+        symbol.is_shared = true
+        symbol.module_number = store.files[macro.file].module_number
+        number = Symbols::add(store, symbol)
+        Symbols::hide(store, number)
+        store.macros[held.macro].symbol = number
+
+        number
+    }
+
+    read_atom(change store: Store::Table) = u32 {
+        token = store.at
+        held = Reading::now(store)
+        Reading::step(store)
+
+        when held.kind {
+            WholeToken -> {
+                number = Nodes::add_number(
+                    store,
+                    token,
+                    held.value,
+                    Constants::type_of_number(held),
+                )
+
+                store.nodes[number].is_hex = held.is_hex
+                number
+            }
+            LetterToken -> {
+                number = Nodes::add_number(store, token, held.value, BasicTypes::i32_type)
+                store.nodes[number].is_hex = true
+                number
+            }
+            DecimalToken -> {
+                number = Nodes::add(store, DecimalNode, token)
+                store.nodes[number].word = held.word
+
+                store.nodes[number].c_type = when held.is_long {
+                    true -> BasicTypes::f64_type
+                    false -> BasicTypes::f32_type
+                }
+
+                number
+            }
+            ConstantToken -> add_name(store, token, constant_symbol(store, held))
+            QuotedToken -> read_text(store, token, held)
+            NameToken -> read_name(store, token, held.word)
+            MarkToken if held.mark == OpenRound -> {
+                inner = read(store)
+                Reading::need(store, CloseRound)
+                inner
+            }
+            _ -> {
+                Reading::fail(store, "this line can't be read as C")
+                0
+            }
+        }
+    }
+
+    read_text(change store: Store::Table, token: u32, held: Store::Token) = u32 {
+        number = Nodes::add(store, QuotedNode, token)
+        store.nodes[number].word = held.word
+        store.nodes[number].c_type = CTypes::pointer_to(store, BasicTypes::u8_type, true)
+
+        for _ in store.at..store.end {
+            next = Reading::now(store)
+
+            when next.kind {
+                QuotedToken -> Reading::step(store)
+                _ -> ret number
+            }
+
+            joined = join_texts(store, store.nodes[number].word, next.word)
+            store.nodes[number].word = joined
+        }
+
+        number
+    }
+
+    add_letters(change store: Store::Table, word: u32) = none {
+        span = store.words.spans[word]
+
+        for at in 0..(span.count - 1) {
+            letter = store.words.letters[span.start + at]
+
+            when length(store.letters) < 16_777_216 {
+                true -> Bounded::append(store.letters, letter)
+                false -> store.is_full = true
+            }
+        }
+    }
+
+    join_texts(change store: Store::Table, one: u32, two: u32) = u32 {
+        mark: u32 = length(store.letters)
+        add_letters(store, one)
+        add_letters(store, two)
+        size: u32 = length(store.letters) -| mark
+        word = Words::add(store.words, store.letters, mark, size)
+        Bounded::shorten(store.letters, mark)
+
+        word
+    }
+
+    find_field(store: Store::Table, record_number: u32, word: u32) = u32 {
+        for _ in 1..131_072, reduce field: u32 = store.records[record_number].first_field {
+            when field {
+                0 -> ret 0
+                _ -> none
+            }
+
+            when store.fields[field].word == word {
+                true -> ret field
+                false -> none
+            }
+
+            store.fields[field].next
+        }
+    } $ {
+        public
+    }
+
+    read_field(change store: Store::Table, token: u32, inner: u32) = u32 {
+        word = Reading::now(store).word
+        Reading::step(store)
+        outer = store.types[store.nodes[inner].c_type]
+
+        field = when outer.kind {
+            RecordType -> find_field(store, outer.record_number, word)
+            _ -> 0
+        }
+
+        when field {
+            0 -> {
+                number = Nodes::add_gap(store, token, "nothing in this folder declares this field")
+                store.nodes[number].value = word
+                number
+            }
+            _ -> {
+                c_type = store.fields[field].c_type
+                number = Nodes::add_over(store, FieldNode, token, inner, c_type)
+                store.nodes[number].symbol = field
+                store.nodes[number].word = word
+                number
+            }
+        }
+    }
+
+    known_result(store: Store::Table, callee: u32) = u32 {
+        node = store.nodes[callee]
+
+        when node.kind == GapNode and node.value == CWords::word_abs {
+            true -> BasicTypes::i32_type
+            false -> 0
+        }
+    }
+
+    read_call(change store: Store::Table, token: u32, callee: u32) = u32 {
+        held = store.types[store.nodes[callee].c_type]
+
+        c_type = when held.kind {
+            FunctionType -> held.item
+            _ -> known_result(store, callee)
+        }
+
+        number = Nodes::add_over(store, CallNode, token, callee, c_type)
+
+        when Reading::accept(store, CloseRound) {
+            true -> ret number
+            false -> none
+        }
+
+        _ = for _ in store.at..store.end, reduce last: u32 = callee {
+            argument = read_assignment(store)
+            Nodes::link(store, last, argument)
+
+            when Reading::accept(store, Comma) {
+                true -> argument
+                false -> {
+                    Reading::need(store, CloseRound)
+                    store.nodes[number].end_token = store.at
+
+                    ret number
+                }
+            }
+        }
+
+        number
+    }
+
+    read_behind(change store: Store::Table, atom: u32) = u32 {
+        var held: u32 = atom
+
+        for _ in store.at..store.end {
+            token = store.at
+            next = Reading::now(store)
+
+            when next.kind {
+                MarkToken -> none
+                _ -> ret held
+            }
+
+            when next.mark {
+                OpenRound -> {
+                    Reading::step(store)
+                    held = read_call(store, store.nodes[held].token, held)
+                }
+                OpenSquare -> {
+                    Reading::step(store)
+                    index = read(store)
+                    Reading::need(store, CloseSquare)
+                    Nodes::link(store, held, index)
+                    item = CTypes::item_of(store, store.nodes[held].c_type)
+                    held = Nodes::add_over(store, IndexNode, token, held, item)
+                }
+                Dot -> {
+                    Reading::step(store)
+                    held = read_field(store, token, held)
+                }
+                Arrow -> {
+                    Reading::step(store)
+                    item = CTypes::item_of(store, store.nodes[held].c_type)
+                    star = Nodes::add_over(store, StarNode, token, held, item)
+                    held = read_field(store, token, star)
+                }
+                PlusPlus -> {
+                    Reading::step(store)
+                    held = add_step(store, token, held, next.mark, true)
+                }
+                MinusMinus -> {
+                    Reading::step(store)
+                    held = add_step(store, token, held, next.mark, true)
+                }
+                _ -> ret held
+            }
+        }
+
+        held
+    }
+}

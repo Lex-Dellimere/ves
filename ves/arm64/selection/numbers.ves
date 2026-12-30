@@ -1,0 +1,260 @@
+module Arm64::Selection::Numbers {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Immediates
+    use Arm64::Encoding::Writer
+    use Work
+
+    part_of(value: u64, place: u32) = u32 {
+        wrap(value >> clamp(place *% 16, Immediates::Place), u32) & 0xFFFF
+    }
+
+    parts_other_than(value: u64, most: u32, filler: u32) = u32 {
+        others = count(0..(most - 1), (place) -> part_of(value, place as u32) != filler)
+
+        others as u32
+    }
+
+    type Way: record {
+        is_wide: bool
+        count: u32
+        is_opposite: bool
+        size: u32
+    }
+
+    way_to(value: u64) = Way {
+        is_wide = value > 0xFFFF_FFFF
+
+        count: u32 = when is_wide {
+            true -> 4
+            false -> 2
+        }
+
+        plain = max([parts_other_than(value, count, 0), 1])
+        opposite = max([parts_other_than(value, count, 0xFFFF), 1])
+
+        Way {
+            is_wide = is_wide,
+            count = count,
+            is_opposite = opposite < plain,
+            size = min([plain, opposite]),
+        }
+    }
+
+    is_logic(value: u64) = bool {
+        when Immediates::logic_field(value, value > 0xFFFF_FFFF) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    }
+
+    size_of(value: u64) = u32 {
+        way = way_to(value)
+
+        when way.size > 1 and is_logic(value) {
+            true -> 1
+            false -> when way.size > 2 and near_logic(value) < 4 {
+                true -> 2
+                false -> way.size
+            }
+        }
+    } $ {
+        public
+    }
+
+    with_part(value: u64, place: u32, number: u32) = u64 {
+        shift: Immediates::Place = clamp(place *% 16, Immediates::Place)
+        hole: u64 = 0xFFFF << shift
+
+        (value & (hole ^ Immediates::all_ones)) | ((number as u64) << shift)
+    }
+
+    near_logic(value: u64) = u32 {
+        for place in 0..3 {
+            filled = with_part(value, place, part_of(value, (place + 2) % 4))
+
+            when is_logic(filled) {
+                true -> ret place
+                false -> none
+            }
+        }
+
+        4
+    }
+
+    load(change work: Work::Tables, to: u8, value: u64) = none {
+        way = way_to(value)
+
+        when way.size > 1 {
+            true -> none
+            false -> {
+                load_parts(work, to, value, way)
+
+                ret
+            }
+        }
+
+        when load_logic(work, to, value) {
+            true -> ret
+            false -> none
+        }
+
+        place = near_logic(value)
+
+        when way.size > 2 and place < 4 {
+            true -> {
+                filled = with_part(value, place, part_of(value, (place +% 2) % 4))
+                _ = load_logic(work, to, filled)
+                put_part(work, MovePart, true, to, part_of(value, place), place)
+            }
+            false -> load_parts(work, to, value, way)
+        }
+    } $ {
+        public
+    }
+
+    load_logic(change work: Work::Tables, to: u8, value: u64) = bool {
+        is_wide = value > 0xFFFF_FFFF
+
+        when Immediates::logic_field(value, is_wide) {
+            Some(field) -> {
+                code = Encoder::code(OrNumber, is_wide) | field
+                Writer::put(work, Encoder::registers(code, to, Encoder::zero, 0))
+                true
+            }
+            Nothing -> false
+        }
+    }
+
+    put_part(
+        change work: Work::Tables,
+        kind: Encoder::Code,
+        is_wide: bool,
+        to: u8,
+        number: u32,
+        place: u32,
+    ) = none {
+        Writer::put(work, Encoder::part(kind, is_wide, number, place) | (to as u32))
+    }
+
+    load_parts(change work: Work::Tables, to: u8, value: u64, way: Way) = none {
+        filler: u32 = when way.is_opposite {
+            true -> 0xFFFF
+            false -> 0
+        }
+
+        when way.size == 1 and value == 0 {
+            true -> {
+                put_part(work, MoveNumber, false, to, 0, 0)
+
+                ret
+            }
+            false -> none
+        }
+
+        var is_first: bool = true
+
+        for place in 0..(way.count - 1) {
+            number = part_of(value, place)
+            is_last = place + 1 == way.count
+
+            when number != filler or (is_first and is_last) {
+                true -> {
+                    when (is_first, way.is_opposite) {
+                        (true, true) -> {
+                            put_part(work, MoveOpposite, way.is_wide, to, number ^ 0xFFFF, place)
+                        }
+                        (true, false) -> put_part(work, MoveNumber, way.is_wide, to, number, place)
+                        (false, _) -> put_part(work, MovePart, way.is_wide, to, number, place)
+                    }
+
+                    is_first = false
+                }
+                false -> none
+            }
+        }
+    }
+
+    page_of(change work: Work::Tables, to: u8, static_number: u32, distance: u32) = none {
+        Writer::fixup(work, StaticFixup, Writer::page_form, static_number, distance)
+        Writer::put(work, Encoder::registers(Encoder::page_address, to, 0, 0))
+    } $ {
+        public
+    }
+
+    load_static(change work: Work::Tables, to: u8, static_number: u32, distance: u32) = none {
+        when work.arm64.is_near {
+            true -> {
+                Writer::fixup(work, StaticFixup, Writer::whole_form, static_number, distance)
+                Writer::put(work, Encoder::registers(Encoder::near_address, to, 0, 0))
+
+                ret
+            }
+            false -> none
+        }
+
+        page_of(work, to, static_number, distance)
+        Writer::fixup(work, StaticFixup, Writer::low_form, static_number, distance)
+        Writer::put(work, Encoder::registers(Encoder::code(AddNumber, true), to, to, 0))
+    } $ {
+        public
+    }
+
+    add(change work: Work::Tables, to: u8, from: u8, distance: u64) = none {
+        less = 0 -% distance
+
+        when (add_with(work, AddNumber, to, from, distance), less) {
+            (true, _) -> ret
+            (false, 0) -> ret
+            _ -> none
+        }
+
+        when add_with(work, SubtractNumber, to, from, less) {
+            true -> ret
+            false -> none
+        }
+
+        when (distance < 0x100_0000, less < 0x100_0000) {
+            (true, _) -> {
+                _ = add_with(work, AddNumber, to, from, distance & 0xFF_F000)
+                _ = add_with(work, AddNumber, to, to, distance & 0xFFF)
+            }
+            (false, true) -> {
+                _ = add_with(work, SubtractNumber, to, from, less & 0xFF_F000)
+                _ = add_with(work, SubtractNumber, to, to, less & 0xFFF)
+            }
+            (false, false) -> {
+                spare = Encoder::third_spare
+                load(work, spare, distance)
+                code = Encoder::code(AddExtended, true) | Encoder::extended(LongExtend, 0)
+                Writer::put(work, Encoder::registers(code, to, from, spare))
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_with(
+        change work: Work::Tables,
+        kind: Encoder::Code,
+        to: u8,
+        from: u8,
+        distance: u64,
+    ) = bool {
+        when Immediates::sum_field(distance) {
+            Some(field) -> {
+                is_nothing = distance == 0 and to == from
+
+                when is_nothing {
+                    true -> none
+                    false -> {
+                        code = Encoder::code(kind, true) | field
+                        Writer::put(work, Encoder::registers(code, to, from, 0))
+                    }
+                }
+
+                true
+            }
+            Nothing -> false
+        }
+    }
+}

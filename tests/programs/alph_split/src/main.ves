@@ -1,0 +1,348 @@
+use Alph::Cluster
+use Alph::Cluster::Plan
+
+plan: [Plan::Duty<5>; 2] = [
+    Plan::Duty { boards = [0, 1, 2, 3, 4], kind = Exclusive, load = 30 },
+    Plan::Duty { boards = [4, 3, 2, 1, 0], kind = Shared, load = 30 },
+]
+
+pace: Cluster::Pace = Cluster::Pace { beat = 50, silence = 200, settle = 250, lease = 300 }
+
+@type """
+A beat on its slow way from or to board 0.
+"""
+type Late: record {
+    is_used: bool
+    due: u32
+    target: usize
+    bytes: Bounded<u8, 32>
+}
+
+type World: record {
+    boards: [Cluster::Cluster<5, 2>; 5]
+    now: u32
+    is_split: bool
+    is_cut: bool
+    is_alone: bool
+    delay: u32
+    starts: u32
+    is_keeping: bool
+    changes: u32
+    last: u8
+    late: [Late; 2048]
+    place: u32
+    oldest: u32
+    doubled: u32
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+@function """
+Boards 0 and 1 are on one side of a split, and 2, 3 and 4 on the other.
+"""
+are_apart(world: World, one: usize, two: usize) = bool {
+    (world.is_split and (one < 2) != (two < 2)) or (world.is_alone and (one == 0 or two == 0))
+}
+
+@function """
+The line of board 0 can be slow in both directions, and cut in the direction away from it.
+"""
+give(change world: World, from: usize, to: usize, packet: Bounded<u8, 32>) = none ? to <= 4 {
+    now = world.now
+    is_kept = world.is_keeping and to == 0 and (from == 1 or from == 2)
+
+    when is_kept {
+        true -> {
+            keep_late(world, to, packet, 0xFFFF_FFFF)
+
+            ret
+        }
+        false -> none
+    }
+
+    when (world.delay > 0 and (from == 0 or to == 0), world.is_cut and from == 0) {
+        (_, true) -> none
+        (false, false) -> {
+            _ = Cluster::hear(world.boards[to], packet, now)
+        }
+        (true, false) -> {
+            keep_late(world, to, packet, now +% world.delay)
+        }
+    }
+}
+
+keep_late(change world: World, to: usize, packet: Bounded<u8, 32>, due: u32) = none {
+    place: usize = world.place & 2047
+    world.late[place] = Late { is_used = true, due = due, target = to, bytes = packet }
+    world.place = world.place +% 1
+}
+
+@function """
+The radio of board 0 hands over what it has kept, one packet in every 5 milliseconds.
+"""
+release(change world: World) = none {
+    for index in 0..2047 {
+        place: usize = (world.oldest +% (index as u32)) & 2047
+
+        when world.late[place].is_used {
+            true -> world.late[place].due = world.now +% 5 +% (index as u32) *% 5
+            false -> none
+        }
+    }
+}
+
+start_zero(change world: World) = none {
+    world.starts = world.starts +% 1
+
+    Cluster::begin(world.boards[0], plan, 0, world.starts, pace, world.now)
+}
+
+deliver_late(change world: World) = none {
+    for _ in 1..16 {
+        place: usize = world.oldest & 2047
+
+        when world.late[place].is_used and world.late[place].due == world.now {
+            true -> none
+            false -> ret
+        }
+
+        target = world.late[place].target
+        world.late[place].is_used = false
+        world.oldest = world.oldest +% 1
+
+        when target <= 4 {
+            true -> {
+                _ = Cluster::hear(world.boards[target], world.late[place].bytes, world.now)
+            }
+            false -> none
+        }
+    }
+}
+
+begin(change world: World, delay: u32) = none {
+    world.now = 0
+    world.is_split = false
+    world.is_cut = false
+    world.is_alone = false
+    world.delay = delay
+    world.doubled = 0
+    world.place = 0
+    world.oldest = 0
+
+    for place in 0..2047 {
+        world.late[place].is_used = false
+    }
+
+    world.is_keeping = false
+    world.starts = world.starts +% 1
+
+    for board in 0..4 {
+        Cluster::begin(world.boards[board], plan, board as u8, world.starts, pace, 0)
+    }
+}
+
+step(change world: World) = none {
+    world.now = world.now +% 1
+    now = world.now
+    deliver_late(world)
+
+    for board in 0..4 {
+        var packet: Bounded<u8, 32> = Bounded()
+
+        when Cluster::transmit(world.boards[board], plan, now, packet) {
+            true -> for other in 0..4 {
+                when other == board or are_apart(world, board, other) {
+                    true -> none
+                    false -> give(world, board, other, packet)
+                }
+            }
+            false -> none
+        }
+    }
+
+    held = count(0..4, (board) -> Cluster::holds(world.boards[board], plan, 0, now))
+
+    first: u8 = when Cluster::holds(world.boards[0], plan, 0, now) {
+        true -> 0
+        false -> 1
+    }
+
+    when first == world.last {
+        true -> none
+        false -> world.changes = world.changes +% 1
+    }
+
+    world.last = first
+
+    when held > 1 {
+        true -> world.doubled = world.doubled +% 1
+        false -> none
+    }
+}
+
+run(change world: World, turns: usize) = none -> each(1..turns, (_) -> step(world))
+
+@function """
+Tells whether every board is there for every other one.
+"""
+are_together(world: World) = bool {
+    all(
+        0..4,
+        (board) -> all(
+            0..4,
+            (other) -> other == board or Cluster::is_here(world.boards[board], other, world.now),
+        ),
+    )
+}
+
+say(change out: Stdout, words: [u8; ..128], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+@function """
+Board 0 starts again while its line is cut, and beats a while for itself before the line is whole.
+"""
+test_alone(change out: Stdout, change world: World) = none {
+    begin(world, 0)
+    run(world, 60_000)
+    world.is_alone = true
+    start_zero(world)
+    run(world, 1000)
+    world.is_alone = false
+    run(world, 1000)
+    is_back = are_together(world) and Cluster::holds(world.boards[0], plan, 0, world.now)
+
+    say(out, "a board that started alone joins within a second ", is_back)
+}
+
+@function """
+Votes that were long on their way must not count as fresh ones. The way to and from board 0 takes up
+to 2 seconds, and then nothing comes from board 0 any more while the old votes still arrive.
+"""
+test_slow_line(change out: Stdout, change world: World) = none {
+    var doubled: u32 = 0
+
+    for turn in 1..40 {
+        begin(world, (turn as u32) * 50)
+        run(world, 6000)
+        world.is_cut = true
+        run(world, 4000)
+        doubled = doubled +% world.doubled
+    }
+
+    begin(world, 6450)
+    run(world, 15_000)
+    world.is_cut = true
+    run(world, 8000)
+    doubled = doubled +% world.doubled
+
+    say(out, "votes from a slow line give no motor a second board ", doubled == 0)
+}
+
+@function """
+Board 0 starts again while votes for its last start are still on their way, and is cut off then. The
+numbers of its new beats must not be those of the old ones.
+"""
+test_slow_restart(change out: Stdout, change world: World) = none {
+    var doubled: u32 = 0
+
+    for turn in 12..40 {
+        delay: u32 = (turn as u32) * 50
+        begin(world, delay)
+        run(world, turn * 100 - 200)
+        start_zero(world)
+        world.is_cut = true
+        run(world, 5000)
+        doubled = doubled +% world.doubled
+    }
+
+    say(out, "votes for the last start of a board do not count for the next ", doubled == 0)
+}
+
+@function """
+Board 0 starts again and then gets the votes for its last start. In some turns the new start has the
+same mark, 31 starts later, and in others the same numbers.
+"""
+test_old_votes(change out: Stdout, change world: World) = none {
+    var doubled: u32 = 0
+
+    for turn in 1..24 {
+        begin(world, 0)
+        run(world, 200 + (turn % 12) * 50)
+        world.is_keeping = true
+        old_number = world.boards[0].number
+        run(world, 1500)
+        world.is_keeping = false
+        world.is_alone = true
+
+        when turn % 3 {
+            1 -> world.starts = world.starts +% 30
+            _ -> none
+        }
+
+        start_zero(world)
+
+        when turn % 3 {
+            2 -> world.boards[0].number = old_number
+            _ -> none
+        }
+
+        run(world, 1000)
+        release(world)
+        run(world, 1500)
+        doubled = doubled +% world.doubled
+    }
+
+    say(out, "votes that a radio has kept do not count after a restart ", doubled == 0)
+}
+
+@function """
+The way to board 0 and back gets slower. Either it keeps the motor or it does not get it, but it
+must not switch.
+"""
+test_flutter(change out: Stdout, change world: World) = none {
+    var most: u32 = 0
+
+    for turn in 0..20 {
+        begin(world, (turn as u32) * 10)
+        run(world, 3000)
+        world.changes = 0
+        run(world, 5000)
+        most = max([most, world.changes])
+    }
+
+    say(out, "a slow line makes no motor switch on and off ", most == 0)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+
+    on start {
+        begin(world, 0)
+        run(world, 2000)
+        say(out, "five boards find each other ", are_together(world))
+        world.is_split = true
+        run(world, 60_000)
+        is_moved = Cluster::holds(world.boards[2], plan, 0, world.now)
+        say(out, "the larger side takes the motor ", is_moved)
+        world.is_split = false
+        run(world, 1000)
+        say(out, "both sides are together again within a second ", are_together(world))
+        is_back = Cluster::holds(world.boards[0], plan, 0, world.now)
+        say(out, "and the motor goes back to its first board ", is_back)
+        say(out, "no motor ever had two boards ", world.doubled == 0)
+        test_alone(out, world)
+        test_slow_line(out, world)
+        test_slow_restart(out, world)
+        test_old_votes(out, world)
+        test_flutter(out, world)
+
+        Linux::exit(0)
+    }
+}

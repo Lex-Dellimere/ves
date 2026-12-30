@@ -1,0 +1,1017 @@
+module IR::Builder {
+    use Base::Wide
+    use Check::Ownership::EndingsInFaults
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Arithmetic
+    use IR::Program
+    use Source::Words
+    use Work
+
+    type Building: record {
+        function: u32
+        block: u32
+        node: u32
+        word: u32
+        first_known: u32
+    } $ {
+        public
+    }
+
+    nowhere: Building = Building {
+        function = 0,
+        block = 0,
+        node = 0,
+        word = 0,
+        first_known = 0,
+    } $ {
+        public
+    }
+
+    is_reached(work: Work::Tables) = bool {
+        work.building.block != 0
+    } $ {
+        public
+    }
+
+    is_secret(work: Work::Tables, value: u32) = bool {
+        work.program.operations[value].is_secret
+    } $ {
+        public
+    }
+
+    refuse_secret(change work: Work::Tables, message: [u8; ..4096]) = none {
+        node = work.building.node
+
+        when work.messages.quiet or Report::is_repeated(work, 1102, node) {
+            true -> none
+            false -> Report::simple(work, 1102, node, message)
+        }
+    }
+
+    type SecretRead: choice -> u8 {
+        NoneRead
+        OneRead
+        TwoRead
+        ThreeRead
+        PlainRead
+        WaysRead
+    }
+
+    secret_reads: [SecretRead; Program::kind_count] = for number in (0..
+        (Program::kind_count - 1)), collect {
+        secret_read_of(Program::every_kind[number])
+    }
+
+    secret_read_of(kind: Program::OperationKind) = SecretRead {
+        when kind {
+            Merge -> WaysRead
+            Known -> PlainRead
+            Add -> TwoRead
+            Subtract -> TwoRead
+            Multiply -> TwoRead
+            DivideUnsigned -> TwoRead
+            DivideSigned -> TwoRead
+            RemainderUnsigned -> TwoRead
+            RemainderSigned -> TwoRead
+            AndBits -> TwoRead
+            OrBits -> TwoRead
+            XorBits -> TwoRead
+            ShiftLeft -> TwoRead
+            ShiftRight -> TwoRead
+            ShiftRightSigned -> TwoRead
+            Compare -> TwoRead
+            FloatAdd -> TwoRead
+            FloatSubtract -> TwoRead
+            FloatMultiply -> TwoRead
+            FloatDivide -> TwoRead
+            FloatCompare -> TwoRead
+            MultiplyHigh -> TwoRead
+            MultiplyHighSigned -> TwoRead
+            FloatFromInteger -> OneRead
+            FloatToInteger -> OneRead
+            FloatResize -> OneRead
+            FloatRoot -> OneRead
+            ExtendSign -> OneRead
+            TurnBytes -> OneRead
+            HighResult -> OneRead
+            AddCarry -> ThreeRead
+            SubtractBorrow -> ThreeRead
+            CompareWide -> ThreeRead
+            ShiftLeftHigh -> ThreeRead
+            ShiftRightLow -> ThreeRead
+            ShiftRightLowSigned -> ThreeRead
+            Select -> ThreeRead
+            _ -> NoneRead
+        }
+    }
+
+    reads_secret(work: Work::Tables, operation: Program::Operation) = bool {
+        when secret_reads[bits(operation.kind, u8)] {
+            NoneRead -> false
+            TwoRead -> reads_secrets(work, operation)
+            OneRead -> is_secret(work, operation.first)
+            ThreeRead -> reads_secrets(work, operation) or is_secret(work, operation.third)
+            PlainRead -> operation.constant == 0 and is_secret(work, operation.first)
+            WaysRead -> any(
+                0..(operation.second - 1),
+                (index) -> is_secret(
+                    work,
+                    work.program.operands[operation.first +% wrap((index * 2) + 1, u32)],
+                ),
+            )
+        }
+    } $ {
+        public
+    }
+
+    reads_secrets(work: Work::Tables, operation: Program::Operation) = bool {
+        is_secret(work, operation.first) or is_secret(work, operation.second)
+    }
+
+    is_float_kind(kind: Program::OperationKind) = bool {
+        when kind {
+            FloatAdd -> true
+            FloatSubtract -> true
+            FloatMultiply -> true
+            FloatDivide -> true
+            FloatCompare -> true
+            FloatFromInteger -> true
+            FloatToInteger -> true
+            FloatResize -> true
+            FloatRoot -> true
+            _ -> false
+        }
+    }
+
+    takes_varying_time(work: Work::Tables, operation: Program::Operation) = bool {
+        is_division = when operation.kind {
+            DivideUnsigned -> true
+            DivideSigned -> true
+            RemainderUnsigned -> true
+            RemainderSigned -> true
+            _ -> false
+        }
+
+        when is_division {
+            true -> none
+            false -> ret is_float_kind(operation.kind)
+        }
+
+        divisor = work.program.operations[operation.second]
+        rest = divisor.constant & (divisor.constant -% 1)
+
+        divisor.kind != Constant or rest != 0
+    }
+
+    refuse_division(change work: Work::Tables) = none {
+        node = work.building.node
+        item = work.tree.nodes[node]
+        divides = item.word == Words::mark_slash or item.word == Words::mark_percent
+
+        when work.messages.quiet or Report::is_repeated(work, 1102, node) {
+            true -> ret
+            false -> none
+        }
+
+        when item.kind == BinaryNode and not divides {
+            true -> none
+            false -> ret refuse_secret(work, "the time of this division depends on a secret")
+        }
+
+        Report::start(work, 1102, node)
+        Report::word(work, item.word)
+        Report::add(work, " divides to find where the type ends, and that time depends on a secret")
+        Report::end_title(work)
+
+        when item.word == Words::mark_hold_star {
+            true -> {
+                Helps::show(work, "the result wraps, and that takes the same time every time")
+                Report::source(work, item.first)
+                Report::add(work, " *% ")
+                Report::source(work, item.second)
+                Helps::close(work)
+            }
+            false -> none
+        }
+
+        Report::finish(work)
+    }
+
+    emit(change work: Work::Tables, operation: Program::Operation) = u32 {
+        number: u32 = length(work.program.operations)
+        var kept: Program::Operation = operation
+        kept.node = work.building.node
+        kept.word = work.building.word
+        refuse_wide(work, kept)
+        work.building.word = 0
+        kept.is_secret = operation.is_secret or reads_secret(work, operation)
+
+        when kept.is_secret and takes_varying_time(work, operation) {
+            true -> when is_float_kind(operation.kind) {
+                true -> refuse_secret(work, "the time of float arithmetic depends on a secret")
+                false -> refuse_division(work)
+            }
+            false -> none
+        }
+
+        Bounded::append(work.program.operations, kept)
+        block = work.building.block
+
+        when block {
+            0 -> none
+            _ -> {
+                last = work.program.blocks[block].last
+
+                when last {
+                    0 -> work.program.blocks[block].first = number
+                    _ -> work.program.operations[last].next = number
+                }
+
+                work.program.blocks[block].last = number
+            }
+        }
+
+        number
+    } $ {
+        public
+    }
+
+    ranged(kind: Program::OperationKind, low: Wide::Wide, high: Wide::Wide) = Program::Operation {
+        var operation: Program::Operation = Program::empty
+        operation.kind = kind
+        operation.negative = low.negative
+        operation.low = Wide::to_bits(low)
+        operation.high = Wide::to_bits(high)
+        operation.width = Program::width_for(low, high)
+        operation.is_too_wide = not Program::fits(low, high)
+
+        operation
+    } $ {
+        public
+    }
+
+    refuse_wide(change work: Work::Tables, change made: Program::Operation) = none {
+        when made.is_too_wide {
+            true -> made.is_too_wide = false
+            false -> ret
+        }
+
+        _ = not work.messages.in_dead_code or ret
+
+        Report::simple(
+            work,
+            9002,
+            made.node,
+            "the compiler gave this number a range that 64 bits can't hold",
+        )
+    } $ {
+        public
+    }
+
+    keep_form(change made: Program::Operation, held: Program::Operation) = none {
+        when held.is_float {
+            true -> {
+                made.is_float = true
+                made.width = held.width
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    constant(change work: Work::Tables, value: Wide::Wide) = u32 {
+        var operation: Program::Operation = ranged(Constant, value, value)
+        operation.constant = Wide::to_bits(value)
+        number: u32 = length(work.program.operations)
+
+        when find_known(work, operation) {
+            Some(known) -> ret known
+            Nothing -> none
+        }
+
+        keep_known(work, number)
+
+        emit(work, operation)
+    } $ {
+        public
+    }
+
+    number(change work: Work::Tables, value: u64) = u32 {
+        constant(work, Wide::from_unsigned(value))
+    } $ {
+        public
+    }
+
+    unused_mark: u32 = 0xFFFF_FFFF
+
+    unused(change work: Work::Tables) = u32 {
+        var operation: Program::Operation = ranged(Constant, Wide::zero, Wide::zero)
+        operation.third = unused_mark
+
+        emit(work, operation)
+    } $ {
+        public
+    }
+
+    is_unused(work: Work::Tables, value: u32) = bool {
+        held = work.program.operations[value]
+
+        held.kind == Constant and held.third == unused_mark
+    } $ {
+        public
+    }
+
+    is_constant(work: Work::Tables, value: u32) = bool {
+        work.program.operations[value].kind == Constant
+    } $ {
+        public
+    }
+
+    low(work: Work::Tables, value: u32) = Wide::Wide {
+        Program::low_of(work.program.operations[value])
+    } $ {
+        public
+    }
+
+    high(work: Work::Tables, value: u32) = Wide::Wide {
+        Program::high_of(work.program.operations[value])
+    } $ {
+        public
+    }
+
+    find_known(work: Work::Tables, operation: Program::Operation) = Maybe<u32> {
+        count: u32 = length(work.known)
+        nearest = min([(count - work.building.first_known) as u32, 256])
+
+        for back in 1..nearest {
+            earlier = work.known[count - back]
+
+            when is_same(work.program.operations[earlier], operation) {
+                true -> ret Some(earlier)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    is_exact(operation: Program::Operation) = bool {
+        when operation.kind {
+            Add -> not operation.is_float
+            Subtract -> not operation.is_float
+            Multiply -> not operation.is_float
+            DivideUnsigned -> true
+            DivideSigned -> true
+            RemainderUnsigned -> true
+            RemainderSigned -> true
+            Compare -> true
+            _ -> false
+        }
+    }
+
+    reads_values(kind: Program::OperationKind) = bool {
+        when kind {
+            Known -> false
+            Empty -> false
+            Parameter -> false
+            Merge -> false
+            Load -> false
+            Store -> false
+            CopyMemory -> false
+            ClearMemory -> false
+            SameMemory -> false
+            Call -> false
+            Argument -> false
+            Instruction -> false
+            Native -> false
+            AtomicAdd -> false
+            AtomicSwap -> false
+            _ -> true
+        }
+    }
+
+    are_same(work: Work::Tables, one: u32, two: u32) = bool {
+        _ = one != two or ret true
+        left = work.program.operations[one]
+        right = work.program.operations[two]
+
+        (left.kind == Constant and right.kind == Constant and left.constant == right.constant and
+            left.negative == right.negative and left.is_float == right.is_float and
+            left.width == right.width)
+    } $ {
+        public
+    }
+
+    find_equal(work: Work::Tables, operation: Program::Operation) = Maybe<u32> {
+        when reads_values(operation.kind) and operation.third == 0 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        first = source_of(work, operation.first)
+        second = source_of(work, operation.second)
+        is_secret = reads_secret(work, operation)
+        count: u32 = length(work.known)
+        nearest = min([(count - work.building.first_known) as u32, 256])
+
+        for back in 1..nearest {
+            number = work.known[count - back]
+            earlier = work.program.operations[number]
+
+            alike = (earlier.kind == operation.kind and earlier.third == 0 and
+                earlier.constant == operation.constant and
+                earlier.condition == operation.condition and
+                earlier.negative == operation.negative and earlier.is_secret == is_secret and
+                earlier.is_float == operation.is_float and
+                (is_exact(operation) or earlier.width == operation.width))
+
+            when alike {
+                true -> {
+                    same = (are_same(work, source_of(work, earlier.first), first) and
+                        are_same(work, source_of(work, earlier.second), second))
+
+                    when same {
+                        true -> ret Some(number)
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    is_same(one: Program::Operation, two: Program::Operation) = bool {
+        (one.kind == two.kind and one.first == two.first and one.second == two.second and
+            one.third == two.third and one.constant == two.constant and one.width == two.width and
+            one.condition == two.condition and one.low == two.low and one.high == two.high and
+            one.negative == two.negative and one.is_float == two.is_float)
+    }
+
+    keep_known(change work: Work::Tables, number: u32) = none {
+        when is_reached(work) and length(work.known) < 1_000_000 {
+            true -> Bounded::append(work.known, number)
+            false -> none
+        }
+    }
+
+    pure(change work: Work::Tables, operation: Program::Operation) = u32 {
+        when find_known(work, operation) {
+            Some(known) -> ret known
+            Nothing -> none
+        }
+
+        when find_equal(work, operation) {
+            Some(known) -> narrowed(
+                work,
+                known,
+                Program::low_of(operation),
+                Program::high_of(operation),
+            )
+            Nothing -> {
+                made = emit(work, operation)
+                keep_known(work, made)
+                made
+            }
+        }
+    } $ {
+        public
+        depth 32
+    }
+
+    binary(
+        change work: Work::Tables,
+        kind: Program::OperationKind,
+        first: u32,
+        second: u32,
+        low: Wide::Wide,
+        high: Wide::Wide,
+    ) = u32 {
+        var operation: Program::Operation = ranged(kind, low, high)
+        operation.first = first
+        operation.second = second
+        left = work.program.operations[first]
+        right = work.program.operations[second]
+
+        when left.kind == Constant and right.kind == Constant {
+            true -> {
+                whole = Arithmetic::apply(kind, left.constant, right.constant)
+                value = Arithmetic::cut(whole, operation.width, operation.negative)
+
+                ret constant(work, read_bits(value, operation.negative))
+            }
+            false -> none
+        }
+
+        when changes_nothing(kind, right) {
+            true -> first
+            false -> pure(work, operation)
+        }
+    } $ {
+        public
+    }
+
+    read_bits(value: u64, negative: bool) = Wide::Wide {
+        when negative {
+            true -> Wide::from_signed(value)
+            false -> Wide::from_unsigned(value)
+        }
+    } $ {
+        public
+    }
+
+    changes_nothing(kind: Program::OperationKind, right: Program::Operation) = bool {
+        when right.kind == Constant {
+            true -> none
+            false -> ret false
+        }
+
+        when kind {
+            Add -> right.constant == 0
+            Subtract -> right.constant == 0
+            OrBits -> right.constant == 0
+            XorBits -> right.constant == 0
+            ShiftLeft -> right.constant == 0
+            ShiftRight -> right.constant == 0
+            ShiftRightSigned -> right.constant == 0
+            Multiply -> right.constant == 1
+            DivideUnsigned -> right.constant == 1
+            DivideSigned -> right.constant == 1
+            _ -> false
+        }
+    }
+
+    truth(change work: Work::Tables, value: bool) = u32 {
+        when value {
+            true -> number(work, 1)
+            false -> number(work, 0)
+        }
+    } $ {
+        public
+    }
+
+    tests_truth(
+        condition: Program::Condition,
+        left: Program::Operation,
+        right: Program::Operation,
+    ) = bool {
+        is_truth = left.low == 0 and left.high == 1 and not left.negative
+        is_equality = condition == Equal or condition == NotEqual
+
+        is_truth and is_equality and right.kind == Constant and right.constant <= 1
+    } $ {
+        public
+    }
+
+    compare(
+        change work: Work::Tables,
+        condition: Program::Condition,
+        first: u32,
+        second: u32,
+    ) = u32 {
+        left = work.program.operations[first]
+        right = work.program.operations[second]
+
+        when left.kind == Constant and right.kind == Constant {
+            true -> {
+                holds = Arithmetic::compare(condition, left.constant, right.constant)
+
+                ret truth(work, holds)
+            }
+            false -> none
+        }
+
+        decided: Maybe<bool> = when work.matching.reads_guard {
+            true -> Nothing
+            false -> Arithmetic::decide(condition, left, right)
+        }
+
+        when decided {
+            Some(answer) -> ret truth(work, answer)
+            Nothing -> none
+        }
+
+        when tests_truth(condition, left, right) {
+            true -> {
+                keeps = (condition == Equal) == (right.constant == 1)
+
+                when (keeps, left.kind) {
+                    (true, _) -> ret first
+                    (false, Compare) -> ret opposite(work, first)
+                    _ -> none
+                }
+            }
+            false -> none
+        }
+
+        var operation: Program::Operation = ranged(Compare, Wide::zero, Wide::one)
+        operation.condition = condition
+        operation.first = first
+        operation.second = second
+
+        pure(work, operation)
+    } $ {
+        public
+    }
+
+    opposite(change work: Work::Tables, value: u32) = u32 {
+        held = work.program.operations[value]
+
+        when held.kind {
+            Constant -> truth(work, held.constant == 0)
+            Compare -> compare(work, Arithmetic::opposite(held.condition), held.first, held.second)
+            _ -> {
+                none_set = number(work, 0)
+                compare(work, Equal, value, none_set)
+            }
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    select(change work: Work::Tables, condition: u32, first: u32, second: u32) = u32 {
+        least = Wide::smaller(low(work, first), low(work, second))
+        most = Wide::larger(high(work, first), high(work, second))
+
+        select_between(work, condition, (first, second), (least, most))
+    } $ {
+        public
+    }
+
+    select_between(
+        change work: Work::Tables,
+        condition: u32,
+        sides: (u32, u32),
+        ends: (Wide::Wide, Wide::Wide),
+    ) = u32 {
+        (first, second) = sides
+        (least, most) = ends
+        held = work.program.operations[condition]
+
+        when held.kind == Constant {
+            true -> ret when held.constant {
+                0 -> second
+                _ -> first
+            }
+            false -> none
+        }
+
+        var operation: Program::Operation = ranged(Select, least, most)
+        operation.first = condition
+        operation.second = first
+        operation.third = second
+        keep_form(operation, work.program.operations[first])
+
+        when first == second {
+            true -> first
+            false -> pure(work, operation)
+        }
+    } $ {
+        public
+    }
+
+    narrowed(change work: Work::Tables, value: u32, low: Wide::Wide, high: Wide::Wide) = u32 {
+        plain_of(work, bounded(work, value, low, high))
+    } $ {
+        public
+    }
+
+    plain_of(change work: Work::Tables, value: u32) = u32 {
+        held = work.program.operations[value]
+        is_one = Wide::is_equal(Program::low_of(held), Program::high_of(held))
+
+        when held.kind == Known and held.constant == 0 and is_one and not held.is_float {
+            true -> constant(work, Program::low_of(held))
+            false -> value
+        }
+    } $ {
+        public
+    }
+
+    bounded(change work: Work::Tables, value: u32, low: Wide::Wide, high: Wide::Wide) = u32 {
+        held = work.program.operations[value]
+        least = Wide::larger(Program::low_of(held), low)
+        most = Wide::smaller(Program::high_of(held), high)
+
+        same = (Wide::is_equal(least, Program::low_of(held)) and
+            Wide::is_equal(most, Program::high_of(held)))
+
+        when same or held.kind == Constant or Wide::is_less(most, least) {
+            true -> ret value
+            false -> none
+        }
+
+        var operation: Program::Operation = ranged(Known, least, most)
+        operation.first = value
+        operation.second = source_of(work, value)
+        keep_form(operation, held)
+
+        pure(work, operation)
+    } $ {
+        public
+    }
+
+    opened(change work: Work::Tables, value: u32) = u32 {
+        when is_secret(work, value) {
+            true -> none
+            false -> ret value
+        }
+
+        var operation: Program::Operation = ranged(Known, low(work, value), high(work, value))
+        operation.first = value
+        operation.second = source_of(work, value)
+        operation.constant = 1
+        keep_form(operation, work.program.operations[value])
+
+        pure(work, operation)
+    } $ {
+        public
+    }
+
+    closed(change work: Work::Tables, value: u32) = u32 {
+        when is_secret(work, value) or is_constant(work, value) {
+            true -> ret value
+            false -> none
+        }
+
+        var operation: Program::Operation = ranged(Known, low(work, value), high(work, value))
+        operation.first = value
+        operation.second = source_of(work, value)
+        operation.constant = 2
+        operation.is_secret = true
+
+        emit(work, operation)
+    } $ {
+        public
+    }
+
+    mark_secret(change work: Work::Tables, value: u32) = none {
+        work.program.operations[value].is_secret = true
+    } $ {
+        public
+    }
+
+    source_of(work: Work::Tables, value: u32) = u32 {
+        _ = for _ in 1..10_000_000, reduce at: u32 = value {
+            held = work.program.operations[at]
+
+            when held.kind == Known {
+                true -> when held.second {
+                    0 -> held.first
+                    source -> ret source
+                }
+                false -> ret at
+            }
+        }
+
+        value
+    } $ {
+        public
+    }
+
+    new_block(change work: Work::Tables) = u32 {
+        number: u32 = length(work.program.blocks)
+
+        Bounded::append(work.program.blocks, Program::empty_block)
+
+        number
+    } $ {
+        public
+    }
+
+    start_block(change work: Work::Tables, block: u32) = none {
+        function = work.building.function
+        last = work.program.functions[function].last_block
+
+        when last != 0 and not work.program.blocks[block].is_target {
+            true -> {
+                work.building.block = 0
+
+                ret
+            }
+            false -> none
+        }
+
+        when last {
+            0 -> work.program.functions[function].first_block = block
+            _ -> work.program.blocks[last].next = block
+        }
+
+        work.program.functions[function].last_block = block
+        work.building.block = block
+    } $ {
+        public
+    }
+
+    jump(change work: Work::Tables, target: u32) = none {
+        when is_reached(work) {
+            true -> {
+                var operation: Program::Operation = Program::empty
+                operation.kind = Jump
+                operation.first = target
+                work.program.blocks[target].is_target = true
+                _ = emit(work, operation)
+                work.building.block = 0
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    branch(change work: Work::Tables, condition: u32, holds: u32, fails: u32) = none {
+        known = work.program.operations[condition]
+
+        when known.kind == Constant {
+            true -> {
+                jump(
+                    work,
+                    when known.constant {
+                        0 -> fails
+                        _ -> holds
+                    },
+                )
+
+                ret
+            }
+            false -> none
+        }
+
+        when known.is_secret {
+            true -> refuse_secret(work, "which way this goes depends on a secret")
+            false -> none
+        }
+
+        when is_reached(work) {
+            true -> {
+                var operation: Program::Operation = Program::empty
+                operation.kind = Branch
+                work.program.blocks[holds].is_target = true
+                work.program.blocks[fails].is_target = true
+                operation.first = condition
+                operation.second = holds
+                operation.third = fails
+                _ = emit(work, operation)
+                work.building.block = 0
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    give_back(change work: Work::Tables, value: u32) = none {
+        when is_reached(work) {
+            true -> {
+                var operation: Program::Operation = Program::empty
+                operation.kind = Return
+                operation.first = value
+                _ = emit(work, operation)
+                work.building.block = 0
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    unreachable(change work: Work::Tables) = none {
+        when is_reached(work) {
+            true -> {
+                var operation: Program::Operation = Program::empty
+                operation.kind = Unreachable
+                _ = emit(work, operation)
+                work.building.block = 0
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    proven(change work: Work::Tables, checked: u32) = none {
+        is_known = work.program.operations[checked].kind == Constant
+
+        when is_reached(work) and not is_known {
+            true -> {
+                function = work.building.function
+                count = work.program.functions[function].proofs
+                work.program.functions[function].proofs = count +| 1
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    fault_when(change work: Work::Tables, condition: u32, code: u64) = none {
+        held = work.program.operations[condition]
+        never_holds = held.kind == Constant and held.constant == 0
+
+        when never_holds {
+            true -> none
+            false -> {
+                when held.is_secret {
+                    true -> refuse_secret(work, "whether this check fails depends on a secret")
+                    false -> none
+                }
+
+                when work.making.reads_ghost {
+                    true -> Report::simple(
+                        work,
+                        219,
+                        work.building.node,
+                        "a check on a ghost value has to be proven, since ghost values never run",
+                    )
+                    false -> none
+                }
+
+                var operation: Program::Operation = Program::empty
+                operation.kind = FaultWhen
+                operation.first = condition
+                operation.constant = code
+                _ = emit(work, operation)
+                EndingsInFaults::note_fault(work, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    new_slot(change work: Work::Tables, size: u64, align: u64, shown_type: u32) = u32 {
+        number: u32 = length(work.program.slots)
+
+        Bounded::append(
+            work.program.slots,
+            Program::Slot {
+                size = size,
+                align = align,
+                word = work.building.word,
+                shown_type = shown_type,
+            },
+        )
+
+        function = work.building.function
+        first = work.program.functions[function].first_slot
+        work.program.functions[function].slot_count = (number + 1 - first) as u32
+
+        number
+    } $ {
+        public
+    }
+
+    address_range(work: Work::Tables, kind: Program::OperationKind) = Program::Operation {
+        var operation: Program::Operation = ranged(kind, Wide::zero, address_end(work))
+        operation.width = work.types.address_bits / 8
+
+        operation
+    } $ {
+        public
+    }
+
+    address_end(work: Work::Tables) = Wide::Wide {
+        Wide::subtract(Wide::power_of_two(work.types.address_bits), Wide::one)
+    } $ {
+        public
+    }
+
+    slot_address(change work: Work::Tables, slot: u32) = u32 {
+        var operation: Program::Operation = address_range(work, FrameAddress)
+        operation.constant = slot
+
+        pure(work, operation)
+    } $ {
+        public
+    }
+
+    static_address(change work: Work::Tables, static_number: u32) = u32 {
+        var operation: Program::Operation = address_range(work, StaticAddress)
+        operation.constant = static_number
+
+        pure(work, operation)
+    } $ {
+        public
+    }
+
+    moved(change work: Work::Tables, address: u32, offset: u64) = u32 {
+        when offset {
+            0 -> address
+            _ -> {
+                distance = number(work, offset)
+                binary(work, Add, address, distance, Wide::zero, address_end(work))
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_operand(change work: Work::Tables, value: u32) = none {
+        Bounded::append(work.program.operands, value)
+    } $ {
+        public
+    }
+}

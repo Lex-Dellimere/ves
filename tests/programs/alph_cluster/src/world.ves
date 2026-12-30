@@ -1,0 +1,273 @@
+@module """
+Boards of a cluster on a line that loses, delays and repeats, each with a clock of its own.
+"""
+module World {
+    use Alph::Cluster
+    use Alph::Cluster::Plan
+    use Dice
+
+    @type """
+    A beat on its way to one board.
+    """
+    type Packet: record {
+        is_used: bool
+        due: u32
+        target: u8
+        bytes: Bounded<u8, 32>
+    }
+
+    type Trouble: record {
+        lose: u32
+        delay: u32
+        repeat: u32
+        restart: u32
+        part: u32
+    } $ {
+        public
+    }
+
+    @type """
+    rate is how many of 1000 milliseconds a clock counts. mute is the set of boards that can't hear
+    board 0.
+    """
+    type World: record {
+        boards: [Cluster::Cluster<4, 3>; 4]
+        is_on: [bool; 4]
+        rate: [u32; 4]
+        offset: [u32; 4]
+        line: [Packet; 256]
+        now: u32
+        deaf: u8
+        side: u8
+        mute: u8
+        starts: u32
+        trouble: Trouble
+        doubled: u32
+        held: u32
+        changes: u32
+        restarts: u32
+        is_hasty: bool
+        last: u8
+    } $ {
+        public
+    }
+
+    plan: [Plan::Duty<4>; 3] = [
+        Plan::Duty { boards = [0, 1, 2, 3], kind = Exclusive, load = 30 },
+        Plan::Duty { boards = [1, 2, 3, 0], kind = Shared, load = 50 },
+        Plan::Duty { boards = [3, 2, 1, 0], kind = Exclusive, load = 20 },
+    ] $ {
+        public
+    }
+
+    pace: Cluster::Pace = Cluster::Pace { beat = 50, silence = 200, settle = 250, lease = 300 } $ {
+        public
+    }
+
+    @doc """
+    A board that starts again is taken at once here, long before its old votes are over.
+    """
+    hasty_pace: Cluster::Pace = Cluster::Pace { beat = 50, silence = 150, settle = 0, lease = 700 }
+
+    @function """
+    What the clock of a board shows. It wraps in many of the worlds.
+    """
+    read_clock(world: World, board: usize) = u32 ? board <= 3 {
+        elapsed: u32 = wrap((world.now as u64) * world.rate[board] / 1000, u32)
+
+        world.offset[board] +% elapsed
+    } $ {
+        public
+    }
+
+    begin(change world: World, change dice: Dice::Source, trouble: Trouble, deaf: u8) = none {
+        world.now = 0
+        world.trouble = trouble
+        world.deaf = deaf
+        world.side = 0
+        world.mute = 0
+        world.last = Plan::nobody
+
+        for place in 0..255 {
+            world.line[place].is_used = false
+        }
+
+        for board in 0..3 {
+            world.rate[board] = 980 +% Dice::take_below(dice, 41)
+            world.offset[board] = 0xFFFF_0000 +% (Dice::take_next(dice) & 0x1_FFFF)
+            start(world, board)
+        }
+    } $ {
+        public
+    }
+
+    start(change world: World, board: usize) = none ? board <= 3 {
+        now = read_clock(world, board)
+        world.is_on[board] = true
+        world.starts = world.starts +% 1
+
+        used = when world.is_hasty {
+            true -> hasty_pace
+            false -> pace
+        }
+
+        Cluster::begin(world.boards[board], plan, board as u8, world.starts, used, now)
+    } $ {
+        public
+    }
+
+    put(
+        change world: World,
+        change dice: Dice::Source,
+        target: u8,
+        packet: Bounded<u8, 32>,
+    ) = none {
+        due = world.now +% Dice::take_below(dice, world.trouble.delay +| 1)
+
+        for place in 0..255 {
+            when world.line[place].is_used {
+                true -> none
+                false -> {
+                    world.line[place] = Packet {
+                        is_used = true,
+                        due = due,
+                        target = target,
+                        bytes = packet,
+                    }
+
+                    ret
+                }
+            }
+        }
+    }
+
+    send_all(
+        change world: World,
+        change dice: Dice::Source,
+        from: usize,
+        packet: Bounded<u8, 32>,
+    ) = none ? from <= 3 {
+        for target in 0..3 {
+            sides = (world.side >> (from as u8)) ^ (world.side >> (target as u8))
+            is_muted = from == 0 and ((world.mute >> (target as u8)) & 1) == 1
+            is_apart = (sides & 1) == 1 or is_muted
+            is_lost = Dice::take_below(dice, 1000) < world.trouble.lose
+
+            when target == from or is_apart or is_lost {
+                true -> none
+                false -> {
+                    put(world, dice, target as u8, packet)
+
+                    when Dice::take_below(dice, 1000) < world.trouble.repeat {
+                        true -> put(world, dice, target as u8, packet)
+                        false -> none
+                    }
+                }
+            }
+        }
+    }
+
+    step(change world: World, change dice: Dice::Source) = none {
+        world.now = world.now +% 1
+
+        when Dice::take_below(dice, 1_000_000) < world.trouble.part {
+            true -> world.side = when world.side {
+                0 -> wrap(Dice::take_next(dice), u8) & 15
+                _ -> 0
+            }
+            false -> none
+        }
+
+        for board in 0..3 {
+            when Dice::take_below(dice, 1_000_000) < world.trouble.restart {
+                true -> when world.is_on[board] and Dice::take_below(dice, 2) == 0 {
+                    true -> world.is_on[board] = false
+                    false -> {
+                        world.restarts = world.restarts +% 1
+                        start(world, board)
+                    }
+                }
+                false -> none
+            }
+
+            now = read_clock(world, board)
+            var packet: Bounded<u8, 32> = Bounded()
+
+            when world.is_on[board] and Cluster::transmit(world.boards[board], plan, now, packet) {
+                true -> send_all(world, dice, board, packet)
+                false -> none
+            }
+        }
+
+        deliver(world)
+
+        judge(world)
+    } $ {
+        public
+    }
+
+    deliver(change world: World) = none {
+        for place in 0..255 {
+            is_due = world.line[place].is_used and world.now -% world.line[place].due < 0x8000_0000
+
+            when is_due {
+                true -> {
+                    target: usize = world.line[place].target & 3
+                    packet = world.line[place].bytes
+                    world.line[place].is_used = false
+                    now = read_clock(world, target)
+
+                    when world.is_on[target] and target != world.deaf {
+                        true -> {
+                            _ = Cluster::hear(world.boards[target], packet, now)
+                        }
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    The board that holds a duty, or nobody, and 254 when two do.
+    """
+    find_holder(world: World, duty: usize) = u8 {
+        for board in 0..3, reduce found: u8 = Plan::nobody {
+            now = read_clock(world, board)
+            is_holder = Cluster::holds(world.boards[board], plan, duty, now)
+
+            when (world.is_on[board] and is_holder, found) {
+                (true, 255) -> board as u8
+                (true, 0..254) -> 254
+                (false, _) -> found
+            }
+        }
+    } $ {
+        public
+    }
+
+    judge(change world: World) = none {
+        first = find_holder(world, 0)
+        second = find_holder(world, 2)
+
+        when first == 254 or second == 254 {
+            true -> world.doubled = world.doubled +% 1
+            false -> none
+        }
+
+        when first {
+            0..3 -> {
+                world.held = world.held +% 1
+
+                when first == world.last {
+                    true -> none
+                    false -> world.changes = world.changes +% 1
+                }
+
+                world.last = first
+            }
+            _ -> none
+        }
+    }
+}

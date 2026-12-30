@@ -1,0 +1,388 @@
+module Translate::Writing::CallWriter {
+    use Translate::Reading::BasicTypes
+    use Translate::Source::CLexer
+    use Translate::Source::CWords
+    use Translate::Writing::ExpressionWriter
+    use Translate::Failing
+    use Translate::Writing::Output
+    use Translate::Writing::Pieces
+    use Translate::Writing::PlaceWriter
+    use Translate::Writing::PointerWriter
+    use Translate::Study::Ranges
+    use Translate::Reading::Replacing
+    use Translate::Store
+    use Translate::Writing::TypeWriter
+    use Translate::Study::Views
+    use Translate::Study::Walking
+
+    write_state_arguments(change store: Store::Table, callee: u32, call: u32) = bool {
+        var has_any: bool = false
+
+        for module_number in 1..(length(store.modules) - 1) {
+            when find_need(store, callee, module_number as u32) {
+                Some(need) -> {
+                    when has_any {
+                        true -> Output::write(store, ", ")
+                        false -> none
+                    }
+
+                    PlaceWriter::write_state(store, module_number as u32)
+                    has_any = true
+
+                    when need.changes and gives_state(store, call, module_number as u32) {
+                        true -> Failing::fail(
+                            store,
+                            store.nodes[call].token,
+                            "this call lends a global that the function also reaches by its name",
+                        )
+                        false -> none
+                    }
+                }
+                Nothing -> none
+            }
+        }
+
+        has_any
+    } $ {
+        public
+    }
+
+    gives_state(store: Store::Table, call: u32, module_number: u32) = bool {
+        _ = for _ in 1..256, reduce held: u32 = store.nodes[store.nodes[call].first].next {
+            when held {
+                0 -> ret false
+                _ -> none
+            }
+
+            root = store.symbols[Walking::root_symbol(store, held)]
+            is_lent = Walking::is_address(store, store.nodes[held].c_type)
+
+            when is_lent and root.is_state and root.module_number == module_number {
+                true -> ret true
+                false -> none
+            }
+
+            store.nodes[held].next
+        }
+
+        false
+    }
+
+    find_need(store: Store::Table, function: u32, module_number: u32) = Maybe<Store::Need> {
+        find_same_need(store, function, module_number, 0)
+    } $ {
+        public
+    }
+
+    find_device_need(store: Store::Table, function: u32, device: u32) = Maybe<Store::Need> {
+        find_same_need(store, function, 0, device)
+    } $ {
+        public
+    }
+
+    find_same_need(
+        store: Store::Table,
+        function: u32,
+        module_number: u32,
+        device: u32,
+    ) = Maybe<Store::Need> {
+        _ = for _ in 1..4096, reduce held: u32 = store.symbols[function].first_need {
+            when held {
+                0 -> ret Nothing
+                _ -> none
+            }
+
+            need = store.needs[held]
+
+            when need.module_number == module_number and need.device == device {
+                true -> ret Some(need)
+                false -> none
+            }
+
+            need.next
+        }
+
+        Nothing
+    }
+
+    gives_device(store: Store::Table, call: u32, device: u32) = bool {
+        _ = for _ in 1..256, reduce held: u32 = store.nodes[store.nodes[call].first].next {
+            when held {
+                0 -> ret false
+                _ -> none
+            }
+
+            root = store.symbols[Walking::root_symbol(store, held)]
+            is_lent = Walking::is_address(store, store.nodes[held].c_type)
+
+            when is_lent and root.device == device {
+                true -> ret true
+                false -> store.nodes[held].next
+            }
+        }
+
+        false
+    }
+
+    write_device_arguments(
+        change store: Store::Table,
+        callee: u32,
+        call: u32,
+        follows: bool,
+    ) = bool {
+        var has_any: bool = follows
+
+        for device in 1..(length(store.devices) - 1) {
+            when find_device_need(store, callee, device as u32) {
+                Some(_) -> {
+                    when has_any {
+                        true -> Output::write(store, ", ")
+                        false -> none
+                    }
+
+                    Output::write_word(store, store.symbols[store.devices[device].symbol].name)
+                    has_any = true
+
+                    when gives_device(store, call, device as u32) {
+                        true -> Failing::fail(
+                            store,
+                            store.nodes[call].token,
+                            "this call lends a device that the function also reaches by its name",
+                        )
+                        false -> none
+                    }
+                }
+                Nothing -> none
+            }
+        }
+
+        has_any
+    } $ {
+        public
+    }
+
+    write_quoted_bytes(change store: Store::Table, word: u32, token: u32) = none {
+        span = store.words.spans[word]
+        Output::write(store, "\"")
+
+        _ = for at in 0..(span.count - 1), reduce next: u32 = 0 {
+            when at < next {
+                true -> next
+                false -> {
+                    held = CLexer::unquote(store.words.letters, span.start +| at)
+
+                    when held.value {
+                        0x0A -> Output::write(store, "\\n")
+                        0x0D -> Output::write(store, "\\r")
+                        0x09 -> Output::write(store, "\\t")
+                        0x00 -> Output::write(store, "\\0")
+                        0x22 -> Output::write(store, "\\\"")
+                        0x5C -> Output::write(store, "\\\\")
+                        0x7B -> Output::write(store, "\\\{")
+                        0x7D -> Output::write(store, "\\\}")
+                        _ -> when held.value >= 0x20 and held.value < 0x7F {
+                            true -> Output::write_letter(store, held.value)
+                            false -> Failing::fail(
+                                store,
+                                token,
+                                "this text holds a byte that Ves can't write",
+                            )
+                        }
+                    }
+
+                    size = held.size
+                    clamp(at + size, u32)
+                }
+            }
+        }
+
+        Output::write(store, "\\0\"")
+    } $ {
+        public
+    }
+
+    write_lent(change store: Store::Table, argument: u32, parameter: u32) = none {
+        number = Replacing::strip(store, argument)
+        node = store.nodes[number]
+        held = store.symbols[parameter]
+        is_nothing = node.kind == NumberNode
+
+        when is_nothing {
+            true -> {
+                Failing::fail(store, node.token, "a parameter of Ves is always there, so no NULL")
+
+                ret
+            }
+            false -> none
+        }
+
+        when Views::has_change(store, number) {
+            true -> {
+                Failing::fail(store, node.token, Views::reason)
+
+                ret
+            }
+            false -> none
+        }
+
+        when node.kind == QuotedNode and held.is_list {
+            true -> {
+                write_quoted_bytes(store, node.word, node.token)
+
+                ret
+            }
+            false -> none
+        }
+
+        when held.is_list {
+            true -> none
+            false -> {
+                PlaceWriter::write_target(store, number, 0)
+
+                ret
+            }
+        }
+
+        when PlaceWriter::is_single(store, number) {
+            true -> {
+                Failing::fail(
+                    store,
+                    node.token,
+                    "this call lends one value where the function wants a list",
+                )
+
+                ret
+            }
+            false -> none
+        }
+
+        terms = PointerWriter::find_terms(store, number)
+        PlaceWriter::write_base(store, terms.base)
+
+        when length(terms.list) {
+            0 -> none
+            _ -> {
+                Output::write(store, "[")
+                PointerWriter::write_offset(store, terms)
+                Output::write(store, "..(length(")
+                PlaceWriter::write_base(store, terms.base)
+                Output::write(store, ") - 1)]")
+            }
+        }
+    }
+
+    write_argument(change store: Store::Table, argument: u32, parameter: u32) = none {
+        c_type = store.symbols[parameter].c_type
+
+        when Walking::is_pointer(store, c_type) {
+            true -> write_lent(store, argument, parameter)
+            false -> ExpressionWriter::write_for(store, argument, c_type)
+        }
+    }
+
+    refuse_callee(change store: Store::Table, call: u32, symbol: Store::Symbol) = none {
+        node = store.nodes[call]
+        called = store.nodes[node.first]
+        is_function = called.kind == NameNode and symbol.kind == FunctionSymbol
+
+        when (called.kind == GapNode, is_function, symbol.is_defined, symbol.reason != 0) {
+            (true, _, _, _) -> {
+                Failing::fail_unknown_call(store, node.token, clamp(called.value, u32))
+            }
+            (false, false, _, _) -> Failing::fail(store, node.token, Failing::function_reason)
+            (false, true, false, _) -> {
+                Failing::fail_unknown_call(store, node.token, symbol.word)
+            }
+            (false, true, true, true) -> Failing::fail(
+                store,
+                node.token,
+                "this line calls a function that has a gap",
+            )
+            (false, true, true, false) -> none
+        }
+    }
+
+    refuse_effect(change store: Store::Table, argument: u32, parameter: u32) = none {
+        when Walking::has_side(store, argument) or Walking::has_call(store, argument) {
+            true -> {
+                reason = store.symbols[parameter].reason
+                Failing::fail_as(store, store.nodes[argument].token, reason)
+            }
+            false -> none
+        }
+    }
+
+    write_given(change store: Store::Table, first: u32, parameters: u32, has_front: bool) = none {
+        var has_any: bool = has_front
+        var parameter: u32 = parameters
+
+        _ = for _ in 1..256, reduce held: u32 = first {
+            _ = (held != 0 and parameter != 0) or ret
+            is_left_out = store.symbols[parameter].is_left_out
+
+            when has_any and not is_left_out {
+                true -> Output::write(store, ", ")
+                false -> none
+            }
+
+            when is_left_out {
+                true -> refuse_effect(store, held, parameter)
+                false -> {
+                    write_argument(store, held, parameter)
+                    has_any = true
+                }
+            }
+
+            parameter = store.symbols[parameter].next_parameter
+            store.nodes[held].next
+        }
+    }
+
+    write_call(change store: Store::Table, call: u32) = none {
+        node = store.nodes[call]
+        callee = Walking::callee_of(store, call)
+        symbol = store.symbols[callee]
+        refuse_callee(store, call, symbol)
+        _ = not store.has_failed or ret
+        TypeWriter::write_module(store, symbol.module_number)
+        Output::write_word(store, symbol.name)
+        Output::write(store, "(")
+        has_state = write_state_arguments(store, callee, call)
+        has_front = write_device_arguments(store, callee, call, has_state)
+        write_given(store, store.nodes[node.first].next, symbol.first_parameter, has_front)
+        Output::write(store, ")")
+    } $ {
+        public
+    }
+
+    is_absolute(store: Store::Table, call: u32) = bool {
+        callee = store.nodes[store.nodes[call].first]
+
+        callee.kind == GapNode and callee.value == CWords::word_abs and callee.next != 0
+    } $ {
+        public
+    }
+
+    write_absolute(change store: Store::Table, node: Store::Node) = Pieces::Written {
+        given = store.nodes[node.first].next
+        var written: Pieces::Written = Pieces::begin(store)
+        written.basic = BasicTypes::i32_type
+        written.strength = 9
+        written.range = Ranges::range_of_type(BasicTypes::i32_type)
+
+        when Walking::has_side(store, given) {
+            true -> Failing::fail(store, node.token, "abs of a value that changes something here")
+            false -> none
+        }
+
+        Output::write(store, "max([")
+        _ = ExpressionWriter::write_typed(store, given, BasicTypes::i32_type, 0)
+        Output::write(store, ", -(")
+        _ = ExpressionWriter::write_typed(store, given, BasicTypes::i32_type, 0)
+        Output::write(store, ")]) as i32")
+
+        written
+    } $ {
+        public
+    }
+}

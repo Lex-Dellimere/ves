@@ -1,0 +1,465 @@
+module Improve::Rounds::LinearLoops {
+    use Base::Wide
+    use Improve::Arithmetic::BitMaps
+    use Improve::Arithmetic::BitSteps
+    use Improve::Storage::CodeInRAM
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::WordWalks::LookUps
+    use Improve::Arithmetic::Secrets
+    use Improve::Rounds::Threading
+    use Improve::Rounds::Unrolling
+    use IR::Builder
+    use IR::Edges
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Backend
+    use Work
+
+    most_rounds: u64 = 32
+
+    type Plan: record {
+        round: Unrolling::Round
+        value: u32
+        result: u32
+        form: LookUps::Form
+        steps: BitMaps::Map
+    }
+
+    run(change work: Work::Tables) = bool {
+        _ = not CodeInRAM::holds(work, work.improve.function) or ret false
+
+        for block in work.improve.order {
+            round = when Unrolling::round_at(work, block) {
+                Some(round) -> round
+                Nothing -> Unrolling::no_round
+            }
+
+            fits = round.rounds >= 8 and round.rounds <= most_rounds and round.rounds % 8 == 0
+
+            when fits and is_harmless(work, round) and replace(work, round) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    blocks_of(round: Unrolling::Round) = [u32; 4] {
+        [round.head, round.first_arm, round.second_arm, round.foot]
+    }
+
+    is_inside(work: Work::Tables, round: Unrolling::Round, value: u32) = bool {
+        home = Graph::home_of(work, value)
+
+        home != 0 and any(blocks_of(round), (block) -> block == home)
+    }
+
+    may_drop(held: Program::Operation) = bool {
+        is_small = (held.kind == Merge or held.kind == Known or held.kind == Constant or
+            held.kind == Compare or held.kind == Select or held.kind == Jump or held.kind == Branch)
+
+        is_small or Folding::is_calculation(held.kind)
+    }
+
+    is_harmless(work: Work::Tables, round: Unrolling::Round) = bool {
+        all(blocks_of(round), (block) -> is_harmless_block(work, block))
+    }
+
+    is_harmless_block(work: Work::Tables, block: u32) = bool {
+        _ = for _ in 0..40, reduce at: u32 = first_of(work, block) {
+            _ = at != 0 or ret true
+            held = work.program.operations[at]
+            _ = may_drop(held) or ret false
+
+            held.next
+        }
+
+        false
+    }
+
+    first_of(work: Work::Tables, block: u32) = u32 {
+        when block {
+            0 -> 0
+            _ -> work.program.blocks[block].first
+        }
+    }
+
+    evaluate_block(change work: Work::Tables, block: u32) = none {
+        _ = for _ in 0..40, reduce at: u32 = first_of(work, block) {
+            _ = at != 0 or ret
+            held = work.program.operations[at]
+            made = BitSteps::evaluate(work, held)
+
+            when made.is_known {
+                true -> BitSteps::put(work, at, made)
+                false -> none
+            }
+
+            held.next
+        }
+    }
+
+    evaluate_meeting(change work: Work::Tables, round: Unrolling::Round) = none {
+        _ = round.head != round.foot or ret
+        test = work.program.operations[work.program.blocks[round.head].last].first
+
+        _ = for _ in 0..40, reduce at: u32 = work.program.blocks[round.foot].first {
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Merge) or ret
+            first = Threading::way_value(work, held, round.first_way)
+            second = Threading::way_value(work, held, round.second_way)
+            one = BitSteps::find(work, first)
+            two = BitSteps::find(work, second)
+            made = BitSteps::chosen(work, test, one, two)
+
+            when made.is_known and not (held.is_secret or held.negative) {
+                true -> BitSteps::put(work, at, made)
+                false -> none
+            }
+
+            held.next
+        }
+    }
+
+    bits_of(held: Program::Operation) = u8 {
+        when (held.negative or held.low != 0 or held.is_secret or held.is_float, held.high) {
+            (false, 0xFF) -> 8
+            (false, 0xFFFF) -> 16
+            (false, 0xFFFF_FFFF) -> 32
+            _ -> 0
+        }
+    }
+
+    map_of(change work: Work::Tables, round: Unrolling::Round, value: u32) = BitMaps::Map {
+        held = work.program.operations[value]
+        BitSteps::clear(work)
+        BitSteps::put(work, value, BitMaps::identity(bits_of(held)))
+        evaluate_block(work, round.head)
+
+        when round.head == round.foot {
+            true -> none
+            false -> {
+                evaluate_block(work, round.first_arm)
+                evaluate_block(work, round.second_arm)
+                evaluate_meeting(work, round)
+                evaluate_block(work, round.foot)
+            }
+        }
+
+        BitSteps::find(work, Threading::way_value(work, held, round.latch))
+    }
+
+    moves_up(steps: BitMaps::Map, bits: u8, step: u8) = bool {
+        one: u64 = 1
+
+        all(
+            0..63,
+            (at) -> (at + step >= bits or
+                steps.columns[at] == (one << clamp(at + step, BitMaps::Bit))),
+        )
+    }
+
+    moves_down(steps: BitMaps::Map, bits: u8, step: u8) = bool {
+        one: u64 = 1
+
+        all(
+            0..63,
+            (at) -> (at < step or at >= bits or
+                steps.columns[at] == (one << (at -| step) as BitMaps::Bit)),
+        )
+    }
+
+    plan_for(change work: Work::Tables, round: Unrolling::Round, value: u32) = Maybe<Plan> {
+        held = work.program.operations[value]
+        bits = bits_of(held)
+        _ = bits != 0 or ret Nothing
+        turn = map_of(work, round, value)
+        _ = (turn.is_known and turn.fixed == 0) or ret Nothing
+        step = Backend::look_up_bits(work)
+        steps = BitMaps::repeat(turn, step)
+        rises = moves_up(steps, bits, step)
+        _ = (rises or moves_down(steps, bits, step)) or ret Nothing
+        result = Builder::source_of(work, Threading::way_value(work, held, round.latch))
+        form = LookUps::Form { bits = bits, step = step, rises = rises }
+
+        plan = Plan { round = round, value = value, result = result, form = form, steps = steps }
+
+        Some(plan)
+    }
+
+    replace(change work: Work::Tables, round: Unrolling::Round) = bool {
+        Secrets::spread(work)
+
+        _ = for _ in 0..16, reduce at: u32 = work.program.blocks[round.head].first {
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Merge) or ret false
+
+            when plan_for(work, round, at) {
+                Some(plan) -> when is_closed(work, plan) {
+                    true -> {
+                        write(work, plan)
+
+                        ret true
+                    }
+                    false -> none
+                }
+                Nothing -> none
+            }
+
+            held.next
+        }
+
+        false
+    }
+
+    is_open_use(work: Work::Tables, plan: Plan, operand: u32) = bool {
+        source = Builder::source_of(work, operand)
+
+        touches = is_inside(work, plan.round, source) or is_inside(work, plan.round, operand)
+
+        source != plan.result and touches
+    }
+
+    is_closed_operation(work: Work::Tables, plan: Plan, held: Program::Operation) = bool {
+        reads = Reading::reads(held.kind)
+
+        when held.kind == Merge {
+            true -> for way in 1..held.second {
+                place = held.first +% ((way -% 1) *% 2) +% 1
+
+                when is_open_use(work, plan, work.program.operands[place]) {
+                    true -> ret false
+                    false -> none
+                }
+            }
+            false -> when reads.many {
+                true -> for index in 1..held.second {
+                    place = held.first +% index -% 1
+
+                    when is_open_use(work, plan, work.program.operands[place]) {
+                        true -> ret false
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        not ((reads.first and is_open_use(work, plan, held.first)) or
+            (reads.second and is_open_use(work, plan, held.second)) or
+            (reads.third and is_open_use(work, plan, held.third)))
+    }
+
+    is_closed_block(work: Work::Tables, plan: Plan, block: u32) = bool {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret true
+            held = work.program.operations[at]
+            _ = is_closed_operation(work, plan, held) or ret false
+
+            held.next
+        }
+
+        true
+    }
+
+    is_closed(work: Work::Tables, plan: Plan) = bool {
+        all(
+            work.improve.order,
+            (block) -> (any(blocks_of(plan.round), (own) -> own == block) or
+                is_closed_block(work, plan, block)),
+        )
+    }
+
+    renamed(work: Work::Tables, plan: Plan, operand: u32, made: u32) = u32 {
+        when operand != 0 and Builder::source_of(work, operand) == plan.result {
+            true -> made
+            false -> operand
+        }
+    }
+
+    rename_list(change work: Work::Tables, plan: Plan, places: (u32, u32), made: u32) = none {
+        (first, count) = places
+
+        for index in 1..count {
+            place = first +% index -% 1
+            operand = work.program.operands[place]
+            work.program.operands[place] = renamed(work, plan, operand, made)
+        }
+    }
+
+    rename_ways(change work: Work::Tables, plan: Plan, held: Program::Operation, made: u32) = none {
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2) +% 1
+            operand = work.program.operands[place]
+            work.program.operands[place] = renamed(work, plan, operand, made)
+        }
+    }
+
+    rename_in(change work: Work::Tables, plan: Plan, at: u32, made: u32) = none {
+        held = work.program.operations[at]
+        reads = Reading::reads(held.kind)
+
+        when (held.kind == Merge, reads.many) {
+            (true, _) -> rename_ways(work, plan, held, made)
+            (false, true) -> rename_list(work, plan, (held.first, held.second), made)
+            (false, false) -> none
+        }
+
+        when reads.first {
+            true -> work.program.operations[at].first = renamed(work, plan, held.first, made)
+            false -> none
+        }
+
+        when reads.second {
+            true -> work.program.operations[at].second = renamed(work, plan, held.second, made)
+            false -> none
+        }
+
+        when reads.third {
+            true -> work.program.operations[at].third = renamed(work, plan, held.third, made)
+            false -> none
+        }
+    }
+
+    rename_uses(change work: Work::Tables, plan: Plan, made: u32) = none {
+        for index in 1..length(work.improve.order) {
+            block = work.improve.order[index -% 1]
+            is_ours = any(blocks_of(plan.round), (own) -> own == block)
+
+            when is_ours {
+                true -> none
+                false -> rename_block(work, plan, block, made)
+            }
+        }
+    }
+
+    rename_block(change work: Work::Tables, plan: Plan, block: u32, made: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            rename_in(work, plan, at, made)
+            work.program.operations[at].next
+        }
+    }
+
+    append(change work: Work::Tables, block: u32, held: Program::Operation) = u32 {
+        var made: Program::Operation = held
+        made.node = work.program.operations[work.program.blocks[block].last].node
+        number = Folding::float(work, made)
+
+        when work.improve.last_written {
+            0 -> work.program.blocks[block].first = number
+            last -> work.program.operations[last].next = number
+        }
+
+        work.improve.last_written = number
+
+        number
+    }
+
+    calculation(
+        kind: Program::OperationKind,
+        first: u32,
+        second: u32,
+        high: u64,
+    ) = Program::Operation {
+        var made: Program::Operation = Builder::ranged(kind, Wide::zero, Wide::from_unsigned(high))
+        made.first = first
+        made.second = second
+
+        made
+    }
+
+    row_of(change work: Work::Tables, plan: Plan, value: u32) = u32 {
+        form = plan.form
+        one: u64 = 1
+        most = (one << clamp(form.step, BitMaps::Bit)) -% 1
+        head = plan.round.head
+
+        when (form.bits == form.step, form.rises) {
+            (true, _) -> value
+            (false, true) -> {
+                by = Folding::number(work, form.bits -| form.step, false)
+                append(work, head, calculation(ShiftRight, value, by, most))
+            }
+            (false, false) -> {
+                mask = Folding::number(work, most, false)
+                append(work, head, calculation(AndBits, value, mask, most))
+            }
+        }
+    }
+
+    place_of(change work: Work::Tables, plan: Plan, table: u32, row: u32) = u32 {
+        size: u64 = plan.form.bits / 8
+        one: u64 = 1
+        most = (one << clamp(plan.form.step, BitMaps::Bit)) -% 1
+        head = plan.round.head
+
+        distance = when size {
+            1 -> row
+            _ -> {
+                by = Folding::number(work, size, false)
+                append(work, head, calculation(Multiply, row, by, most *| size))
+            }
+        }
+
+        var base: Program::Operation = Builder::address_range(work, StaticAddress)
+        base.constant = table
+        start = append(work, head, base)
+        var sum: Program::Operation = Builder::address_range(work, Add)
+        sum.first = start
+        sum.second = distance
+
+        append(work, head, sum)
+    }
+
+    write_step(change work: Work::Tables, plan: Plan, table: u32, value: u32) = u32 {
+        form = plan.form
+        head = plan.round.head
+        whole = work.program.operations[plan.value].high
+        row = row_of(work, plan, value)
+        place = place_of(work, plan, table, row)
+        found = append(work, head, calculation(Load, place, form.bits / 8, whole))
+        _ = form.bits != form.step or ret found
+        by = Folding::number(work, form.step, false)
+
+        rest = when form.rises {
+            true -> calculation(ShiftLeft, value, by, whole)
+            false -> calculation(ShiftRight, value, by, whole >> clamp(form.step, BitMaps::Bit))
+        }
+
+        moved = append(work, head, rest)
+
+        append(work, head, calculation(XorBits, moved, found, whole))
+    }
+
+    write(change work: Work::Tables, plan: Plan) = none {
+        round = plan.round
+        end = work.program.blocks[round.head].last
+        node = work.program.operations[end].node
+        table = LookUps::table_for(work, plan.form, plan.steps, node)
+        first = Threading::way_value(work, work.program.operations[plan.value], round.front)
+        work.improve.last_written = 0
+        steps: u64 = round.rounds / max([plan.form.step, 1])
+
+        made = for _ in 1..steps, reduce value: u32 = first {
+            write_step(work, plan, table, value)
+        }
+
+        rename_uses(work, plan, made)
+
+        when round.head == round.foot {
+            true -> none
+            false -> Edges::rename_way(work, round.after, round.foot, round.head)
+        }
+
+        var jump: Program::Operation = Program::empty
+        jump.kind = Jump
+        jump.first = round.after
+        jump.node = node
+        work.program.blocks[round.head].last = append(work, round.head, jump)
+    }
+}

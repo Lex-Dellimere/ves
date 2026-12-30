@@ -1,0 +1,781 @@
+module Check::Looping::CountChanges {
+    use Check::Looping::AskedChanges
+    use Check::Looping::Changes
+    use Check::Calling::Functions
+    use Check::Layouts::ListCounts
+    use Check::Naming::Lookup
+    use Check::Naming::Names
+    use Check::Contracts::Rules
+    use Check::Naming::Scope
+    use Check::Evaluation::Statements
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    most_steps: usize = 16
+
+    any_item: u32 = 0xFFFF_FFFF
+
+    type Walked: record {
+        local: u32
+        root: u32
+        query: AskedChanges::Query
+    } $ {
+        public
+    }
+
+    no_query: AskedChanges::Query = AskedChanges::Query {
+        is_exact = false,
+        steps = Bounded(),
+        open = 0,
+        kind = 0,
+        only_losses = false,
+        holds_items = false,
+        is_inside = false,
+    }
+
+    step_of(work: Work::Tables, item: Tree::Node) = u32 {
+        when item.kind {
+            FieldNode -> ret item.word
+            _ -> none
+        }
+
+        index = work.tree.nodes[item.second]
+        value = work.tokens.list[index.token].value
+
+        when index.kind == NumberNode and value < 0x7FFF_FFFF {
+            true -> (value as u32) | 0x8000_0000
+            false -> any_item
+        }
+    }
+
+    add_steps(change work: Work::Tables, node: u32, change steps: Bounded<u32, 16>) = bool {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NameNode -> true
+            GroupNode -> add_steps(work, item.first, steps)
+            FieldNode -> add_steps(work, item.first, steps) and add_step(work, item, steps)
+            IndexNode -> add_steps(work, item.first, steps) and add_step(work, item, steps)
+            _ -> false
+        }
+    } $ {
+        depth 512
+    }
+
+    add_step(change work: Work::Tables, item: Tree::Node, change steps: Bounded<u32, 16>) = bool {
+        step = step_of(work, item)
+
+        when length(steps) < most_steps {
+            true -> {
+                Bounded::append(steps, step)
+                true
+            }
+            false -> false
+        }
+    }
+
+    is_part(work: Work::Tables, node: u32) = bool {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            GroupNode -> is_part(work, item.first)
+            BinaryNode -> item.word == Words::mark_range
+            _ -> false
+        }
+    } $ {
+        depth 512
+    }
+
+    whole_of(work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            GroupNode -> whole_of(work, item.first)
+            IndexNode -> when is_part(work, item.second) {
+                true -> whole_of(work, item.first)
+                false -> node
+            }
+            _ -> node
+        }
+    } $ {
+        depth 512
+    }
+
+    is_open(work: Work::Tables, kind: u32) = bool {
+        form = work.types.list[kind].form
+
+        kind == 0 or form == BoundedForm or form == BufferForm
+    }
+
+    holds_open(work: Work::Tables, kind: u32) = bool {
+        when is_open(work, kind) {
+            true -> ret true
+            false -> none
+        }
+
+        entry = work.types.list[kind]
+
+        has_members = (entry.form == RecordForm or entry.form == TupleForm or
+            entry.form == ChoiceForm)
+
+        when entry.form {
+            ArrayForm -> holds_open(work, entry.item)
+            _ -> (has_members and
+                any(
+                    1..entry.member_count,
+                    (index) -> holds_open(
+                        work,
+                        Types::member(work.types, kind, (index as u32) -% 1).kind,
+                    ),
+                ))
+        }
+    } $ {
+        depth 256
+    }
+
+    holds_linear(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        when kind == 0 or entry.linear or Types::is_handle(work.types, kind) {
+            true -> ret true
+            false -> none
+        }
+
+        has_members = (entry.form == RecordForm or entry.form == TupleForm or
+            entry.form == ChoiceForm)
+
+        when entry.form == ArrayForm or entry.form == BoundedForm {
+            true -> holds_linear(work, entry.item)
+            false -> (has_members and
+                any(
+                    1..entry.member_count,
+                    (index) -> holds_linear(
+                        work,
+                        Types::member(work.types, kind, (index as u32) -% 1).kind,
+                    ),
+                ))
+        }
+    } $ {
+        depth 256
+    }
+
+    kind_behind(work: Work::Tables, kind: u32, step: u32) = u32 {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            ArrayForm -> ret entry.item
+            BoundedForm -> ret entry.item
+            ViewForm -> ret entry.item
+            BufferForm -> when (step & 0x8000_0000) != 0 {
+                true -> ret entry.item
+                false -> ret kind_behind(work, entry.item, step)
+            }
+            _ -> none
+        }
+
+        for index in 1..entry.member_count {
+            member = Types::member(work.types, kind, index -% 1)
+
+            when member.word == step {
+                true -> ret member.kind
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        depth 256
+    }
+
+    kind_of(work: Work::Tables, kind: u32, steps: Bounded<u32, 16>) = u32 {
+        for step in steps, reduce found: u32 = kind {
+            when found {
+                0 -> 0
+                _ -> kind_behind(work, found, step)
+            }
+        }
+    }
+
+    open_steps(work: Work::Tables, kind: u32, steps: Bounded<u32, 16>) = usize {
+        var held: u32 = kind
+        var open: usize = 0
+
+        for (index, word) in enumerate(steps) {
+            when is_open(work, held) {
+                true -> open = index + 1
+                false -> none
+            }
+
+            held = when held {
+                0 -> 0
+                _ -> kind_behind(work, held, word)
+            }
+        }
+
+        when is_open(work, held) {
+            true -> length(steps) + 1
+            false -> open
+        }
+    }
+
+    walked(change work: Work::Tables, node: u32, list: Terms::Term) = Walked {
+        whole = whole_of(work, node)
+
+        local = when Statements::root_name(work, whole) {
+            0 -> 0
+            word -> Scope::find(work, word)
+        }
+
+        var query: AskedChanges::Query = no_query
+        query.is_exact = true
+        is_known = local != 0 and add_steps(work, whole, query.steps)
+
+        when is_known {
+            true -> {
+                query.kind = work.locals[local].kind
+                query.open = open_steps(work, query.kind, query.steps)
+            }
+            false -> none
+        }
+
+        Walked {
+            local = when is_known {
+                true -> local
+                false -> 0
+            },
+            root = list.root,
+            query = query,
+        }
+    } $ {
+        public
+    }
+
+    are_one(left: u32, right: u32) = bool {
+        both_numbers = (left & 0x8000_0000) != 0 and (right & 0x8000_0000) != 0
+
+        left == right or (both_numbers and (left == any_item or right == any_item))
+    }
+
+    behind(
+        work: Work::Tables,
+        query: AskedChanges::Query,
+        steps: Bounded<u32, 16>,
+    ) = Maybe<AskedChanges::Query> {
+        var rest: AskedChanges::Query = query
+        rest.kind = kind_of(work, query.kind, steps)
+        is_replaced = query.holds_items and holds_linear(work, rest.kind)
+        count = length(steps)
+
+        when (query.is_exact and not query.is_inside, count > length(query.steps)) {
+            (true, false) -> none
+            (true, true) -> when is_replaced and starts_alike(query.steps, steps) {
+                true -> {
+                    rest.is_inside = true
+
+                    ret Some(rest)
+                }
+                false -> ret Nothing
+            }
+            (false, _) -> {
+                is_opened = not query.is_exact and holds_open(work, rest.kind)
+
+                when is_opened or is_replaced {
+                    true -> ret Some(rest)
+                    false -> ret Nothing
+                }
+            }
+        }
+
+        when (count < query.open or query.holds_items) and starts_alike(steps, query.steps) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        Bounded::clear(rest.steps)
+
+        for (index, step) in enumerate(query.steps) {
+            when index >= count and length(rest.steps) < most_steps {
+                true -> Bounded::append(rest.steps, step)
+                false -> none
+            }
+        }
+
+        rest.open = query.open -| count
+
+        Some(rest)
+    }
+
+    starts_alike(short: Bounded<u32, 16>, long: Bounded<u32, 16>) = bool {
+        for (index, step) in enumerate(short) {
+            when index < length(long) {
+                true -> when are_one(step, long[index]) {
+                    true -> none
+                    false -> ret false
+                }
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    asked_at(
+        change work: Work::Tables,
+        node: u32,
+        word: u32,
+        target: Walked,
+    ) = Maybe<AskedChanges::Query> {
+        name = Statements::root_name(work, node)
+
+        when name {
+            0 -> ret Nothing
+            _ -> none
+        }
+
+        var query: AskedChanges::Query = target.query
+
+        when word {
+            0 -> {
+                number = Scope::find(work, name)
+                local = work.locals[number]
+                shares = target.root != 0 and Scope::stands_on(work, number, target.root)
+
+                when (number == 0, number == target.local, shares) {
+                    (true, _, _) -> ret Nothing
+                    (false, true, _) -> none
+                    (false, false, true) -> {
+                        query.is_exact = false
+                        query.kind = local.kind
+                    }
+                    (false, false, false) -> ret Nothing
+                }
+            }
+            _ -> when name == word {
+                true -> none
+                false -> ret Nothing
+            }
+        }
+
+        var steps: Bounded<u32, 16> = Bounded()
+
+        when add_steps(work, node, steps) {
+            true -> behind(work, query, steps)
+            false -> Some(query)
+        }
+    }
+
+    is_met(change work: Work::Tables, node: u32, word: u32, target: Walked) = bool {
+        when asked_at(work, node, word, target) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    }
+
+    most_nested: u32 = 254
+
+    changes_by_call(
+        change work: Work::Tables,
+        home: u32,
+        item: Tree::Node,
+        word: u32,
+        target: Walked,
+    ) = bool {
+        when work.nests.changes >= most_nested {
+            true -> ret true
+            false -> none
+        }
+
+        work.nests.changes = work.nests.changes +% 1
+        answer = called_changes(work, home, item, word, target)
+        work.nests.changes = work.nests.changes -| 1
+
+        answer
+    } $ {
+        depth 256
+    }
+
+    called_changes(
+        change work: Work::Tables,
+        home: u32,
+        item: Tree::Node,
+        word: u32,
+        target: Walked,
+    ) = bool {
+        local = when item.first == 0 and word == 0 {
+            true -> Scope::find(work, item.word)
+            false -> 0
+        }
+
+        when local != 0 and work.locals[local].form == FunctionLocal {
+            true -> ret find_in_function(work, Scope::term_of(work, local), target) != 0
+            false -> none
+        }
+
+        quiet = work.messages.quiet
+        work.messages.quiet = true
+
+        number = when item.first {
+            0 -> Lookup::find(work, home, item.word)
+            _ -> Lookup::find_member(work, home, item.first, item.word)
+        }
+
+        work.messages.quiet = quiet
+        declared = work.names.list[number]
+
+        when hands_on(work, home, item, word, declared) and is_any_met(work, item, word, target) {
+            true -> ret true
+            false -> none
+        }
+
+        when word == 0 and changes_by_handing_on(work, item, target) {
+            true -> ret true
+            false -> none
+        }
+
+        when declared.kind {
+            FunctionName -> none
+            ForeignName -> none
+            _ -> ret changes_by_library(work, item, word, target)
+        }
+
+        for index in 0..(item.count - 1) {
+            function = work.tree.nodes[declared.node]
+            parameter = Functions::parameter_node(work, function, index)
+            is_lent = parameter != 0 and work.tree.nodes[parameter].value == Tree::mode_change
+
+            when is_lent {
+                true -> when asked_at(work, Tree::child(work.tree, item, index), word, target) {
+                    Some(query) -> when changes_parameter(work, number, parameter, query) {
+                        true -> ret true
+                        false -> none
+                    }
+                    Nothing -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 256
+    }
+
+    changes_by_handing_on(change work: Work::Tables, item: Tree::Node, target: Walked) = bool {
+        for index in 0..(item.count - 1) {
+            when Changes::handed_on(work, Tree::child(work.tree, item, index)) {
+                0 -> none
+                held -> when find_in_function(work, Scope::term_of(work, held), target) {
+                    0 -> none
+                    _ -> ret true
+                }
+            }
+        }
+
+        false
+    } $ {
+        depth 256
+    }
+
+    hands_on(
+        change work: Work::Tables,
+        home: u32,
+        item: Tree::Node,
+        word: u32,
+        declared: Names::Declaration,
+    ) = bool {
+        function: u32 = when declared.kind {
+            FunctionName -> declared.node
+            _ -> 0
+        }
+
+        when word {
+            0 -> Changes::hands_on_a_change(work, item)
+            _ -> Changes::hands_on_in(work, home, item, function)
+        }
+    }
+
+    is_any_met(change work: Work::Tables, item: Tree::Node, word: u32, target: Walked) = bool {
+        any(
+            0..(item.count - 1),
+            (index) -> is_met(work, Tree::child(work.tree, item, index), word, target),
+        )
+    }
+
+    changes_by_library(
+        change work: Work::Tables,
+        item: Tree::Node,
+        word: u32,
+        target: Walked,
+    ) = bool {
+        when item.first == 0 or item.count == 0 {
+            true -> ret false
+            false -> none
+        }
+
+        is_list = work.tree.nodes[item.first].word == Words::name_bounded
+        grows = is_list and item.word == Words::word_append
+
+        when grows and target.query.only_losses {
+            true -> ret false
+            false -> none
+        }
+
+        when is_list {
+            true -> is_met(work, Tree::child(work.tree, item, 0), word, target)
+            false -> any(
+                0..(item.count - 1),
+                (index) -> is_met(work, Tree::child(work.tree, item, index), word, target),
+            )
+        }
+    }
+
+    changes_parameter(
+        change work: Work::Tables,
+        number: u32,
+        parameter: u32,
+        query: AskedChanges::Query,
+    ) = bool {
+        index = when AskedChanges::ask(work.count_changes, parameter, query) {
+            Known(is_changed) -> ret is_changed
+            Unknown(index) -> index
+        }
+
+        is_changed = changes_in_body(work, number, parameter, query)
+
+        when is_changed {
+            true -> AskedChanges::note_change(work.count_changes, index)
+            false -> none
+        }
+
+        is_changed
+    } $ {
+        depth 256
+    }
+
+    changes_in_body(
+        change work: Work::Tables,
+        number: u32,
+        parameter: u32,
+        query: AskedChanges::Query,
+    ) = bool {
+        declaration = work.names.list[number]
+
+        when declaration.kind == ForeignName {
+            true -> ret true
+            false -> none
+        }
+
+        word = work.tree.nodes[parameter].word
+        target = Walked { local = 0, root = 0, query = query }
+
+        for node in declaration.first_node..declaration.node {
+            item = work.tree.nodes[node]
+
+            is_found = when item.kind {
+                AssignNode -> is_met(work, item.first, word, target)
+                CallNode -> changes_by_call(work, declaration.module_number, item, word, target)
+                AsmNode -> true
+                SpliceNode -> true
+                _ -> false
+            }
+
+            when is_found {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 256
+    }
+
+    ends_in_ret(work: Work::Tables, item: Tree::Node) = bool {
+        when item.count {
+            0 -> false
+            _ -> {
+                last = work.tree.nodes[Tree::child(work.tree, item, item.count -% 1)]
+                last.kind == RetNode
+            }
+        }
+    }
+
+    find(change work: Work::Tables, node: u32, target: Walked) = u32 {
+        start = work.tree.nodes[node].token
+        var floor: u32 = 0xFFFF_FFFF
+
+        for back in 0..node {
+            at = node -% back
+            item = work.tree.nodes[at]
+
+            when item.token < start {
+                true -> ret 0
+                false -> none
+            }
+
+            when item.token < floor {
+                true -> floor = 0xFFFF_FFFF
+                false -> none
+            }
+
+            ends = item.kind == BlockNode and ends_in_ret(work, item)
+
+            when ends and floor == 0xFFFF_FFFF {
+                true -> floor = item.token
+                false -> none
+            }
+
+            is_found = when item.kind {
+                AssignNode -> is_met(work, item.first, 0, target)
+                CallNode -> changes_by_call(work, work.scope.module_number, item, 0, target)
+                AsmNode -> target.query.open > 0 or target.query.holds_items
+                SpliceNode -> target.query.open > 0 or target.query.holds_items
+                _ -> false
+            }
+
+            when is_found and floor == 0xFFFF_FFFF {
+                true -> ret at
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        depth 256
+    }
+
+    find_in_function(change work: Work::Tables, given: Terms::Term, target: Walked) = u32 {
+        when work.tree.nodes[given.value].kind == LambdaNode {
+            true -> none
+            false -> ret 0
+        }
+
+        outside = Rules::stand_at(work, given.count, given.root)
+        found = find(work, given.value, target)
+        Rules::leave(work, outside)
+
+        found
+    } $ {
+        depth 256
+    }
+
+    find_change(
+        change work: Work::Tables,
+        list: (u32, Terms::Term),
+        body: (bool, Terms::Term),
+        holds_items: bool,
+    ) = u32 {
+        (node, term) = list
+
+        when term.form {
+            PlaceTerm -> none
+            ViewTerm -> none
+            _ -> ret 0
+        }
+
+        when holds_items and not holds_linear(work, work.types.list[term.kind].item) {
+            true -> ret 0
+            false -> none
+        }
+
+        var target: Walked = walked(work, node, term)
+        target.query.holds_items = holds_items
+        found = find_in_body(work, body, target)
+        _ = (found == 0 and not holds_items) or ret found
+
+        when counted_by(work, target) {
+            Some(counter) -> find_in_body(work, body, counter)
+            Nothing -> 0
+        }
+    } $ {
+        public
+    }
+
+    find_in_body(change work: Work::Tables, body: (bool, Terms::Term), target: Walked) = u32 {
+        (is_function, given) = body
+        AskedChanges::begin(work.count_changes)
+
+        found = when is_function {
+            true -> find_in_function(work, given, target)
+            false -> find(work, given.value, target)
+        }
+
+        AskedChanges::end(work.count_changes, found != 0)
+
+        found
+    }
+
+    counted_by(work: Work::Tables, list: Walked) = Maybe<Walked> {
+        steps = list.query.steps
+        count = length(steps)
+        _ = (list.local != 0 and count > 0) or ret Nothing
+        var outer: Bounded<u32, 16> = Bounded()
+
+        each(1..(count - 1), (index) -> Bounded::append(outer, steps[index -% 1]))
+        owner = kind_of(work, list.query.kind, outer)
+        _ = (owner != 0 and work.types.list[owner].form == LayoutForm) or ret Nothing
+
+        when ListCounts::find_counter(work, owner, steps[count - 1]) {
+            Some(counter) -> {
+                var target: Walked = list
+                Bounded::append(outer, counter.word)
+                target.query.steps = outer
+                target.query.open = count + 1
+
+                Some(target)
+            }
+            Nothing -> Nothing
+        }
+    }
+
+    takes_behind(change work: Work::Tables, place: u32, later: u32) = bool {
+        _ = for _ in 1..32, reduce at: u32 = place {
+            item = work.tree.nodes[at]
+
+            when item.kind {
+                IndexNode -> {
+                    when loses_items(work, item.first, later) {
+                        true -> ret true
+                        false -> none
+                    }
+
+                    item.first
+                }
+                FieldNode -> item.first
+                GroupNode -> item.first
+                _ -> ret false
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    loses_items(change work: Work::Tables, list: u32, later: u32) = bool {
+        name = Statements::root_name(work, list)
+
+        local = when name {
+            0 -> 0
+            _ -> Scope::find(work, name)
+        }
+
+        when local {
+            0 -> ret false
+            _ -> none
+        }
+
+        var held: Terms::Term = Terms::nothing
+        held.root = work.locals[local].root
+        AskedChanges::begin(work.count_changes)
+        var target: Walked = walked(work, list, held)
+        target.query.only_losses = true
+        found = target.query.open > 0 and find(work, later, target) != 0
+        AskedChanges::end(work.count_changes, found)
+
+        found
+    }
+}

@@ -1,0 +1,151 @@
+use Amounts
+use Counter
+use Crypto::Units::RP2350SHA
+use NoiseBlocks
+use NoiseUnit
+use Summary
+use Works
+
+samples: NoiseUnit::Samples $ {
+    zeroed
+}
+
+hash_unit: RP2350SHA::SHA at 0x400F_8000
+
+type Identity: layout {
+    word: u32 at byte 0 read
+}
+
+identity: Identity at 0x4000_0000
+
+make_next_word(change state: u32) = u32 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+
+    state
+}
+
+make_new_key(change state: u32) = [u8; 32] {
+    var key: [u8; 32] = map(0..31, (_) -> 0)
+
+    for index in 0..31 {
+        key[index] = wrap(make_next_word(state) >> 11, u8)
+    }
+
+    key
+}
+
+show(times: Summary::Times) = none {
+    Log::info("  runs {times.runs} first {times.first}")
+    Log::info("  smallest {times.smallest} largest {times.largest}")
+    Log::info("  sum {times.sum} squares {times.squares}")
+
+    LogPort::flush()
+}
+
+measure(
+    change core: Core,
+    counter: Counter::Trace,
+    change hashing: RP2350SHA::SHA,
+    work: Works::Work,
+    change state: u32,
+) = none {
+    same_key = make_new_key(state)
+    var same = Summary::nothing
+    var fresh = Summary::nothing
+    var proof: u8 = 0
+
+    for _ in 1..Amounts::warm_ups {
+        proof = proof ^ Works::run(core, counter, hashing, work, same_key).proof
+    }
+
+    for _ in 1..(Amounts::runs * 2) {
+        coin = (make_next_word(state) & 0x8000) == 0
+        has_room = same.runs < Amounts::runs
+        is_same = fresh.runs >= Amounts::runs or (has_room and coin)
+        other_key = make_new_key(state)
+
+        key = when is_same {
+            true -> same_key
+            false -> other_key
+        }
+
+        done = Works::run(core, counter, hashing, work, key)
+        proof = proof ^ done.proof
+
+        when is_same {
+            true -> Summary::note(same, done.cycles)
+            false -> Summary::note(fresh, done.cycles)
+        }
+    }
+
+    Works::announce(work)
+    Log::info(" the same key")
+    show(same)
+    Log::info(" a fresh key each time")
+    show(fresh)
+    Log::info("  proof {proof}")
+
+    LogPort::flush()
+}
+
+reactor Main {
+    owns core: Core = main_core
+    owns clock: Clock = core_clock
+    owns converter: ADC in On = adc
+    owns switch: Counter::Switch = Counter::trace_switch
+    owns counter: Counter::Trace = Counter::trace
+    owns unit: NoiseUnit::Unit = NoiseUnit::place
+    owns room: NoiseUnit::Samples = samples
+    owns hashing: RP2350SHA::SHA = hash_unit
+    owns led: Pin = Board::led
+    var is_done: bool = false
+
+    on start {
+        Counter::start(switch, counter)
+        converter = ADC::start(converter)
+
+        Log::info("open this port to begin")
+    }
+
+    on every 100ms {
+        when is_done {
+            true -> {
+                GPIO::toggle(led)
+
+                ret
+            }
+            false -> none
+        }
+
+        when LogPort::is_open() {
+            true -> none
+            false -> ret
+        }
+
+        hertz = Clock::hertz(clock)
+        chip = identity.word
+
+        warmth: u16 = when ADC::read(converter, 4) {
+            Done(value) -> validate(value)
+            Late -> 0
+        }
+
+        Log::info("crypto on the Pico 2, clock {hertz} chip {chip} warmth {warmth}")
+        var state: u32 = 0x2545_F491
+        each(Works::all_works, (work) -> measure(core, counter, hashing, work, state))
+
+        for setting in NoiseBlocks::settings {
+            NoiseBlocks::write_stream(unit, counter, room, setting)
+        }
+
+        NoiseBlocks::write_restarts(unit, room)
+        NoiseBlocks::write_checked(unit, counter, room)
+        measure(core, counter, hashing, HashUnit, state)
+        agrees = RP2350SHA::matches_software(hashing)
+        Log::info("hash unit agrees {agrees}")
+        Log::info("the end")
+        is_done = true
+    }
+}

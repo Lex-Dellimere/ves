@@ -1,0 +1,375 @@
+@module """
+Lets a command run at most once, however often it is asked for, so asking again is idempotent.
+"""
+module Alph::Once {
+    use Alph::Startup
+    use Crypto::Random
+    use Link
+
+    @type """
+    The number of a command. It counts up with each one.
+    """
+    type Number: u16 ? 1..65535 $ {
+        public
+    }
+
+    @type """
+    Tells a ledger from every other one, so no ledger may have had the same mark before, on any
+    board that may stand in for this one. draw_mark draws one.
+    """
+    type Mark: u32 ? 1..0xFFFF_FFFF $ {
+        public
+    }
+
+    @type """
+    run is that of the board that asks, and number grows with each command. mark is that of the
+    ledger the ticket is for, or 0 when none is known yet.
+    """
+    type Ticket: record {
+        run: Link::Run
+        number: Number
+        mark: u32
+    } $ {
+        public
+    }
+
+    @type """
+    What a ledger says of itself. run is the last one that it served, or 0.
+    """
+    type Standing: record {
+        mark: u32
+        run: u16
+    } $ {
+        public
+    }
+
+    @type """
+    How far a command has come: not seen, begun, done, or cut off by a restart.
+    """
+    type Progress: choice -> u8 {
+        Unused
+        Started
+        Finished
+        CutOff
+    } $ {
+        public
+    }
+
+    @type """
+    What the ledger keeps of a command: its number, how far it has come and its answer.
+    """
+    type Entry<A>: record {
+        number: u16
+        progress: Progress
+        answer: A
+    } $ {
+        public
+    }
+
+    @type """
+    Serves one board that asks. gone is the highest number that has left the ledger, or 0.
+    """
+    type Ledger<A, kept: usize>: record {
+        mark: u32
+        run: u16
+        gone: u16
+        entries: [Entry<A>; kept]
+    } $ {
+        public
+    }
+
+    @type """
+    Carry the command out only for Run. InDoubt means that a reset cut it off. For Busy it may come
+    again later. Elsewhere means another ledger or a later run, and the standing goes back.
+    """
+    type Verdict<A>: choice -> u8 {
+        Run
+        Running
+        Answered: A
+        InDoubt
+        Forgotten
+        Busy
+        Elsewhere: Standing
+    } $ {
+        public
+    }
+
+    @function """
+    Gives Nothing when the source needs a new seed first.
+    """
+    draw_mark(change source: Random::Source) = Maybe<Mark> {
+        var bytes: secret [u8; 4] = map(0..3, (_) -> 0)
+
+        when Random::fill(source, bytes) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        drawn = for byte in declassify(bytes), reduce mark: u32 = 0 {
+            (mark << 8) | byte
+        }
+
+        Some(max([drawn, 1]))
+    } $ {
+        public
+    }
+
+    @function """
+    Forgets every command, for a ledger that is new or was lost.
+    """
+    clear(change ledger: Ledger<A, kept>, mark: Mark) = none {
+        begin_run(ledger, 0)
+        ledger.mark = mark
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the mark and the run of a ledger, by which the other side sees a restart.
+    """
+    find_standing(ledger: Ledger<A, kept>) = Standing {
+        Standing { mark = ledger.mark, run = ledger.run }
+    } $ {
+        public
+    }
+
+    begin_run(change ledger: Ledger<A, kept>, run: u16) = none {
+        for index in 0..(kept - 1) {
+            ledger.entries[index].progress = Unused
+        }
+
+        ledger.gone = 0
+        ledger.run = run
+    }
+
+    @function """
+    Marks the commands that a reset cut off. Call it in on start, on the ledger that was kept.
+    """
+    recover(change ledger: Ledger<A, kept>) = none {
+        for index in 0..(kept - 1) {
+            when ledger.entries[index].progress {
+                Started -> ledger.entries[index].progress = CutOff
+                _ -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    store writes the ledger where a reset leaves it, reads it back and tells whether it is there.
+    When it is not, nothing starts and the verdict is Busy. Act in a later reaction than ask.
+    """
+    ask(
+        change ledger: Ledger<A, kept>,
+        ticket: Ticket,
+        store: (Ledger<A, kept>) -> bool,
+    ) = Verdict<A> {
+        run = ledger.run
+        gone = ledger.gone
+        place = find_leaving_place(ledger)
+        leaving = ledger.entries[place]
+        verdict = look_up(ledger, ticket)
+
+        when verdict {
+            Run -> none
+            _ -> ret verdict
+        }
+
+        when (store(ledger), ledger.run == run) {
+            (true, _) -> ret Run
+            (false, true) -> {
+                ledger.entries[place] = leaving
+                ledger.gone = gone
+            }
+            (false, false) -> give_up(ledger, ticket)
+        }
+
+        Busy
+    } $ {
+        public
+    }
+
+    @function """
+    Forgets a command that has not started, so the same ticket can come again.
+    """
+    give_up(change ledger: Ledger<A, kept>, ticket: Ticket) = none {
+        when find_entry(ledger, ticket.number) {
+            Some(place) if place < kept -> ledger.entries[place].progress = Unused
+            _ -> none
+        }
+    }
+
+    look_up(change ledger: Ledger<A, kept>, ticket: Ticket) = Verdict<A> {
+        when ticket.mark == ledger.mark and ledger.mark > 0 {
+            true -> none
+            false -> ret Elsewhere(find_standing(ledger))
+        }
+
+        when compare_runs(ledger.run, ticket.run) {
+            Older -> ret Elsewhere(find_standing(ledger))
+            Newer -> when any(ledger.entries, (entry) -> entry.progress == Started) {
+                true -> ret Busy
+                false -> begin_run(ledger, ticket.run)
+            }
+            Same -> none
+        }
+
+        when (find_entry(ledger, ticket.number), ticket.number > ledger.gone) {
+            (Some(place), _) -> tell_progress(ledger, place)
+            (Nothing, true) -> start(ledger, ticket.number)
+            (Nothing, false) -> Forgotten
+        }
+    }
+
+    find_entry(ledger: Ledger<A, kept>, number: u16) = Maybe<usize> {
+        find(0..(kept - 1), (index) -> is_entry_of(ledger, index, number))
+    }
+
+    is_entry_of(ledger: Ledger<A, kept>, index: usize, number: u16) = bool {
+        when index < kept {
+            true -> (is_used(ledger.entries[index].progress) and
+                ledger.entries[index].number == number)
+            false -> false
+        }
+    }
+
+    is_used(progress: Progress) = bool {
+        when progress {
+            Unused -> false
+            _ -> true
+        }
+    }
+
+    tell_progress(ledger: Ledger<A, kept>, place: usize) = Verdict<A> {
+        when place < kept {
+            true -> when ledger.entries[place].progress {
+                Started -> Running
+                Finished -> Answered(ledger.entries[place].answer)
+                CutOff -> InDoubt
+                Unused -> Forgotten
+            }
+            false -> Forgotten
+        }
+    }
+
+    @function """
+    Takes the place of the oldest command that does not run. The entry is unused while it changes,
+    so a reset in between leaves no wrong entry behind.
+    """
+    start(change ledger: Ledger<A, kept>, number: u16) = Verdict<A> {
+        place = find_leaving_place(ledger)
+        lowest = find_leaving_number(ledger, place)
+
+        when lowest < number {
+            true -> none
+            false -> ret Busy
+        }
+
+        ledger.gone = max([ledger.gone, lowest])
+        ledger.entries[place].progress = Unused
+        ledger.entries[place].number = number
+        ledger.entries[place].progress = Started
+
+        Run
+    }
+
+    @function """
+    The place that the next command takes: an unused one, or the oldest that is done.
+    """
+    find_leaving_place(ledger: Ledger<A, kept>) = Place<kept> {
+        var place: Place<kept> = 0
+
+        _ = for index in 0..(kept - 1), reduce lowest: u16 = 0xFFFF {
+            leaving = find_leaving_number(ledger, index)
+
+            when leaving < lowest {
+                true -> {
+                    place = index
+                    leaving
+                }
+                false -> lowest
+            }
+        }
+
+        place
+    }
+
+    type Place<kept: usize>: usize ? 0..(kept - 1)
+
+    @function """
+    The number that leaves the ledger when a place is taken: 0 for an unused one, and the highest
+    number of all for a command that still runs.
+    """
+    find_leaving_number(ledger: Ledger<A, kept>, index: usize) = u16 {
+        when index < kept {
+            true -> when ledger.entries[index].progress {
+                Unused -> 0
+                Started -> 0xFFFF
+                _ -> ledger.entries[index].number
+            }
+            false -> 0xFFFF
+        }
+    }
+
+    @function """
+    Gives false when the ledger no longer knows the command. Store the ledger again after this, or a
+    reset turns the answer into doubt.
+    """
+    finish(change ledger: Ledger<A, kept>, ticket: Ticket, answer: A) = bool {
+        when ledger.run == ticket.run and ledger.mark == ticket.mark {
+            true -> none
+            false -> ret false
+        }
+
+        when find_entry(ledger, ticket.number) {
+            Some(place) if place < kept -> {
+                ledger.entries[place].answer = answer
+                ledger.entries[place].progress = Finished
+                true
+            }
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    After the last number the next run follows. Send the same ticket again when no answer comes.
+    """
+    make_next_ticket(ticket: Ticket) = Ticket {
+        when ticket.number {
+            65535 -> make_ticket_after(ticket.run, ticket.mark)
+            _ -> Ticket { run = ticket.run, number = ticket.number + 1, mark = ticket.mark }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The first ticket of the run after another one.
+    """
+    make_ticket_after(seen: u16, mark: u32) = Ticket {
+        Ticket { run = Startup::count_on(seen), number = 1, mark = mark }
+    } $ {
+        public
+    }
+
+    type Age: choice -> u8 {
+        Same
+        Newer
+        Older
+    }
+
+    @function """
+    Runs start again from 1 after 65535, so up to 32767 runs count as newer.
+    """
+    compare_runs(known: u16, given: u16) = Age {
+        when (known, given -% known) {
+            (_, 0) -> Same
+            (0, 1..65535) -> Newer
+            (1..65535, 1..32767) -> Newer
+            (1..65535, 32768..65535) -> Older
+        }
+    }
+}

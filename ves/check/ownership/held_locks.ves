@@ -1,0 +1,479 @@
+module Check::Ownership::HeldLocks {
+    use Check::Helps::AtomicHelps
+    use Check::Ownership::DroppedSteps
+    use Check::Calling::Functions
+    use Check::Sharing::LostUpdates
+    use Diagnostics::Report
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Prove::Facts
+    use Source::Words
+    use Work
+
+    type Answer: choice -> u8 {
+        Holds
+        Fails
+        Either
+        Unknown
+    }
+
+    type Search: record {
+        function: u32
+        number: u32
+        swap: u32
+        found: u64
+        follows: bool
+    }
+
+    type Written: record {
+        is_sure: bool
+        value: u32
+    } $ {
+        public
+    }
+
+    not_sure: Written = Written { is_sure = false, value = 0 }
+
+    no_number: u64 = 0xFFFF_FFF1
+
+    inspect(change work: Work::Tables, function: u32, number: u32) = none {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            at: u32 = (held.first_operation +% index) -% 1
+
+            when puts_in(work, at, number) {
+                0 -> none
+                given -> {
+                    put = work.program.operations[given].constant
+
+                    search = Search {
+                        function = function,
+                        number = number,
+                        swap = at,
+                        found = put,
+                        follows = true,
+                    }
+
+                    when inspect_swap(work, search) {
+                        true -> ret
+                        false -> none
+                    }
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    inspect_swap(change work: Work::Tables, search: Search) = bool {
+        write = find_write(work, search, search.swap, 0)
+
+        when write {
+            0 -> none
+            _ -> {
+                refuse(work, search, write)
+
+                ret true
+            }
+        }
+
+        held = work.program.functions[search.function]
+        end = held.first_operation +% held.operation_count
+
+        for index in 1..(end -| (search.swap +| 1)) {
+            at: u32 = search.swap +% index
+            second = write_behind(work, search, at)
+
+            when second {
+                0 -> none
+                _ -> {
+                    refuse_second(work, search.number, at, second)
+
+                    ret true
+                }
+            }
+        }
+
+        false
+    }
+
+    write_behind(change work: Work::Tables, search: Search, first: u32) = u32 {
+        written = written_at(work, first, search.number, 0)
+        value = work.program.operations[written.value]
+        is_known = written.is_sure and value.kind == Constant and value.constant != search.found
+
+        when is_known {
+            true -> none
+            false -> ret 0
+        }
+
+        var now: Search = search
+        now.found = no_number
+
+        when find_write(work, now, search.swap, first) {
+            0 -> none
+            _ -> ret 0
+        }
+
+        now.found = value.constant
+
+        when find_write(work, now, search.swap, first) {
+            0 -> ret 0
+            _ -> none
+        }
+
+        now.follows = false
+        is_certain = find_write(work, now, search.swap, first) != 0
+        now.follows = is_certain
+
+        find_write(work, now, first, 0)
+    }
+
+    is_swap(work: Work::Tables, at: u32, number: u32) = bool {
+        operation = work.program.operations[at]
+        called = Program::called_by(operation)
+
+        when called == 0 or operation.second != 2 {
+            true -> ret false
+            false -> none
+        }
+
+        place = Builder::source_of(work, work.program.operands[operation.first])
+        target = work.program.operations[place]
+        is_named = target.kind == StaticAddress and target.constant == number
+
+        is_named and is_of_library(work, called, Words::word_swap)
+    } $ {
+        public
+    }
+
+    is_of_library(work: Work::Tables, function: u32, word: u32) = bool {
+        owner = work.names.list[work.program.functions[function].owner]
+        is_library = work.names.modules[owner.module_number].is_library
+
+        is_library and (word == 0 or owner.word == word)
+    }
+
+    puts_in(work: Work::Tables, at: u32, number: u32) = u32 {
+        when is_swap(work, at, number) and DroppedSteps::use_of(work, at) == UsedHere {
+            true -> none
+            false -> ret 0
+        }
+
+        operation = work.program.operations[at]
+        given = Builder::source_of(work, work.program.operands[operation.first +% 1])
+
+        when work.program.operations[given].kind {
+            Constant -> given
+            _ -> 0
+        }
+    }
+
+    written_at(change work: Work::Tables, at: u32, number: u32, level: u32) = Written {
+        when level < 8 and LostUpdates::writes_at(work, at, number) {
+            true -> none
+            false -> ret not_sure
+        }
+
+        operation = work.program.operations[at]
+        called = Program::called_by(operation)
+
+        when called {
+            0 -> ret Written { is_sure = true, value = Builder::source_of(work, operation.second) }
+            _ -> none
+        }
+
+        when is_of_library(work, called, 0) and operation.second == 2 {
+            true -> {
+                is_plain = (is_of_library(work, called, Words::word_write) or
+                    is_of_library(work, called, Words::word_swap))
+
+                given = work.program.operands[operation.first +% 1]
+
+                value = when is_plain {
+                    true -> Builder::source_of(work, given)
+                    false -> 0
+                }
+
+                ret Written { is_sure = true, value = value }
+            }
+            false -> none
+        }
+
+        held = work.program.functions[called]
+
+        for index in 1..held.operation_count, reduce total: Written = not_sure {
+            inner: u32 = (held.first_operation +% index) -% 1
+
+            when work.program.operations[inner].kind == Branch {
+                true -> ret not_sure
+                false -> none
+            }
+
+            written = written_at(work, inner, number, level +% 1)
+
+            when written.is_sure {
+                true -> written
+                false -> total
+            }
+        }
+    } $ {
+        public
+        depth 10
+    }
+
+    takes_again(change work: Work::Tables, at: u32, number: u32) = bool {
+        is_swap(work, at, number) or LostUpdates::changes_at(work, at, number)
+    }
+
+    find_write(change work: Work::Tables, search: Search, start: u32, target: u32) = u32 {
+        held = work.program.functions[search.function]
+        Bounded::clear(work.colours)
+        each(1..held.block_count, (_) -> Bounded::append(work.colours, 0))
+        first: u32 = length(work.pending)
+        Bounded::append(work.pending, work.program.operations[start].next)
+
+        for _ in 1..100_000_000 {
+            count: u32 = length(work.pending)
+
+            when count <= first {
+                true -> ret 0
+                false -> none
+            }
+
+            at = work.pending[count - 1]
+            Bounded::shorten(work.pending, count - 1)
+
+            is_found = when target {
+                0 -> at != 0 and written_at(work, at, search.number, 0).is_sure
+                _ -> at == target
+            }
+
+            when is_found {
+                true -> {
+                    Bounded::shorten(work.pending, first)
+
+                    ret at
+                }
+                false -> none
+            }
+
+            ends = at == 0 or (start != search.swap and takes_again(work, at, search.number))
+
+            when ends {
+                true -> none
+                false -> go_on(work, held.block_start, at, search)
+            }
+        }
+
+        0
+    }
+
+    go_on(change work: Work::Tables, base: u32, at: u32, search: Search) = none {
+        operation = work.program.operations[at]
+
+        when operation.kind {
+            Jump -> open_block(work, base, operation.first, search.swap)
+            Branch -> pass_test(work, base, at, search)
+            _ -> Bounded::append(work.pending, operation.next)
+        }
+    }
+
+    pass_test(change work: Work::Tables, base: u32, at: u32, search: Search) = none {
+        operation = work.program.operations[at]
+        found = answer(work, operation.first, (search.swap, search.found), 0)
+        is_round = leads_back(work, operation.second, at) or leads_back(work, operation.third, at)
+
+        is_open = found == Either or found == Unknown
+        takes_both = is_open and (is_round or (found == Either and search.follows))
+
+        when found == Holds or takes_both {
+            true -> open_block(work, base, operation.second, search.swap)
+            false -> none
+        }
+
+        when found == Fails or takes_both {
+            true -> open_block(work, base, operation.third, search.swap)
+            false -> none
+        }
+    }
+
+    leads_back(work: Work::Tables, block: u32, at: u32) = bool {
+        _ = for _ in 1..8, reduce to: u32 = block {
+            first = work.program.blocks[to].first
+
+            when first < at {
+                true -> ret true
+                false -> none
+            }
+
+            when work.program.operations[first].kind {
+                Jump -> work.program.operations[first].first
+                _ -> ret false
+            }
+        }
+
+        false
+    }
+
+    open_block(change work: Work::Tables, base: u32, block: u32, swap: u32) = none {
+        first = work.program.blocks[block].first
+
+        when first > swap and work.colours[block -% base] == 0 {
+            true -> {
+                work.colours[block -% base] = 1
+                Bounded::append(work.pending, first)
+            }
+            false -> none
+        }
+    }
+
+    answer(work: Work::Tables, value: u32, taken: (u32, u64), level: u32) = Answer {
+        (swap, _) = taken
+        source = Builder::source_of(work, value)
+        operation = work.program.operations[source]
+
+        when operation.kind == Constant {
+            true -> ret of_truth(operation.constant != 0)
+            false -> none
+        }
+
+        when source < swap or level > 16 {
+            true -> ret Either
+            false -> none
+        }
+
+        is_joined = operation.kind == Merge and operation.constant != 0
+
+        when operation.kind {
+            Compare -> compared(work, operation, taken, level)
+            AndBits -> both(work, operation, taken, level, true)
+            OrBits -> both(work, operation, taken, level, false)
+            _ -> when is_joined {
+                true -> both(work, operation, taken, level, operation.constant == Facts::joined_and)
+                false -> Unknown
+            }
+        }
+    } $ {
+        depth 20
+    }
+
+    of_truth(holds: bool) = Answer {
+        when holds {
+            true -> Holds
+            false -> Fails
+        }
+    }
+
+    turned(found: Answer) = Answer {
+        when found {
+            Holds -> Fails
+            Fails -> Holds
+            _ -> found
+        }
+    }
+
+    compared(
+        work: Work::Tables,
+        operation: Program::Operation,
+        taken: (u32, u64),
+        level: u32,
+    ) = Answer {
+        (swap, put) = taken
+
+        when Facts::turns_truth(work, operation) {
+            true -> ret turned(answer(work, operation.first, taken, level +% 1))
+            false -> none
+        }
+
+        left = Builder::source_of(work, operation.first)
+        right = Builder::source_of(work, operation.second)
+        one = work.program.operations[left]
+        two = work.program.operations[right]
+
+        when (left == swap, right == swap, one.kind == Constant, two.kind == Constant) {
+            (true, false, _, true) -> {
+                of_truth(Arithmetic::compare(operation.condition, put, two.constant))
+            }
+            (false, true, true, _) -> {
+                of_truth(Arithmetic::compare(operation.condition, one.constant, put))
+            }
+            _ -> when is_older(work, left, swap) and is_older(work, right, swap) {
+                true -> Either
+                false -> Unknown
+            }
+        }
+    } $ {
+        depth 20
+    }
+
+    is_older(work: Work::Tables, value: u32, swap: u32) = bool {
+        value < swap or work.program.operations[value].kind == Constant
+    }
+
+    both(
+        work: Work::Tables,
+        operation: Program::Operation,
+        taken: (u32, u64),
+        level: u32,
+        is_and: bool,
+    ) = Answer {
+        (left, right) = Facts::sides(work, operation)
+        one = answer(work, left, taken, level +% 1)
+        two = answer(work, right, taken, level +% 1)
+        ends = of_truth(not is_and)
+
+        when one == ends or two == ends {
+            true -> ret ends
+            false -> none
+        }
+
+        when one == Unknown or two == Unknown {
+            true -> ret Unknown
+            false -> none
+        }
+
+        when one == Either or two == Either {
+            true -> Either
+            false -> of_truth(is_and)
+        }
+    } $ {
+        depth 20
+    }
+
+    refuse(change work: Work::Tables, search: Search, write: u32) = none {
+        word = work.program.statics[search.number].word
+        put = search.found
+        work.messages.quiet = false
+        Report::start(work, 1513, work.program.operations[write].node)
+        Report::word(work, word)
+        Report::add(work, " is written here, and the swap on line ")
+        Report::line_of(work, work.program.operations[search.swap].node)
+        Report::add(work, " may have found ")
+        Report::number(work, put)
+        Report::add(work, " there, put in by another reaction")
+        Report::end_title(work)
+        swapping = work.program.operations[search.swap].node
+        writing = work.program.operations[write].node
+        AtomicHelps::help_free(work, swapping, writing, put)
+        Report::finish(work)
+    }
+
+    refuse_second(change work: Work::Tables, number: u32, first: u32, second: u32) = none {
+        word = work.program.statics[number].word
+        work.messages.quiet = false
+        Report::start(work, 1513, work.program.operations[second].node)
+        Report::word(work, word)
+        Report::add(work, " is written here again, and the write on line ")
+        Report::line_of(work, work.program.operations[first].node)
+        Report::add(work, " gave it back, so another may hold it by now")
+        Report::end_title(work)
+        Report::add(work, "help: the first write alone gives ")
+        Report::word(work, word)
+        Report::add(work, " back, and this one can go\n")
+        Report::finish(work)
+    }
+}

@@ -1,0 +1,319 @@
+module Translate::Study::LoopShapes {
+    use Translate::Reading::BasicTypes
+    use Translate::Source::CMarks
+    use Translate::Reading::CTypes
+    use Translate::Reading::Nodes
+    use Translate::Store
+    use Translate::Study::Walking
+
+    type Counted: record {
+        is_good: bool
+        symbol: u32
+        first: u32
+        last: u32
+        is_included: bool
+    } $ {
+        public
+    }
+
+    type RoundsKind: choice -> u8 {
+        OpenRounds
+        UpRounds
+        DownRounds
+        OffRounds
+    } $ {
+        public
+    }
+
+    type Rounds: record {
+        kind: RoundsKind
+        symbol: u32
+        bound: u32
+        stride: u32
+        is_included: bool
+    } $ {
+        public
+    }
+
+    not_counted: Counted = Counted {
+        is_good = false,
+        symbol = 0,
+        first = 0,
+        last = 0,
+        is_included = false,
+    }
+
+    find_start(store: Store::Table, block: u32) = Counted {
+        item = store.nodes[store.nodes[block].first]
+        var found: Counted = not_counted
+
+        when item.next == 0 {
+            true -> none
+            false -> ret found
+        }
+
+        when item.kind {
+            DeclareNode -> {
+                found.symbol = item.symbol
+                found.first = item.first
+            }
+            WorkNode -> {
+                work = store.nodes[item.first]
+                target = store.nodes[work.first]
+                is_plain = work.kind == AssignNode and work.mark == NoMark
+
+                when is_plain and target.kind == NameNode {
+                    true -> {
+                        found.symbol = target.symbol
+                        found.first = target.next
+                    }
+                    false -> none
+                }
+            }
+            _ -> none
+        }
+
+        found
+    }
+
+    is_name(store: Store::Table, number: u32, symbol: u32) = bool {
+        node = store.nodes[number]
+
+        node.kind == NameNode and node.symbol == symbol
+    }
+
+    is_one(store: Store::Table, number: u32) = bool {
+        node = store.nodes[number]
+
+        node.kind == NumberNode and node.value == 1
+    }
+
+    steps_by_one(store: Store::Table, number: u32, symbol: u32) = bool {
+        node = store.nodes[number]
+        target = node.first
+        value = store.nodes[target].next
+
+        when is_name(store, target, symbol) {
+            true -> none
+            false -> ret false
+        }
+
+        when (node.kind, node.mark) {
+            (StepNode, Plus) -> true
+            (AssignNode, Plus) -> is_one(store, value)
+            (AssignNode, NoMark) -> {
+                sum = store.nodes[value]
+                is_sum = sum.kind == BinaryNode and sum.mark == Plus
+
+                (is_sum and is_name(store, sum.first, symbol) and
+                    is_one(store, store.nodes[sum.first].next))
+            }
+            _ -> false
+        }
+    }
+
+    is_narrow(store: Store::Table, symbol: u32, bound: u32) = bool {
+        own = CTypes::basic_of(store, store.symbols[symbol].c_type)
+        other = CTypes::basic_of(store, store.nodes[bound].c_type)
+        held = Nodes::evaluate(store, bound)
+        own_bits = BasicTypes::bits_of(own)
+
+        when held.is_good {
+            true -> {
+                places: u8 = min([own_bits, 63])
+                held.value >= ((1 as u64) << places)
+            }
+            false -> own_bits < 32 and BasicTypes::bits_of(other) > own_bits
+        }
+    }
+
+    find_count(store: Store::Table, loop_node: u32) = Counted {
+        node = store.nodes[loop_node]
+
+        when node.kind {
+            ForNode -> none
+            _ -> ret not_counted
+        }
+
+        question = store.nodes[node.first].next
+        step = store.nodes[question].next
+        body = store.nodes[step].next
+        var found: Counted = find_start(store, node.first)
+        test = store.nodes[question]
+        left = test.first
+        right = store.nodes[left].next
+
+        is_whole = BasicTypes::is_whole(CTypes::basic_of(store, store.symbols[found.symbol].c_type))
+
+        when found.symbol != 0 and found.first != 0 and test.kind == CompareNode and is_whole {
+            true -> none
+            false -> ret not_counted
+        }
+
+        when is_name(store, left, found.symbol) {
+            true -> none
+            false -> ret not_counted
+        }
+
+        when test.mark {
+            Less -> none
+            AtMost -> found.is_included = true
+            Different -> none
+            _ -> ret not_counted
+        }
+
+        starts_at_zero = store.nodes[found.first].value == 0
+        is_known = store.nodes[found.first].kind == NumberNode
+        right_basic = CTypes::basic_of(store, store.nodes[right].c_type)
+
+        may_differ = (test.mark == Different and
+            (not is_known or not starts_at_zero or BasicTypes::is_signed(right_basic)))
+
+        found.last = right
+
+        found.is_good = (not may_differ and steps_by_one(store, step, found.symbol) and
+            not Walking::is_changed(store, body, found.symbol) and
+            not Walking::has_name(store, right, found.symbol) and
+            not Walking::has_side(store, found.first) and
+            not Walking::has_call(store, found.first) and
+            not is_narrow(store, found.symbol, right) and
+            not store.symbols[found.symbol].is_state and Walking::is_stable(store, right, body))
+
+        found
+    } $ {
+        public
+    }
+
+    stride_of(store: Store::Table, number: u32, symbol: u32, wanted: CMarks::Mark) = u32 {
+        node = store.nodes[number]
+        value = store.nodes[node.first].next
+
+        when is_name(store, node.first, symbol) {
+            true -> none
+            false -> ret 0
+        }
+
+        (mark, amount) = when node.kind {
+            StepNode -> ret when node.mark == wanted {
+                true -> 1
+                false -> 0
+            }
+            AssignNode -> when node.mark {
+                NoMark -> {
+                    sum = store.nodes[value]
+                    is_own = sum.kind == BinaryNode and is_name(store, sum.first, symbol)
+
+                    when is_own {
+                        true -> (sum.mark, store.nodes[sum.first].next)
+                        false -> ret 0
+                    }
+                }
+                _ -> (node.mark, value)
+            }
+            _ -> ret 0
+        }
+
+        held = Nodes::evaluate(store, amount)
+
+        when mark == wanted and held.is_good and held.value > 0 and held.value < 65_536 {
+            true -> held.value as u32
+            false -> 0
+        }
+    }
+
+    no_rounds: Rounds = Rounds {
+        kind = OpenRounds,
+        symbol = 0,
+        bound = 0,
+        stride = 0,
+        is_included = false,
+    }
+
+    counts_off(store: Store::Table, loop_node: u32) = Rounds {
+        question = store.nodes[store.nodes[loop_node].first]
+        target = store.nodes[question.first]
+        symbol = store.symbols[target.symbol]
+        is_step = question.kind == StepNode and question.mark == Minus and question.is_behind
+        is_local = symbol.kind == LocalSymbol or symbol.kind == ParameterSymbol
+        function_body = store.symbols[symbol.function].node
+
+        is_good = (is_step and target.kind == NameNode and is_local and
+            BasicTypes::is_whole(CTypes::basic_of(store, symbol.c_type)) and
+            Walking::count_names(store, function_body, target.symbol) == 1)
+
+        when is_good {
+            true -> Rounds {
+                kind = OffRounds,
+                symbol = target.symbol,
+                bound = 0,
+                stride = 1,
+                is_included = false,
+            }
+            false -> no_rounds
+        }
+    }
+
+    find_rounds(store: Store::Table, loop_node: u32) = Rounds {
+        node = store.nodes[loop_node]
+
+        when node.kind {
+            WhileNode -> ret counts_off(store, loop_node)
+            ForNode -> none
+            _ -> ret no_rounds
+        }
+
+        question = store.nodes[node.first].next
+        step = store.nodes[question].next
+        body = store.nodes[step].next
+        test = store.nodes[question]
+        left = test.first
+        bound = store.nodes[left].next
+        symbol = store.nodes[left].symbol
+        basic = CTypes::basic_of(store, store.symbols[symbol].c_type)
+
+        is_usable = (test.kind == CompareNode and is_name(store, left, symbol) and
+            BasicTypes::is_whole(basic) and not store.symbols[symbol].is_state and
+            store.symbols[symbol].kind != GlobalSymbol and
+            not Walking::is_changed(store, body, symbol) and
+            not Walking::has_name(store, bound, symbol) and not is_narrow(store, symbol, bound) and
+            Walking::is_stable(store, bound, body))
+
+        when is_usable {
+            true -> none
+            false -> ret no_rounds
+        }
+
+        kind = when test.mark {
+            Less -> UpRounds
+            AtMost -> UpRounds
+            Greater -> DownRounds
+            AtLeast -> DownRounds
+            _ -> ret no_rounds
+        }
+
+        wanted: CMarks::Mark = when kind {
+            UpRounds -> Plus
+            _ -> Minus
+        }
+
+        stride = stride_of(store, step, symbol, wanted)
+        is_included = test.mark == AtMost or test.mark == AtLeast
+        held = Nodes::evaluate(store, bound)
+        is_endless = kind == DownRounds and is_included and not BasicTypes::is_signed(basic)
+
+        when stride == 0 or (is_endless and not (held.is_good and held.value > 0)) {
+            true -> ret no_rounds
+            false -> none
+        }
+
+        Rounds {
+            kind = kind,
+            symbol = symbol,
+            bound = bound,
+            stride = stride,
+            is_included = is_included,
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,342 @@
+@module """
+Measured boot after the Open Profile for DICE. Each boot stage gets secrets that follow from the
+device secret and from every image that ran before, so changed firmware can't show the old identity.
+"""
+module Crypto::DICE {
+    use Crypto::CBOR
+    use Crypto::Ed25519
+    use Crypto::HKDF
+    use Crypto::Parts::HKDF512
+    use Crypto::Secrets
+    use Crypto::SHA512
+
+    @type """
+    How a stage was started. A stage in Debug gets other secrets than one in Normal.
+    """
+    type Mode: choice -> u8 {
+        NotConfigured
+        Normal
+        Debug
+        Recovery
+    } $ {
+        public
+    }
+
+    @type """
+    What one stage finds out about the next before it runs, and what its certificate says. code is
+    the SHA-512 digest of the image and authority that of the key which signed it. settings holds
+    up to 64 bytes of configuration as they are, filled up with zeros.
+    """
+    type Measured: record {
+        code: [u8; 64]
+        settings: [u8; 64]
+        authority: [u8; 64]
+        mode: Mode
+    } $ {
+        public
+    }
+
+    @type """
+    The two secrets of a running stage. identity changes with every image. storage stays the same as
+    long as the authority that signs the images does.
+    """
+    type Stage: record {
+        identity: secret [u8; 32]
+        storage: secret [u8; 32]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @doc """
+    How many bytes a certificate has.
+    """
+    certificate_size: usize = 441 $ {
+        public
+    }
+
+    @type """
+    A certificate in CBOR, for a public key and the measurements behind it.
+    """
+    type Certificate: [u8; certificate_size] $ {
+        public
+    }
+
+    @doc """
+    The bytes of hidden for a device that has nothing to hide.
+    """
+    nothing_hidden: [u8; 64] = map(0..63, (_) -> 0) $ {
+        public
+    }
+
+    key_salt: [u8; 64] = [
+        0x63, 0xB6, 0xA0, 0x4D, 0x2C, 0x07, 0x7F, 0xC1,
+        0x0F, 0x63, 0x9F, 0x21, 0xDA, 0x79, 0x38, 0x44,
+        0x35, 0x6C, 0xC2, 0xB0, 0xB4, 0x41, 0xB3, 0xA7,
+        0x71, 0x24, 0x03, 0x5C, 0x03, 0xF8, 0xE1, 0xBE,
+        0x60, 0x35, 0xD3, 0x1F, 0x28, 0x28, 0x21, 0xA7,
+        0x45, 0x0A, 0x02, 0x22, 0x2A, 0xB1, 0xB3, 0xCF,
+        0xF1, 0x67, 0x9B, 0x05, 0xAB, 0x1C, 0xA5, 0xD1,
+        0xAF, 0xFB, 0x78, 0x9C, 0xCD, 0x2B, 0x0B, 0x3B,
+    ]
+
+    name_salt: [u8; 64] = [
+        0xDB, 0xDB, 0xAE, 0xBC, 0x80, 0x20, 0xDA, 0x9F,
+        0xF0, 0xDD, 0x5A, 0x24, 0xC8, 0x3A, 0xA5, 0xA5,
+        0x42, 0x86, 0xDF, 0xC2, 0x63, 0x03, 0x1E, 0x32,
+        0x9B, 0x4D, 0xA1, 0x48, 0x43, 0x06, 0x59, 0xFE,
+        0x62, 0xCD, 0xB5, 0xB7, 0xE1, 0xE0, 0x0F, 0xC6,
+        0x80, 0x30, 0x67, 0x11, 0xEB, 0x44, 0x4A, 0xF7,
+        0x72, 0x09, 0x35, 0x94, 0x96, 0xFC, 0xFF, 0x1D,
+        0xB9, 0x52, 0x0B, 0xA5, 0x1C, 0x7B, 0x29, 0xEA,
+    ]
+
+    @function """
+    Starts the first stage from the secret that only this device has, such as one in its fuses. Lock
+    the fuses after this, and read them in no later stage.
+    """
+    start(device_secret: secret [u8; 32]) = Stage {
+        Stage { identity = device_secret, storage = device_secret }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases the secrets of a stage.
+    """
+    forget(take stage: Stage) = none {
+        stage.identity = map(0..31, (_) -> 0)
+        stage.storage = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a stage and gives its secrets, identity first, for the memory where the next image looks
+    for them.
+    """
+    hand_over(take stage: Stage) = Secrets::Held<u8, 64> {
+        Secrets::Held {
+            items = for index in 0..63, collect {
+                when index {
+                    0..31 -> stage.identity[index & 31]
+                    _ -> stage.storage[index & 31]
+                }
+            },
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on in the next image from the secrets that were handed over. Erase their place after it.
+    """
+    take_over(secrets: secret [u8; 64]) = Stage {
+        Stage {
+            identity = map(0..31, (index) -> secrets[index]),
+            storage = map(0..31, (index) -> secrets[index + 32]),
+        }
+    } $ {
+        public
+    }
+
+    write_mode(mode: Mode) = u8 {
+        when mode {
+            NotConfigured -> 0
+            Normal -> 1
+            Debug -> 2
+            Recovery -> 3
+        }
+    }
+
+    finish_with_authority(
+        change hasher: SHA512::Hasher,
+        measured: Measured,
+        hidden: secret [u8; 64],
+    ) = Secrets::Held<u8, 64> {
+        SHA512::add(hasher, measured.authority)
+        SHA512::add(hasher, [write_mode(measured.mode)])
+        SHA512::add(hasher, hidden)
+
+        Secrets::Held { items = SHA512::renew(hasher) }
+    }
+
+    @function """
+    Ends a stage and gives the next one. hidden is for what the certificate must not say, such as a
+    number that a factory reset changes to lose all stored data.
+    """
+    enter(take stage: Stage, measured: Measured, hidden: secret [u8; 64]) = Stage {
+        var hasher = SHA512::start()
+        SHA512::add(hasher, measured.code)
+        SHA512::add(hasher, measured.settings)
+        for_identity = finish_with_authority(hasher, measured, hidden)
+        for_storage = finish_with_authority(hasher, measured, hidden)
+
+        var next = Stage { identity = map(0..31, (_) -> 0), storage = map(0..31, (_) -> 0) }
+        HKDF512::derive(stage.identity, for_identity.items, "CDI_Attest", next.identity)
+        HKDF512::derive(stage.storage, for_storage.items, "CDI_Seal", next.storage)
+
+        next
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the signing key of a stage. The factory certifies the one of the first stage, and the last
+    stage signs the questions of a server with its own.
+    """
+    make_key(stage: Stage) = Ed25519::SigningKey {
+        var seed: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        HKDF512::derive(stage.identity, key_salt, "Key Pair", seed.items)
+
+        Ed25519::make_key(seed.items)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a root for the keys of stored data, such as those of SealedFile. An update from the same
+    authority finds the same root, and debug firmware finds another.
+    """
+    make_storage_root(stage: Stage) = HKDF::Root {
+        var bytes: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        HKDF512::derive(stage.storage, nothing_hidden, "Ves storage root", bytes.items)
+
+        HKDF::make_root(bytes.items)
+    } $ {
+        public
+    }
+
+    write_digit(half: u8) = u8 ? half <= 15 {
+        is_letter: u8 = (half + 6) >> 4
+
+        48 + half + (39 * is_letter)
+    }
+
+    @function """
+    Gives the name of a public key as 40 letters, the way certificates write it.
+    """
+    make_name(public_key: [u8; 32]) = [u8; 40] {
+        var name: Secrets::Held<u8, 20> = Secrets::Held { items = map(0..19, (_) -> 0) }
+        HKDF512::derive(public_key, name_salt, "ID", name.items)
+        bytes = declassify(name.items)
+
+        for index in 0..39, collect {
+            byte: u8 = when index {
+                0..1 -> bytes[0] & 0x7F
+                _ -> bytes[index / 2]
+            }
+
+            when index & 1 {
+                0 -> write_digit(byte >> 4)
+                _ -> write_digit(byte & 15)
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_public_key(public_key: [u8; 32]) = Bounded<u8, 45> {
+        var sheet: Bounded<u8, 45> = Bounded()
+        CBOR::add_map(sheet, 5)
+        CBOR::add_number(sheet, 1)
+        CBOR::add_number(sheet, 1)
+        CBOR::add_number(sheet, 3)
+        CBOR::add_negative(sheet, 8)
+        CBOR::add_number(sheet, 4)
+        CBOR::add_list(sheet, 1)
+        CBOR::add_number(sheet, 2)
+        CBOR::add_negative(sheet, 1)
+        CBOR::add_number(sheet, 6)
+        CBOR::add_negative(sheet, 2)
+        CBOR::add_bytes(sheet, public_key)
+
+        sheet
+    }
+
+    add_claim(change sheet: Bounded<u8, 366>, label: u32, bytes: [u8; ..64]) = none ? label > 0 {
+        CBOR::add_negative(sheet, label)
+
+        CBOR::add_bytes(sheet, bytes)
+    }
+
+    write_claims(signer: [u8; 32], public_key: [u8; 32], measured: Measured) = Bounded<u8, 366> {
+        var sheet: Bounded<u8, 366> = Bounded()
+        CBOR::add_map(sheet, 8)
+        CBOR::add_number(sheet, 1)
+        CBOR::add_text(sheet, make_name(signer))
+        CBOR::add_number(sheet, 2)
+        CBOR::add_text(sheet, make_name(public_key))
+        add_claim(sheet, 4_670_545, measured.code)
+        add_claim(sheet, 4_670_548, measured.settings)
+        add_claim(sheet, 4_670_549, measured.authority)
+        add_claim(sheet, 4_670_551, [write_mode(measured.mode)])
+        add_claim(sheet, 4_670_552, write_public_key(public_key))
+        add_claim(sheet, 4_670_553, [0x20])
+
+        sheet
+    }
+
+    algorithm: [u8; 3] = [0xA1, 1, 0x27]
+
+    write_question(claims: Bounded<u8, 366>) = Bounded<u8, 386> {
+        var sheet: Bounded<u8, 386> = Bounded()
+        CBOR::add_list(sheet, 4)
+        CBOR::add_text(sheet, "Signature1")
+        CBOR::add_bytes(sheet, algorithm)
+        CBOR::add_bytes(sheet, "")
+        CBOR::add_bytes(sheet, claims)
+
+        sheet
+    }
+
+    write_certificate(
+        change certificate: Certificate,
+        claims: Bounded<u8, 366>,
+        signature: Ed25519::Signature,
+    ) = none {
+        var sheet: Bounded<u8, certificate_size> = Bounded()
+        CBOR::add_list(sheet, 4)
+        CBOR::add_bytes(sheet, algorithm)
+        CBOR::add_map(sheet, 0)
+        CBOR::add_bytes(sheet, claims)
+        CBOR::add_bytes(sheet, signature)
+
+        for (index, byte) in enumerate(sheet) {
+            certificate[index] = byte
+        }
+    }
+
+    @function """
+    Does what enter does, and signs a certificate for the next stage with the key of this one. Gives
+    Nothing when a fault struck the signature.
+    """
+    enter_with_certificate(
+        take stage: Stage,
+        measured: Measured,
+        hidden: secret [u8; 64],
+        change certificate: Certificate,
+    ) = Maybe<Stage> {
+        signer = make_key(stage)
+        next = enter(stage, measured, hidden)
+        key = make_key(next)
+
+        claims = write_claims(
+            Ed25519::derive_public_key(signer),
+            Ed25519::derive_public_key(key),
+            measured,
+        )
+
+        when Ed25519::sign_without_random(signer, write_question(claims)) {
+            Some(signature) -> {
+                write_certificate(certificate, claims, signature)
+                Some(next)
+            }
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+}

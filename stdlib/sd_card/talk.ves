@@ -1,0 +1,335 @@
+@module """
+One command after the other, byte by byte, with a limit on every wait.
+"""
+module SDCard::Talk {
+    use SDCard
+    use SDCard::BlockSum
+    use SDCard::Order
+
+    @type """
+    What the byte that comes back belongs to.
+    """
+    type Phase: choice -> u8 {
+        Quiet
+        Beginning
+        Pausing
+        AwaitingReady
+        Asking
+        AwaitingReply
+        TakingMore
+        AwaitingBlock
+        Taking
+        Putting
+        AwaitingAnswer
+        Parting: SDCard::Answer
+        Refusing: SDCard::Answer
+    } $ {
+        public
+    }
+
+    @type """
+    What a byte led to: the next turn, a whole reply, a block that has gone over, or a failure.
+    """
+    type Event: choice -> u8 {
+        GoesOn: SDCard::Turn
+        Replied
+        Moved
+        Stopped: SDCard::Answer
+    } $ {
+        public
+    }
+
+    @type """
+    left counts the bytes until a wait ends, and place those that have gone over. reply is the first
+    byte of a reply, and value the ones behind it.
+    """
+    type Talk: record {
+        phase: Phase
+        left: u32
+        pace: u32
+        place: Place
+        size: Size
+        command: [u8; 6]
+        is_reset: bool
+        more: u8
+        reply: u8
+        value: u32
+        sum: u16
+    } $ {
+        public
+    }
+
+    type Place: usize ? 0..515
+
+    type Size: usize ? 0..512
+
+    @doc """
+    The first pause gives a card 80 clocks, where it needs 74.
+    """
+    first_pause: u32 = 10
+
+    longest_reply: u32 = 9
+    longest_answer: u32 = 8
+
+    @doc """
+    Limits in milliseconds. A card may take 100 for a block to read and 500 to keep one.
+    """
+    read_limit: u32 = 200
+
+    write_limit: u32 = 500
+
+    @function """
+    Begins a command. A reset does not wait for the card, which may still be in a block.
+    """
+    ask(change talk: Talk, order: Order::Order, argument: u32, pace: u32) = none {
+        talk.command = Order::pack(order, argument)
+        talk.more = Order::count_more(order)
+        talk.is_reset = order == Reset
+        talk.pace = pace
+        talk.value = 0
+
+        talk.left = when order {
+            Reset -> first_pause
+            _ -> 1
+        }
+
+        talk.phase = Beginning
+    } $ {
+        public
+    }
+
+    begin_taking(change talk: Talk, size: Size, pace: u32) = none {
+        talk.size = size
+        talk.place = 0
+        talk.sum = 0
+        talk.left = pace *| read_limit
+        talk.phase = AwaitingBlock
+    } $ {
+        public
+    }
+
+    begin_putting(change talk: Talk) = none {
+        talk.place = 0
+        talk.sum = 0
+        talk.phase = Putting
+    } $ {
+        public
+    }
+
+    @function """
+    Lets the card go and ends the job with an answer.
+    """
+    part(change talk: Talk, answer: SDCard::Answer) = none {
+        talk.phase = Parting(answer)
+    } $ {
+        public
+    }
+
+    refuse(change talk: Talk, answer: SDCard::Answer) = none {
+        talk.phase = Refusing(answer)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the first turn of what was begun last.
+    """
+    begin_turn(change talk: Talk) = SDCard::Turn {
+        when talk.phase {
+            Beginning -> {
+                talk.phase = Pausing
+
+                Rest
+            }
+            Parting(answer) -> {
+                talk.phase = Refusing(answer)
+
+                Rest
+            }
+            _ -> Speak(0xFF)
+        }
+    } $ {
+        public
+    }
+
+    listen(change talk: Talk, phase: Phase) = Event {
+        talk.phase = phase
+
+        GoesOn(Speak(0xFF))
+    }
+
+    @function """
+    Listens again, until the limit is over.
+    """
+    listen_again(change talk: Talk, answer: SDCard::Answer) = Event {
+        when talk.left {
+            0 -> Stopped(answer)
+            _ -> {
+                talk.left = talk.left - 1
+
+                GoesOn(Speak(0xFF))
+            }
+        }
+    }
+
+    @function """
+    Takes the byte that came back.
+    """
+    hear(change talk: Talk, change block: [u8; 512], heard: u8) = Event {
+        when talk.phase {
+            Quiet -> GoesOn(Over(Unready))
+            Beginning -> GoesOn(begin_turn(talk))
+            Pausing -> pause(talk)
+            AwaitingReady -> when heard {
+                0xFF -> speak_command(talk)
+                _ -> listen_again(talk, TooSlow)
+            }
+            Asking -> speak_command(talk)
+            AwaitingReply -> take_reply(talk, heard)
+            TakingMore -> take_more(talk, heard)
+            AwaitingBlock -> when heard {
+                0xFE -> listen(talk, Taking)
+                0xFF -> listen_again(talk, TooSlow)
+                _ -> Stopped(Refused)
+            }
+            Taking -> take_byte(talk, block, heard)
+            Putting -> put_byte(talk, block)
+            AwaitingAnswer -> take_answer(talk, heard)
+            Parting(_) -> GoesOn(begin_turn(talk))
+            Refusing(answer) -> {
+                talk.phase = Quiet
+
+                GoesOn(Over(answer))
+            }
+        }
+    } $ {
+        public
+    }
+
+    pause(change talk: Talk) = Event {
+        talk.left = talk.left -| 1
+
+        when (talk.left, talk.is_reset) {
+            (0, true) -> speak_command(talk)
+            (0, false) -> {
+                talk.left = talk.pace *| write_limit
+
+                listen(talk, AwaitingReady)
+            }
+            _ -> GoesOn(Rest)
+        }
+    }
+
+    @function """
+    Says the next byte of the command. left counts them down.
+    """
+    speak_command(change talk: Talk) = Event {
+        when talk.phase {
+            Asking -> none
+            _ -> {
+                talk.left = 6
+                talk.phase = Asking
+            }
+        }
+
+        when talk.left {
+            1..6 -> {
+                byte = talk.command[6 - talk.left]
+                talk.left = talk.left - 1
+
+                GoesOn(Speak(byte))
+            }
+            _ -> {
+                talk.left = longest_reply
+
+                listen(talk, AwaitingReply)
+            }
+        }
+    }
+
+    take_reply(change talk: Talk, heard: u8) = Event {
+        when heard {
+            0x80..0xFF -> ret listen_again(talk, NoCard)
+            _ -> talk.reply = heard
+        }
+
+        when talk.more {
+            0 -> Replied
+            _ -> listen(talk, TakingMore)
+        }
+    }
+
+    take_more(change talk: Talk, heard: u8) = Event {
+        talk.value = (talk.value << 8) | heard
+        talk.more = talk.more -| 1
+
+        when talk.more {
+            0 -> Replied
+            _ -> GoesOn(Speak(0xFF))
+        }
+    }
+
+    @function """
+    Takes a byte of a block, or of the sum behind it. The sum over both is 0 when all is right.
+    """
+    take_byte(change talk: Talk, change block: [u8; 512], heard: u8) = Event {
+        place = talk.place
+        talk.sum = BlockSum::add(talk.sum, heard)
+
+        when place < talk.size {
+            true -> block[place] = heard
+            false -> none
+        }
+
+        when place <= talk.size {
+            true -> {
+                talk.place = place +| 1
+
+                GoesOn(Speak(0xFF))
+            }
+            false -> when talk.sum {
+                0 -> Moved
+                _ -> Stopped(Damaged)
+            }
+        }
+    }
+
+    @function """
+    Says the mark in front of a block, the block, its sum, and listens for the answer.
+    """
+    put_byte(change talk: Talk, block: [u8; 512]) = Event {
+        place = talk.place
+        talk.place = clamp(place + 1, Place)
+
+        byte: u8 = when place {
+            0 -> 0xFE
+            1..512 -> block[place - 1]
+            513 -> wrap(talk.sum >> 8, u8)
+            514 -> wrap(talk.sum, u8)
+            515 -> {
+                talk.left = longest_answer
+
+                ret listen(talk, AwaitingAnswer)
+            }
+        }
+
+        when place {
+            1..512 -> talk.sum = BlockSum::add(talk.sum, byte)
+            _ -> none
+        }
+
+        GoesOn(Speak(byte))
+    }
+
+    @function """
+    Takes what a card says to a block. It is busy behind that, and the next command waits for it.
+    """
+    take_answer(change talk: Talk, heard: u8) = Event {
+        when heard & 0x1F {
+            0x05 -> Moved
+            0x0B -> Stopped(Damaged)
+            0x0D -> Stopped(Refused)
+            _ -> listen_again(talk, NoCard)
+        }
+    }
+}

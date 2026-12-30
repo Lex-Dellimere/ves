@@ -1,0 +1,411 @@
+@module """
+The level the core works at, the interrupt lines that wait, and the order in which they run. The
+cores here do not nest interrupts by the levels of a program, and a program can't set a line waiting
+in their interrupt controllers, so the level and the waiting lines lie in memory. A smaller level is
+more urgent.
+"""
+module CoreLevels {
+    use CoreLocal
+    use LineController
+
+    @doc """
+    The bytes of a machine word.
+    """
+    word: usize = when usize::high > 0xFFFF_FFFF {
+        true -> 8
+        false -> 4
+    }
+
+    @doc """
+    The level of code outside interrupts, which every line may interrupt.
+    """
+    outside: usize = 16
+
+    @doc """
+    The number of the clock among the handlers, and of line 0.
+    """
+    clock_number: usize = 15
+
+    first_line: usize = 16
+
+    @doc """
+    The build puts the handlers into one table: how many lines have one, the handler of the clock,
+    and how many lines the chip has. Then come three numbers for each handler, in the order of
+    urgency: its line, its level and its address. At the end stands a byte for each line, the row of
+    its handler.
+    """
+    rows: usize = 12
+
+    row_size: usize = 12
+
+    no_row: usize = 0xFF
+
+    @doc """
+    For each row a bit, the most urgent one lowest: the lines that wait, the lines that a gap has
+    turned off, and the lines that the interrupt controller holds back until their handler has run.
+    """
+    waiting: [usize; 4] $ {
+        zeroed
+    }
+
+    turned_off: [usize; 4] $ {
+        zeroed
+    }
+
+    claimed: [usize; 4] $ {
+        zeroed
+    }
+
+    @doc """
+    For each line without a handler a bit that says whether it waits.
+    """
+    idle: [usize; 4] $ {
+        zeroed
+    }
+
+    type BitNumber: usize ? 0..31
+
+    bit_of(index: usize) = usize {
+        by: BitNumber = index % 32
+
+        1 << by
+    }
+
+    place_in(list: usize, index: usize) = usize {
+        part: usize = (index / 32) % 4
+
+        list +% part *% word
+    }
+
+    has(list: usize, index: usize) = bool {
+        (Native::load_word(place_in(list, index)) & bit_of(index)) != 0
+    }
+
+    add(list: usize, index: usize) = none {
+        place = place_in(list, index)
+        Native::store_word(place, Native::load_word(place) | bit_of(index))
+    }
+
+    remove(list: usize, index: usize) = none {
+        place = place_in(list, index)
+        Native::store_word(place, Native::load_word(place) & (bit_of(index) ^ usize::high))
+    }
+
+    handler_count() = usize -> Native::load_32(Native::handler_table())
+
+    place_of(row: usize) = usize -> Native::handler_table() +% rows +% row *% row_size
+
+    line_in(row: usize) = usize -> Native::load_32(place_of(row))
+
+    level_in(row: usize) = usize -> Native::load_32(place_of(row) +% 4)
+
+    handler_in(row: usize) = usize -> Native::load_32(place_of(row) +% 8)
+
+    @function """
+    The row of the handler of a line, or no_row.
+    """
+    row_of(line: usize) = usize {
+        when line < Native::load_32(Native::handler_table() +% 8) {
+            true -> Native::load_byte(place_of(handler_count()) +% line)
+            false -> no_row
+        }
+    }
+
+    @function """
+    The level the core works at.
+    """
+    level() = usize -> Native::load_word(Native::core_state())
+
+    set_level(level: usize) = none -> Native::store_word(Native::core_state(), level)
+
+    @function """
+    The number of the handler that runs, or 0 outside interrupts.
+    """
+    active() = usize -> Native::load_word(Native::core_state() +% word)
+
+    set_active(number: usize) = none -> Native::store_word(Native::core_state() +% word, number)
+
+    @function """
+    Forgets every line that waits, and goes back to the level outside interrupts. It runs once, when
+    the program has ended.
+    """
+    forget_all() = none {
+        list = bits(ref waiting, usize)
+        each(0..3, (index) -> Native::store_word(list +% index *% word, 0))
+        set_level(outside)
+    }
+
+    @doc """
+    The number of the lowest bit that is set, by the highest 5 bits of a product with 0x077C_B531.
+    """
+    bit_numbers: [u8; 32] = [
+        0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8,
+        31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9,
+    ]
+
+    lowest_bit(value: usize) = usize {
+        alone = value & (0 -% value)
+
+        bit_numbers[((alone *% 0x077C_B531) >> 27) & 31]
+    }
+
+    @function """
+    The lines of 32 rows that wait and are not turned off.
+    """
+    ready_in(part: usize) = usize {
+        distance = part *% word
+        off = Native::load_word(bits(ref turned_off, usize) +% distance)
+
+        Native::load_word(bits(ref waiting, usize) +% distance) & (off ^ usize::high)
+    }
+
+    @function """
+    The row of the most urgent waiting line that may interrupt a level, or no_row.
+    """
+    ready_above(level: usize) = usize {
+        for part in 0..3 {
+            when ready_in(part) {
+                0 -> none
+                ready -> {
+                    row = part *% 32 +% lowest_bit(ready)
+
+                    ret when level_in(row) < level {
+                        true -> row
+                        false -> no_row
+                    }
+                }
+            }
+
+            when handler_count() > (part +% 1) *% 32 {
+                true -> none
+                false -> ret no_row
+            }
+        }
+
+        no_row
+    }
+
+    @function """
+    The place of a word that is 1 while the handler of the clock runs. The lines that it sets
+    waiting run right behind it, so they need no interrupt of their own.
+    """
+    in_clock() = usize -> Native::core_state() +% 3 *% word
+
+    @function """
+    Interrupts the core when a waiting line may run now. Interrupts are held, so the line runs as
+    soon as they are let through.
+    """
+    ask_core() = none {
+        when ready_above(level()) {
+            ^no_row -> none
+            _ -> when Native::load_word(in_clock()) {
+                0 -> CoreLocal::ask()
+                _ -> none
+            }
+        }
+    }
+
+    @function """
+    Notes that a line waits which the interrupt controller has passed on.
+    """
+    note(line: usize) = none {
+        when row_of(line) {
+            ^no_row -> LineController::complete(line)
+            row -> {
+                add(bits(ref claimed, usize), row)
+                add(bits(ref waiting, usize), row)
+            }
+        }
+    }
+
+    @function """
+    Takes every line that the interrupt controller passes on, and notes that it waits.
+    """
+    take_claims() = none {
+        for _ in 1..1024 {
+            line = LineController::claim()
+
+            when line {
+                0 -> ret
+                _ -> none
+            }
+
+            note(line)
+        }
+    }
+
+    @function """
+    Lets the interrupt controller pass on the line of a row again.
+    """
+    give_back(row: usize) = none {
+        when has(bits(ref claimed, usize), row) {
+            true -> {
+                remove(bits(ref claimed, usize), row)
+                LineController::complete(line_in(row))
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Lets the interrupt controller pass on every line that it holds back. Boot::jump calls it before
+    it turns the lines off, since the next program can't know which lines wait for it.
+    """
+    give_all_back() = none -> each(1..handler_count(), (row) -> give_back(row -% 1))
+
+    run_row(row: usize, before: usize) = none {
+        interrupted = active()
+        remove(bits(ref waiting, usize), row)
+        set_level(level_in(row))
+        set_active(first_line +% line_in(row))
+        _ = Native::let_interrupts(8)
+        _ = Native::run_at(handler_in(row))
+        _ = Native::hold_interrupts()
+        give_back(row)
+        set_active(interrupted)
+        set_level(before)
+    }
+
+    @function """
+    Runs every waiting line that may interrupt the level the core works at. Interrupts are held.
+    """
+    run_waiting() = none {
+        for _ in 1..4_000_000_000 {
+            before = level()
+
+            when ready_above(before) {
+                ^no_row -> ret
+                row -> run_row(row, before)
+            }
+        }
+    }
+
+    run_clock() = none {
+        interrupted = active()
+        set_active(clock_number)
+        Native::store_word(in_clock(), 1)
+        _ = Native::run_at(Native::load_32(Native::handler_table() +% 4))
+        Native::store_word(in_clock(), 0)
+        set_active(interrupted)
+    }
+
+    software_cause: usize = 3
+    timer_cause: usize = 7
+
+    @function """
+    Runs on each interrupt, with all others held. The clock runs at once, and a line runs when it is
+    more urgent than the level that was interrupted.
+    """
+    answer(cause: usize) = none {
+        when cause & 15 {
+            ^timer_cause -> run_clock()
+            ^software_cause -> CoreLocal::end_ask()
+            _ -> take_claims()
+        }
+
+        run_waiting()
+    }
+
+    @function """
+    Runs the lines that may run now and lets interrupts through as they were. Where they were held
+    before, the lines run as soon as that ends.
+    """
+    settle(held: usize) = none {
+        when held {
+            0 -> ask_core()
+            _ -> run_waiting()
+        }
+
+        _ = Native::let_interrupts(held)
+    }
+
+    @function """
+    Goes back to a less urgent level and runs what has come to wait for it.
+    """
+    lower(level: usize) = none {
+        held = Native::hold_interrupts()
+        set_level(level)
+        settle(held)
+    }
+
+    @function """
+    Makes a line wait.
+    """
+    set_waiting(line: usize) = none {
+        held = Native::hold_interrupts()
+
+        when row_of(line) {
+            ^no_row -> add(bits(ref idle, usize), line)
+            row -> add(bits(ref waiting, usize), row)
+        }
+
+        settle(held)
+    }
+
+    @function """
+    Takes what a line has asked since its handler began. A line whose device still asks waits again.
+    """
+    renew(row: usize) = none {
+        give_back(row)
+        take_claims()
+    }
+
+    @function """
+    Tells whether a line waits.
+    """
+    is_waiting(line: usize) = bool {
+        held = Native::hold_interrupts()
+
+        answer = when row_of(line) {
+            ^no_row -> has(bits(ref idle, usize), line)
+            row -> {
+                renew(row)
+                has(bits(ref waiting, usize), row)
+            }
+        }
+
+        settle(held)
+
+        answer
+    }
+
+    @function """
+    Forgets that a line waits. A line whose device still asks waits again at once.
+    """
+    forget_waiting(line: usize) = none {
+        held = Native::hold_interrupts()
+
+        when row_of(line) {
+            ^no_row -> remove(bits(ref idle, usize), line)
+            row -> {
+                renew(row)
+                remove(bits(ref waiting, usize), row)
+                give_back(row)
+            }
+        }
+
+        settle(held)
+    }
+
+    @function """
+    Keeps a line from running until it is turned on. It can wait meanwhile.
+    """
+    turn_off(line: usize) = none {
+        when row_of(line) {
+            ^no_row -> none
+            row -> add(bits(ref turned_off, usize), row)
+        }
+    }
+
+    @function """
+    Lets a line run again. Interrupts are held.
+    """
+    turn_on(line: usize) = none {
+        when row_of(line) {
+            ^no_row -> none
+            row -> remove(bits(ref turned_off, usize), row)
+        }
+
+        ask_core()
+    }
+}

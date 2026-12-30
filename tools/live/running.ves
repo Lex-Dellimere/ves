@@ -1,0 +1,652 @@
+module Live::Running {
+    use Debug::Answers
+    use Debug::Data::Carrying
+    use Debug::Runs::RunTelling
+    use Debug::State
+    use Linux::Children
+    use Linux::Handles
+    use Live::Hardware::Boards
+    use Live::Telling::Explaining
+    use Live::Hardware::GivenWords
+    use Live::Telling::Output
+    use Live::Telling::Sending
+    use Live::Session
+    use Live::StartRefusals
+    use Live::Starting
+    use LSP::Desk
+    use LSP::Looking::Index
+    use LSP::Protocol::JSON
+    use LSP::Protocol::Page
+    use Trace::TraceAnswers
+
+    type TextProblem: choice -> u8 {
+        NoProblem
+        NoText
+        NoReader
+        NoRoom
+        NoEnd
+    }
+
+    name_of(build: Session::Build) = Bounded<u8, 64> {
+        when length(build.board) {
+            0 -> build.target
+            _ -> build.board
+        }
+    } $ {
+        public
+    }
+
+    add_arguments(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        board: Boards::Entry,
+        params: u32,
+    ) = none {
+        list = desk.json.nodes[JSON::child(desk.json, params, "arguments")]
+
+        when list.kind {
+            ListValue -> none
+            _ -> ret
+        }
+
+        _ = for _ in 1..list.count, reduce at: u32 = list.first {
+            word = desk.json.nodes[at]
+
+            when board.is_pc {
+                true -> add_word_of_pc(desk, session, board, word)
+                false -> add_word(desk, session, word)
+            }
+
+            word.next
+        }
+    }
+
+    add_word(desk: Desk::Table, change session: Session::Table, word: JSON::Node) = none {
+        Children::start_word(session.command)
+
+        for place in 0..(word.count - 1) {
+            letter = desk.json.letters[word.start + place]
+            Children::add_letter(session.command, letter)
+        }
+
+        Children::end_word(session.command)
+    }
+
+    add_word_of_pc(
+        desk: Desk::Table,
+        change session: Session::Table,
+        board: Boards::Entry,
+        word: JSON::Node,
+    ) = none {
+        Bounded::clear(session.path)
+
+        for place in 0..(word.count - 1) {
+            letter = desk.json.letters[word.start + place]
+
+            when length(session.path) < 4096 {
+                true -> Bounded::append(session.path, letter)
+                false -> none
+            }
+        }
+
+        path = session.path
+        GivenWords::add(session, board, path)
+    }
+
+    refuse_beside_another(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        params: u32,
+    ) = none {
+        lacks_program = Answers::keeps_state(desk, params) and not session.has_program
+
+        when lacks_program {
+            true -> refuse(
+                desk,
+                session,
+                NotNow,
+                "the last build made no program, so the one that runs goes on as it is",
+            )
+            false -> {
+                refuse(desk, session, NotNow, "a program is running already; stop it first")
+            }
+        }
+    }
+
+    may_start(change desk: Desk::Table, change session: Session::Table, params: u32) = bool {
+        when (session.child.is_running, session.has_program) {
+            (true, _) -> refuse_beside_another(desk, session, params)
+            (false, false) -> refuse_unbuilt(desk, session)
+            (false, true) -> none
+        }
+
+        session.has_program and not session.child.is_running
+    }
+
+    open_sockets(change session: Session::Table, is_held_here: bool) = usize {
+        ends = when is_held_here {
+            true -> Handles::make_sockets()
+            false -> Handles::Ends {
+                is_open = false,
+                reading = Handles::none_open,
+                writing = Handles::none_open,
+            }
+        }
+
+        session.is_held = ends.is_open
+        session.holder = ends.writing
+
+        ends.reading
+    }
+
+    prepare(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        change plan: Children::Plan,
+        board: Boards::Entry,
+        disk: Files,
+        params: u32,
+    ) = bool {
+        when Starting::prepare(session, plan, board) {
+            true -> none
+            false -> {
+                refuse_board(desk, session, board)
+
+                ret false
+            }
+        }
+
+        when TraceAnswers::wants_replay(desk, params) {
+            true -> none
+            false -> add_arguments(desk, session, board, params)
+        }
+
+        when Starting::finish(session, board, disk) {
+            true -> none
+            false -> {
+                Starting::close_given(plan)
+                Starting::close_all(session)
+                sentence = session.problem
+                Sending::refuse(desk.page, session, desk.id, NotHere, sentence)
+
+                ret false
+            }
+        }
+
+        TraceAnswers::begin_trace(desk, session, debug, params)
+    }
+
+    no_more_files: u8 = 24
+
+    launch(
+        change session: Session::Table,
+        change plan: Children::Plan,
+        change line: usize,
+        board: Boards::Entry,
+        joins: bool,
+    ) = u8 {
+        is_open = Starting::open_pipes(session, plan, board.way)
+
+        when joins and is_open {
+            true -> line = Starting::split_log(session)
+            false -> none
+        }
+
+        reason = when is_open {
+            true -> Children::start(session.child, session.command, plan)
+            false -> no_more_files
+        }
+
+        Starting::close_given(plan)
+        _ = reason != 0 or ret 0
+        Starting::close_all(session)
+
+        when joins {
+            true -> {
+                Handles::close(line)
+                Handles::close(session.holder)
+            }
+            false -> none
+        }
+
+        reason
+    }
+
+    note_start(change session: Session::Table) = none {
+        session.started = Linux::time_now()
+        session.has_ended = false
+        session.ends_input = false
+        session.fault.happened = false
+        session.fault.is_last = false
+        session.fault.is_told = false
+    }
+
+    answer_start(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        keeps_state: bool,
+    ) = none {
+        when keeps_state {
+            true -> {
+                id = desk.id
+                debug.run_id = id
+                debug.waits_start = true
+            }
+            false -> {
+                Carrying::forget(debug)
+                Sending::accept(desk.page, session, desk.id)
+            }
+        }
+    }
+
+    start(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        build: Session::Build,
+        disk: Files,
+        params: u32,
+    ) = none {
+        _ = may_start(desk, session, params) or ret
+        board = Boards::find_for(build)
+        is_held = Answers::knows_names(session, debug, disk, board)
+        joins = is_held and board.way == OnBoard
+        _ = TraceAnswers::open_trace(desk, session, debug, board, is_held, params) or ret
+        var line: usize = open_sockets(session, is_held and board.way == OnMachine)
+        var plan: Children::Plan = Starting::empty_plan
+
+        when prepare(desk, session, debug, plan, board, disk, params) {
+            true -> none
+            false -> {
+                Handles::close(line)
+
+                ret
+            }
+        }
+
+        plan.is_traced = is_held and board.way == Here
+
+        reason = launch(session, plan, line, board, joins)
+
+        when reason {
+            0 -> none
+            _ -> {
+                sentence = StartRefusals::describe(reason)
+                Sending::refuse(desk.page, session, desk.id, SystemRefused, sentence)
+
+                ret
+            }
+        }
+
+        note_start(session)
+        carries = session.is_held or plan.is_traced
+        answer_start(desk, session, debug, carries and Answers::keeps_state(desk, params))
+
+        phase: Session::Phase = when board.way {
+            OnBoard -> Loading
+            _ -> Running
+        }
+
+        Sending::tell_state(desk.page, session, phase, "run")
+
+        when carries or joins {
+            true -> Answers::begin(desk, session, debug, board, line, params)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    refuse_unbuilt(change desk: Desk::Table, change session: Session::Table) = none {
+        when session.was_built {
+            true -> Sending::refuse(
+                desk.page,
+                session,
+                desk.id,
+                NotNow,
+                "there is no program to run, because the last build has errors",
+            )
+            false -> Sending::refuse(
+                desk.page,
+                session,
+                desk.id,
+                NotNow,
+                "there is no program to run yet; build a project first",
+            )
+        }
+    } $ {
+        public
+    }
+
+    refuse_board(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        board: Boards::Entry,
+    ) = none {
+        Bounded::clear(session.problem)
+
+        when board.way {
+            NoWay -> Session::say(session.problem, "no emulator is known for this board")
+            _ -> {
+                Session::say(session.problem, board.emulator)
+
+                Session::say(
+                    session.problem,
+                    " is not installed, and this program needs it to run; ",
+                )
+
+                Session::say(session.problem, Boards::how_to_add)
+            }
+        }
+
+        words = session.problem
+        Sending::refuse(desk.page, session, desk.id, NotHere, words)
+    }
+
+    stop(change desk: Desk::Table, change session: Session::Table) = none {
+        when session.child.is_running {
+            true -> {
+                Children::stop(session.child)
+                session.is_stopping = true
+                id = desk.id
+                Session::add_stop(session, id)
+            }
+            false -> Sending::accept(desk.page, session, desk.id)
+        }
+    } $ {
+        public
+    }
+
+    find_text_problem(
+        change desk: Desk::Table,
+        session: Session::Table,
+        params: u32,
+    ) = TextProblem {
+        given = desk.json.nodes[JSON::child(desk.json, params, "text")]
+        ends = JSON::is_true(desk.json, JSON::child(desk.json, params, "ends"))
+        is_taken = session.child.is_running and session.keys != Handles::none_open
+        room: usize = 1_048_576 -| length(session.to_program)
+        is_shared = any(session.streams, (held) -> held.handle == session.keys)
+
+        _ = given.kind == LettersValue or ret NoText
+        _ = is_taken or ret NoReader
+        _ = given.count <= room or ret NoRoom
+        _ = not ends or not is_shared or ret NoEnd
+
+        NoProblem
+    }
+
+    refuse(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        problem: Sending::Problem,
+        sentence: [u8; ..256],
+    ) = none {
+        Sending::refuse(desk.page, session, desk.id, problem, sentence)
+    }
+
+    refuse_text(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        problem: TextProblem,
+    ) = none {
+        when problem {
+            NoProblem -> none
+            NoText -> refuse(desk, session, BadParameters, "input needs a text")
+            NoReader -> {
+                refuse(desk, session, NotNow, "no program is running that could take this text")
+            }
+            NoRoom -> {
+                refuse(
+                    desk,
+                    session,
+                    NotNow,
+                    "the program has not read the text it was sent before",
+                )
+            }
+            NoEnd -> refuse(desk, session, BadParameters, "the console of a board has no end")
+        }
+    }
+
+    give_text(change desk: Desk::Table, change session: Session::Table, params: u32) = none {
+        problem = find_text_problem(desk, session, params)
+
+        when problem {
+            NoProblem -> none
+            _ -> ret refuse_text(desk, session, problem)
+        }
+
+        given = desk.json.nodes[JSON::child(desk.json, params, "text")]
+
+        for at in 0..(given.count - 1) {
+            letter = desk.json.letters[given.start + at]
+            Bounded::append(session.to_program, letter)
+        }
+
+        ends = JSON::is_true(desk.json, JSON::child(desk.json, params, "ends"))
+        session.ends_input = session.ends_input or ends
+        send_keys(session)
+        Sending::accept(desk.page, session, desk.id)
+    } $ {
+        public
+    }
+
+    send_keys(change session: Session::Table) = none {
+        when length(session.to_program) {
+            0 -> {
+                end_keys(session)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when Handles::write(session.keys, session.to_program, 0, 1_048_576) {
+            Bytes(size) -> {
+                rest = length(session.to_program) -| size
+
+                for at in 1..rest {
+                    letter = session.to_program[(size +| at) -| 1]
+                    session.to_program[at - 1] = letter
+                }
+
+                Bounded::shorten(session.to_program, rest)
+                end_keys(session)
+            }
+            NotNow -> none
+            Ended -> Bounded::clear(session.to_program)
+        }
+    } $ {
+        public
+    }
+
+    end_keys(change session: Session::Table) = none {
+        when session.ends_input and length(session.to_program) == 0 {
+            true -> {
+                session.ends_input = false
+                Handles::close(session.keys)
+            }
+            false -> none
+        }
+    }
+
+    close_stream(change session: Session::Table, number: usize) = none {
+        when session.streams[number].handle == session.keys {
+            true -> {
+                session.keys = Handles::none_open
+                Bounded::clear(session.to_program)
+            }
+            false -> none
+        }
+
+        Handles::close(session.streams[number].handle)
+    } $ {
+        public
+    }
+
+    read_rest(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        build: Session::Build,
+        index: Index::Table,
+    ) = none {
+        for _ in 1..64 {
+            var watched: Bounded<Handles::Watched, 32> = Bounded()
+            each(session.streams, (held) -> Handles::watch(watched, held.handle, Handles::can_read))
+            Handles::wait_for_any(watched, 0)
+            is_done = all(watched, (held) -> held.got == 0)
+
+            when is_done {
+                true -> ret
+                false -> none
+            }
+
+            for number in 0..(length(session.streams) - 1) {
+                state = Handles::state_of(watched, session.streams[number].handle)
+
+                when state {
+                    0 -> none
+                    _ -> when Output::read(desk.page, session, build, index, number) {
+                        true -> none
+                        false -> close_stream(session, number)
+                    }
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    finish(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        build: Session::Build,
+        index: Index::Table,
+    ) = none {
+        read_rest(desk, session, build, index)
+        Output::flush_late(desk.page, session, true)
+        found = Children::finish(session.child)
+        end = Session::end_of_program(session, found)
+        Starting::close_all(session)
+
+        when session.has_ended {
+            true -> leave_ended(desk, session)
+            false -> tell_ended(desk, session, debug, end)
+        }
+    } $ {
+        public
+    }
+
+    leave_ended(change desk: Desk::Table, change session: Session::Table) = none {
+        session.has_ended = false
+        session.is_stopping = false
+        session.is_replaced = false
+
+        when length(session.stop_ids) {
+            0 -> none
+            _ -> Sending::end_stop(desk.page, session)
+        }
+    }
+
+    tell_ended(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        end: Children::End,
+    ) = none {
+        RunTelling::tell_rest(desk, session, debug)
+        time = Session::now(session)
+        is_over = TraceAnswers::is_over(debug) and not session.is_stopping
+        TraceAnswers::tell(desk, session, debug, end, time)
+        is_fault = session.fault.is_last and not session.is_stopping
+        Sending::start_event(desk.page, "ended")
+        Sending::write_time(desk.page, time)
+        Page::name(desk.page, "reason")
+
+        when (session.is_stopping, is_fault, end) {
+            (true, _, _) -> when session.is_replaced {
+                true -> Page::sentence(desk.page, "replaced")
+                false -> Page::sentence(desk.page, "stop")
+            }
+            (false, true, _) -> Page::sentence(desk.page, "fault")
+            (false, false, Exited(_)) -> Page::sentence(desk.page, "exit")
+            (false, false, Stopped(_)) -> when is_over {
+                true -> Page::sentence(desk.page, "trace")
+                false -> Page::sentence(desk.page, "signal")
+            }
+            (false, false, Unknown) -> Page::sentence(desk.page, "unknown")
+        }
+
+        var words: Bounded<u8, 1024> = Bounded()
+        is_broken = not is_over and write_end(desk, session, end, is_fault, words)
+        Sending::finish(desk.page, session)
+
+        when (session.is_stopping, is_fault or is_broken) {
+            (true, _) -> {
+                session.is_stopping = false
+                session.is_replaced = false
+                Sending::end_stop(desk.page, session)
+            }
+            (false, true) -> Sending::tell_state(desk.page, session, Faulted, words)
+            (false, false) -> Sending::tell_state(desk.page, session, Idle, "ended")
+        }
+
+        when session.builds and session.phase != Building {
+            true -> Sending::tell_state(desk.page, session, Building, "build")
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    write_end(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        end: Children::End,
+        is_fault: bool,
+        change words: Bounded<u8, 1024>,
+    ) = bool {
+        when end {
+            Exited(code) -> {
+                Page::name(desk.page, "code")
+                Page::number(desk.page, code)
+            }
+            Stopped(signal) -> {
+                Page::name(desk.page, "signal")
+                Page::number(desk.page, signal)
+            }
+            Unknown -> none
+        }
+
+        when is_fault {
+            true -> {
+                Explaining::explain(session.fault.code, words)
+                Output::write_sentence(desk.page, words)
+                Page::name(desk.page, "fault")
+                Page::open_object(desk.page)
+                Output::write_fault(desk.page, session.fault)
+                Page::close_object(desk.page)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when end {
+            Stopped(signal) -> when session.is_stopping {
+                true -> false
+                false -> {
+                    Explaining::explain_signal(signal, words)
+                    Output::write_sentence(desk.page, words)
+                    session.fault.time = Session::now(session)
+                    session.fault.place = Session::no_place
+                    true
+                }
+            }
+            _ -> false
+        }
+    }
+}

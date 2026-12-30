@@ -1,0 +1,208 @@
+@module """
+Decides which packets go from one cable to another, and hides a network behind one address (NAT).
+"""
+module Net::Router {
+    use Net::IP
+    use Net::IP::Report
+    use Net::Router::Arriving
+    use Net::Router::Flows
+    use Net::Router::Onward
+    use Net::Router::Outcome
+    use Net::Router::Reading
+    use Net::Router::ReportPace
+    use Net::Router::Routes
+    use Time
+
+    @type """
+    One cable, and the router's own address on it. most is the longest packet that it carries. With
+    hides, all that leaves by it seems to come from that address.
+    """
+    type Side: record {
+        address: IP::Address
+        most: u16
+        hides: bool
+    } $ {
+        public
+    }
+
+    @type """
+    What became of the packets: carried on, damaged, refused, without a way, or left because the
+    table was full.
+    """
+    type Counts: record {
+        carried: u32
+        damaged: u32
+        refused: u32
+        lost_way: u32
+        full: u32
+    } $ {
+        public
+    }
+
+    @type """
+    A router with its sides, the talks that go through it, its own address and what it has counted.
+    """
+    type Router<sides: usize, flows: Flows::Size>: record {
+        sides: [Side; sides]
+        table: Flows::Table<flows>
+        tidied_at: Time::Moment
+        host: IP::Host
+        report_pace: ReportPace::ReportPace
+        counts: Counts
+    } $ {
+        public
+    }
+
+    @type """
+    A conversation that somebody wants to begin. to_port is 0 for a ping.
+    """
+    type Wish: record {
+        from_side: u8
+        to_side: u8
+        protocol: u8
+        from: IP::Address
+        to: IP::Address
+        to_port: u16
+    } $ {
+        public
+    }
+
+    @type """
+    Refuse tells the sender, and Ignore stays silent.
+    """
+    type Verdict: choice -> u8 {
+        Pass
+        Refuse
+        Ignore
+    } $ {
+        public
+    }
+
+    @type """
+    Carry: send the packet, which has changed in place, on this way. Here: it is for the router
+    itself. Reply: send answer back where the packet came from.
+    """
+    type Decision: choice -> u8 {
+        Leave
+        Here
+        Reply
+        Carry: Routes::Way
+    } $ {
+        public
+    }
+
+    day: Time::Span = 86_400_000
+
+    @function """
+    Leaves the sides as they are. The program sets them.
+    """
+    open(change router: Router<sides, flows>) = none {
+        Flows::clear(router.table)
+        router.tidied_at = 0
+        router.host.number = 0
+        router.report_pace = ReportPace::fresh
+        router.counts = Counts { carried = 0, damaged = 0, refused = 0, lost_way = 0, full = 0 }
+    } $ {
+        public
+    }
+
+    @function """
+    Decides about a packet that has come in by a side. The rules are asked once for each new
+    conversation. An answer with room for 96 bytes fits every reply.
+    """
+    forward(
+        change router: Router<sides, flows>,
+        routes: [Routes::Route; ..256],
+        from_side: u8,
+        change packet: Bounded<u8, room>,
+        change answer: Bounded<u8, space>,
+        now: Time::Moment,
+        rules: (Wish) -> Verdict,
+    ) = Decision {
+        tidy(router, now)
+
+        arrival = when Arriving::admit(router, routes, from_side, packet, answer, now) {
+            Decided(decision) -> ret decision
+            Open(arrival) -> arrival
+        }
+
+        way = when Routes::find(routes, arrival.part.to) {
+            Some(way) -> way
+            Nothing -> {
+                router.counts.lost_way = router.counts.lost_way +% 1
+
+                ret Outcome::reply(router, packet, answer, arrival, Report::no_way)
+            }
+        }
+
+        known = Flows::find_known(router.table, arrival.ends, arrival.now)
+
+        verdict = when known {
+            Some(_) -> Pass
+            Nothing -> when Reading::may_begin(packet, arrival.part) {
+                true -> rules(Onward::make_wish(arrival, way.side))
+                false -> Ignore
+            }
+        }
+
+        when verdict {
+            Pass -> Onward::send(router, packet, answer, arrival, known, way)
+            Refuse -> {
+                router.counts.refused = router.counts.refused +% 1
+                Outcome::reply(router, packet, answer, arrival, Report::forbidden)
+            }
+            Ignore -> Outcome::leave_refused(router)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Forgets old conversations once a day, since a moment looks new again after 49 days.
+    """
+    tidy(change router: Router<sides, flows>, now: Time::Moment) = none {
+        when Time::is_over(router.tidied_at, now, day) {
+            true -> {
+                Flows::forget_old(router.table, now)
+                router.tidied_at = now
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Says whether an address is one of the router.
+    """
+    is_own(router: Router<sides, flows>, address: IP::Address) = bool {
+        any(router.sides, (side) -> side.address == address)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the bytes of the longest packet that a side takes.
+    """
+    find_longest_packet(router: Router<sides, flows>, side: u8) = u16 {
+        router.sides[(side as usize) % sides].most
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the address that the router has on a side.
+    """
+    find_address(router: Router<sides, flows>, side: u8) = IP::Address {
+        router.sides[(side as usize) % sides].address
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a side hides the computers behind the router, with NAT.
+    """
+    is_hiding(router: Router<sides, flows>, side: u8) = bool {
+        router.sides[(side as usize) % sides].hides
+    } $ {
+        public
+    }
+}

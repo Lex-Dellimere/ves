@@ -1,0 +1,130 @@
+use Linux::Handles
+use Linux::Sockets
+use Linux::Sockets::Sleep
+use MQTT
+
+var client_memory: MQTT::Client<256, 40> $ {
+    zeroed
+}
+
+var stream_memory: Sockets::Stream<256> $ {
+    zeroed
+}
+
+put(change list: Bounded<u8, n>, text: [u8; ..256]) = none {
+    for letter in text {
+        when length(list) < n {
+            true -> Bounded::append(list, letter)
+            false -> none
+        }
+    }
+}
+
+@function """
+Answers a message on alph/ask with the same words on alph/answer.
+"""
+answer(change client: MQTT::Client<256, 40>) = none {
+    var words: Bounded<u8, 128> = Bounded()
+    put(words, "you said ")
+    put(words, client.reader.body)
+
+    when MQTT::publish(client, "alph/answer", words, AtLeastOnce, false) {
+        Kept -> none
+        _ -> MQTT::put_back(client)
+    }
+}
+
+@function """
+Sleeps until the broker sends something, for half a second at most.
+"""
+sleep(stream: Sockets::Stream<256>) = none {
+    var list: Bounded<Handles::Watched, 32> = Bounded()
+    Sleep::add_stream(list, stream, true)
+    Handles::wait_for_any(list, 500)
+}
+
+@doc """
+Joins the MQTT broker whose address is the first argument, such as 127.0.0.1:1883, and answers what
+others say on alph/ask. When the connection is cut, it comes back once a second.
+"""
+reactor Main {
+    owns given: Arguments = arguments
+    owns client: MQTT::Client<256, 40> = client_memory
+    owns stream: Sockets::Stream<256> = stream_memory
+    var address: Maybe<Sockets::Address> = Nothing
+    var is_greeted: bool = false
+
+    on start {
+        MQTT::open(client, 20)
+        _ = MQTT::subscribe(client, "alph/ask", AtLeastOnce)
+        Sockets::clear(stream)
+        var text: Bounded<u8, 64> = Bounded()
+        _ = Linux::argument(given, 1, text)
+        address = Sockets::read_address(text)
+
+        when address {
+            Some(_) -> none
+            Nothing -> {
+                Log::info("give the address of a broker, such as 127.0.0.1:1883")
+                Linux::exit(1)
+            }
+        }
+    }
+
+    on every 1s {
+        when (Sockets::update_stage(stream), address) {
+            (Closed, Some(broker)) -> {
+                is_greeted = false
+                Sockets::open(stream, broker)
+            }
+            _ -> none
+        }
+    }
+
+    on every 1ms {
+        now = wrap(Linux::time_now() / 1_000_000, u32)
+
+        when Sockets::update_stage(stream) {
+            Open -> none
+            _ -> {
+                sleep(stream)
+
+                ret
+            }
+        }
+
+        when is_greeted {
+            true -> none
+            false -> is_greeted = MQTT::begin(client, MQTT::make_card("alph-answer"), now)
+        }
+
+        var bytes: Bounded<u8, 512> = Bounded()
+        _ = Sockets::read(stream, bytes)
+
+        for byte in bytes {
+            when MQTT::receive(client, byte, now) {
+                Joined(_) -> Log::info("joined")
+                Subscribed(_) -> Log::info("listening")
+                Message -> answer(client)
+                Refused(reason) -> Log::info("the broker refused, reason {reason}")
+                _ -> none
+            }
+        }
+
+        var line: Bounded<u8, 256> = Bounded()
+
+        when Sockets::is_free(stream) and MQTT::transmit(client, now, line) {
+            true -> {
+                _ = Sockets::write(stream, line)
+            }
+            false -> sleep(stream)
+        }
+
+        when MQTT::is_lost(client, now) or Sockets::has_ended(stream) {
+            true -> Sockets::cut(stream)
+            false -> none
+        }
+    } $ {
+        overrun drop
+    }
+}

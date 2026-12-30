@@ -1,0 +1,693 @@
+module Check::Memory::Globals {
+    use Base::Wide
+    use Check::Layouts::Braces
+    use Check::Memory::Buffers
+    use Check::Contracts::Capacity
+    use Check::Evaluation::Constants
+    use Check::Evaluation::Expressions
+    use Check::Layouts::Fields
+    use Check::Typing::Fitting
+    use Check::Evaluation::FloatTerms
+    use Check::Naming::Lookup
+    use Check::Helps::NameHelps
+    use Check::Naming::NamedLines
+    use Check::Naming::Names
+    use Check::Looping::Places
+    use Check::Naming::Scope
+    use Check::Naming::Sealing
+    use Check::Evaluation::Statements
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Check::Evaluation::Values
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Floats
+    use IR::Program
+    use Source::ItemParser
+    use Source::Tree
+    use Source::TypeParser
+    use Source::Words
+    use Work
+
+    static_roots: u32 = 0x4000_0000 $ {
+        public
+    }
+
+    static_of(term: Terms::Term) = Maybe<u32> {
+        when term.root >= static_roots {
+            true -> Some(term.root - static_roots)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    name(change work: Work::Tables, node: u32, word: u32) = Terms::Term {
+        only_owned(work, node, find_name(work, node, word))
+    } $ {
+        public
+    }
+
+    only_owned(change work: Work::Tables, node: u32, term: Terms::Term) = Terms::Term {
+        entry = work.types.list[term.kind]
+        is_clock = entry.word == Words::name_clock
+        is_capability = entry.form == HandleForm and term.form != BrokenTerm and not is_clock
+
+        is_library = work.names.modules[work.scope.module_number].is_library
+        is_open = work.making.is_value or is_library
+
+        when (is_capability and not is_open, work.making.is_raw, work.making.may_reach) {
+            (true, true, _) -> refuse_in_raw(work, node)
+            (true, false, false) -> refuse_unowned(work, node, term.kind)
+            _ -> ret term
+        }
+
+        Terms::broken
+    } $ {
+        public
+    }
+
+    refuse_unowned(change work: Work::Tables, node: u32, kind: u32) = none {
+        Report::start(work, 1503, node)
+        Report::source(work, node)
+        Report::add(work, " belongs to the reactor that owns it, and nothing owns it here")
+        Report::end_title(work)
+        NameHelps::help_owned(work, node, kind)
+        Report::finish(work)
+    }
+
+    refuse_in_raw(change work: Work::Tables, node: u32) = none {
+        Report::start(work, 1502, node)
+        Report::source(work, node)
+        Report::add(work, " is a device, and a raw interrupt touches only atomic values,")
+        Report::add(work, " its own layouts and Log")
+        Report::end_title(work)
+        NameHelps::help_in_raw(work)
+        Report::finish(work)
+    }
+
+    find_name(change work: Work::Tables, node: u32, word: u32) = Terms::Term {
+        number = Lookup::find(work, work.scope.module_number, word)
+
+        when number {
+            0 -> {
+                handle = handle_name(work, word)
+
+                when handle.form {
+                    BrokenTerm -> Lookup::unknown(work, node, word)
+                    _ -> none
+                }
+
+                handle
+            }
+            _ -> item(work, node, number)
+        }
+    }
+
+    handle_name(change work: Work::Tables, word: u32) = Terms::Term {
+        pair: (u32, u64) = when word {
+            ^Words::word_stdout -> (Words::name_stdout, 1)
+            ^Words::word_stderr -> (Words::name_stdout, 2)
+            ^Words::word_stdin -> (Words::name_stdin, 0)
+            ^Words::word_files -> (Words::name_files, 0)
+            ^Words::word_arguments -> (Words::name_arguments, 0)
+            ^Words::word_main_core -> (Words::name_core, 0)
+            ^Words::word_io_ports -> (Words::name_io_ports, 0)
+            _ -> (0, 0)
+        }
+
+        (kind_word, number) = pair
+
+        when kind_word {
+            0 -> Terms::broken
+            _ -> {
+                kind = TypeReader::handle_type(work, kind_word)
+                Terms::value_of(kind, Builder::number(work, number))
+            }
+        }
+    }
+
+    item(change work: Work::Tables, node: u32, number: u32) = Terms::Term {
+        declaration = work.names.list[number]
+
+        when declaration.kind {
+            ValueName -> fixed_value(work, node, declaration)
+            BoundName -> fixed_value(work, node, declaration)
+            PlacementName -> placement(work, declaration)
+            RegisterName -> {
+                Report::start(work, 510, node)
+                Report::word(work, declaration.word)
+
+                Report::add(
+                    work,
+                    " names a register that is kept free, and only an asm block reaches it",
+                )
+
+                Report::finish(work)
+                Terms::broken
+            }
+            _ -> {
+                Report::named(work, 510, node, declaration.word, " is no value")
+                Terms::broken
+            }
+        }
+    } $ {
+        public
+    }
+
+    circle_place(work: Work::Tables, node: u32, declaration: Names::Declaration) = u32 {
+        item = work.tree.nodes[declaration.node]
+
+        when item.second == node {
+            true -> declaration.node
+            false -> node
+        }
+    }
+
+    fixed_value(
+        change work: Work::Tables,
+        node: u32,
+        declaration: Names::Declaration,
+    ) = Terms::Term {
+        when declaration.is_broken {
+            true -> {
+                work.messages.quiet = true
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        when declaration.progress == Finished {
+            true -> none
+            false -> {
+                when Report::is_repeated(work, 217, declaration.node) {
+                    true -> none
+                    false -> {
+                        place = circle_place(work, node, declaration)
+                        Constants::tell_circle(work, place, declaration.word)
+                    }
+                }
+
+                ret Terms::broken
+            }
+        }
+
+        when declaration.is_constant {
+            true -> constant_value(work, declaration)
+            false -> static_place(work, node, declaration)
+        }
+    }
+
+    constant_value(change work: Work::Tables, declaration: Names::Declaration) = Terms::Term {
+        entry = work.types.list[declaration.kind_number]
+        (low, _) = Places::range_of(work, declaration.kind_number)
+
+        value = when entry.form {
+            FloatForm -> Floats::constant(work, declaration.constant, entry.bits / 8)
+            _ -> Builder::constant(work, Builder::read_bits(declaration.constant, low.negative))
+        }
+
+        var term: Terms::Term = Terms::value_of(declaration.kind_number, value)
+        term.scale = entry.scale
+
+        term
+    }
+
+    runs_in_the_build(work: Work::Tables) = bool {
+        claims = work.program.functions[work.building.function].claims
+
+        claims != 0 and ItemParser::has_claim(work, claims, Words::word_consteval, 0)
+    }
+
+    fixed_place(change work: Work::Tables, static_number: u32) = Terms::Term {
+        address = Builder::static_address(work, static_number)
+        kind = work.program.statics[static_number].shown_type
+
+        Terms::place_of(kind, address, 0, static_roots +% static_number, false)
+    } $ {
+        public
+    }
+
+    static_place(
+        change work: Work::Tables,
+        node: u32,
+        declaration: Names::Declaration,
+    ) = Terms::Term {
+        held = work.program.statics[declaration.number]
+        is_shared = (work.types.list[declaration.kind_number].marks & Types::mark_atomic) != 0
+
+        when held.changes and work.making.is_raw and not is_shared {
+            true -> {
+                Report::named(
+                    work,
+                    1502,
+                    node,
+                    declaration.word,
+                    " can change, and a raw interrupt touches only atomic values and its layouts",
+                )
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        when is_shared and runs_in_the_build(work) {
+            true -> {
+                Report::named(
+                    work,
+                    1705,
+                    node,
+                    declaration.word,
+                    " can change while the program runs, so consteval can't use it",
+                )
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        own_file = work.names.modules[work.scope.module_number].file
+        is_made = work.files.list[own_file].kind == Generated
+        needs_owner = held.changes and not is_shared and not (work.making.may_reach or is_made)
+
+        when needs_owner and work.making.owner != 0 {
+            true -> {
+                Report::start(work, 1501, node)
+                Report::word(work, declaration.word)
+                Report::add(work, " can change and is shared, so a reactor takes it with owns")
+                Report::end_title(work)
+                NameHelps::help_shared(work, declaration)
+                Report::finish(work)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        when needs_owner {
+            true -> {
+                Report::named(
+                    work,
+                    216,
+                    node,
+                    declaration.word,
+                    " can change, so a function takes it as a parameter",
+                )
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        address = Builder::static_address(work, declaration.number)
+        root = static_roots +% declaration.number
+        is_memory = Buffers::is_buffer(work, declaration.kind_number)
+
+        when is_memory and not declaration.holds_address {
+            true -> {
+                var buffer: Terms::Term = Terms::value_of(declaration.kind_number, address)
+                buffer.root = root
+                buffer.changes = held.changes
+
+                ret buffer
+            }
+            false -> none
+        }
+
+        var term: Terms::Term = Terms::place_of(
+            declaration.kind_number,
+            address,
+            0,
+            root,
+            held.changes,
+        )
+
+        home = work.names.modules[declaration.module_number]
+
+        is_process = (work.settings.ground == LinuxGround and
+            declaration.module_number == work.names.chip)
+
+        term.is_item = home.file != work.settings.file and not is_process
+
+        term
+    }
+
+    held_place(change work: Work::Tables, number: u32) = Terms::Term {
+        declaration = work.names.list[number]
+
+        when declaration.is_broken {
+            true -> Terms::broken
+            false -> {
+                may_reach = work.making.may_reach
+                work.making.may_reach = true
+                term = static_place(work, declaration.node, declaration)
+                work.making.may_reach = may_reach
+                term
+            }
+        }
+    } $ {
+        public
+    }
+
+    placement(change work: Work::Tables, declaration: Names::Declaration) = Terms::Term {
+        address = Builder::number(work, declaration.constant)
+        root = static_roots +% declaration.number
+
+        when Fields::is_device(work, declaration.kind_number) {
+            true -> {
+                var device: Terms::Term = Terms::value_of(declaration.kind_number, address)
+                device.root = root
+                device.changes = work.making.may_reach
+
+                ret device
+            }
+            false -> none
+        }
+
+        var term: Terms::Term = Terms::place_of(declaration.kind_number, address, 0, root, true)
+        term.device = true
+
+        term
+    }
+
+    member(change work: Work::Tables, node: u32, given: Tree::Node, expected: u32) = Terms::Term {
+        path = work.tree.nodes[given.first]
+        is_end = given.word == Words::word_low or given.word == Words::word_high
+
+        when is_end or given.word == Words::word_size {
+            true -> {
+                kind = path_type(work, given.first, path)
+
+                when kind {
+                    0 -> none
+                    _ -> ret type_fact(work, node, given.word, kind)
+                }
+            }
+            false -> none
+        }
+
+        number = Lookup::find_member(work, work.scope.module_number, given.first, given.word)
+
+        when number {
+            0 -> {
+                Lookup::unknown(work, node, given.word)
+                Terms::broken
+            }
+            _ -> only_owned(work, node, item(work, node, number))
+        }
+    } $ {
+        public
+    }
+
+    path_type(change work: Work::Tables, path_node: u32, path: Tree::Node) = u32 {
+        when TypeParser::is_small_type(path.word) {
+            true -> ret TypeReader::small_type(path.word)
+            false -> none
+        }
+
+        bound = TypeReader::bound_kind(work, path.word)
+
+        when bound {
+            0 -> none
+            _ -> ret bound
+        }
+
+        number = Lookup::find_path(work, work.scope.module_number, path_node)
+        is_type = work.names.list[number].kind == TypeName
+
+        when is_type and work.tree.nodes[work.names.list[number].node].count == 0 {
+            true -> TypeReader::plain_declared(work, number)
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    named_end(work: Work::Tables, is_high: bool, kind: u32) = Maybe<u64> {
+        entry = work.types.list[kind]
+
+        when (entry.form, is_high) {
+            (BoolForm, false) -> ret Some(0)
+            (BoolForm, true) -> ret Some(1)
+            (ChoiceForm, _) -> none
+            (_, _) -> ret Nothing
+        }
+
+        when entry.scalar and entry.member_count > 0 and not entry.ranged {
+            true -> none
+            false -> ret Nothing
+        }
+
+        first = Types::member(work.types, kind, 0).value
+
+        last = for index in 0..(entry.member_count - 1), reduce end: u64 = first {
+            value = Types::member(work.types, kind, index).value
+
+            when is_high {
+                true -> max([end, value])
+                false -> min([end, value])
+            }
+        }
+
+        Some(last)
+    }
+
+    type_fact(change work: Work::Tables, node: u32, word: u32, kind: u32) = Terms::Term {
+        entry = work.types.list[kind]
+
+        when word == Words::word_size {
+            true -> {
+                size = Builder::number(work, max([entry.size, entry.layout_size]))
+
+                ret Terms::value_of(Types::size_type, size)
+            }
+            false -> none
+        }
+
+        when named_end(work, word == Words::word_high, kind) {
+            Some(end) -> ret Terms::value_of(kind, Builder::number(work, end))
+            Nothing -> none
+        }
+
+        when Types::is_number(work.types, kind) {
+            true -> none
+            false -> {
+                Report::simple(
+                    work,
+                    510,
+                    node,
+                    "only a number, a bool and a choice without values have ends",
+                )
+
+                ret Terms::broken
+            }
+        }
+
+        end = when word == Words::word_low {
+            true -> entry.low
+            false -> entry.high
+        }
+
+        shown = when Sealing::is_owned_elsewhere(work, kind) {
+            true -> Fitting::first_number(work, kind).plain
+            false -> kind
+        }
+
+        var term: Terms::Term = Terms::value_of(shown, FloatTerms::constant(work, end, entry.scale))
+
+        term.scale = entry.scale
+
+        term
+    }
+
+    help_named_place(change work: Work::Tables, node: u32) = none {
+        line = NamedLines::make(work, node, 0, "value", false)
+
+        when NamedLines::exists(line) {
+            true -> {
+                Report::add(work, "help: a name on a line before gives the value a place")
+                NamedLines::add(work, line)
+            }
+            false -> Helps::say(work, "a name on a line before gives the value a place")
+        }
+    }
+
+    reference(change work: Work::Tables, node: u32, given: Tree::Node) = Terms::Term {
+        inner = work.tree.nodes[given.first]
+
+        when Statements::is_made_here(work, given.first) {
+            true -> {
+                Report::start(work, 510, node)
+                Report::source(work, given.first)
+                Report::add(work, " has no place of its own, and ref takes the address of a place")
+                Report::end_title(work)
+
+                help_named_place(work, given.first)
+                Report::finish(work)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        is_plain_name = inner.kind == NameNode and Scope::find(work, inner.word) == 0
+
+        when is_plain_name {
+            true -> {
+                number = Lookup::find(work, work.scope.module_number, inner.word)
+                declaration = work.names.list[number]
+
+                when declaration.kind == ValueName and declaration.progress == Finished {
+                    true -> {
+                        static_number = when declaration.is_constant {
+                            true -> Values::place_constant(work, number)
+                            false -> declaration.number
+                        }
+
+                        address = Builder::static_address(work, static_number)
+
+                        ret Terms::value_of(Types::address, address)
+                    }
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        place = Expressions::place(work, given.first)
+
+        when place.form == FieldTerm and place.device {
+            true -> ret Terms::value_of(
+                Types::address,
+                Builder::moved(work, place.value, place.offset / 8),
+            )
+            false -> none
+        }
+
+        when place.form {
+            PlaceTerm -> {
+                Places::lend(work, place)
+                Terms::value_of(Types::address, Places::address_of(work, place))
+            }
+            ViewTerm -> {
+                Places::lend(work, place)
+                Terms::value_of(Types::address, place.value)
+            }
+            BrokenTerm -> place
+            FieldTerm -> {
+                when place.offset % 8 == 0 and place.count % 8 == 0 {
+                    true -> none
+                    false -> {
+                        Report::simple(work, 510, node, "ref takes a field of whole bytes")
+
+                        ret Terms::broken
+                    }
+                }
+
+                address = Builder::moved(work, place.value, place.offset / 8)
+                Terms::value_of(Types::address, address)
+            }
+            _ -> {
+                Report::simple(work, 510, node, "ref takes a value that lies in memory")
+                Terms::broken
+            }
+        }
+    } $ {
+        public
+    }
+
+    text(change work: Work::Tables, node: u32, word: u32) = Terms::Term {
+        when Types::find_made(work.types, 12, word, 0) {
+            Some(static_number) -> ret text_place(work, static_number)
+            Nothing -> none
+        }
+
+        when Capacity::has_statics(work, node) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        first: u32 = length(work.program.data)
+        add_text_bytes(work, node, word)
+        size = (length(work.program.data) - first) as u32
+        static_number: u32 = length(work.program.statics)
+        var held: Program::Static = Program::empty_static
+        held.word = word
+        held.node = node
+        held.size = size
+        held.data = first
+        held.shown_type = Types::make_list(work.types, TextForm, Types::unsigned_8, size)
+        Bounded::append(work.program.statics, held)
+        Types::keep_made(work.types, 12, word, 0, static_number)
+
+        text_place(work, static_number)
+    } $ {
+        public
+    }
+
+    text_place(change work: Work::Tables, static_number: u32) = Terms::Term {
+        address = Builder::static_address(work, static_number)
+        kind = work.program.statics[static_number].shown_type
+
+        Terms::place_of(kind, address, 0, static_roots +% static_number, false)
+    }
+
+    add_text_bytes(change work: Work::Tables, node: u32, word: u32) = none {
+        count = Words::size_of(work.words, word)
+
+        state_left = for index in 0..(count - 1), reduce state: u32 = 0 {
+            letter = Words::letter(work.words, word, index)
+
+            when state {
+                0 -> when letter {
+                    0x5C -> 1
+                    0x7B -> wrap(index +% 3, u32)
+                    _ -> {
+                        Bounded::append(work.program.data, letter)
+                        0
+                    }
+                }
+                1 -> {
+                    add_escape(work, node, letter)
+                    0
+                }
+                _ -> when letter {
+                    0x7D -> {
+                        Braces::enter(work, node, word, state -| 2, wrap(index, u32))
+                        Braces::write_known(work, node, word, state -| 2, index)
+                        Braces::leave(work)
+                        0
+                    }
+                    _ -> state
+                }
+            }
+        }
+
+        when state_left {
+            0 -> none
+            _ -> Braces::refuse_open(work, node)
+        }
+    }
+
+    add_escape(change work: Work::Tables, node: u32, letter: u8) = none {
+        byte: u32 = when letter {
+            0x6E -> 0x0A
+            0x74 -> 0x09
+            0x72 -> 0x0D
+            0x30 -> 0
+            0x22 -> 0x22
+            0x5C -> 0x5C
+            0x7B -> 0x7B
+            0x7D -> 0x7D
+            _ -> 256
+        }
+
+        when byte {
+            256 -> Report::simple(work, 101, node, "this text has an escape that Ves does not know")
+            _ -> Bounded::append(work.program.data, wrap(byte, u8))
+        }
+    }
+}

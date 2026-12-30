@@ -1,0 +1,727 @@
+module Check::Ownership::EndingsInFaults {
+    use Check::Ownership::FaultTimes
+    use Check::Ownership::Faulting
+    use Check::Calling::Functions
+    use Check::States::HeldFlags
+    use Check::Looping::KeptValues
+    use Check::Ownership::LastingEnds
+    use Check::Ownership::LostEntries
+    use Check::Ownership::LostSends
+    use Check::Reactions::Overruns
+    use Check::Calling::PassedCalls
+    use Check::Reactions::Ports
+    use Check::Reactions::Reactors
+    use Check::Naming::Scope
+    use Check::Ownership::StayingEnds
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    most_holdings: usize = 1_048_576 $ {
+        public
+    }
+
+    type Ending: record {
+        function: u32
+        holder: u32
+        node: u32
+        called: u32
+        parameter: u32
+        block: u32
+        operation: u32
+        local: u32
+        number: u32
+        kind: u32
+        stays: bool
+    } $ {
+        public
+    }
+
+    type Holding: record {
+        function: u32
+        node: u32
+        fault: u32
+        called: u32
+        kind: u32
+        word: u32
+        operation: u32
+        is_proven: bool
+    } $ {
+        public
+    }
+
+    type Asked: record {
+        kind: u32
+        end: u32
+        function: u32
+        is_reached: bool
+    }
+
+    note_fault(change work: Work::Tables, called: u32) = none {
+        when work.building.block {
+            0 -> ret
+            _ -> none
+        }
+
+        note_scope(work, called, work.scope.head)
+
+        for index in 1..length(work.outer_scopes) {
+            outer = work.outer_scopes[index -% 1]
+
+            when outer.function == work.building.function {
+                true -> note_scope(work, called, outer.head)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_scope(change work: Work::Tables, called: u32, head: u32) = none {
+        _ = for _ in 0..length(work.locals), reduce at: u32 = head {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            local = work.locals[at]
+            note_local(work, called, local)
+            local.previous
+        }
+    }
+
+    note_local(change work: Work::Tables, called: u32, local: Scope::Local) = none {
+        is_linear = work.types.list[local.kind].linear
+        stays = local.returns and not local.unset
+        is_held = is_linear and not (local.moved or local.lent or stays)
+
+        when is_held and not LastingEnds::is_given_back(work, local.kind) {
+            true -> none
+            false -> ret
+        }
+
+        holding = Holding {
+            function = work.building.function,
+            node = local.node,
+            fault = work.building.node,
+            called = called,
+            kind = local.kind,
+            word = local.word,
+            operation = last_operation(work),
+            is_proven = false,
+        }
+
+        _ = not is_noted(work, holding) or ret
+
+        when length(work.holdings) < most_holdings {
+            true -> Bounded::append(work.holdings, holding)
+            false -> Report::no_room(
+                work,
+                work.building.node,
+                "program",
+                "linear values held over checks",
+                clamp(most_holdings, u32),
+            )
+        }
+    }
+
+    is_noted(work: Work::Tables, holding: Holding) = bool {
+        count: usize = length(work.holdings)
+
+        for back in 1..count {
+            held = work.holdings[count - back]
+            _ = held.operation == holding.operation or ret false
+            _ = held != holding or ret true
+        }
+
+        false
+    }
+
+    find_reached(change work: Work::Tables, function: u32) = none {
+        LastingEnds::clear_colours(work)
+        reaches(work, function)
+    } $ {
+        public
+    }
+
+    reaches(change work: Work::Tables, function: u32) = none {
+        when function == 0 or work.colours[function] != 0 {
+            true -> ret
+            false -> work.colours[function] = 1
+        }
+
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            operation = work.program.operations[held.first_operation +% index -% 1]
+            reaches(work, Program::called_by(operation))
+        }
+    } $ {
+        depth 4000
+    }
+
+    inspect_holdings(change work: Work::Tables, function: u32) = bool {
+        when length(work.holdings) {
+            0 -> ret false
+            _ -> none
+        }
+
+        var asked: Asked = Asked { kind = 0, end = 0, function = 0, is_reached = false }
+
+        is_lost = for index in 0..(length(work.holdings) - 1), reduce lost: bool = false {
+            holding = work.holdings[index]
+
+            when has_end_reached(work, asked, holding, function) and may_fault(work, holding) {
+                true -> {
+                    refuse_held(work, holding, asked.end)
+                    true
+                }
+                false -> lost
+            }
+        }
+
+        Bounded::clear(work.colours)
+
+        is_lost
+    }
+
+    may_fault(change work: Work::Tables, holding: Holding) = bool {
+        when holding.called {
+            0 -> not holding.is_proven
+            _ -> may_lose(work, holding)
+        }
+    }
+
+    has_end_reached(
+        change work: Work::Tables,
+        change asked: Asked,
+        holding: Holding,
+        function: u32,
+    ) = bool {
+        when asked.kind == holding.kind {
+            true -> none
+            false -> {
+                asked.kind = holding.kind
+                asked.end = LastingEnds::find(work, holding.kind)
+            }
+        }
+
+        _ = asked.end != 0 or ret false
+
+        when asked.function == holding.function {
+            true -> none
+            false -> {
+                find_reached(work, function)
+                asked.function = holding.function
+                asked.is_reached = work.colours[holding.function] != 0
+            }
+        }
+
+        asked.is_reached
+    }
+
+    note_proven(change work: Work::Tables, function: u32, at: u32) = none {
+        for index in 0..(length(work.holdings) - 1) {
+            holding = work.holdings[index]
+            is_same = holding.function == function and holding.operation == at
+
+            when is_same and holding.called == 0 {
+                true -> work.holdings[index].is_proven = true
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    may_lose(change work: Work::Tables, holding: Holding) = bool {
+        when LastingEnds::is_region(work, holding.kind) {
+            true -> Faulting::can_fault_besides(work, holding.called, LostSends::foreign_part)
+            false -> Faulting::can_fault(work, holding.called)
+        }
+    }
+
+    refuse_held(change work: Work::Tables, holding: Holding, kind: u32) = none {
+        release = work.types.list[kind].release
+        work.messages.quiet = false
+        Report::start(work, 1515, holding.node)
+
+        when holding.word {
+            0 -> Report::source(work, holding.node)
+            _ -> Report::word(work, holding.word)
+        }
+
+        Report::add(work, " is still held when line ")
+        Report::line_of(work, holding.fault)
+
+        when release {
+            0 -> Report::add(work, " faults, and then nothing gives it back")
+            _ -> Report::add(work, " faults, and then its release never runs")
+        }
+
+        Report::end_title(work)
+        say_what_lasts(work, kind)
+
+        when LastingEnds::is_region(work, kind) {
+            true -> none
+            false -> help_earlier(work, release)
+        }
+
+        finish_with_proof(work, kind)
+    }
+
+    refuse_entry(
+        change work: Work::Tables,
+        entry: LostEntries::Entry,
+        fault: u32,
+        kind: u32,
+    ) = none {
+        work.messages.quiet = false
+        Report::start(work, 1515, entry.node)
+        Report::add(work, "the value put into ")
+        Report::word(work, entry.word)
+        Report::add(work, " is lost when ")
+        add_cause(work, fault)
+        Report::end_title(work)
+        Report::add(work, "A fault puts the state of the reactor back. ")
+        say_what_lasts(work, kind)
+
+        when (LastingEnds::is_region(work, kind), fault == 0) {
+            (true, _) -> none
+            (false, true) -> Helps::say(work, "a reaction without overrun fault can put it there")
+            (false, false) -> Helps::say(
+                work,
+                "the value is safe from this fault when it goes there behind that line",
+            )
+        }
+
+        finish_with_proof(work, kind)
+    } $ {
+        public
+    }
+
+    say_what_lasts(change work: Work::Tables, kind: u32) = none {
+        release = work.types.list[kind].release
+
+        when release {
+            0 -> Report::add(work, "Giving it back")
+            _ -> Report::word(work, release)
+        }
+
+        Report::add(work, " changes a value that a restart does not put back.\n")
+    }
+
+    finish_with_proof(change work: Work::Tables, kind: u32) = none {
+        when LastingEnds::is_region(work, kind) {
+            true -> help_region(work)
+            false -> Helps::prove_checks(work)
+        }
+
+        Report::finish(work)
+    }
+
+    help_earlier(change work: Work::Tables, release: u32) = none {
+        when release {
+            0 -> Helps::say(work, "a line before that one can give it back")
+            _ -> {
+                Report::add(work, "help: ")
+                Report::word(work, release)
+                Report::add(work, " can release it on a line before that one\n")
+            }
+        }
+    }
+
+    help_region(change work: Work::Tables) = none {
+        Helps::say(work, "a when that leaves out what may fail keeps that line from faulting")
+
+        Helps::example(
+            work,
+            "with this line in build.ves the first fault ends the program, and no memory is lost",
+            "faults = Restart \{ limit = 0, within = 1s, then = Exit },",
+        )
+    }
+
+    add_cause(change work: Work::Tables, fault: u32) = none {
+        when fault {
+            0 -> Report::add(work, "this reaction ends late")
+            _ -> {
+                Report::add(work, "line ")
+                Report::line_of(work, work.program.operations[fault].node)
+                Report::add(work, " faults")
+            }
+        }
+    }
+
+    refuse_sent(change work: Work::Tables, sent: LostSends::Sent, fault: u32, kind: u32) = none {
+        work.messages.quiet = false
+        Report::start(work, 1515, sent.node)
+        Report::add(work, "the value sent on ")
+        Report::word(work, sent.word)
+        Report::add(work, " is lost when ")
+        add_cause(work, fault)
+        Report::end_title(work)
+        Report::add(work, "A fault takes back what the reaction has sent. ")
+        say_what_lasts(work, kind)
+
+        when (LastingEnds::is_region(work, kind), fault == 0) {
+            (true, _) -> none
+            (false, true) -> Helps::say(work, "a reaction without overrun fault can send it")
+            (false, false) -> Helps::say(
+                work,
+                "the value is safe from this fault when it is sent behind that line",
+            )
+        }
+
+        finish_with_proof(work, kind)
+    } $ {
+        public
+    }
+
+    inspect_members(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        when is_first_guarded(work, reaction) {
+            true -> none
+            false -> ret
+        }
+
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+            is_set_at_start = member.owner == reaction.owner and member.is_unset
+
+            when is_set_at_start and member.declaration != 0 {
+                true -> inspect_member(work, member)
+                false -> none
+            }
+        }
+    }
+
+    is_first_guarded(change work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        for index in 0..(length(work.reactions) - 1) {
+            other = work.reactions[index]
+            is_other = other.owner == reaction.owner and other.trigger != Tree::on_start
+
+            when is_other and FaultTimes::is_guarded(work, other) {
+                true -> ret other.node == reaction.node
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    inspect_member(change work: Work::Tables, member: Reactors::Member) = none {
+        kind = LastingEnds::find(work, work.names.list[member.declaration].kind_number)
+
+        when kind {
+            0 -> ret
+            _ -> none
+        }
+
+        work.messages.quiet = false
+        Report::start(work, 1515, member.node)
+        Report::word(work, work.tree.nodes[member.node].word)
+        Report::add(work, " is set again by on start after a fault, and the value it holds is lost")
+        Report::end_title(work)
+        say_what_lasts(work, kind)
+
+        Helps::prove_checks(work)
+        Report::finish(work)
+    }
+
+    comes_back(work: Work::Tables, kind: u32) = bool {
+        is_linear = work.types.list[kind].linear
+
+        (is_linear and not LastingEnds::is_given_back(work, kind) and
+            not KeptValues::is_whole(work, kind))
+    }
+
+    holds_changes(work: Work::Tables, term: Terms::Term) = bool {
+        (term.local != 0 and work.locals[term.local].returns and
+            comes_back(work, work.locals[term.local].kind) and comes_back(work, term.kind))
+    } $ {
+        public
+    }
+
+    may_end(work: Work::Tables, term: Terms::Term) = bool {
+        (term.local != 0 and work.locals[term.local].returns and
+            has_end(work, work.locals[term.local].kind) and has_end(work, term.kind))
+    }
+
+    has_end(work: Work::Tables, kind: u32) = bool {
+        work.types.list[kind].linear and not LastingEnds::is_given_back(work, kind)
+    }
+
+    note(change work: Work::Tables, term: Terms::Term, node: u32, number: u32) = none {
+        when may_end(work, term) {
+            true -> Bounded::append(
+                work.endings,
+                Ending {
+                    function = work.building.function,
+                    holder = work.locals[term.local].node,
+                    node = node,
+                    called = 0,
+                    parameter = 0,
+                    block = work.building.block,
+                    operation = last_operation(work),
+                    local = term.local,
+                    kind = term.kind,
+                    number = when number {
+                        0 -> term.local
+                        _ -> number
+                    },
+                    stays = not holds_changes(work, term),
+                },
+            )
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    note_call(
+        change work: Work::Tables,
+        node: u32,
+        index: u32,
+        item: Tree::Node,
+        mark: u32,
+    ) = none {
+        held = work.signatures.list[index]
+        LostEntries::note_call(work, node, index, item, mark)
+
+        for number in 0..(held.count - 1) {
+            place = Functions::parameter_node(work, item, number)
+            given = work.terms[mark + number]
+            is_changed = work.tree.nodes[place].value == Tree::mode_change
+
+            when is_changed and may_end(work, given) {
+                true -> Bounded::append(
+                    work.endings,
+                    Ending {
+                        function = work.building.function,
+                        holder = work.locals[given.local].node,
+                        node = node,
+                        called = held.function,
+                        parameter = place,
+                        block = work.building.block,
+                        operation = last_operation(work),
+                        local = given.local,
+                        kind = given.kind,
+                        number = given.local,
+                        stays = not holds_changes(work, given),
+                    },
+                )
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    last_operation(work: Work::Tables) = u32 {
+        when work.building.block {
+            0 -> 0
+            block -> work.program.blocks[block].last
+        }
+    } $ {
+        public
+    }
+
+    comes_before_a_fault(change work: Work::Tables, ending: Ending) = bool {
+        when ending.block {
+            0 -> true
+            block -> (LostSends::first_fault(
+                    work,
+                    ending.function,
+                    block,
+                    ending.operation,
+                    ending.kind,
+                ) != 0)
+        }
+    }
+
+    ends_in(change work: Work::Tables, function: u32, holder: u32, mark: u32) = u32 {
+        when PassedCalls::was_here(work, mark, function, holder) {
+            true -> ret 0
+            false -> none
+        }
+
+        for index in 0..(length(work.endings) - 1) {
+            ending = work.endings[index]
+            is_here = ending.function == function and ending.holder == holder
+
+            when is_here and not ending.stays {
+                true -> when is_lost_ending(work, ending, mark) {
+                    true -> ret ending.node
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        depth 4000
+    }
+
+    is_lost_ending(change work: Work::Tables, ending: Ending, mark: u32) = bool {
+        when ending.called {
+            0 -> ret comes_before_a_fault(work, ending)
+            _ -> none
+        }
+
+        when ends_below(work, ending) {
+            true -> none
+            false -> ret false
+        }
+
+        when comes_before_a_fault(work, ending) {
+            true -> true
+            false -> ends_in(work, ending.called, ending.parameter, mark) != 0
+        }
+    } $ {
+        depth 4000
+    }
+
+    ends_below(change work: Work::Tables, ending: Ending) = bool {
+        mark: u32 = length(work.nests.passed)
+        has_end = ends_at_all(work, ending.called, ending.parameter, mark)
+        PassedCalls::leave(work, mark)
+
+        has_end
+    }
+
+    ends_at_all(change work: Work::Tables, function: u32, holder: u32, mark: u32) = bool {
+        when PassedCalls::was_here(work, mark, function, holder) {
+            true -> ret false
+            false -> none
+        }
+
+        for index in 0..(length(work.endings) - 1) {
+            ending = work.endings[index]
+            is_here = ending.function == function and ending.holder == holder
+
+            ends = (is_here and not ending.stays and
+                (ending.called == 0 or ends_at_all(work, ending.called, ending.parameter, mark)))
+
+            when ends {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 4000
+    }
+
+    inspect(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        when inspect_holdings(work, reaction.function) {
+            true -> none
+            false -> HeldFlags::inspect(work, reaction)
+        }
+
+        LostSends::inspect(work, reaction)
+        LostEntries::inspect(work, reaction)
+        StayingEnds::inspect(work, reaction)
+        inspect_members(work, reaction)
+
+        when reaction.port {
+            0 -> none
+            port -> inspect_message(work, reaction, port -% 1)
+        }
+
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+
+            when member.owner == reaction.owner and member.declaration != 0 {
+                true -> when ending_of(work, reaction, member) {
+                    0 -> none
+                    node -> refuse(work, node, work.tree.nodes[member.node].word)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    ending_of(
+        change work: Work::Tables,
+        reaction: Reactors::Reaction,
+        member: Reactors::Member,
+    ) = u32 {
+        mark: u32 = length(work.nests.passed)
+        found = ends_in(work, reaction.function, member.node, mark)
+        PassedCalls::leave(work, mark)
+
+        when found {
+            0 -> none
+            node -> ret node
+        }
+
+        when Overruns::may_end_late(work, reaction.node) {
+            true -> first_ending(work, reaction.function, member.node)
+            false -> 0
+        }
+    }
+
+    first_ending(change work: Work::Tables, function: u32, holder: u32) = u32 {
+        for index in 0..(length(work.endings) - 1) {
+            ending = work.endings[index]
+            is_here = ending.function == function and ending.holder == holder and not ending.stays
+            is_end = is_here and (ending.called == 0 or ends_below(work, ending))
+
+            when is_end {
+                true -> ret ending.node
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    inspect_message(change work: Work::Tables, reaction: Reactors::Reaction, port: u32) = none {
+        kind = Ports::kind_of(work, port)
+        is_buffer = work.types.list[kind].form == BufferForm
+
+        is_told = (is_buffer and
+            not (Overruns::is_watched(work, reaction) or
+                Faulting::can_fault_besides(work, reaction.function, LostSends::foreign_part)))
+
+        is_linear = work.types.list[kind].linear
+
+        when is_linear and LastingEnds::holds_given_back(work, kind) and not is_told {
+            true -> none
+            false -> ret
+        }
+
+        work.messages.quiet = false
+        Report::start(work, 1515, reaction.detail)
+        Report::add(work, "this reaction may fault, and then the linear value it takes is lost")
+        Report::end_title(work)
+        Helps::prove_checks(work)
+        Report::finish(work)
+    }
+
+    refuse(change work: Work::Tables, node: u32, word: u32) = none {
+        work.messages.quiet = false
+        Report::start(work, 1515, node)
+        Report::word(work, word)
+        Report::add(work, " ends here, and a fault in this reaction would bring it back")
+        Report::end_title(work)
+        Helps::prove_checks(work)
+
+        Helps::example(
+            work,
+            "with this in the $ block of its type, a fault leaves it as it is",
+            "kept",
+        )
+
+        Report::finish(work)
+    }
+}

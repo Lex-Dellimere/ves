@@ -1,0 +1,243 @@
+@module """
+Seals the packets of a cluster, so nobody without its secret can speak in it, read or repeat it.
+"""
+module Alph::Cluster::Ring {
+    use Alph::Cluster
+    use Alph::Cluster::RingBytes
+    use Alph::Cluster::RingGreeting
+    use Alph::Cluster::RingKeys
+    use Crypto::ChaCha20Poly1305
+    use Crypto::HKDF
+    use Link::Seal
+    use Link::Seal::Keys
+    use Time
+
+    @type """
+    The secret side of one board. It can't be copied. refused counts packets that were false, old or
+    from a start that has not said hello.
+    """
+    type Ring<boards: usize>: record {
+        root: HKDF::Root
+        sender: Keys::Sender
+        me: u8
+        others: [RingGreeting::Other; boards]
+        asks_all: bool
+        asked_at: Time::Moment
+        refused: u32
+    } $ {
+        public
+        sealed
+        linear
+        release close
+    }
+
+    @type """
+    Packet leaves the packet as it was before it was sealed. The other two leave it empty.
+    """
+    type Content: choice -> u8 {
+        Packet
+        Greeting
+        Refused
+    } $ {
+        public
+    }
+
+    @doc """
+    The bytes of a hello, the longest packet of the ring itself.
+    """
+    hello_size: usize = 43 $ {
+        public
+    }
+
+    check hello_size == RingBytes::greeting_size + RingBytes::tail_size
+
+    @function """
+    Call it in on start, with the number that the board has in the cluster. It asks for the others
+    at once.
+    """
+    begin(
+        root: HKDF::Root,
+        me: u8,
+        take start: Seal::Start,
+        like: Cluster::Cluster<boards, duties>,
+    ) = Ring<boards> {
+        _ = like
+        mark = Seal::find_mark(start)
+        own_root = RingKeys::make_root(root)
+        sender = Keys::make_sender(RingKeys::make_key(own_root, me, mark), mark)
+
+        Ring {
+            root = own_root,
+            sender = sender,
+            me = me,
+            others = map(0..(boards - 1), (_) -> RingGreeting::nobody),
+            asks_all = true,
+            asked_at = 0,
+            refused = 0,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases the keys of a ring.
+    """
+    close(take ring: Ring<boards>) = none {
+        HKDF::forget(ring.root)
+
+        Keys::forget_sender(ring.sender)
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a packet of the cluster in place, 22 bytes longer. Gives false, and leaves the packet
+    empty, when it has no room or this start has used up its numbers.
+    """
+    seal(change ring: Ring<boards>, change packet: Bounded<u8, room>) = bool {
+        when length(packet) + RingBytes::tail_size <= room {
+            true -> none
+            false -> {
+                Bounded::clear(packet)
+
+                ret false
+            }
+        }
+
+        when Keys::seal(ring.sender, RingBytes::cover_packet(ring.me), packet) {
+            Some(stamp) -> {
+                RingBytes::write_tail(packet, ring.me, stamp, IsPacket)
+                true
+            }
+            Nothing -> {
+                Bounded::clear(packet)
+                false
+            }
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    The rooms that hold a hello.
+    """
+    type Room: usize ? hello_size..0x4000_0000
+
+    accept_room(room: Room) = none -> none
+
+    @function """
+    Fills a packet with a hello or a question that is due, and gives true when there is one. Send it
+    as it is.
+    """
+    transmit(
+        change ring: Ring<boards>,
+        cluster: Cluster::Cluster<boards, duties>,
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        accept_room(room)
+
+        for board in 0..(boards - 1) {
+            when RingGreeting::greet(ring, board, packet) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        when ring.asks_all and Time::is_over(ring.asked_at, now, cluster.silence) {
+            true -> {
+                ring.asks_all = false
+                ring.asked_at = now
+
+                RingGreeting::ask_all(ring, packet)
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a packet from the line in place. Give a Packet to Cluster, Notes and Work.
+    """
+    open(
+        change ring: Ring<boards>,
+        cluster: Cluster::Cluster<boards, duties>,
+        change packet: Bounded<u8, room>,
+    ) = Content {
+        content = read(ring, cluster, packet)
+
+        when content {
+            Packet -> none
+            Greeting -> Bounded::clear(packet)
+            Refused -> {
+                ring.refused = ring.refused +| 1
+                Bounded::clear(packet)
+            }
+        }
+
+        content
+    } $ {
+        public
+    }
+
+    read(
+        change ring: Ring<boards>,
+        cluster: Cluster::Cluster<boards, duties>,
+        change packet: Bounded<u8, room>,
+    ) = Content {
+        seen = when RingBytes::take_tail(packet) {
+            Some(seen) if seen.number > 0 -> seen
+            _ -> ret Refused
+        }
+
+        when seen.kind {
+            IsPacket -> none
+            _ -> ret when RingGreeting::hear(ring, packet, seen) {
+                true -> Greeting
+                false -> Refused
+            }
+        }
+
+        board: usize = seen.board
+
+        when board < boards {
+            true -> none
+            false -> ret Refused
+        }
+
+        when is_from_present(ring, board, seen.number) {
+            true -> open_packet(ring, board, seen, packet)
+            false -> {
+                is_missed = not ring.others[board].is_known or not cluster.heard[board].is_known
+                ring.asks_all = ring.asks_all or is_missed
+                Refused
+            }
+        }
+    }
+
+    is_from_present(ring: Ring<boards>, board: usize, number: u32) = bool ? board < boards {
+        ring.others[board].is_known and number > ring.others[board].last
+    }
+
+    open_packet(
+        change ring: Ring<boards>,
+        board: usize,
+        seen: RingBytes::Seen,
+        change packet: Bounded<u8, room>,
+    ) = Content ? board < boards {
+        key = RingKeys::make_key(ring.root, seen.board, ring.others[board].mark)
+        seal = ChaCha20Poly1305::Seal { nonce = Keys::make_nonce(seen.number), tag = seen.tag }
+
+        when ChaCha20Poly1305::open(key, seal, RingBytes::cover_packet(seen.board), packet) {
+            true -> {
+                ring.others[board].last = seen.number
+                Packet
+            }
+            false -> {
+                ring.asks_all = true
+                Refused
+            }
+        }
+    }
+}

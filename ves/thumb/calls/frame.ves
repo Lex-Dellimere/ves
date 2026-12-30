@@ -1,0 +1,253 @@
+module Thumb::Calls::Frame {
+    use Check::Typing::Types
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Registers
+    use Thumb::Calls::State
+    use Thumb::Selection::Sums
+    use Work
+
+    register_places: u32 = 4 $ {
+        public
+    }
+
+    link_bit: u32 = 0x4000
+
+    lay_out(change work: Work::Tables) = none {
+        held = work.program.functions[work.shape.function]
+        work.thumb.pushed = 0
+        work.thumb.spill_base = argument_room(work)
+        spills = work.registers.spill_count
+        work.thumb.slot_base = work.thumb.spill_base +% (spills *% 4)
+        Bounded::clear(work.thumb.slot_places)
+
+        end = for index in 1..held.slot_count, reduce at: u32 = work.thumb.slot_base {
+            slot = work.program.slots[(index +% held.first_slot) -% 1]
+            align = min([max([slot.align, 1]), 8])
+            place = wrap(Types::round_up(at, align), u32)
+            Bounded::append(work.thumb.slot_places, place)
+            place +% wrap(slot.size, u32)
+        }
+
+        has_calls = calls_others(work)
+        kept = work.registers.used & 0x0FF0
+        needs_link = has_calls or work.thumb.uses_link or work.settings.keeps_values
+
+        link_part: u32 = when needs_link or kept != 0 {
+            true -> link_bit
+            false -> 0
+        }
+
+        saved = kept | link_part
+        saved_size: u32 = 4 *% count_registers(saved)
+        size = wrap(Types::round_up(end, 4), u32)
+        is_even_place = has_calls or holds_eight(work, held)
+        is_uneven = is_even_place and (size +% saved_size) % 8 != 0
+        work.thumb.saved = saved
+        work.thumb.saved_size = saved_size
+
+        work.thumb.size = when is_uneven {
+            true -> size +% 4
+            false -> size
+        }
+    } $ {
+        public
+    }
+
+    holds_eight(work: Work::Tables, held: Program::Function) = bool {
+        any(
+            1..held.slot_count,
+            (index) -> work.program.slots[held.first_slot +% index -% 1].align >= 8,
+        )
+    } $ {
+        public
+    }
+
+    count_registers(registers: u32) = u32 {
+        count(0..15, (register) -> Allocation::has(registers, register)) as u32
+    } $ {
+        public
+    }
+
+    argument_room(work: Work::Tables) = u32 {
+        for index in 1..length(work.shape.values), reduce most: u32 = 0 {
+            place = index -% 1
+            operation = work.program.operations[place +% work.shape.first]
+            is_call = operation.kind == Call and work.shape.values[place].role == Plain
+
+            when is_call and operation.second > register_places {
+                true -> max([most, (operation.second -| register_places) *% 4])
+                false -> most
+            }
+        }
+    } $ {
+        public
+    }
+
+    calls_others(work: Work::Tables) = bool {
+        for index in 1..length(work.shape.values) {
+            place = index -% 1
+            operation = work.program.operations[place +% work.shape.first]
+            is_call = Program::called_by(operation) != 0
+
+            when is_call and work.shape.values[place].role == Plain {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    result_places(work: Work::Tables) = u32 {
+        for index in 1..length(work.shape.values), reduce most: u32 = 0 {
+            place = index -% 1
+            operation = work.program.operations[place +% work.shape.first]
+            is_return = operation.kind == Return and work.shape.values[place].role == Plain
+            has_low = is_return and operation.first != 0
+
+            when (has_low, operation.second != 0) {
+                (false, _) -> most
+                (true, false) -> max([most, 1])
+                (true, true) -> 2
+            }
+        }
+    }
+
+    extra_registers(work: Work::Tables) = u32 {
+        needed: u32 = work.thumb.size / 4
+        free: u32 = register_places -| result_places(work)
+        first: u32 = register_places -| needed
+
+        when needed > 0 and needed <= free {
+            true -> 0x0F & (0x0F *% Registers::bit(first as u8))
+            false -> 0
+        }
+    }
+
+    open(change work: Work::Tables) = none {
+        extra = extra_registers(work)
+        registers = work.thumb.saved | extra
+
+        when registers {
+            0 -> none
+            _ -> when registers & 0x0F00 {
+                0 -> {
+                    link_field: u32 = (registers & link_bit) / 64
+                    Encoder::half(work, 0xB400 | link_field | (registers & 0xFF))
+                }
+                _ -> push_long(work, registers)
+            }
+        }
+
+        when extra {
+            0 -> Sums::add_number(work, Encoder::stack, Encoder::stack, 0 -% work.thumb.size)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    push_long(change work: Work::Tables, registers: u32) = none {
+        when count_registers(registers) {
+            1 -> Encoder::pair(work, 0xF84D, 0x0D04 | (only_register(registers) *% 4096))
+            _ -> Encoder::pair(work, 0xE92D, registers)
+        }
+    } $ {
+        public
+    }
+
+    pop_long(change work: Work::Tables, registers: u32) = none {
+        when count_registers(registers) {
+            1 -> Encoder::pair(work, 0xF85D, 0x0B04 | (only_register(registers) *% 4096))
+            _ -> Encoder::pair(work, 0xE8BD, registers)
+        }
+    } $ {
+        public
+    }
+
+    only_register(registers: u32) = u32 {
+        for register in 0..15 {
+            when Allocation::has(registers, register) {
+                true -> ret register
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    close(change work: Work::Tables) = none {
+        extra = extra_registers(work)
+
+        when extra {
+            0 -> Sums::add_number(work, Encoder::stack, Encoder::stack, work.thumb.size)
+            _ -> none
+        }
+
+        registers = work.thumb.saved | extra
+        returns = (registers & link_bit) != 0
+        lower = registers & 0x0FFF
+
+        when ((registers & 0x0F00) == 0, returns) {
+            (true, true) -> Encoder::half(work, 0xBD00 | (registers & 0xFF))
+            (true, false) -> {
+                when lower {
+                    0 -> none
+                    _ -> Encoder::half(work, 0xBC00 | lower)
+                }
+
+                leave(work)
+            }
+            (false, true) -> Encoder::pair(work, 0xE8BD, lower | 0x8000)
+            (false, false) -> {
+                pop_long(work, lower)
+                leave(work)
+            }
+        }
+    } $ {
+        public
+    }
+
+    leave(change work: Work::Tables) = none -> Encoder::half(work, 0x4770)
+
+    is_bare(work: Work::Tables) = bool {
+        work.thumb.saved == 0 and work.thumb.size == 0
+    } $ {
+        public
+    }
+
+    slot_distance(work: Work::Tables, slot: u64) = u32 {
+        first = work.program.functions[work.shape.function].first_slot
+
+        work.thumb.slot_places[slot -% first]
+    } $ {
+        public
+    }
+
+    spot(work: Work::Tables, value: u32) = State::Spot {
+        held = work.shape.values[Shape::index_of(work, value)].location
+
+        when held {
+            0..32 -> State::in_register(wrap(held -% 1, u8))
+            _ -> {
+                number = held -% Allocation::first_spill
+                State::in_memory(work.thumb.spill_base +% (number *% 4))
+            }
+        }
+    } $ {
+        public
+    }
+
+    arrival(work: Work::Tables, index: u32) = State::Spot {
+        above = work.thumb.size +% work.thumb.saved_size
+
+        State::in_memory(above +% ((index -| register_places) *% 4))
+    } $ {
+        public
+    }
+}

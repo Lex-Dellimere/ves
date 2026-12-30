@@ -1,0 +1,174 @@
+module Arm64::Lanes::VectorLoops {
+    use Arm64::Encoding::Encoder
+    use Arm64::Lanes::LaneCounts
+    use Arm64::Lanes::LaneFolds
+    use Arm64::Lanes::LaneSteps
+    use Arm64::Lanes::LaneTotals
+    use Arm64::Lanes::LaneWaits
+    use Arm64::Plans::TestPlans
+    use Arm64::Lanes::VectorNumbers
+    use Arm64::Lanes::VectorPlaces
+    use Arm64::Lanes::VectorState
+    use Arm64::Encoding::Writer
+    use IR::Program
+    use Machine::Vectors::VectorSteps
+    use Machine::Vectors::VectorTargets
+    use Work
+
+    entry_cost: u64 = 4
+    test_cost: u64 = 3
+
+    try(change work: Work::Tables, loop_number: u32, items: u32) = VectorTargets::Trial {
+        start = Writer::here(work)
+        work.arm64_vectors.is_trial = true
+        work.arm64_vectors.operands = 0
+        work.arm64_vectors.tries_once = true
+        alone = write_twice(work, loop_number, items)
+        once = work.arm64_vectors.inside +% work.arm64_vectors.outside
+        Bounded::shorten(work.image.code, start)
+        work.arm64_vectors.tries_once = false
+        repeated = write_twice(work, loop_number, items)
+        Bounded::shorten(work.image.code, start)
+        work.arm64_vectors.is_trial = false
+        tests: u64 = length(work.vectors.tests)
+        testing = tests *% test_cost
+
+        VectorTargets::Trial {
+            is_good = alone and repeated,
+            inside = work.arm64_vectors.inside,
+            outside = work.arm64_vectors.outside +% entry_cost +% testing,
+            once = once +% testing,
+        }
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, operation: Program::Operation) = none {
+        number = wrap(operation.constant, u32)
+        work.arm64_vectors.is_trial = false
+        work.arm64_vectors.operands = operation.first
+        Writer::seal(work)
+
+        when write_twice(work, number, work.vectors.loops[number].items) {
+            true -> none
+            false -> work.arm64.failed = true
+        }
+
+        Writer::seal(work)
+        Writer::forget_flags(work)
+    } $ {
+        public
+    }
+
+    write_twice(change work: Work::Tables, loop_number: u32, items: u32) = bool {
+        start = Writer::here(work)
+        fixups: u32 = length(work.image.fixups)
+        held = work.vectors.loops[loop_number]
+        Bounded::clear(work.arm64_vectors.numbers)
+
+        for _ in 1..6 {
+            known = length(work.arm64_vectors.numbers)
+            Bounded::shorten(work.image.code, start)
+            Bounded::shorten(work.image.fixups, fixups)
+            work.arm64_vectors.failed = false
+            write_once(work, held, items)
+            is_settled = known == length(work.arm64_vectors.numbers)
+
+            when work.arm64_vectors.failed or is_settled {
+                true -> ret not work.arm64_vectors.failed
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    prepare(change work: Work::Tables, held: VectorSteps::Loop, items: u32) = none {
+        work.arm64_vectors.items = items
+        work.arm64_vectors.first_step = held.first_step
+        work.arm64_vectors.step_count = held.step_count
+        work.arm64_vectors.step = 0
+
+        work.arm64_vectors.is_once = when work.arm64_vectors.is_trial {
+            true -> work.arm64_vectors.tries_once
+            false -> held.is_once
+        }
+
+        work.arm64_vectors.busy = 0
+        Bounded::clear(work.arm64_vectors.homes)
+        Bounded::append(work.arm64_vectors.homes, VectorState::no_home)
+
+        for number in 1..held.step_count {
+            var home: VectorState::Home = VectorState::no_home
+            home.last_use = VectorState::step_of(work, number).last_use
+            Bounded::append(work.arm64_vectors.homes, home)
+        }
+
+        LaneWaits::find_all(work)
+        LaneTotals::find_all(work)
+        VectorPlaces::find(work)
+    }
+
+    most_parts: u32 = 8
+
+    has_room(work: Work::Tables, held: VectorSteps::Loop) = bool {
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+            is_shared = step.kind == FillLanes
+
+            widest = when VectorSteps::is_total(step.kind) {
+                true -> step.from
+                false -> max([step.width, step.from])
+            }
+
+            when VectorState::parts_of(work, widest) > most_parts and not is_shared {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    write_once(change work: Work::Tables, held: VectorSteps::Loop, items: u32) = none {
+        prepare(work, held, items)
+
+        when has_room(work, held) {
+            true -> none
+            false -> VectorState::lack_registers(work)
+        }
+
+        when work.arm64_vectors.failed {
+            true -> ret
+            false -> none
+        }
+
+        start = Writer::here(work)
+        VectorNumbers::load_all(work)
+        LaneTotals::open_all(work)
+        LaneCounts::open_all(work)
+        VectorPlaces::open_all(work)
+        middle = Writer::here(work)
+        LaneSteps::write_all(work)
+        go_round(work, middle)
+        end = Writer::here(work)
+        VectorPlaces::close_all(work)
+        LaneFolds::fold_all(work)
+        work.arm64_vectors.inside = (end -% middle) / 4
+        work.arm64_vectors.outside = ((Writer::here(work) -% end) +% (middle -% start)) / 4
+    }
+
+    go_round(change work: Work::Tables, again: u32) = none {
+        when work.arm64_vectors.is_once {
+            true -> ret
+            false -> none
+        }
+
+        LaneCounts::advance_all(work)
+        counter = work.arm64_vectors.counter
+        less = Encoder::code(SubtractNumberFlags, true) | (work.arm64_vectors.items << 10)
+        Writer::put(work, Encoder::registers(less, counter, counter, 0))
+        back = again -% Writer::here(work)
+        Writer::put(work, Encoder::jump_when(TestPlans::not_equal, back))
+    }
+}

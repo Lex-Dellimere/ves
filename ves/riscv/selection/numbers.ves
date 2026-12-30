@@ -1,0 +1,230 @@
+module RISCV::Selection::Numbers {
+    use RISCV::Selection::Encoder
+    use Work
+
+    type Shift: u32 ? 0..63
+
+    type WayKind: choice -> u8 {
+        Plain
+        MovedLeft
+        MovedRight
+        Long
+    }
+
+    type Way: record {
+        kind: WayKind
+        value: u64
+        by: u32
+        size: u32
+    }
+
+    canonical(work: Work::Tables, value: u64) = u64 {
+        when Encoder::is_wide(work) {
+            true -> value
+            false -> extended(value)
+        }
+    } $ {
+        public
+    }
+
+    extended(value: u64) = u64 {
+        ((value & 0xFFFF_FFFF) ^ 0x8000_0000) -% 0x8000_0000
+    } $ {
+        public
+    }
+
+    fits_twelve(value: u64) = bool {
+        value < 0x800 or value >= 0xFFFF_FFFF_FFFF_F800
+    } $ {
+        public
+    }
+
+    fits_six(value: u64) = bool {
+        value < 32 or value >= 0xFFFF_FFFF_FFFF_FFE0
+    } $ {
+        public
+    }
+
+    fits_word(value: u64) = bool {
+        value < 0x8000_0000 or value >= 0xFFFF_FFFF_8000_0000
+    } $ {
+        public
+    }
+
+    too_large: u32 = 99
+
+    plain_size(value: u64) = u32 {
+        when (fits_word(value), fits_twelve(value), fits_six(value)) {
+            (false, _, _) -> ret too_large
+            (true, _, true) -> ret 2
+            (true, true, false) -> ret 4
+            (true, false, false) -> none
+        }
+
+        high: u64 = extended((value +% 0x800) & 0xFFFF_F000)
+        low: u64 = extended(value -% high)
+
+        first: u32 = when high < 0x2_0000 or high >= 0xFFFF_FFFF_FFFE_0000 {
+            true -> 2
+            false -> 4
+        }
+
+        when (low, fits_six(low)) {
+            (0, _) -> first
+            (1..0xFFFF_FFFF_FFFF_FFFF, true) -> first + 2
+            _ -> first + 4
+        }
+    }
+
+    trailing_zeros(value: u64) = u32 {
+        for by in 0..63 {
+            when (value >> by as Shift) & 1 {
+                0 -> none
+                _ -> ret by as u32
+            }
+        }
+
+        0
+    }
+
+    leading_zeros(value: u64, bits: u32) = u32 {
+        for by in 1..bits {
+            when (value >> clamp(bits -% by, Shift)) & 1 {
+                0 -> none
+                _ -> ret by -% 1
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    shifted_down(value: u64, by: u32) = u64 {
+        moved: u64 = value >> clamp(by, Shift)
+        ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+        when value >= 0x8000_0000_0000_0000 and by > 0 {
+            true -> moved | (ones << clamp(64 -% by, Shift))
+            false -> moved
+        }
+    }
+
+    moved_left(value: u64) = Way {
+        by = trailing_zeros(value)
+        smaller = shifted_down(value, by)
+
+        Way { kind = MovedLeft, value = smaller, by = by, size = plain_size(smaller) + 2 }
+    }
+
+    moved_right(work: Work::Tables, value: u64) = Way {
+        bits = Encoder::word_bits(work)
+        by = leading_zeros(value, bits)
+        one: u64 = 1
+        ones: u64 = (one << clamp(by, Shift)) -% 1
+        larger = canonical(work, (value << clamp(by, Shift)) | ones)
+
+        Way { kind = MovedRight, value = larger, by = by, size = plain_size(larger) + 2 }
+    }
+
+    better(one: Way, two: Way) = Way {
+        when two.by > 0 and two.size < one.size {
+            true -> two
+            false -> one
+        }
+    }
+
+    way_to(work: Work::Tables, value: u64) = Way {
+        plain = Way { kind = Plain, value = value, by = 0, size = plain_size(value) }
+
+        when plain.size {
+            0..4 -> ret plain
+            _ -> none
+        }
+
+        found = better(better(plain, moved_left(value)), moved_right(work, value))
+
+        when found.size >= too_large {
+            true -> Way { kind = Long, value = value, by = 0, size = 16 }
+            false -> found
+        }
+    }
+
+    size_of(work: Work::Tables, value: u64) = u32 {
+        way = way_to(work, canonical(work, value))
+
+        way.size
+    } $ {
+        public
+    }
+
+    load(change work: Work::Tables, to: u8, given: u64) = none {
+        value = canonical(work, given)
+        way = way_to(work, value)
+
+        when way.kind {
+            Plain -> load_plain(work, to, wrap(value, u32))
+            MovedLeft -> {
+                load_plain(work, to, wrap(way.value, u32))
+                Encoder::with_number(work, Encoder::shift_left_number, to, to, way.by)
+            }
+            MovedRight -> {
+                load_plain(work, to, wrap(way.value, u32))
+                Encoder::with_number(work, Encoder::shift_right_number, to, to, way.by)
+            }
+            Long -> load_long(work, to, value)
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    load_plain(change work: Work::Tables, to: u8, value: u32) = none {
+        when Encoder::fits_twelve(value) {
+            true -> {
+                Encoder::with_number(work, Encoder::add_number, to, Encoder::zero, value)
+
+                ret
+            }
+            false -> none
+        }
+
+        high = Encoder::high_part(value)
+        Encoder::upper(work, Encoder::load_upper, to, high)
+        low: u32 = value -% high
+
+        code = when Encoder::is_wide(work) {
+            true -> Encoder::add_word_number
+            false -> Encoder::add_number
+        }
+
+        when low {
+            0 -> none
+            _ -> Encoder::with_number(work, code, to, to, low)
+        }
+    }
+
+    load_long(change work: Work::Tables, to: u8, value: u64) = none {
+        low: u64 = ((value & 0xFFF) ^ 0x800) -% 0x800
+        rest = value -% low
+        by = trailing_zeros(rest)
+        load(work, to, shifted_down(rest, by))
+        Encoder::with_number(work, Encoder::shift_left_number, to, to, by)
+
+        when low {
+            0 -> none
+            _ -> Encoder::with_number(work, Encoder::add_number, to, to, wrap(low, u32))
+        }
+    }
+
+    power_of(value: u64) = u32 {
+        by = trailing_zeros(value)
+
+        when value != 0 and (value >> by as Shift) == 1 {
+            true -> by
+            false -> 64
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,920 @@
+use Net::IP
+use Net::IP::Header
+use Net::TCP
+use Net::TCP::Pace
+use Net::TCP::Segment
+use Net::UDP
+
+var here_memory: Here $ {
+    zeroed
+}
+
+@type """
+A stream at port 7 of 10.7.0.2, and somebody at port 9 of 10.7.0.1 who sends it single segments.
+now is the time, last what the stream sent last, and taken whether it took the last segment.
+"""
+type Here: record {
+    host: IP::Host
+    other: IP::Host
+    stream: TCP::Stream<700>
+    now: u32
+    last: Segment::Segment
+    taken: bool
+    backlog: TCP::Backlog<2>
+    is_kept: bool
+    other_port: u16
+}
+
+ack: u8 = 0x10
+syn: u8 = 0x12
+fin: u8 = 0x11
+rst: u8 = 0x04
+
+@doc """
+The first numbers of both ends. The stream's own is close to the end, so its numbers begin again.
+"""
+ours: u32 = 0xFFFF_FFF0
+
+theirs: u32 = 1000
+
+@function """
+Sends a segment to the stream, with count bytes that follow from their numbers.
+"""
+give(change here: Here, flags: u8, number: u32, answer: u32, window: u16, count: usize) = none {
+    segment = Segment::Segment {
+        from_port = here.other_port,
+        to_port = 7,
+        number = number,
+        answer = answer,
+        flags = flags,
+        window = window,
+        most = 200,
+        first = 0,
+        count = count,
+    }
+
+    var packet: Bounded<u8, 1500> = Bounded()
+    Segment::begin(here.other, packet, here.host.address, segment)
+
+    for index in 1..count {
+        when length(packet) < 1500 {
+            true -> Bounded::append(packet, wrap(number +% wrap(index -% 1, u32), u8))
+            false -> none
+        }
+    }
+
+    Segment::finish(here.other, packet, here.host.address)
+    var answer_packet: Bounded<u8, 1500> = Bounded()
+
+    here.taken = when IP::receive(here.host, packet, answer_packet) {
+        Came(part) -> {
+            here.is_kept = TCP::keep_wish(here.backlog, packet, part, 7, here.now)
+            TCP::receive(here.stream, packet, part, here.now)
+        }
+        _ -> false
+    }
+}
+
+@function """
+Notes the next segment that the stream sends, and tells whether there was one.
+"""
+sends(change here: Here) = bool {
+    var packet: Bounded<u8, 1500> = Bounded()
+
+    when TCP::transmit(here.stream, here.host, here.now, packet) {
+        true -> none
+        false -> ret false
+    }
+
+    var answer: Bounded<u8, 1500> = Bounded()
+
+    when IP::receive(here.other, packet, answer) {
+        Came(part) -> when Segment::read(packet, part) {
+            Some(segment) -> {
+                here.last = segment
+                true
+            }
+            Nothing -> false
+        }
+        _ -> false
+    }
+}
+
+@function """
+Tells whether the stream sends exactly this now, and nothing behind it.
+"""
+says(change here: Here, flags: u8, number: u32, answer: u32, count: usize) = bool {
+    is_there = sends(here)
+    last = here.last
+    is_right = last.flags == flags and last.number == number and last.answer == answer
+
+    is_there and is_right and last.count == count and not sends(here)
+}
+
+@function """
+A new stream that somebody has opened, with this window at the other end.
+"""
+meet(change here: Here, window: u16) = bool {
+    TCP::listen(here.stream, 7, ours, here.now)
+    give(here, 0x02, theirs, 0, window, 0)
+    is_welcome = says(here, syn, ours, theirs + 1, 0) and here.last.most == 1460
+    give(here, ack, theirs + 1, ours +% 1, window, 0)
+
+    is_welcome and here.stream.stage == Open and not sends(here)
+}
+
+write(change here: Here, count: usize) = bool {
+    var bytes: Bounded<u8, 700> = Bounded()
+
+    for index in 1..count {
+        when length(bytes) < 700 {
+            true -> Bounded::append(bytes, wrap(index, u8))
+            false -> none
+        }
+    }
+
+    TCP::write(here.stream, bytes)
+}
+
+@function """
+Reads all that has come, and tells whether it is count bytes that follow from their numbers.
+"""
+holds(change here: Here, number: u32, count: usize) = bool {
+    var bytes: Bounded<u8, 700> = Bounded()
+    _ = TCP::read(here.stream, bytes)
+
+    for (index, byte) in enumerate(bytes) {
+        when byte == wrap(number +% wrap(index, u32), u8) {
+            true -> none
+            false -> ret false
+        }
+    }
+
+    length(bytes) == count
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+try_begin(change out: Stdout, change here: Here) = none {
+    TCP::listen(here.stream, 7, ours, here.now)
+    give(here, 0x02, theirs, 0, 500, 0)
+    is_first = says(here, syn, ours, theirs + 1, 0)
+    give(here, 0x02, theirs, 0, 500, 0)
+    say(out, "a repeated wish gets its welcome again ", is_first and says(here, syn, ours, 1001, 0))
+    give(here, ack, theirs + 1, ours, 500, 0)
+    is_early = here.stream.stage == Answering
+    give(here, ack, theirs + 1, ours +% 1, 500, 0)
+    say(out, "only the right answer opens it ", is_early and here.stream.stage == Open)
+    give(here, 0x02, theirs + 50, 0, 500, 0)
+    is_asked = says(here, ack, ours +% 1, theirs + 1, 0) and here.stream.stage == Open
+
+    say(out, "a new wish in an open stream is asked back ", is_asked)
+}
+
+try_sending(change out: Stdout, change here: Here) = none {
+    is_met = meet(here, 5000)
+    _ = write(here, 500)
+    one = sends(here) and here.last.count == 200 and here.last.flags == ack
+    two = sends(here) and here.last.count == 200 and here.last.number == ours +% 201
+    three = says(here, 0x18, ours +% 401, theirs + 1, 100)
+    say(out, "bytes go out in parts ", is_met and one and two and three)
+
+    here.now = here.now +% 199
+    is_quiet = not sends(here)
+    here.now = here.now +% 1
+    is_again = says(here, ack, ours +% 1, theirs + 1, 200)
+    here.now = here.now +% 399
+    is_patient = not sends(here)
+    here.now = here.now +% 1
+    is_later = says(here, ack, ours +% 1, theirs + 1, 200)
+
+    say(
+        out,
+        "without an answer they go again, and later ",
+        is_quiet and is_again and is_patient and is_later,
+    )
+
+    give(here, 0x18, theirs + 1, ours +% 1, 5000, 10)
+    is_behind = says(here, ack, ours +% 501, theirs + 11, 0)
+    say(out, "an answer alone has the number behind all ", is_behind and holds(here, 1001, 10))
+    give(here, ack, theirs + 11, ours +% 501, 5000, 0)
+
+    say(
+        out,
+        "all of them are confirmed ",
+        TCP::count_free_bytes(here.stream) == 700 and not sends(here),
+    )
+
+    give(here, ack, theirs + 11, ours +% 900, 5000, 0)
+    is_told = says(here, ack, ours +% 501, theirs + 11, 0)
+
+    say(out, "an answer for bytes never sent is asked back ", is_told)
+}
+
+try_repeats(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    give(here, ack, theirs + 1, ours +% 1, 5000, 0)
+    _ = write(here, 700)
+    _ = sends(here) and sends(here) and sends(here) and sends(here)
+    give(here, ack, theirs + 1, ours +% 1, 5000, 0)
+    give(here, ack, theirs + 1, ours +% 1, 5000, 0)
+    is_quiet = not sends(here)
+    give(here, ack, theirs + 1, ours +% 1, 5000, 0)
+    is_again = sends(here) and here.last.number == ours +% 1
+    say(out, "three repeated answers bring the bytes again ", is_quiet and is_again)
+    _ = meet(here, 5000)
+    _ = write(here, 400)
+    _ = sends(here) and sends(here)
+    give(here, ack, theirs + 1, ours +% 1, 5000, 0)
+
+    say(out, "one is enough for two segments ", sends(here) and here.last.number == ours +% 1)
+}
+
+try_giving_up(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    _ = write(here, 10)
+    var count: u32 = 0
+
+    for _ in 1..2000 {
+        here.now = here.now +% 1000
+
+        when sends(here) {
+            true -> count = count +| 1
+            false -> none
+        }
+    }
+
+    say(out, "after nine tries it gives up ", count == 9 and here.stream.stage == Closed)
+}
+
+try_order(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    give(here, ack, 1101, ours +% 1, 5000, 50)
+    is_asked = says(here, ack, ours +% 1, 1001, 0)
+    give(here, ack, 1201, ours +% 1, 5000, 50)
+    is_left = says(here, ack, ours +% 1, 1001, 0)
+    give(here, ack, 1001, ours +% 1, 5000, 100)
+    is_joined = says(here, ack, ours +% 1, 1151, 0)
+    say(out, "early bytes are kept, one stretch of them ", is_asked and is_left and is_joined)
+    give(here, ack, 1141, ours +% 1, 5000, 60)
+    is_next = says(here, ack, ours +% 1, 1201, 0)
+    say(out, "bytes that are known count once ", is_next and holds(here, 1001, 200))
+    _ = sends(here)
+    give(here, ack, 1801, ours +% 1, 5000, 200)
+    _ = sends(here)
+    give(here, ack, 1201, ours +% 1, 5000, 600)
+    is_kept = says(here, ack, ours +% 1, 1801, 0)
+    say(out, "early bytes past the room are left ", is_kept and holds(here, 1201, 600))
+
+    _ = meet(here, 5000)
+    give(here, ack, 1101, ours +% 1, 5000, 50)
+    give(here, ack, 1051, ours +% 1, 5000, 50)
+    _ = sends(here)
+    give(here, ack, 1001, ours +% 1, 5000, 50)
+    is_grown = says(here, ack, ours +% 1, 1151, 0)
+
+    say(out, "a stretch grows to the front ", is_grown and holds(here, 1001, 150))
+    _ = meet(here, 5000)
+    give(here, ack, 1051, ours +% 1, 5000, 50)
+    give(here, ack, 1101, ours +% 1, 5000, 50)
+    _ = sends(here)
+    give(here, ack, 1001, ours +% 1, 5000, 50)
+    is_longer = says(here, ack, ours +% 1, 1151, 0)
+
+    say(out, "and to the back ", is_longer and holds(here, 1001, 150))
+}
+
+try_room(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    give(here, ack, 1001, ours +% 1, 5000, 690)
+    is_small = says(here, ack, ours +% 1, 1691, 0) and here.last.window == 10
+    give(here, fin, 1691, ours +% 1, 5000, 20)
+    is_part = says(here, ack, ours +% 1, 1701, 0) and here.last.window == 0
+    is_open = not here.stream.incoming.has_ended
+    say(out, "a full stream takes what fits, and no end ", is_small and is_part and is_open)
+    is_right = holds(here, 1001, 700)
+    is_told = says(here, ack, ours +% 1, 1701, 0) and here.last.window == 700
+    say(out, "new room is told ", is_right and is_told)
+    give(here, fin, 1701, ours +% 1, 5000, 10)
+    is_end = says(here, ack, ours +% 1, 1712, 0) and holds(here, 1701, 10)
+
+    say(out, "the end comes behind the last byte ", is_end and TCP::has_ended(here.stream))
+}
+
+try_window(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 100)
+    _ = write(here, 300)
+    is_part = says(here, ack, ours +% 1, theirs + 1, 100)
+    give(here, ack, theirs + 1, ours +% 101, 0, 0)
+    is_quiet = not sends(here)
+    here.now = here.now +% 2000
+    is_asked = says(here, ack, ours +% 101, theirs + 1, 1)
+    give(here, ack, theirs + 1, ours +% 101, 0, 0)
+    is_silent = not sends(here)
+    here.now = here.now +% 5000
+    is_again = says(here, ack, ours +% 101, theirs + 1, 1)
+
+    say(
+        out,
+        "a full end is asked with one byte ",
+        is_part and is_quiet and is_asked and is_silent and is_again,
+    )
+
+    give(here, ack, theirs + 1, ours +% 101, 1000, 0)
+    is_open = says(here, 0x18, ours +% 101, theirs + 1, 200)
+    say(out, "when it opens, that byte goes again ", is_open)
+    give(here, ack, theirs + 1, ours +% 301, 900, 0)
+    give(here, ack, theirs, ours +% 101, 0, 0)
+
+    say(out, "an old window does not count ", here.stream.outgoing.window.size == 900)
+    _ = meet(here, 900)
+    give(here, ack, 1001, ours +% 1, 900, 10)
+    give(here, ack, 1011, ours +% 1, 800, 10)
+    give(here, ack, 1001, ours +% 1, 500, 30)
+    is_taken = holds(here, 1001, 30)
+    is_kept = here.stream.outgoing.window.size == 800
+
+    say(out, "nor that of older bytes with new ones behind ", is_taken and is_kept)
+}
+
+try_end(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    _ = write(here, 20)
+    TCP::close(here.stream)
+    _ = sends(here)
+    is_ended = says(here, fin, ours +% 21, theirs + 1, 0)
+    give(here, ack, theirs + 1, ours +% 21, 5000, 0)
+    is_open = here.stream.stage == Open and not here.stream.outgoing.is_end_known
+    give(here, ack, theirs + 1, ours +% 22, 5000, 0)
+    give(here, fin, theirs + 1, ours +% 22, 5000, 0)
+    is_resting = here.stream.stage == Resting and says(here, ack, ours +% 22, theirs + 2, 0)
+    give(here, fin, theirs + 1, ours +% 22, 5000, 0)
+    is_answered = says(here, ack, ours +% 22, theirs + 2, 0)
+    here.now = here.now +% 10_000
+    is_over = TCP::update_stage(here.stream, here.now) == Closed
+
+    say(
+        out,
+        "it ends, and answers for a while ",
+        is_ended and is_open and is_resting and is_answered and is_over,
+    )
+
+    _ = meet(here, 5000)
+    give(here, fin, theirs + 1, ours +% 1, 5000, 0)
+    _ = sends(here)
+    TCP::close(here.stream)
+    is_last = says(here, fin, ours +% 1, theirs + 2, 0)
+    give(here, ack, theirs + 2, ours +% 2, 5000, 0)
+
+    say(out, "the second end closes at once ", is_last and here.stream.stage == Closed)
+}
+
+try_reset(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    give(here, rst, theirs + 5, 0, 0, 0)
+    is_safe = here.stream.stage == Open and says(here, ack, ours +% 1, theirs + 1, 0)
+    give(here, rst, theirs + 1, 0, 0, 0)
+    say(out, "a reset counts only at its place ", is_safe and here.stream.stage == Closed)
+    give(here, ack, theirs + 1, ours +% 1, 5000, 0)
+
+    say(out, "a closed stream takes nothing ", not here.taken)
+}
+
+try_cutting(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    is_new = TCP::measure_open_time(here.stream, here.now) == 0
+    here.now = here.now +% 5000
+    is_old = TCP::measure_open_time(here.stream, here.now) == 5000
+    _ = write(here, 10)
+    give(here, ack, theirs + 1, ours +% 1, 5000, 4)
+    TCP::cut(here.stream)
+    is_quiet = TCP::measure_open_time(here.stream, here.now) == 0
+    give(here, ack, theirs + 5, ours +% 1, 5000, 4)
+    is_left = here.taken and holds(here, 0, 0)
+    is_told = says(here, 0x14, ours +% 1, theirs + 5, 0) and here.stream.stage == Closed
+    say(out, "a silent one is cut off ", is_new and is_old and is_quiet and is_left and is_told)
+    _ = meet(here, 5000)
+    TCP::cut(here.stream)
+    TCP::cut(here.stream)
+    is_still = says(here, 0x14, ours +% 1, theirs + 1, 0)
+
+    say(out, "and told so when it is cut twice ", is_still)
+}
+
+try_joining(change out: Stdout, change here: Here) = none {
+    TCP::open(here.stream, [10, 7, 0, 1], 9, 7, ours, here.now)
+    is_wish = says(here, 0x02, ours, 0, 0)
+    give(here, syn, theirs, ours +% 5, 5000, 0)
+    is_wrong = not here.taken and here.stream.stage == Joining
+    give(here, syn, theirs, ours +% 1, 5000, 0)
+    is_open = says(here, ack, ours +% 1, theirs + 1, 0) and here.stream.stage == Open
+    say(out, "a stream opens from here ", is_wish and is_wrong and is_open)
+    TCP::open(here.stream, [10, 7, 0, 1], 9, 7, ours, here.now)
+    _ = sends(here)
+    give(here, 0x14, 0, ours +% 1, 0, 0)
+
+    say(out, "nobody listens there ", here.stream.stage == Closed)
+}
+
+try_wishes(change out: Stdout, change here: Here) = none {
+    TCP::clear(here.stream)
+    Bounded::clear(here.backlog.wishes)
+    give(here, ack, theirs, 0, 500, 0)
+    is_left = not here.is_kept
+    give(here, 0xC2, theirs, 0, 500, 0)
+    is_kept = here.is_kept and not here.taken
+    give(here, 0x02, theirs, 0, 500, 0)
+    is_once = length(here.backlog.wishes) == 1
+    TCP::listen(here.stream, 7, ours, here.now)
+    TCP::take_wish(here.backlog, here.stream, here.now)
+    is_met = says(here, syn, ours, theirs + 1, 0) and length(here.backlog.wishes) == 0
+    say(out, "a wish waits for a free stream ", is_left and is_kept and is_once and is_met)
+    TCP::clear(here.stream)
+    give(here, 0x02, theirs, 0, 500, 0)
+    here.now = here.now +% 10_000
+    TCP::listen(here.stream, 7, ours, here.now)
+    TCP::take_wish(here.backlog, here.stream, here.now)
+    is_old = here.stream.stage == Listening and length(here.backlog.wishes) == 0
+
+    say(out, "and not for longer than ten seconds ", is_old)
+}
+
+try_front(change out: Stdout, change here: Here) = none {
+    var packet: Bounded<u8, 1500> = Bounded()
+    var answer: Bounded<u8, 1500> = Bounded()
+    _ = UDP::write(here.other, packet, here.host.address, 7, 7, "hello")
+
+    is_whole = when IP::receive(here.host, packet, answer) {
+        Came(_) -> true
+        _ -> false
+    }
+
+    var wrong: u32 = 0
+
+    for place in 0..19 {
+        when place < length(packet) {
+            true -> {
+                packet[place] = packet[place] ^ 0x10
+
+                wrong = (wrong +|
+                    when IP::receive(here.host, packet, answer) {
+                        NoNews -> 0
+                        _ -> 1
+                    })
+
+                packet[place] = packet[place] ^ 0x10
+            }
+            false -> none
+        }
+    }
+
+    say(out, "a wrong bit in the front is noticed ", is_whole and wrong == 0)
+}
+
+@function """
+Reads at most ten bytes, as a slow program does.
+"""
+read_ten(change here: Here) = usize {
+    var bytes: Bounded<u8, 10> = Bounded()
+
+    TCP::read(here.stream, bytes)
+}
+
+@function """
+Counts the segments with bytes that the stream sends in 2,000 seconds, one look each second.
+"""
+count_tries(change here: Here) = u32 {
+    var count: u32 = 0
+
+    for _ in 1..2000 {
+        here.now = here.now +% 1000
+
+        when sends(here) and here.last.count > 0 {
+            true -> count = count +| 1
+            false -> none
+        }
+    }
+
+    count
+}
+
+try_probe(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    give(here, ack, 1001, ours +% 1, 5000, 700)
+    is_full = says(here, ack, ours +% 1, 1701, 0) and here.last.window == 0
+    is_slow = read_ten(here) == 10
+    give(here, ack, 1701, ours +% 1, 5000, 1)
+    is_taken = says(here, ack, ours +% 1, 1702, 0)
+    say(out, "a byte past the window opens none ", is_full and is_slow and is_taken)
+
+    say(out, "and the window stays at zero ", here.last.window == 0)
+}
+
+try_lost_wish(change out: Stdout, change here: Here) = none {
+    TCP::open(here.stream, [10, 7, 0, 1], 9, 7, ours, here.now)
+    var wishes: u32 = 0
+
+    for _ in 1..40 {
+        here.now = here.now +% 1000
+
+        when sends(here) {
+            true -> wishes = wishes +| 1
+            false -> none
+        }
+    }
+
+    give(here, syn, theirs, ours +% 1, 5000, 0)
+    is_open = says(here, ack, ours +% 1, theirs + 1, 0)
+    _ = write(here, 700)
+    is_one = says(here, ack, ours +% 1, theirs + 1, 200)
+    say(out, "after a lost wish one segment goes first ", is_open and wishes > 4 and is_one)
+    here.now = here.now +% 2999
+    is_patient = not sends(here)
+    here.now = here.now +% 1
+    say(out, "and it waits three seconds ", is_patient and sends(here))
+
+    say(out, "tries for the wish do not count for the bytes ", count_tries(here) == 7)
+}
+
+try_deaf(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    _ = write(here, 10)
+
+    for index in 0..1999 {
+        here.now = here.now +% 1000
+        _ = sends(here)
+        give(here, ack, 1001 +% wrap(index, u32), ours +% 1, 5000, 1)
+        _ = read_ten(here)
+    }
+
+    say(out, "bytes that never arrive end a stream ", here.stream.stage == Closed)
+    _ = meet(here, 0)
+    _ = write(here, 10)
+
+    for _ in 1..500 {
+        here.now = here.now +% 60_000
+        _ = sends(here)
+
+        give(here, ack, theirs + 1, ours +% 1, 0, 0)
+    }
+
+    say(out, "a full end that answers keeps it ", here.stream.stage == Open)
+}
+
+try_pace(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    say(out, "the welcome lets no more bytes go ", here.stream.outgoing.pace.crowd == 800)
+    var pace: Pace::Pace = here.stream.outgoing.pace
+    Pace::begin(pace, 1460)
+    say(out, "three large parts go first ", pace.crowd == 4380)
+    Pace::measure(pace, 30_000)
+    before = pace.patience
+    Pace::slow_down(pace, 1460, 1460)
+    say(out, "a wait never gets shorter ", pace.patience >= before)
+    TCP::listen(here.stream, 7, ours, here.now)
+    give(here, 0x02, theirs, 0, 0, 0)
+    _ = sends(here)
+    here.now = here.now +% 800
+    give(here, ack, theirs + 1, ours +% 1, 0, 0)
+    _ = write(here, 10)
+    here.now = here.now +% 2400
+    is_asked = says(here, ack, ours +% 1, theirs + 1, 1)
+    here.now = here.now +% 2000
+    give(here, ack, theirs + 1, ours +% 1, 5000, 0)
+    is_again = says(here, 0x18, ours +% 1, theirs + 1, 10)
+    here.now = here.now +% 800
+    give(here, ack, theirs + 1, ours +% 11, 5000, 0)
+    is_right = is_asked and is_again and here.stream.outgoing.pace.patience <= 2400
+
+    say(out, "a byte that goes twice is not measured ", is_right)
+}
+
+try_strangers(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    give(here, ack, theirs + 1_000_000, ours +% 1, 0, 0)
+    is_asked = says(here, ack, ours +% 1, theirs + 1, 0)
+
+    say(
+        out,
+        "a number far away changes nothing ",
+        is_asked and here.stream.outgoing.window.size == 5000,
+    )
+
+    give(here, ack, theirs + 1, ours -% 1_000_000, 5000, 10)
+    _ = sends(here)
+    say(out, "nor does an answer from far back ", holds(here, 1001, 0))
+    _ = meet(here, 5000)
+    var asked: u32 = 0
+
+    for _ in 1..20 {
+        give(here, ack, theirs + 51, ours +% 1, 5000, 0)
+
+        when sends(here) {
+            true -> asked = asked +| 1
+            false -> none
+        }
+    }
+
+    say(out, "answers ahead of lost bytes get three back ", asked == 3)
+    TCP::listen(here.stream, 7, ours, here.now)
+    give(here, 0x02, theirs, 0, 500, 0)
+    _ = sends(here)
+    give(here, ack, theirs + 1, ours +% 9, 500, 0)
+
+    say(out, "a wrong answer to a welcome is refused ", not here.taken)
+    TCP::listen(here.stream, 7, ours, here.now)
+    give(here, ack, theirs + 1, ours +% 1, 500, 10)
+    is_left = not here.taken and here.stream.stage == Listening
+
+    say(out, "a segment of a stream that is gone is not taken ", is_left)
+}
+
+@function """
+The wait after answers of 100 and 200 ms, worked out by hand from RFC 6298, 2: 300 and 362.5 ms.
+"""
+try_wait(change out: Stdout, change here: Here) = none {
+    var pace: Pace::Pace = here.stream.outgoing.pace
+    Pace::begin(pace, 1000)
+    Pace::measure(pace, 100)
+    is_first = pace.patience == 300
+    Pace::measure(pace, 200)
+    is_second = pace.patience == 362
+    say(out, "the wait follows RFC 6298 ", is_first and is_second)
+
+    _ = meet(here, 5000)
+    is_free = TCP::is_free(here.stream)
+    _ = write(here, 10)
+    is_busy = not TCP::is_free(here.stream)
+    _ = sends(here)
+    give(here, ack, theirs + 1, ours +% 11, 5000, 0)
+    is_free_again = TCP::is_free(here.stream)
+    TCP::clear(here.stream)
+    is_closed = not TCP::is_free(here.stream)
+
+    say(
+        out,
+        "a stream is free when all is confirmed ",
+        is_free and is_busy and is_free_again and is_closed,
+    )
+}
+
+try_both_opening(change out: Stdout, change here: Here) = none {
+    TCP::open(here.stream, [10, 7, 0, 1], 9, 7, ours, here.now)
+    is_wish = says(here, 0x02, ours, 0, 0)
+    give(here, 0x02, theirs, 0, 5000, 0)
+    is_welcome = says(here, syn, ours, theirs + 1, 0)
+    give(here, syn, theirs, ours +% 1, 5000, 0)
+    is_open = here.stream.stage == Open and says(here, ack, ours +% 1, theirs + 1, 0)
+
+    say(out, "two ends that open at once meet ", is_wish and is_welcome and is_open)
+}
+
+try_half_end(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    TCP::close(here.stream)
+    is_ended = says(here, fin, ours +% 1, theirs + 1, 0)
+    give(here, ack, theirs + 1, ours +% 2, 5000, 0)
+    say(out, "an end goes out once ", is_ended and not sends(here))
+    give(here, ack, theirs + 1, ours +% 2, 5000, 10)
+    is_told = says(here, ack, ours +% 2, theirs + 11, 0) and holds(here, 1001, 10)
+    say(out, "bytes still come in behind it ", is_told)
+    var got: usize = 0
+
+    for index in 0..9 {
+        here.now = here.now +% 30_000
+        give(here, ack, theirs + 11 + wrap(index, u32), ours +% 2, 5000, 1)
+        _ = sends(here)
+        got = got +% read_ten(here)
+    }
+
+    say(out, "for as long as some come ", got == 10)
+    give(here, fin, theirs + 21, ours +% 2, 5000, 0)
+    _ = sends(here)
+    here.now = here.now +% 9000
+    give(here, fin, theirs + 21, ours +% 2, 5000, 0)
+    here.now = here.now +% 9000
+    is_resting = TCP::update_stage(here.stream, here.now) == Resting
+    here.now = here.now +% 1000
+    is_over = TCP::update_stage(here.stream, here.now) == Closed
+
+    say(out, "an end that comes again is heard for longer ", is_resting and is_over)
+}
+
+try_age(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+
+    for _ in 1..50 {
+        here.now = here.now +% 86_400_000
+        _ = TCP::update_stage(here.stream, here.now)
+    }
+
+    age = TCP::measure_open_time(here.stream, here.now)
+
+    say(out, "after fifty days a stream is old ", age == 2_147_483_647)
+}
+
+try_wishes_again(change out: Stdout, change here: Here) = none {
+    TCP::clear(here.stream)
+    Bounded::clear(here.backlog.wishes)
+    give(here, 0x02, theirs, 0, 500, 0)
+    give(here, 0x02, theirs + 4000, 0, 500, 0)
+    TCP::listen(here.stream, 7, ours, here.now)
+    TCP::take_wish(here.backlog, here.stream, here.now)
+    say(out, "the newer wish of a port counts ", says(here, syn, ours, theirs + 4001, 0))
+    TCP::clear(here.stream)
+    here.other_port = 10
+    give(here, 0x02, theirs, 0, 500, 0)
+    here.other_port = 11
+    give(here, 0x02, theirs, 0, 500, 0)
+    here.now = here.now +% 11_000
+    here.other_port = 12
+    give(here, 0x02, theirs, 0, 500, 0)
+    TCP::listen(here.stream, 7, ours, here.now)
+    TCP::take_wish(here.backlog, here.stream, here.now)
+    here.other_port = 9
+    is_met = here.stream.stage == Answering and here.stream.port == 12
+
+    say(out, "old wishes make room for a new one ", is_met)
+}
+
+@function """
+A wish whose last option is cut off by the bytes behind the front, and refusals.
+"""
+try_options(change out: Stdout, change here: Here) = none {
+    wish = Segment::Segment {
+        from_port = 9,
+        to_port = 7,
+        number = theirs,
+        answer = 0,
+        flags = 0x03,
+        window = 500,
+        most = 200,
+        first = 0,
+        count = 2,
+    }
+
+    var packet: Bounded<u8, 1500> = Bounded()
+    Segment::begin(here.other, packet, here.host.address, wish)
+    Header::put_number(packet, 100)
+    Header::set_sum(packet, 40, 0x0101)
+    Header::set_sum(packet, 42, 0x0204)
+    Segment::finish(here.other, packet, here.host.address)
+    var answer: Bounded<u8, 1500> = Bounded()
+    var small: Bounded<u8, 39> = Bounded()
+
+    part = when IP::receive(here.host, packet, answer) {
+        Came(part) -> part
+        _ -> ret
+    }
+
+    most: u16 = when Segment::read(packet, part) {
+        Some(segment) -> segment.most
+        Nothing -> 1
+    }
+
+    say(out, "an option ends with the front ", most == 0)
+    say(out, "a refusal needs room ", not TCP::refuse(here.host, packet, part, small))
+    is_refused = TCP::refuse(here.host, packet, part, answer)
+    is_right = Header::read_pair(answer, 30) == theirs + 4
+
+    is_reset = Header::read_byte(answer, 33) == 0x14
+    say(out, "a refusal counts every place ", is_refused and is_right and is_reset)
+    var narrow: Bounded<u8, 43> = Bounded()
+    TCP::open(here.stream, [10, 7, 0, 1], 9, 7, ours, here.now)
+    is_cut = TCP::transmit(here.stream, here.host, here.now, narrow)
+
+    say(out, "a wish needs room as well ", not is_cut and says(here, 0x02, ours, 0, 0))
+}
+
+@function """
+Tells the stream that its packet with this number was too long, as a router does, and that packets
+of most bytes fit. Only the first count bytes of the message arrive.
+"""
+give_trouble(change here: Here, number: u32, most: u16, count: usize) = none {
+    quoted = Segment::Segment {
+        from_port = 7,
+        to_port = here.other_port,
+        number = number,
+        answer = 0,
+        flags = ack,
+        window = 0,
+        most = 0,
+        first = 0,
+        count = 0,
+    }
+
+    var sent: Bounded<u8, 100> = Bounded()
+    Segment::begin(here.host, sent, here.other.address, quoted)
+    var packet: Bounded<u8, 100> = Bounded()
+    router: IP::Address = [10, 9, 9, 9]
+    size: usize = min([count, 36])
+    Header::begin(packet, 1, router, here.host.address, size, 1)
+
+    for index in 1..size {
+        byte: u8 = when index {
+            1 -> 3
+            2 -> 4
+            7 -> wrap(most >> 8, u8)
+            8 -> wrap(most, u8)
+            _ -> when index > 8 {
+                true -> Header::read_byte(sent, index -| 9)
+                false -> 0
+            }
+        }
+
+        Header::put(packet, byte)
+    }
+
+    total = Header::add_up(packet, Header::size, size, 0)
+    Header::set_sum(packet, Header::size + 2, Header::finish(total))
+    var answer: Bounded<u8, 100> = Bounded()
+
+    here.taken = when IP::receive(here.host, packet, answer) {
+        Came(part) -> {
+            is_refused = TCP::refuse(here.host, packet, part, answer)
+            is_taken = TCP::receive(here.stream, packet, part, here.now)
+
+            is_taken and not is_refused
+        }
+        _ -> false
+    }
+}
+
+try_short_way(change out: Stdout, change here: Here) = none {
+    _ = meet(here, 5000)
+    _ = write(here, 300)
+    is_large = sends(here) and here.last.count == 200
+    _ = sends(here)
+    give_trouble(here, ours +% 5000, 140, 36)
+    var is_guessed: bool = here.taken or sends(here)
+    here.stream.own_port = 8
+    give_trouble(here, ours +% 1, 140, 36)
+    is_guessed = is_guessed or here.taken
+    here.stream.own_port = 7
+    give_trouble(here, ours +% 1, 140, 36)
+    is_small = here.taken and sends(here) and here.last.count == 100
+    is_again = here.last.number == ours +% 1
+
+    say(
+        out,
+        "a short way gets smaller parts ",
+        is_large and is_small and is_again and not is_guessed,
+    )
+
+    var is_quiet: bool = true
+
+    for count in 0..35 {
+        give_trouble(here, ours +% 1, 104, count)
+        is_quiet = is_quiet and not here.taken
+    }
+
+    is_kept = here.stream.outgoing.part == 100
+    give_trouble(here, ours +% 1, 0, 36)
+    is_silent = here.stream.outgoing.part == 100
+
+    say(out, "a cut message changes nothing ", is_quiet and is_kept and is_silent)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns here: Here = here_memory
+
+    on start {
+        IP::open(here.host, [10, 7, 0, 2])
+        IP::open(here.other, [10, 7, 0, 1])
+        here.now = 0xFFFF_F000
+        here.other_port = 9
+        try_front(out, here)
+        try_begin(out, here)
+        try_sending(out, here)
+        try_repeats(out, here)
+        try_giving_up(out, here)
+        try_order(out, here)
+        try_room(out, here)
+        try_window(out, here)
+        try_end(out, here)
+        try_reset(out, here)
+        try_joining(out, here)
+        try_cutting(out, here)
+        try_wishes(out, here)
+        try_probe(out, here)
+        try_lost_wish(out, here)
+        try_deaf(out, here)
+        try_pace(out, here)
+        try_strangers(out, here)
+        try_wait(out, here)
+        try_both_opening(out, here)
+        try_half_end(out, here)
+        try_age(out, here)
+        try_wishes_again(out, here)
+        try_options(out, here)
+        try_short_way(out, here)
+
+        Linux::exit(0)
+    }
+}

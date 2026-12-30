@@ -1,0 +1,299 @@
+module Live::Telling::Sending {
+    use Linux::Handles
+    use Live::Session
+    use LSP::Protocol::Page
+
+    type Problem: choice -> u8 {
+        Unreadable
+        UnknownMethod
+        BadParameters
+        NotNow
+        NotHere
+        NoSuchThing
+        SystemRefused
+        ServiceFailed
+    } $ {
+        public
+    }
+
+    number_of(problem: Problem) = u32 {
+        when problem {
+            Unreadable -> 1
+            UnknownMethod -> 2
+            BadParameters -> 3
+            NotNow -> 4
+            NotHere -> 5
+            NoSuchThing -> 6
+            SystemRefused -> 7
+            ServiceFailed -> 8
+        }
+    }
+
+    send(change page: Page::Page, change session: Session::Table) = none {
+        when page.overfull {
+            true -> ret
+            false -> none
+        }
+
+        Page::byte(page, 0x0A)
+
+        _ = for _ in 0..length(page.letters), reduce sent: usize = 0 {
+            when sent >= length(page.letters) {
+                true -> ret
+                false -> none
+            }
+
+            when may_write(session) {
+                true -> none
+                false -> {
+                    session.is_gone = true
+
+                    ret
+                }
+            }
+
+            when Handles::write(1, page.letters, sent, Handles::sure_room) {
+                Bytes(size) -> sent +| size
+                NotNow -> sent
+                Ended -> {
+                    session.is_gone = true
+
+                    ret
+                }
+            }
+        }
+    }
+
+    may_write(change session: Session::Table) = bool {
+        _ = not session.is_gone or ret false
+        var takes_input = true
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            wanted = when takes_input and length(session.lines) < Session::most_input {
+                true -> Handles::can_read
+                false -> 0
+            }
+
+            var watched: Bounded<Handles::Watched, 32> = Bounded()
+            Handles::watch(watched, 1, Handles::can_write)
+            Handles::watch(watched, 0, wanted)
+            Handles::wait_for_any(watched, 60_000)
+            _ = Handles::state_of(watched, 1) == 0 or ret true
+            news = Handles::state_of(watched, 0)
+            _ = (news & Handles::has_closed) == 0 or ret false
+
+            when news & Handles::can_read {
+                0 -> none
+                _ -> takes_input = keep_input(session)
+            }
+        }
+
+        false
+    }
+
+    keep_input(change session: Session::Table) = bool {
+        when Handles::read(0, session.lines, 1_048_576) {
+            Bytes(_) -> {
+                session.has_unread_lines = true
+
+                true
+            }
+            NotNow -> true
+            Ended -> false
+        }
+    }
+
+    start_event(change page: Page::Page, name: [u8; ..64]) = none {
+        Page::clear(page)
+        Page::open_object(page)
+        Page::name(page, "method")
+        Page::sentence(page, name)
+        Page::name(page, "params")
+        Page::open_object(page)
+    } $ {
+        public
+    }
+
+    start_answer(change page: Page::Page, id: Bounded<u8, 4096>) = none {
+        Page::clear(page)
+        Page::open_object(page)
+        write_id(page, id)
+        Page::name(page, "result")
+        Page::open_object(page)
+    } $ {
+        public
+    }
+
+    write_id(change page: Page::Page, id: Bounded<u8, 4096>) = none {
+        Page::name(page, "id")
+
+        when length(id) {
+            0 -> Page::word(page, "null")
+            _ -> Page::raw(page, id, 0, length(id))
+        }
+    }
+
+    finish(change page: Page::Page, change session: Session::Table) = none {
+        Page::close_object(page)
+        Page::close_object(page)
+        send(page, session)
+    } $ {
+        public
+    }
+
+    accept(change page: Page::Page, change session: Session::Table, id: Bounded<u8, 4096>) = none {
+        start_answer(page, id)
+        finish(page, session)
+    } $ {
+        public
+    }
+
+    start_refusal(
+        change page: Page::Page,
+        id: Bounded<u8, 4096>,
+        problem: Problem,
+        sentence: [u8; ..4096],
+    ) = none {
+        Page::clear(page)
+        Page::open_object(page)
+        write_id(page, id)
+        Page::name(page, "error")
+        Page::open_object(page)
+        Page::name(page, "code")
+        Page::number(page, number_of(problem))
+        Page::name(page, "message")
+        Page::letters(page, sentence, 0, length(sentence))
+    } $ {
+        public
+    }
+
+    refuse(
+        change page: Page::Page,
+        change session: Session::Table,
+        id: Bounded<u8, 4096>,
+        problem: Problem,
+        sentence: [u8; ..4096],
+    ) = none {
+        start_refusal(page, id, problem, sentence)
+        finish(page, session)
+    } $ {
+        public
+    }
+
+    write_time(change page: Page::Page, time: u64) = none {
+        Page::name(page, "time")
+        Page::number(page, time)
+    } $ {
+        public
+    }
+
+    write_place(change page: Page::Page, place: Session::Place) = none {
+        when place.is_known {
+            true -> none
+            false -> ret
+        }
+
+        Page::name(page, "place")
+        Page::open_object(page)
+        Page::name(page, "file")
+        Page::letters(page, place.path, 0, length(place.path))
+        write_point(page, "start", place.start_line, place.start_column)
+        write_point(page, "end", place.end_line, place.end_column)
+        Page::close_object(page)
+    } $ {
+        public
+    }
+
+    write_point(change page: Page::Page, name: [u8; ..64], line: u32, column: u32) = none {
+        Page::name(page, name)
+        Page::open_object(page)
+        Page::name(page, "line")
+        Page::number(page, line)
+        Page::name(page, "column")
+        Page::number(page, column)
+        Page::close_object(page)
+    }
+
+    phase_name(phase: Session::Phase) = Bounded<u8, 16> {
+        var name: Bounded<u8, 16> = Bounded()
+
+        when phase {
+            Idle -> Session::say(name, "idle")
+            Building -> Session::say(name, "building")
+            Loading -> Session::say(name, "loading")
+            Running -> Session::say(name, "running")
+            Paused -> Session::say(name, "paused")
+            Faulted -> Session::say(name, "faulted")
+        }
+
+        name
+    } $ {
+        public
+    }
+
+    end_stop(change page: Page::Page, change session: Session::Table) = none {
+        when session.is_stopping or session.stops_build {
+            true -> ret
+            false -> none
+        }
+
+        var id: Bounded<u8, 4096> = Bounded()
+
+        for at in 0..(length(session.stop_ids) - 1) {
+            letter = session.stop_ids[at]
+
+            when letter {
+                0x0A -> {
+                    accept(page, session, id)
+                    Bounded::clear(id)
+                }
+                _ -> Bounded::append(id, letter)
+            }
+        }
+
+        Bounded::clear(session.stop_ids)
+
+        when session.builds {
+            true -> tell_state(page, session, Building, "build")
+            false -> tell_state(page, session, Idle, "stop")
+        }
+    } $ {
+        public
+    }
+
+    tell_state(
+        change page: Page::Page,
+        change session: Session::Table,
+        phase: Session::Phase,
+        reason: [u8; ..1024],
+    ) = none {
+        begins = session.phase != Loading
+        session.phase = phase
+        start_event(page, "state")
+        name = phase_name(phase)
+        Page::name(page, "state")
+        Page::sentence(page, name)
+        Page::name(page, "reason")
+        Page::sentence(page, reason)
+
+        when phase {
+            Loading -> write_time(page, 0)
+            Running -> write_time(
+                page,
+                when begins {
+                    true -> 0
+                    false -> Session::now(session)
+                },
+            )
+            Faulted -> {
+                write_time(page, session.fault.time)
+                write_place(page, session.fault.place)
+            }
+            _ -> none
+        }
+
+        finish(page, session)
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,418 @@
+use Chip
+use Claims
+use Dice
+use Line
+use Net::Card::ESPHosted
+use Net::Ethernet
+
+var world_memory: Line::World $ {
+    zeroed
+}
+
+steps: [u32; 6] = [278, 260, 257, 284, 280, 282]
+
+own_front: Ethernet::Front = [2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0x0C, 8, 0]
+
+try_joining(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    Line::carry(world)
+    Claims::claim(out, "nothing is said before the ESP32 greets ", length(world.chip.steps) == 0)
+    Chip::greet(world.chip, 2)
+    Line::carry(world)
+    Claims::claim(out, "the steps to a network come in their order ", world.chip.steps == steps)
+    Claims::claim(out, "the ESP32 finds no fault in a frame ", world.chip.wrong == 0)
+    is_early = ESPHosted::is_open(world.card) or world.joined != 0
+    Chip::tell(world.chip, 775, 0)
+    Line::carry(world)
+    is_open = ESPHosted::is_open(world.card) and world.joined == 1
+    Claims::claim(out, "the network is there once the ESP32 says so ", is_open and not is_early)
+    is_right = world.card.address == [2, 0, 0, 0, 0, 0x0C]
+    Claims::claim(out, "the card has the address of the ESP32 ", is_right)
+    Chip::tell(world.chip, 775, 0)
+    Line::carry(world)
+    Claims::claim(out, "hearing it twice is no news ", world.joined == 1)
+}
+
+make_packet(change packet: Bounded<u8, 1500>, size: usize, seed: u32) = none {
+    Bounded::clear(packet)
+
+    for index in 1..size {
+        when length(packet) < 1500 {
+            true -> Bounded::append(packet, wrap((seed +% wrap(index, u32)) *% 73, u8))
+            false -> none
+        }
+    }
+}
+
+try_packets(change out: Stdout, change world: Line::World) = none {
+    sizes: [usize; 6] = [0, 1, 46, 576, 1499, 1500]
+    before = world.packets
+
+    good_there = for size in sizes, reduce good: u32 = 0 {
+        var packet: Bounded<u8, 1500> = Bounded()
+        make_packet(packet, size, 5)
+        is_sent = ESPHosted::send(world.card, own_front, packet, world.now)
+        is_busy = not ESPHosted::send(world.card, own_front, packet, world.now)
+        Line::carry(world)
+
+        when is_sent and is_busy and has_packet(world.chip.packet, packet) {
+            true -> good +% 1
+            false -> good
+        }
+    }
+
+    Claims::claim(out, "packets of every size reach the ESP32 ", good_there == 6)
+
+    good_back = for size in sizes, reduce good: u32 = 0 {
+        when is_heard(world, size, 9) {
+            true -> good +% 1
+            false -> good
+        }
+    }
+
+    Claims::claim(out, "and come from it ", good_back == 6 and world.packets == before +% 6)
+}
+
+has_packet(frame: Bounded<u8, 1514>, packet: Bounded<u8, 1500>) = bool {
+    when length(frame) > 13 {
+        true -> none
+        false -> ret false
+    }
+
+    var body: Bounded<u8, 1500> = Bounded()
+
+    for (index, byte) in enumerate(frame) {
+        when index > 13 and length(body) < 1500 {
+            true -> Bounded::append(body, byte)
+            false -> none
+        }
+    }
+
+    frame[0..13] == own_front and body == packet
+}
+
+@function """
+Sends a packet to the board and compares what comes out.
+"""
+is_heard(change world: Line::World, size: usize, seed: u32) = bool {
+    var packet: Bounded<u8, 1500> = Bounded()
+    make_packet(packet, size, seed)
+    give_packet(world, packet)
+
+    world.packet == packet and world.front == own_front
+}
+
+give_packet(change world: Line::World, packet: Bounded<u8, 1500>) = none {
+    var body: Bounded<u8, 1514> = Bounded()
+
+    for byte in own_front {
+        when length(body) < 1514 {
+            true -> Bounded::append(body, byte)
+            false -> none
+        }
+    }
+
+    for byte in packet {
+        when length(body) < 1514 {
+            true -> Bounded::append(body, byte)
+            false -> none
+        }
+    }
+
+    Chip::send(world.chip, 1, 0, body)
+    Line::give_all(world)
+}
+
+@function """
+Sends 400 packets over a damaged line and gives how many came, and how many of them were wrong.
+"""
+count_damaged(change world: Line::World) = [u32; 2] {
+    world.damage = 1000
+    before = world.packets
+
+    wrong = for turn in 1..400, reduce wrong: u32 = 0 {
+        world.now = world.now +% 1
+        count = world.packets
+        size: usize = Dice::take_below(world.dice, 1501)
+        is_right = is_heard(world, size, wrap(turn, u32))
+
+        when is_right or world.packets == count {
+            true -> wrong
+            false -> wrong +% 1
+        }
+    }
+
+    world.damage = 0
+
+    [world.packets -% before, wrong]
+}
+
+try_damage(change out: Stdout, change world: Line::World) = none {
+    changed = count_damaged(world)
+    is_some = changed[0] < 350 and changed[0] > 100
+    Claims::claim(out, "a changed byte takes its packet away ", is_some and changed[1] == 0)
+    world.now = world.now +% 100
+    Claims::claim(out, "after a pause the next one is right ", is_heard(world, 700, 3))
+    world.is_losing = true
+    lost = count_damaged(world)
+    world.is_losing = false
+    Claims::claim(out, "packets still come when bytes are lost ", lost[0] > 100)
+    world.now = world.now +% 100
+    Claims::claim(out, "and the next one is right again ", is_heard(world, 700, 4))
+    Claims::claim(out, "the card has not lost its network ", ESPHosted::is_open(world.card))
+}
+
+@function """
+Sends packets while the ESP32 reads nothing, and gives how many bytes go out.
+"""
+fill(change world: Line::World, size: usize) = u32 {
+    var packet: Bounded<u8, 1500> = Bounded()
+    make_packet(packet, size, 1)
+
+    for _ in 1..60, reduce sent: u32 = 0 {
+        is_sent = ESPHosted::send(world.card, own_front, packet, world.now)
+        var line: Bounded<u8, 1100> = Bounded()
+        _ = ESPHosted::transmit(world.card, world.now, line)
+
+        when is_sent {
+            true -> sent +% wrap(length(line), u32)
+            false -> sent
+        }
+    }
+}
+
+try_credit(change out: Stdout, change world: Line::World) = none {
+    first = fill(world, 974)
+    Claims::claim(out, "no more goes out than the ESP32 can hold ", first == 7000)
+    world.now = world.now +% 199
+    still = fill(world, 974)
+    world.now = world.now +% 1
+    later = fill(world, 974)
+    Claims::claim(out, "lost bytes stop the line for 200 ms ", still == 0 and later >= 7000)
+    world.chip.read = world.chip.read +% 7168
+    Chip::send(world.chip, 1, 0, [0])
+    Line::give_all(world)
+    Claims::claim(out, "it goes on when the ESP32 has read them ", fill(world, 974) > 6000)
+}
+
+try_leaving(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    Line::join(world)
+    Bounded::clear(world.chip.steps)
+    Chip::tell(world.chip, 776, 15)
+    Line::carry(world)
+    is_left = world.left == 1 and world.reason == 15 and not ESPHosted::is_free(world.card)
+    Claims::claim(out, "a lost network comes with its reason ", is_left)
+    Line::pass_time(world, 950)
+    is_quiet = length(world.chip.steps) == 0
+    Line::pass_time(world, 100)
+    is_back = world.chip.steps == [282 as u32]
+    Claims::claim(out, "the card joins again after a second ", is_quiet and is_back)
+    Chip::tell(world.chip, 776, 201)
+    Line::pass_time(world, 1900)
+    is_longer = length(world.chip.steps) == 1
+    Line::pass_time(world, 200)
+    is_longer_right = is_longer and length(world.chip.steps) == 2 and world.left == 2
+    Claims::claim(out, "and after two when that fails ", is_longer_right)
+    Chip::tell(world.chip, 775, 0)
+    Line::carry(world)
+    Claims::claim(out, "until it is there ", world.joined == 2)
+    Chip::greet(world.chip, 2)
+    Line::carry(world)
+    is_new = world.left == 3 and world.reason == 0
+    Chip::tell(world.chip, 775, 0)
+    Line::carry(world)
+    Claims::claim(out, "an ESP32 that starts again is taken in ", is_new and world.joined == 3)
+}
+
+try_refusal(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    world.chip.refusal = 284
+    Chip::greet(world.chip, 2)
+    Line::carry(world)
+    is_told = world.refused == 12298 and length(world.chip.steps) == 4
+    Claims::claim(out, "a refused password is told ", is_told)
+    world.chip.refusal = 0
+    Line::pass_time(world, 1050)
+    is_whole = length(world.chip.steps) == 10
+    Claims::claim(out, "and all steps come again ", is_whole and world.chip.wrong == 0)
+}
+
+try_silence(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    Line::pass_time(world, 4950)
+    is_early = ESPHosted::needs_reset(world.card, world.now)
+    Line::pass_time(world, 50)
+    is_due = ESPHosted::needs_reset(world.card, world.now)
+    Claims::claim(out, "an ESP32 that never greets needs a reset ", is_due and not is_early)
+    Line::start(world)
+    world.chip.is_mute = true
+    Chip::greet(world.chip, 2)
+    Line::pass_time(world, 5900)
+    is_asked = world.chip.steps == [278 as u32, 278, 278]
+    is_early_again = ESPHosted::needs_reset(world.card, world.now)
+    Line::pass_time(world, 200)
+    needs_reset = ESPHosted::needs_reset(world.card, world.now)
+    is_right = is_asked and needs_reset and not is_early_again
+    Claims::claim(out, "so does one that answers nothing three times ", is_right)
+    Line::start(world)
+    Line::join(world)
+    world.chip.is_mute = true
+    Line::pass_time(world, 15_900)
+    is_alive = not ESPHosted::needs_reset(world.card, world.now)
+    Line::pass_time(world, 200)
+    is_dead = ESPHosted::needs_reset(world.card, world.now)
+    Claims::claim(out, "and one that hangs in the network ", is_alive and is_dead)
+}
+
+@function """
+The words about the network get lost, and the board finds out by itself.
+"""
+try_looking(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    Chip::greet(world.chip, 2)
+    Line::carry(world)
+    world.chip.is_joined = true
+    Line::pass_time(world, 4950)
+    is_early = world.joined != 0
+    Line::pass_time(world, 50)
+    is_found = world.joined == 1 and not is_early and world.card.signal == -52
+    Claims::claim(out, "a network that nobody has told is found ", is_found)
+    Line::pass_time(world, 60_000)
+    is_calm = world.left == 0 and length(world.chip.steps) == 13
+    Claims::claim(out, "the card looks every ten seconds ", is_calm)
+    world.chip.is_joined = false
+    Line::pass_time(world, 10_000)
+    is_missed = world.left == 1 and world.reason == 0 and not ESPHosted::is_open(world.card)
+    Claims::claim(out, "one that is gone without a word is missed ", is_missed)
+    Line::start(world)
+    Chip::greet(world.chip, 2)
+    Line::pass_time(world, 5050)
+    has_asked = world.chip.steps == [278 as u32, 260, 257, 284, 280, 282, 294, 282]
+    Claims::claim(out, "joining for too long begins again ", has_asked)
+}
+
+try_strangers(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    Chip::greet(world.chip, 3)
+    Line::carry(world)
+    is_told = world.is_other_version and length(world.chip.steps) == 0
+    Claims::claim(out, "another version of the requests is told ", is_told)
+    Line::start(world)
+
+    each(1..3000, (_) -> Line::hear(world, wrap(Dice::take_below(world.dice, 256), u8)))
+    Line::join(world)
+    Claims::claim(out, "noise before the greeting does no harm ", world.joined == 1)
+    try_cut_frame(out, world)
+    try_cut_greeting(out, world)
+    try_old_answer(out, world)
+    try_old_look(out, world)
+}
+
+@function """
+Half of a frame, and then a pause. The next frame counts, also when it is short.
+"""
+try_cut_frame(change out: Stdout, change world: Line::World) = none {
+    front: [u8; 16] = [1, 0, 0, 5, 12, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7]
+
+    each(front, (byte) -> Line::hear(world, byte))
+    world.now = world.now +% 21
+    Claims::claim(out, "half a frame is dropped after a pause ", is_heard(world, 46, 2))
+}
+
+@function """
+The last field of this greeting says that it is longer than the greeting itself.
+"""
+try_cut_greeting(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    cut: [u8; 8] = [0x22, 6, 0x12, 1, 0x0D, 0x1D, 4, 0]
+    Chip::send(world.chip, 5, 0x33, cut)
+    Line::carry(world)
+    Claims::claim(out, "a greeting that is cut is none ", length(world.chip.steps) == 0)
+}
+
+@function """
+The answer to the first try comes after the second one. It counts for nothing.
+"""
+try_old_answer(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    world.chip.is_mute = true
+    Chip::greet(world.chip, 2)
+    Line::pass_time(world, 2050)
+    has_two = world.chip.steps == [278 as u32, 278]
+    second = world.chip.asked
+    Chip::answer(world.chip, 278, second -% 1)
+    Line::carry(world)
+    is_deaf = length(world.chip.steps) == 2
+    Chip::answer(world.chip, 278, second)
+    Line::carry(world)
+    is_right = has_two and is_deaf and length(world.chip.steps) == 3
+    Claims::claim(out, "an old answer counts for nothing ", is_right)
+}
+
+@function """
+The second question for the network is due while the ESP32 has no room. It is none of the three
+tries until it goes out.
+"""
+try_full_line(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    Line::join(world)
+    world.chip.is_mute = true
+    Line::pass_time(world, 11_950)
+    _ = fill(world, 974)
+    _ = fill(world, 1)
+    world.now = world.now +% 50
+
+    for _ in 1..20 {
+        world.now = world.now +% 1
+        Line::carry(world)
+    }
+
+    is_calm = not ESPHosted::needs_reset(world.card, world.now)
+    before = length(world.chip.steps)
+    world.chip.is_mute = false
+    Line::pass_time(world, 1000)
+    is_kept = ESPHosted::is_open(world.card) and world.left == 0
+    Claims::claim(out, "a full line is no silence ", is_calm and is_kept)
+
+    Claims::claim(
+        out,
+        "the question goes out once there is room ",
+        length(world.chip.steps) > before,
+    )
+}
+
+@function """
+The answer to an earlier question says that the network is gone. It counts for nothing.
+"""
+try_old_look(change out: Stdout, change world: Line::World) = none {
+    Line::start(world)
+    Line::join(world)
+    world.chip.is_mute = true
+    Line::pass_time(world, 10_000)
+    world.chip.is_joined = false
+    Chip::answer(world.chip, 294, world.chip.asked -% 1)
+    Line::carry(world)
+    is_right = ESPHosted::is_open(world.card) and world.left == 0
+    Claims::claim(out, "neither does an old word about the network ", is_right)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: Line::World = world_memory
+
+    on start {
+        world.dice = Dice::Source { state = 11 }
+        try_joining(out, world)
+        try_packets(out, world)
+        try_damage(out, world)
+        try_credit(out, world)
+        try_leaving(out, world)
+        try_refusal(out, world)
+        try_silence(out, world)
+        try_looking(out, world)
+        try_full_line(out, world)
+        try_strangers(out, world)
+        Linux::exit(0)
+    }
+}

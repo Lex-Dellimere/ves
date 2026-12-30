@@ -1,0 +1,366 @@
+@module """
+One flight in the simulated air: the machine, its controller, its radio, and what went wrong.
+"""
+module Scene {
+    use Air
+    use Dice
+    use Flight
+    use Flight::Attitude
+    use Flight::Hold
+    use Flight::Mixer
+    use Flight::Motion
+    use Flight::Pilot
+    use RadioControl
+
+    @type """
+    believed is the worst error of the filter as the cosine of an angle, and jerk the mean change of
+    the power from one millisecond to the next. The sensor has a fresh measurement every
+    sensor_pace milliseconds, and of 100 answers so many get lost on their way. Of 1000 so many get
+    spoiled by a loose wire. Each 100 milliseconds a contact opens for as many answers as
+    harm_length says.
+    """
+    type Scene: record {
+        drone: Air::Drone
+        flight: Flight::Flight
+        weather: Air::Weather
+        dice: Dice::Source
+        now: u32
+        is_wire_cut: bool
+        sensor_pace: u32 ? 1..100
+        lost_answers: u32
+        spoiled_answers: u32
+        harm_length: u32
+        motion: Motion::Motion
+        believed: f32
+        jerk: Air::Value
+    } $ {
+        public
+    }
+
+    type Gust: f32 ? 0.0..100.0 $ {
+        public
+    }
+
+    @doc """
+    With propellers that are a little out of balance, in degrees a second at full power.
+    """
+    usual_shaking: Air::Value = 20.0 $ {
+        public
+    }
+
+    @doc """
+    The throttle that holds the height of this machine, a little more than half.
+    """
+    own_hover: Pilot::Hover = 516
+
+    @doc """
+    Cosines of 2, 4, 6, 10 and 15 degrees.
+    """
+    two_degrees: f32 = 0.99939 $ {
+        public
+    }
+
+    four_degrees: f32 = 0.99756 $ {
+        public
+    }
+
+    six_degrees: f32 = 0.99452 $ {
+        public
+    }
+
+    ten_degrees: f32 = 0.98481 $ {
+        public
+    }
+
+    fifteen_degrees: f32 = 0.96593
+
+    make_scene(seed: u32, gust: Gust) = Scene {
+        make_scene_with(Air::flat, own_hover, seed, gust)
+    } $ {
+        public
+    }
+
+    @function """
+    hover is what somebody has set, which may be wrong.
+    """
+    make_scene_with(ground: [Air::Vector; 3], hover: Pilot::Hover, seed: u32, gust: Gust) = Scene {
+        var dice: Dice::Source = Dice::Source { state = seed }
+        north: Air::Value = Air::draw_noise(dice) * gust * 0.1
+        east: Air::Value = Air::draw_noise(dice) * gust * 0.1
+
+        Scene {
+            drone = Air::make_drone(ground),
+            flight = Flight::make_flight(make_settings(hover), 1ms),
+            weather = Air::Weather {
+                gust = gust,
+                wind = [north, east, 0.0],
+                shaking = usual_shaking,
+            },
+            dice = dice,
+            now = 0,
+            is_wire_cut = false,
+            sensor_pace = 1,
+            lost_answers = 0,
+            spoiled_answers = 0,
+            harm_length = 0,
+            motion = Motion::Motion { turning = [0.0, 0.0, 0.0], push = [0.0, 0.0, 0.0] },
+            believed = 1.0,
+            jerk = 0.0,
+        }
+    } $ {
+        public
+    }
+
+    make_settings(hover: Pilot::Hover) = Flight::Settings {
+        Flight::Settings {
+            pilot = Pilot::Settings {
+                most_lean = 30.0,
+                most_turn = 180.0,
+                hover = hover,
+                patience = 500,
+                sinking = 300_000,
+            },
+            hold = Hold::usual,
+            largest_jump = 300.0,
+        }
+    }
+
+    @function """
+    Sticks from -1000 to 1000, the throttle from 0 to 1000, and the switch.
+    """
+    make_channels(
+        roll: i32,
+        pitch: i32,
+        throttle: i32,
+        yaw: i32,
+        is_on: bool,
+    ) = RadioControl::Channels {
+        switch: i32 = when is_on {
+            true -> 1811
+            false -> 172
+        }
+
+        sticks: [i32; 5] = [
+            992 +| roll *| 819 / 1000,
+            992 +| pitch *| 819 / 1000,
+            172 +| throttle *| 1639 / 1000,
+            992 +| yaw *| 819 / 1000,
+            switch,
+        ]
+
+        map(
+            0..15,
+            (index) -> when index {
+                0..4 -> clamp(sticks[index], RadioControl::Channel)
+                _ -> 992
+            },
+        )
+    } $ {
+        public
+    }
+
+    @function """
+    Flies on for some milliseconds. The radio speaks every 10 of them unless it is silent.
+    """
+    fly(change scene: Scene, channels: Maybe<RadioControl::Channels>, milliseconds: u32) = none {
+        for _ in 1..milliseconds {
+            when channels {
+                Some(sticks) if scene.now % 10 == 0 -> {
+                    Flight::hear(scene.flight, sticks)
+                }
+                _ -> none
+            }
+
+            pass_millisecond(scene)
+        }
+    } $ {
+        public
+    }
+
+    pass_millisecond(change scene: Scene) = none {
+        when scene.now % scene.sensor_pace {
+            0 -> scene.motion = Air::measure(scene.drone, scene.weather, scene.dice)
+            _ -> none
+        }
+
+        is_lost = scene.is_wire_cut or Dice::take_below(scene.dice, 100) < scene.lost_answers
+
+        heard: Maybe<Motion::Motion> = when is_lost {
+            true -> Nothing
+            false -> Some(pass_wire(scene))
+        }
+
+        last = scene.flight.motors.power
+        power = Flight::step(scene.flight, heard, scene.now)
+        note_jerk(scene, last, power)
+        Air::pass_millisecond(scene.drone, power, scene.weather, scene.dice)
+        scene.now = scene.now +% 1
+        note_faults(scene)
+    }
+
+    @function """
+    One turning and one push that can be anything stand in a spoiled answer.
+    """
+    pass_wire(change scene: Scene) = Motion::Motion {
+        var motion: Motion::Motion = scene.motion
+
+        when scene.now % 100 < scene.harm_length {
+            true -> motion = open_contact(motion, scene.now / 100)
+            false -> none
+        }
+
+        when scene.spoiled_answers {
+            0 -> ret motion
+            _ -> none
+        }
+
+        when Dice::take_below(scene.dice, 1000) < scene.spoiled_answers {
+            true -> none
+            false -> ret motion
+        }
+
+        axis = Dice::take_below(scene.dice, 3) as usize
+        turning: f32 = (Dice::take_below(scene.dice, 4000) as f32) - 2000.0
+        push: f32 = (Dice::take_below(scene.dice, 3200) as f32) * 0.01 - 16.0
+        motion.turning[axis % 3] = clamp(turning, Motion::Rate)
+        motion.push[axis % 3] = clamp(push, Motion::Push)
+
+        motion
+    }
+
+    @function """
+    The turning as the wire gives it while its contact is open: the bits in front of the cut stay,
+    and all behind it read as zeros or as ones, also those of the axes after it.
+    """
+    open_contact(motion: Motion::Motion, turn: u32) = Motion::Motion {
+        first: usize = (turn / 24 % 2) as usize
+        kept: u32 = turn % 12 + 1
+
+        fill: u16 = when turn / 12 % 2 {
+            0 -> 0
+            _ -> 0xFFFF
+        }
+
+        var cut: Motion::Motion = motion
+
+        for axis in 0..2 {
+            word = bits(clamp(motion.turning[axis] * 16.4, i16), u16)
+
+            mask: u16 = when (axis < first, axis == first) {
+                (true, _) -> 0xFFFF
+                (false, true) -> 0xFFFF << (16 - kept)
+                (false, false) -> 0
+            }
+
+            read = (word & mask) | (fill & (mask ^ 0xFFFF))
+            cut.turning[axis] = clamp((bits(read, i16) as f32) / 16.4, Motion::Rate)
+        }
+
+        cut
+    }
+
+    note_jerk(change scene: Scene, last: [Mixer::Power; 4], power: [Mixer::Power; 4]) = none {
+        greatest = max(map(0..3, (motor) -> count_between(last[motor], power[motor])))
+        scene.jerk = clamp(scene.jerk + ((greatest as f32) - scene.jerk) * 0.002, Air::Value)
+    }
+
+    count_between(one: Mixer::Power, other: Mixer::Power) = i32 -> max([one - other, other - one])
+
+    note_faults(change scene: Scene) = none {
+        down = Attitude::find_down(scene.flight.attitude)
+        seen = Air::compare_down(scene.drone, map(0..2, (axis) -> down[axis]))
+        scene.believed = min([scene.believed, seen])
+    }
+
+    @function """
+    Lies still until the rest values are there, and starts with the throttle up.
+    """
+    start(change scene: Scene) = none {
+        fly(scene, Some(make_channels(0, 0, 0, 0, false)), 600)
+        fly(scene, Some(make_channels(0, 0, 0, 0, true)), 200)
+        fly(scene, Some(make_channels(0, 0, 620, 0, true)), 1500)
+        scene.believed = 1.0
+    } $ {
+        public
+    }
+
+    climb_to(change scene: Scene, height: f32) = none {
+        for _ in 1..60 {
+            when scene.drone.height < height {
+                true -> fly(scene, Some(make_channels(0, 0, 650, 0, true)), 500)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    land_by_hand(change scene: Scene) = none {
+        for _ in 1..200 {
+            when scene.drone.height > 0.0 {
+                true -> fly(scene, Some(make_channels(0, 0, 480, 0, true)), 100)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Waits without a radio until the drone is down. Tells whether it came down upright, slower than
+    7 metres a second, and with its propellers turning.
+    """
+    lands_softly(change scene: Scene) = bool {
+        var last_speed: f32 = 0.0
+        var last_lean: f32 = 1.0
+        var is_turning: bool = false
+
+        for _ in 1..200_000 {
+            when scene.drone.height > 0.0 {
+                true -> {
+                    last_speed = scene.drone.speed[2]
+                    last_lean = find_lean(scene)
+                    is_turning = has_power(scene)
+                    fly(scene, Nothing, 1)
+                }
+                false -> none
+            }
+        }
+
+        is_soft = last_speed < 7.0 and last_lean > fifteen_degrees
+
+        scene.drone.height <= 0.0 and is_soft and is_turning
+    } $ {
+        public
+    }
+
+    @function """
+    Seen from the ground: the cosine of the lean.
+    """
+    find_lean(scene: Scene) = f32 {
+        scene.drone.turned[2][2]
+    } $ {
+        public
+    }
+
+    is_flying(scene: Scene) = bool {
+        scene.drone.height > 1.0
+    } $ {
+        public
+    }
+
+    has_power(scene: Scene) = bool {
+        any(scene.flight.motors.power, (power) -> power > 0)
+    } $ {
+        public
+    }
+
+    count(is_true: bool) = u32 {
+        when is_true {
+            true -> 1
+            false -> 0
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,297 @@
+module Thumb::Encoding::Registers {
+    use Machine::Registers::Allocation
+    use Machine::Secrecy::SecretCalls
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::State
+    use Work
+
+    type Bit: u32 ? 0..31 $ {
+        public
+    }
+
+    bit(register: u8) = u32 {
+        one: u32 = 1
+
+        one << clamp(register, Bit)
+    } $ {
+        public
+    }
+
+    start(change work: Work::Tables) = none {
+        work.thumb.here = 0
+        work.thumb.taken = 0
+        work.thumb.borrowed_count = 0
+        sweep_again(work)
+        keep_sweep(work)
+    } $ {
+        public
+    }
+
+    sweep_again(change work: Work::Tables) = none {
+        work.thumb.swept = 0
+
+        for register in 0..15 {
+            work.thumb.until[register] = 0
+        }
+    }
+
+    keep_sweep(change work: Work::Tables) = none {
+        work.thumb.kept_swept = work.thumb.swept
+
+        for register in 0..15 {
+            work.thumb.kept_until[register] = work.thumb.until[register]
+        }
+    }
+
+    go_back(change work: Work::Tables, place: u32) = none {
+        when work.thumb.kept_swept <= place {
+            true -> none
+            false -> {
+                sweep_again(work)
+
+                ret
+            }
+        }
+
+        work.thumb.swept = work.thumb.kept_swept
+
+        for register in 0..15 {
+            work.thumb.until[register] = work.thumb.kept_until[register]
+        }
+    }
+
+    enter(change work: Work::Tables, block: u32) = none {
+        place = work.shape.places[Shape::block_index(work, block)].first
+
+        when place +% 2 < work.thumb.swept {
+            true -> go_back(work, place)
+            false -> none
+        }
+
+        when place > work.thumb.swept {
+            true -> keep_sweep(work)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    reach(change work: Work::Tables, place: u32) = none {
+        work.thumb.here = place
+        work.thumb.taken = 0
+
+        for start in work.thumb.swept..(place +% 1) {
+            when start < length(work.registers.heads) {
+                true -> hold_all(work, work.registers.heads[start])
+                false -> none
+            }
+        }
+
+        work.thumb.swept = place +% 2
+    } $ {
+        public
+    }
+
+    hold_all(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 1..2_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            value = work.shape.values[at -% 1]
+
+            when value.location {
+                1..16 -> {
+                    register = value.location -% 1
+                    held = work.thumb.until[register]
+                    work.thumb.until[register] = max([held, value.end])
+                }
+                _ -> none
+            }
+
+            work.registers.nexts[at -% 1]
+        }
+    }
+
+    is_free(work: Work::Tables, register: u8) = bool {
+        is_taken = (work.thumb.taken & bit(register)) != 0
+        is_ours = register < 4 or Allocation::has(work.registers.used, register)
+
+        is_ours and not is_taken and work.thumb.until[register] < work.thumb.here
+    } $ {
+        public
+    }
+
+    hold(change work: Work::Tables, register: u8) = none {
+        work.thumb.taken = work.thumb.taken | bit(register)
+    } $ {
+        public
+    }
+
+    spare(change work: Work::Tables) = u8 {
+        for register in 0..7 {
+            low: u8 = register as u8
+
+            when is_free(work, low) {
+                true -> {
+                    hold(work, low)
+
+                    ret low
+                }
+                false -> none
+            }
+        }
+
+        far_spare(work)
+    } $ {
+        public
+    }
+
+    far_spare(change work: Work::Tables) = u8 {
+        is_taken = (work.thumb.taken & bit(Encoder::spare_register)) != 0
+
+        when is_taken {
+            false -> {
+                hold(work, Encoder::spare_register)
+                Encoder::spare_register
+            }
+            true -> last_spare(work)
+        }
+    } $ {
+        public
+    }
+
+    last_spare(change work: Work::Tables) = u8 {
+        is_taken = (work.thumb.taken & bit(Encoder::link)) != 0
+
+        when is_taken or SecretCalls::holds(work, work.shape.function) {
+            true -> borrow(work)
+            false -> {
+                hold(work, Encoder::link)
+                work.thumb.uses_link = true
+                Encoder::link
+            }
+        }
+    }
+
+    borrow(change work: Work::Tables) = u8 {
+        for index in 1..work.thumb.borrowed_count {
+            again = work.thumb.borrowed[index -% 1]
+
+            when work.thumb.taken & bit(again) {
+                0 -> {
+                    hold(work, again)
+
+                    ret again
+                }
+                _ -> none
+            }
+        }
+
+        for register in 0..11 {
+            candidate: u8 = register as u8
+            is_ours = candidate < 4 or Allocation::has(work.registers.used, candidate)
+            is_taken = (work.thumb.taken & bit(candidate)) != 0
+
+            when is_ours and not is_taken and not is_touched(work, candidate) {
+                true -> {
+                    hold(work, candidate)
+                    Encoder::pair(work, 0xF84D, 0x0D04 | (register as u32 *% 4096))
+                    note_pushed(work, 4)
+                    place = work.thumb.borrowed_count
+                    work.thumb.borrowed[place] = candidate
+                    work.thumb.borrowed_count = place +% 1
+
+                    ret candidate
+                }
+                false -> none
+            }
+        }
+
+        work.thumb.failed = true
+
+        0
+    }
+
+    note_pushed(change work: Work::Tables, size: u32) = none {
+        whole = work.thumb.pushed +% size
+        work.thumb.pushed = whole
+        work.thumb.most_pushed = max([work.thumb.most_pushed, whole])
+    } $ {
+        public
+    }
+
+    is_touched(work: Work::Tables, register: u8) = bool {
+        for (index, value) in enumerate(work.shape.values) {
+            when value.location == register +% 1 {
+                true -> when touches(work, value, wrap(index, u32)) {
+                    true -> ret true
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    touches(work: Work::Tables, value: Shape::Value, index: u32) = bool {
+        when work.shape.first +% index == work.thumb.current {
+            true -> ret true
+            false -> none
+        }
+
+        _ = for _ in 1..10_000_000, reduce at: u32 = value.uses {
+            when at {
+                0 -> ret false
+                _ -> none
+            }
+
+            held = work.shape.uses[at]
+
+            when held.user == work.thumb.current {
+                true -> ret true
+                false -> held.next
+            }
+        }
+
+        false
+    }
+
+    give_back(change work: Work::Tables) = none {
+        count = work.thumb.borrowed_count
+
+        for back in 1..count {
+            register = work.thumb.borrowed[count -% back]
+            Encoder::pair(work, 0xF85D, 0x0B04 | ((register as u32) *% 4096))
+            work.thumb.pushed = work.thumb.pushed -% 4
+        }
+
+        work.thumb.borrowed_count = 0
+    } $ {
+        public
+    }
+
+    low_spare(change work: Work::Tables) = Maybe<u8> {
+        for register in 0..7 {
+            low: u8 = register as u8
+
+            when is_free(work, low) {
+                true -> {
+                    hold(work, low)
+
+                    ret Some(low)
+                }
+                false -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+}

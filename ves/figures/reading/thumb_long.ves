@@ -1,0 +1,263 @@
+module Figures::Reading::ThumbLong {
+    use Figures::Counting::Steps
+    use Figures::Reading::ThumbReader
+    use Thumb::Encoding::Immediates
+    use Work
+
+    stack: u32 = 13
+
+    unread: Steps::Step = Steps::of_kind(4, Unread)
+    passes: Steps::Step = Steps::passing(4)
+
+    read(work: Work::Tables, at: u32, first: u32) = Steps::Step {
+        second = Steps::half_at(work, at +% 2)
+
+        when ThumbReader::is_for_coprocessor(first, second) {
+            true -> ret passes
+            false -> none
+        }
+
+        when first {
+            0xE800..0xE9FF -> when first & 0x40 {
+                0 -> many_registers(first, second)
+                _ -> two_registers(first, second)
+            }
+            0xEA00..0xEBFF -> between_registers(first, second)
+            0xEC00..0xEFFF -> float_step(first, second)
+            0xFE80..0xFE8F -> float_step(first, second)
+            0xFEC0..0xFECF -> float_step(first, second)
+            0xF000..0xF7FF -> when second & 0x8000 {
+                0 -> with_number(first, second)
+                _ -> jump(work, at, first, second)
+            }
+            0xF800..0xF9FF -> one_register(work, at, first, second)
+            0xFA00..0xFBFF -> plain_result((second >> 8) & 15)
+            _ -> unread
+        }
+    } $ {
+        public
+    }
+
+    many_registers(first: u32, second: u32) = Steps::Step {
+        base = first & 15
+        writes_base = (first & 0x20) != 0
+        loads = (first & 0x10) != 0
+        names_place = (second & 0x8000) != 0
+
+        when (base, first & 0x180, loads, writes_base) {
+            (13, 0x100, false, true) -> {
+                Steps::pushing(4, ThumbReader::count_bits(second) *% 4)
+            }
+            (13, 0x80, true, true) -> {
+                ThumbReader::give_back(4, ThumbReader::count_bits(second), names_place)
+            }
+            _ -> when (loads and names_place) or (base == stack and writes_base) {
+                true -> unread
+                false -> passes
+            }
+        }
+    }
+
+    two_registers(first: u32, second: u32) = Steps::Step {
+        writes_base = (first & 0x20) != 0 and (first & 15) == stack
+        is_table = (first & 0x1F0) == 0xD0 and (second & 0xFFE0) == 0xF000
+
+        when writes_base or is_table {
+            true -> unread
+            false -> passes
+        }
+    }
+
+    between_registers(first: u32, second: u32) = Steps::Step {
+        to = (second >> 8) & 15
+        from = first & 15
+        has_turn = (second & 0x70F0) != 0
+        register: u8 = wrap(second, u8) & 15
+
+        when (to, from, (first >> 5) & 15, has_turn) {
+            (13, 13, 8, false) -> Steps::moving_stack(4, register, false)
+            (13, 13, 13, false) -> Steps::moving_stack(4, register, true)
+            _ -> plain_result(to)
+        }
+    }
+
+    plain_result(to: u32) = Steps::Step {
+        when to {
+            ^stack -> unread
+            _ -> passes
+        }
+    }
+
+    float_step(first: u32, second: u32) = Steps::Step {
+        var step: Steps::Step = float_move(first, second)
+        step.is_float = true
+
+        step
+    }
+
+    float_move(first: u32, second: u32) = Steps::Step {
+        count = (second & 0xFF) *% 4
+        is_move = (first & 0xFE00) == 0xEC00 and (first & 0x1E0) != 0x40
+        writes_base = is_move and (first & 0x20) != 0 and (first & 15) == stack
+
+        when (writes_base, first & 0x1B0) {
+            (true, 0x120) -> Steps::pushing(4, count)
+            (true, 0xB0) -> Steps::pushing(4, 0 -% count)
+            _ -> when writes_base {
+                true -> unread
+                false -> passes
+            }
+        }
+    }
+
+    turned(value: u32, by: u32) = u32 {
+        when by & 31 {
+            0 -> value
+            _ -> (value >> (by & 31)) | (value << ((32 -% by) & 31))
+        }
+    }
+
+    expanded(field: u32) = u32 {
+        low = field & 0xFF
+
+        when (field >> 8) & 15 {
+            0 -> low
+            1 -> low *% 0x0001_0001
+            2 -> low *% 0x0100_0100
+            3 -> low *% 0x0101_0101
+            _ -> turned(0x80 | (field & 0x7F), (field >> 7) & 31)
+        }
+    }
+
+    with_number(first: u32, second: u32) = Steps::Step {
+        field = ((first & 0x400) *% 2) | ((second >> 4) & 0x700) | (second & 0xFF)
+        register: u8 = wrap(second >> 8, u8) & 15
+
+        when first & 0x200 {
+            0 -> with_wide_number(first, register, expanded(field))
+            _ -> with_plain_number(first, register, field)
+        }
+    }
+
+    with_wide_number(first: u32, to: u8, number: u32) = Steps::Step {
+        when ((first >> 5) & 15, first & 15, to) {
+            (2, 15, 0..12) -> Steps::loading(4, WholeLoad, to, number)
+            (3, 15, 0..12) -> Steps::loading(4, WholeLoad, to, Immediates::opposite(number))
+            (8, 13, 13) -> Steps::pushing(4, 0 -% number)
+            (13, 13, 13) -> Steps::pushing(4, number)
+            _ -> plain_result(to)
+        }
+    }
+
+    with_plain_number(first: u32, to: u8, field: u32) = Steps::Step {
+        whole = ((first & 15) *% 4096) | field
+
+        when ((first >> 4) & 15, first & 0x100, first & 15, to) {
+            (0, 0, 13, 13) -> Steps::pushing(4, 0 -% field)
+            (10, 0, 13, 13) -> Steps::pushing(4, field)
+            (4, 0, _, 0..12) -> Steps::loading(4, WholeLoad, to, whole)
+            (12, 0, _, 0..12) -> Steps::loading(4, HighLoad, to, whole)
+            _ -> plain_result(to)
+        }
+    }
+
+    far_target(at: u32, first: u32, second: u32) = u32 {
+        sign: u32 = (first >> 10) & 1
+        one: u32 = (((second >> 13) & 1) ^ sign) ^ 1
+        two: u32 = (((second >> 11) & 1) ^ sign) ^ 1
+        high = (one *% 0x80_0000) | (two *% 0x40_0000)
+        middle = (first & 0x3FF) *% 0x1000
+        lower = (second & 0x7FF) *% 2
+
+        (at +% 4) +% (((high | middle) | lower) -% (sign *% 0x100_0000))
+    } $ {
+        public
+    }
+
+    jump(work: Work::Tables, at: u32, first: u32, second: u32) = Steps::Step {
+        when second & 0xD000 {
+            0xD000 -> Steps::of_kind(4, Calls)
+            0x9000 -> Steps::going(4, Jumps, far_target(at, first, second))
+            0x8000 -> when (first >> 6) & 15 {
+                14..15 -> special(work, at, first, second)
+                _ -> {
+                    sign: u32 = (first >> 10) & 1
+                    one: u32 = (second >> 13) & 1
+                    two: u32 = (second >> 11) & 1
+                    lower = (second & 0x7FF) *% 2
+                    high = (two *% 0x8_0000) | (one *% 0x4_0000)
+                    middle = (first & 0x3F) *% 0x1000
+                    distance = ((high | middle) | lower) -% (sign *% 0x10_0000)
+                    Steps::going(4, Branches, (at +% 4) +% distance)
+                }
+            }
+            _ -> unread
+        }
+    }
+
+    special(work: Work::Tables, at: u32, first: u32, second: u32) = Steps::Step {
+        sets_stack = (first & 0xFFF0) == 0xF380 and second == 0x8808
+        leaves = (Steps::half_at(work, at +% 4) & 0xFF87) == 0x4700
+
+        when sets_stack and leaves {
+            true -> ret Steps::of_kind(6, Stops)
+            false -> none
+        }
+
+        when (first, second & 0xFF) {
+            (0xF7F0, _) -> Steps::of_kind(4, Stops)
+            (0xF380..0xF39F, 8..9) -> unread
+            _ -> passes
+        }
+    }
+
+    one_register(work: Work::Tables, at: u32, first: u32, second: u32) = Steps::Step {
+        base = first & 15
+        to: u8 = wrap(second >> 12, u8) & 15
+        is_far = (first & 0x80) != 0
+        loads = (first & 0x10) != 0
+        is_word = (first & 0x160) == 0x40
+
+        when (base, loads and is_word, is_far, to) {
+            (15, true, true, 0..12) -> {
+                place = ((at +% 4) & 0xFFFF_FFFC) +% (second & 0xFFF)
+
+                ret Steps::loading_literal(work, 4, to, place)
+            }
+            _ -> none
+        }
+
+        moves_base = not is_far and base != 15 and (second & 0x900) == 0x900
+
+        when (moves_base and base == stack, loads, to) {
+            (true, _, 15) -> move_base(second, loads)
+            (true, true, 13) -> unread
+            (true, false, 13) -> unread
+            (true, _, 0..12) -> move_base(second, false)
+            (true, _, 14) -> move_base(second, false)
+            (false, true, 13) -> unread
+            (false, true, 15) -> when is_word {
+                true -> unread
+                false -> passes
+            }
+            _ -> passes
+        }
+    }
+
+    move_base(second: u32, returns: bool) = Steps::Step {
+        size = second & 0xFF
+        var step: Steps::Step = Steps::passing(4)
+
+        step.pushed = when second & 0x200 {
+            0 -> size
+            _ -> 0 -% size
+        }
+
+        step.kind = when returns {
+            true -> Returns
+            false -> Passes
+        }
+
+        step
+    }
+}

@@ -1,0 +1,350 @@
+@module """
+Pipes, sockets and waiting for several of them at once, for a program that talks to other programs.
+"""
+module Linux::Handles {
+    use SystemCalls
+    use ToolCalls
+
+    word_size: usize = when usize::high > 0xFFFF_FFFF {
+        true -> 8
+        false -> 4
+    }
+
+    call_3(number: usize, first: usize, second: usize, third: usize) = i64 {
+        Native::system_call(number, first, second, third, 0, 0, 0)
+    }
+
+    @doc """
+    Stands for no handle.
+    """
+    none_open: usize = 0xFFFF_FFFF $ {
+        public
+    }
+
+    @function """
+    Makes an empty file for writing, in place of the one at this path. none_open: the system
+    refuses.
+    """
+    create(path: [u8; ..4096]) = usize {
+        opened = Linux::open_new(path, 0x8_0241, 0x1B6)
+
+        when opened < 0 {
+            true -> none_open
+            false -> wrap(opened, usize)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a file for reading. none_open: there is none, or the system refuses.
+    """
+    open_file(path: [u8; ..4096]) = usize {
+        opened = Linux::open(path, 0x8_0000)
+
+        when opened < 0 {
+            true -> none_open
+            false -> wrap(opened, usize)
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    The two ends of a pipe or of a socket pair. What goes in at one end comes out at the other.
+    """
+    type Ends: record {
+        is_open: bool
+        reading: usize
+        writing: usize
+    } $ {
+        public
+    }
+
+    ends_of(handles: [u32; 2], result: i64) = Ends {
+        when result {
+            0 -> Ends { is_open = true, reading = handles[0], writing = handles[1] }
+            _ -> Ends { is_open = false, reading = none_open, writing = none_open }
+        }
+    }
+
+    @function """
+    Makes a pipe whose ends close when this process runs another program.
+    """
+    make_pipe() = Ends {
+        var handles: [u32; 2] = [0, 0]
+        result = call_3(SystemCalls::pipe_call, bits(ref handles, usize), 0x8_0000, 0)
+
+        ends_of(handles, result)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes two joined sockets. Each end reads what the other one writes.
+    """
+    make_sockets() = Ends {
+        var handles: [u32; 2] = [0, 0]
+
+        result = Native::system_call(
+            ToolCalls::socket_pair_call,
+            1,
+            0x8_0001,
+            0,
+            bits(ref handles, usize),
+            0,
+            0,
+        )
+
+        ends_of(handles, result)
+    } $ {
+        public
+    }
+
+    @function """
+    Closes a handle and forgets it.
+    """
+    close(change handle: usize) = none {
+        when handle == none_open {
+            true -> none
+            false -> {
+                _ = call_3(SystemCalls::close_call, handle, 0, 0)
+                handle = none_open
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Closes every handle but the first three and one more. A copy of this process calls it, so that
+    it holds no end of a pipe open that others wait for.
+    """
+    close_others(but: usize) = none {
+        for handle in 3..1023 {
+            when handle == but {
+                true -> none
+                false -> {
+                    _ = call_3(SystemCalls::close_call, handle, 0, 0)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether two of the first ten handles lead to the same file, pipe or terminal.
+    """
+    is_one_place(first: u8, second: u8) = bool {
+        var one: [u8; 256] = map(0..255, (_) -> 0)
+        var other: [u8; 256] = map(0..255, (_) -> 0)
+        size = read_place(first, one)
+
+        size > 0 and size == read_place(second, other) and one == other
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether one of the first ten handles leads to a terminal.
+    """
+    is_terminal(handle: u8) = bool {
+        var place: [u8; 256] = map(0..255, (_) -> 0)
+        size = read_place(handle, place)
+
+        size > 0 and (begins(place, "/dev/pts/") or begins(place, "/dev/tty"))
+    } $ {
+        public
+    }
+
+    begins(place: [u8; 256], beginning: [u8; ..16]) = bool {
+        all(0..(length(beginning) - 1), (at) -> place[at] == beginning[at])
+    }
+
+    read_place(handle: u8, change place: [u8; 256]) = i64 {
+        var name: Bounded<u8, 32> = Bounded("/proc/self/fd/")
+        Bounded::append(name, 0x30 + (handle % 10))
+        Bounded::append(name, 0)
+        address = bits(ref name, usize) +% word_size
+        here: usize = 0xFFFF_FF9C
+        room = bits(ref place, usize)
+
+        Native::system_call(SystemCalls::link_call, here, address, room, 256, 0, 0)
+    }
+
+    @function """
+    Makes reads and writes of a handle give up at once when they would have to wait.
+    """
+    never_wait(handle: usize) = none {
+        _ = call_3(ToolCalls::handle_call, handle, 4, 0x800)
+    } $ {
+        public
+    }
+
+    @function """
+    Keeps a handle open in a program that this process turns into.
+    """
+    keep_open(handle: usize) = none {
+        _ = call_3(ToolCalls::handle_call, handle, 2, 0)
+    } $ {
+        public
+    }
+
+    @type """
+    What came of reading or writing: a number of bytes, nothing yet, or the end.
+    """
+    type Moved: choice -> u8 {
+        Bytes: usize
+        NotNow
+        Ended
+    } $ {
+        public
+    }
+
+    moved(result: i64) = Moved {
+        when result {
+            1..9_223_372_036_854_775_807 -> Bytes(wrap(result, usize))
+            -4 -> NotNow
+            -11 -> NotNow
+            _ -> Ended
+        }
+    }
+
+    @function """
+    Reads what has come through a handle and adds it to a list, up to most bytes and up to the room
+    the list has left.
+    """
+    read(handle: usize, change list: Bounded<u8, n>, most: usize) = Moved {
+        count = length(list)
+        room: usize = min([n -| count, most])
+
+        when room {
+            0 -> ret NotNow
+            _ -> none
+        }
+
+        address = bits(ref list, usize) +% word_size +% count
+        result = moved(call_3(SystemCalls::read_call, handle, address, room))
+
+        when result {
+            Bytes(size) -> Native::store_word(bits(ref list, usize), count +% size)
+            _ -> none
+        }
+
+        result
+    } $ {
+        public
+    }
+
+    @function """
+    Writes bytes from a place in a list on, and at most a number of them. Bytes says how many went.
+    """
+    write(handle: usize, list: [u8; ..1_073_741_824], start: usize, most: usize) = Moved {
+        when start < length(list) {
+            true -> none
+            false -> ret NotNow
+        }
+
+        address = bits(ref list, usize) +% start
+        count = min([length(list) -% start, most])
+
+        moved(call_3(SystemCalls::write_call, handle, address, count))
+    } $ {
+        public
+    }
+
+    @type """
+    A handle to wait for. wanted and got are sums of can_read, can_write and has_closed.
+    """
+    type Watched: record {
+        handle: u32
+        wanted: u16
+        got: u16
+    } $ {
+        public
+    }
+
+    @doc """
+    Asks watch to wake when a handle has something to read.
+    """
+    can_read: u16 = 1 $ {
+        public
+    }
+
+    @doc """
+    Asks watch to wake when a handle takes bytes.
+    """
+    can_write: u16 = 4 $ {
+        public
+    }
+
+    @doc """
+    How many bytes a pipe that can be written to takes without waiting.
+    """
+    sure_room: usize = 4096 $ {
+        public
+    }
+
+    @doc """
+    The answer that the other side has closed a handle.
+    """
+    has_closed: u16 = 16 $ {
+        public
+    }
+
+    @function """
+    Adds a handle to a list to wait for, unless it is none_open.
+    """
+    watch(change list: Bounded<Watched, 32>, handle: usize, wanted: u16) = none {
+        when handle != none_open and length(list) < 32 {
+            true -> Bounded::append(
+                list,
+                Watched { handle = wrap(handle, u32), wanted = wanted, got = 0 },
+            )
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    clear(change list: Bounded<Watched, 32>) = none {
+        for index in 0..(length(list) - 1) {
+            list[index].got = 0
+        }
+    }
+
+    @function """
+    Waits until something happened to one of the handles, or until a number of milliseconds is over.
+    Every got is set.
+    """
+    wait_for_any(change list: Bounded<Watched, 32>, milliseconds: u32) = none {
+        var time: [u64; 2] = [milliseconds / 1000, (milliseconds % 1000) * 1_000_000]
+        address = bits(ref list, usize) +% word_size
+        until = bits(ref time, usize)
+        found = Native::system_call(SystemCalls::pause_call, address, length(list), until, 0, 0, 0)
+
+        when found {
+            1..32 -> none
+            _ -> clear(list)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says what happened to a handle in the last wait.
+    """
+    state_of(list: Bounded<Watched, 32>, handle: usize) = u16 {
+        for held in list {
+            when held.handle == handle {
+                true -> ret held.got
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+}

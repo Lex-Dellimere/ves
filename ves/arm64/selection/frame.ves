@@ -1,0 +1,329 @@
+module Arm64::Selection::Frame {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Numbers
+    use Arm64::Encoding::Writer
+    use Check::Typing::Types
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Registers::Moves
+    use Machine::Registers::Shape
+    use Work
+
+    word: u32 = 8
+
+    most_in_registers: u32 = 8 $ {
+        public
+    }
+
+    most_in_one_step: u32 = 504
+    most_for_one: u32 = 240
+
+    in_memory(distance: u32) = Moves::Place {
+        Moves::Place { is_memory = true, register = Encoder::stack, distance = distance }
+    } $ {
+        public
+    }
+
+    argument_room(work: Work::Tables) = u32 {
+        for index in 0..(length(work.shape.values) - 1), reduce most: u32 = 0 {
+            operation = work.program.operations[index +% work.shape.first]
+            is_call = operation.kind == Call and work.shape.values[index].role == Plain
+
+            when is_call and operation.second > most_in_registers {
+                true -> max([most, (operation.second -| most_in_registers) *% word])
+                false -> most
+            }
+        }
+    }
+
+    count_saved(work: Work::Tables) = u32 {
+        held = count(0..31, (register) -> Allocation::has(work.registers.used, register))
+
+        when work.arm64.saves_link {
+            true -> (held + 1) as u32
+            false -> held as u32
+        }
+    }
+
+    round_up(size: u32, align: u64) = u32 -> wrap(Types::round_up(size, align), u32)
+
+    place_slots(change work: Work::Tables, start: u32) = u32 {
+        held = work.program.functions[work.shape.function]
+        Bounded::clear(work.arm64.slot_places)
+
+        for index in 0..(held.slot_count - 1), reduce at: u32 = start {
+            slot = work.program.slots[index +% held.first_slot]
+            place = round_up(at, max([slot.align, 1]))
+            Bounded::append(work.arm64.slot_places, place)
+            place +% wrap(slot.size, u32)
+        }
+    }
+
+    lay_out(change work: Work::Tables) = none {
+        room = argument_room(work)
+        saved = count_saved(work)
+        spills = work.registers.spill_count *% word
+        saved_size = round_up(saved *% word, 16)
+        work.arm64.saved_size = saved_size
+        first_end = place_slots(work, saved_size +% spills)
+        whole = round_up(first_end, 16)
+
+        most = when saved {
+            1 -> most_for_one
+            _ -> most_in_one_step
+        }
+
+        work.arm64.saved_first = room == 0 and saved > 0 and whole <= most
+
+        when work.arm64.saved_first {
+            true -> {
+                work.arm64.spill_base = saved_size
+                work.arm64.size = whole -% saved_size
+            }
+            false -> {
+                work.arm64.spill_base = room
+                end = place_slots(work, room +% spills)
+                work.arm64.size = round_up(end, 16)
+            }
+        }
+    } $ {
+        public
+    }
+
+    total(work: Work::Tables) = u32 {
+        work.arm64.size +% work.arm64.saved_size
+    } $ {
+        public
+    }
+
+    slot_distance(work: Work::Tables, slot: u64) = u32 {
+        first = work.program.functions[work.shape.function].first_slot
+
+        work.arm64.slot_places[slot -% first]
+    } $ {
+        public
+    }
+
+    location(work: Work::Tables, value: u32) = Moves::Place {
+        held = work.shape.values[Shape::index_of(work, value)].location
+
+        when held {
+            0..32 -> Moves::in_register(wrap(held -% 1, u8))
+            _ -> {
+                number = held -% Allocation::first_spill
+                in_memory(work.arm64.spill_base +% (number *% word))
+            }
+        }
+    } $ {
+        public
+    }
+
+    arrival(work: Work::Tables, index: u32) = Moves::Place {
+        when index {
+            0..7 -> Moves::in_register(wrap(index, u8))
+            _ -> in_memory(total(work) +% ((index -| most_in_registers) *% word))
+        }
+    } $ {
+        public
+    }
+
+    departure(index: u32) = Moves::Place {
+        when index {
+            0..7 -> Moves::in_register(wrap(index, u8))
+            _ -> in_memory((index -| most_in_registers) *% word)
+        }
+    } $ {
+        public
+    }
+
+    access(is_load: bool) = Encoder::Access {
+        Encoder::Access { size = 3, is_load = is_load, is_signed = false }
+    } $ {
+        public
+    }
+
+    reach(change work: Work::Tables, register: u8, distance: u32, is_load: bool) = none {
+        when Writer::reaches(3, distance) {
+            true -> Writer::near(work, access(is_load), register, Encoder::stack, distance)
+            false -> {
+                base = when (is_load, register) {
+                    (true, _) -> register
+                    (false, ^Encoder::third_spare) -> Encoder::second_spare
+                    _ -> Encoder::third_spare
+                }
+
+                Numbers::add(work, base, Encoder::stack, distance & 0xFFFF_F000)
+                Writer::near(work, access(is_load), register, base, distance & 0xFFF)
+            }
+        }
+    } $ {
+        public
+    }
+
+    link_place(work: Work::Tables) = Moves::Place {
+        when (work.arm64.saves_link, work.arm64.saved_first) {
+            (false, _) -> Moves::in_register(Encoder::link)
+            (true, true) -> in_memory(0)
+            (true, false) -> in_memory(work.arm64.size)
+        }
+    } $ {
+        public
+    }
+
+    type Pair: record {
+        first: u8
+        second: u8
+        place: u32
+    }
+
+    saved_pairs(work: Work::Tables) = Bounded<Pair, 8> {
+        var pairs: Bounded<Pair, 8> = Bounded()
+        var waiting: u8 = Encoder::no_register
+
+        when work.arm64.saves_link {
+            true -> waiting = Encoder::link
+            false -> none
+        }
+
+        for register in 0..31 {
+            when Allocation::has(work.registers.used, register) {
+                true -> when waiting {
+                    ^Encoder::no_register -> waiting = register as u8
+                    _ -> {
+                        place: u32 = (length(pairs) * 16) as u32
+                        pair = Pair { first = waiting, second = register as u8, place = place }
+                        Bounded::append(pairs, pair)
+                        waiting = Encoder::no_register
+                    }
+                }
+                false -> none
+            }
+        }
+
+        when waiting {
+            ^Encoder::no_register -> none
+            _ -> {
+                place: u32 = (length(pairs) * 16) as u32
+                pair = Pair { first = waiting, second = Encoder::no_register, place = place }
+                Bounded::append(pairs, pair)
+            }
+        }
+
+        pairs
+    }
+
+    step_size(work: Work::Tables) = u32 {
+        when work.arm64.saved_first {
+            true -> total(work)
+            false -> work.arm64.saved_size
+        }
+    }
+
+    move_pair(change work: Work::Tables, pair: Pair, is_load: bool) = none {
+        units: u32 = pair.place / word
+
+        when pair.second {
+            ^Encoder::no_register -> {
+                code = Encoder::near_access(access(is_load), units)
+                Writer::put(work, Encoder::registers(code, pair.first, Encoder::stack, 0))
+            }
+            _ -> {
+                code = Encoder::pair_access(access(is_load), AtDistance, units, pair.second)
+                Writer::put(work, Encoder::registers(code, pair.first, Encoder::stack, 0))
+            }
+        }
+    }
+
+    step_pair(change work: Work::Tables, pair: Pair, is_load: bool) = none {
+        size = step_size(work)
+
+        distance = when is_load {
+            true -> size
+            false -> 0 -% size
+        }
+
+        plain_units: u32 = size / word
+        minus_units: u32 = 0 -% plain_units
+
+        units = when is_load {
+            true -> plain_units
+            false -> minus_units
+        }
+
+        place: Encoder::PairPlace = when is_load {
+            true -> AfterStep
+            false -> BeforeStep
+        }
+
+        code = when pair.second {
+            ^Encoder::no_register -> {
+                Encoder::stepped_access(access(is_load), distance, not is_load)
+            }
+            _ -> Encoder::pair_access(access(is_load), place, units, pair.second)
+        }
+
+        Writer::put(work, Encoder::registers(code, pair.first, Encoder::stack, 0))
+    }
+
+    open(change work: Work::Tables) = none {
+        pairs = saved_pairs(work)
+
+        for (index, pair) in enumerate(pairs) {
+            when index {
+                0 -> step_pair(work, pair, false)
+                _ -> move_pair(work, pair, false)
+            }
+        }
+
+        when work.arm64.saved_first {
+            true -> none
+            false -> Numbers::add(
+                work,
+                Encoder::stack,
+                Encoder::stack,
+                0 -% (work.arm64.size as u64),
+            )
+        }
+
+        Writer::seal(work)
+    } $ {
+        public
+    }
+
+    close(change work: Work::Tables) = none {
+        when work.arm64.saved_first {
+            true -> none
+            false -> Numbers::add(work, Encoder::stack, Encoder::stack, work.arm64.size)
+        }
+
+        pairs = saved_pairs(work)
+        amount: u32 = length(pairs)
+
+        for back in 1..amount {
+            pair = pairs[amount -% back]
+
+            when back == amount {
+                true -> step_pair(work, pair, true)
+                false -> move_pair(work, pair, true)
+            }
+        }
+
+        Writer::seal(work)
+    } $ {
+        public
+    }
+
+    leave(change work: Work::Tables) = none {
+        close(work)
+        Writer::put(work, Encoder::go_back)
+        Writer::seal(work)
+    } $ {
+        public
+    }
+
+    is_empty(work: Work::Tables) = bool {
+        total(work) == 0
+    } $ {
+        public
+    }
+}

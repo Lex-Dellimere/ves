@@ -1,0 +1,267 @@
+module LSP::Looking::Calling {
+    use LSP::Protocol::Answers
+    use LSP::Desk
+    use LSP::Looking::Index
+    use LSP::Protocol::JSON
+    use LSP::Protocol::Locations
+    use LSP::Looking::Outlining
+    use LSP::Protocol::Page
+    use LSP::Looking::Pointing
+
+    can_call(kind: Index::SymbolKind) = bool {
+        when kind {
+            FunctionSymbol -> true
+            GeneratorSymbol -> true
+            ReactionSymbol -> true
+            ValueSymbol -> true
+            _ -> false
+        }
+    }
+
+    holder(index: Index::Table, file: u32, offset: u32) = u32 {
+        held = index.files[file]
+        first = held.symbols
+
+        for number in first..((first +| held.symbol_count) - 1), reduce best: u32 = 0 {
+            symbol = index.symbols[number]
+            holds = symbol.whole_start <= offset and offset <= symbol.whole_end
+
+            when holds and can_call(symbol.kind) {
+                true -> number as u32
+                false -> best
+            }
+        }
+    } $ {
+        public
+    }
+
+    prepare(change desk: Desk::Table, index: Index::Table, change out: Stdout, params: u32) = none {
+        point = Pointing::find(desk, index, params)
+        named = index.symbols[point.symbol].kind
+
+        number = when can_call(named) {
+            true -> point.symbol
+            false -> holder(index, point.file, point.offset)
+        }
+
+        Answers::start_result(desk.page, desk.id)
+        Locations::forget(desk.cursor)
+
+        when number == 0 or not point.has_file {
+            true -> Page::word(desk.page, "null")
+            false -> {
+                Page::open_list(desk.page)
+                write_item(desk, index, number)
+                Page::close_list(desk.page)
+            }
+        }
+
+        Answers::send(desk.page, out)
+    } $ {
+        public
+    }
+
+    write_item(change desk: Desk::Table, index: Index::Table, number: u32) = none {
+        symbol = index.symbols[number]
+        owner = index.symbols[symbol.owner].word
+        Page::open_object(desk.page)
+        Page::name(desk.page, "name")
+        Page::letters(desk.page, index.letters, symbol.word.start, symbol.word.count)
+        Page::name(desk.page, "detail")
+        Page::letters(desk.page, index.letters, owner.start, owner.count)
+        Page::name(desk.page, "kind")
+        Page::number(desk.page, Outlining::shown_kind(symbol))
+        Page::name(desk.page, "uri")
+        Locations::write_file(desk.page, index, desk.documents, symbol.file)
+        Page::name(desk.page, "range")
+        write_range(desk, index, symbol.file, symbol.whole_start, symbol.whole_end)
+        Page::name(desk.page, "selectionRange")
+        write_range(desk, index, symbol.file, symbol.start, symbol.end)
+        Page::close_object(desk.page)
+    }
+
+    write_range(
+        change desk: Desk::Table,
+        index: Index::Table,
+        file: u32,
+        start: u32,
+        end: u32,
+    ) = none {
+        Locations::write_range(desk.page, desk.cursor, index, desk.documents, file, start, end)
+    }
+
+    given_symbol(change desk: Desk::Table, index: Index::Table, params: u32) = u32 {
+        item = JSON::child(desk.json, params, "item")
+        range = JSON::child(desk.json, item, "selectionRange")
+        file = Pointing::find_address(desk, index, JSON::child(desk.json, item, "uri"))
+        start = JSON::child(desk.json, range, "start")
+        point = Pointing::find_place(desk, index, file, start)
+        held = index.files[point.file]
+
+        when point.has_file and point.is_kept {
+            true -> none
+            false -> ret 0
+        }
+
+        for number in held.symbols..((held.symbols +| held.symbol_count) - 1) {
+            symbol = index.symbols[number]
+
+            when symbol.start == point.offset and can_call(symbol.kind) {
+                true -> ret number as u32
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    incoming(
+        change desk: Desk::Table,
+        index: Index::Table,
+        change out: Stdout,
+        params: u32,
+    ) = none {
+        wanted = given_symbol(desk, index, params)
+        Answers::start_result(desk.page, desk.id)
+        Locations::forget(desk.cursor)
+        Page::open_list(desk.page)
+
+        when wanted {
+            0 -> none
+            _ -> for file in 0..(length(index.files) - 1) {
+                write_callers(desk, index, file as u32, wanted)
+            }
+        }
+
+        Page::close_list(desk.page)
+        Answers::send(desk.page, out)
+    } $ {
+        public
+    }
+
+    write_callers(change desk: Desk::Table, index: Index::Table, file: u32, wanted: u32) = none {
+        held = index.files[file]
+        first = held.marks
+
+        last = for number in first..((first +| held.mark_count) - 1), reduce open: u32 = 0 {
+            mark = index.marks[number]
+
+            when mark.symbol == wanted and mark.role == Calls {
+                true -> {
+                    caller = holder(index, file, mark.start)
+
+                    when caller == open or caller == 0 {
+                        true -> none
+                        false -> open_caller(desk, index, open, caller, "from")
+                    }
+
+                    when caller {
+                        0 -> open
+                        _ -> {
+                            end = mark.start +| mark.count
+                            write_range(desk, index, file, mark.start, end)
+                            caller
+                        }
+                    }
+                }
+                false -> open
+            }
+        }
+
+        close_caller(desk, last)
+    }
+
+    close_caller(change desk: Desk::Table, open: u32) = none {
+        when open {
+            0 -> none
+            _ -> {
+                Page::close_list(desk.page)
+                Page::close_object(desk.page)
+            }
+        }
+    }
+
+    open_caller(
+        change desk: Desk::Table,
+        index: Index::Table,
+        open: u32,
+        next: u32,
+        name: [u8; ..8],
+    ) = none {
+        close_caller(desk, open)
+        Page::open_object(desk.page)
+        Page::name(desk.page, name)
+        write_item(desk, index, next)
+        Page::name(desk.page, "fromRanges")
+        Page::open_list(desk.page)
+    }
+
+    outgoing(
+        change desk: Desk::Table,
+        index: Index::Table,
+        change out: Stdout,
+        params: u32,
+    ) = none {
+        caller = given_symbol(desk, index, params)
+        symbol = index.symbols[caller]
+        held = index.files[symbol.file]
+        first = held.marks
+        end = first +| held.mark_count
+        Answers::start_result(desk.page, desk.id)
+        Locations::forget(desk.cursor)
+        Page::open_list(desk.page)
+
+        for number in first..(end - 1) {
+            when is_call_in(index, symbol, number as u32) and caller != 0 {
+                true -> when is_first_call(index, symbol, first, number as u32) {
+                    true -> write_called(desk, index, symbol, number as u32, end)
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        Page::close_list(desk.page)
+        Answers::send(desk.page, out)
+    } $ {
+        public
+    }
+
+    is_call_in(index: Index::Table, symbol: Index::Symbol, number: u32) = bool {
+        mark = index.marks[number]
+        inside = symbol.whole_start <= mark.start and mark.start < symbol.whole_end
+
+        inside and mark.symbol != 0 and mark.role == Calls
+    }
+
+    is_first_call(index: Index::Table, symbol: Index::Symbol, first: u32, number: u32) = bool {
+        wanted = index.marks[number].symbol
+
+        not any(
+            first..(number - 1),
+            (at) -> index.marks[at].symbol == wanted and is_call_in(index, symbol, at as u32),
+        )
+    }
+
+    write_called(
+        change desk: Desk::Table,
+        index: Index::Table,
+        symbol: Index::Symbol,
+        from: u32,
+        end: u32,
+    ) = none {
+        wanted = index.marks[from].symbol
+        open_caller(desk, index, 0, wanted, "to")
+
+        for number in from..(end - 1) {
+            mark = index.marks[number]
+
+            when mark.symbol == wanted and is_call_in(index, symbol, number as u32) {
+                true -> write_range(desk, index, symbol.file, mark.start, mark.start +| mark.count)
+                false -> none
+            }
+        }
+
+        close_caller(desk, wanted)
+    }
+}

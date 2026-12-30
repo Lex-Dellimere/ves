@@ -1,0 +1,187 @@
+@module """
+Seals a file in chunks with STREAM of Hoang and others, CRYPTO 2015, over ChaCha20-Poly1305.
+"""
+module Crypto::SealedFile {
+    use Crypto::ChaCha20Poly1305
+    use Crypto::HKDF
+    use Crypto::Nonces
+    use Crypto::Secrets
+
+    @type """
+    The bytes that stand in front of a file and give it its key. They are not secret.
+    """
+    type Name: [u8; 12] $ {
+        public
+    }
+
+    @type """
+    A file that is being sealed. write_last ends it.
+    """
+    type Writer: record {
+        key: ChaCha20Poly1305::Key
+        name: Name
+        next: u32
+    } $ {
+        public
+        sealed
+        linear
+        release drop_writer
+    }
+
+    @type """
+    A file that is being opened. read_last ends it.
+    """
+    type Reader: record {
+        key: ChaCha20Poly1305::Key
+        next: u32
+        is_whole: bool
+    } $ {
+        public
+        sealed
+        linear
+        release drop_reader
+    }
+
+    @function """
+    Gives up a file that is being sealed.
+    """
+    drop_writer(take writer: Writer) = none {
+        ChaCha20Poly1305::forget(writer.key)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives up a file that is being opened.
+    """
+    drop_reader(take reader: Reader) = none {
+        ChaCha20Poly1305::forget(reader.key)
+    } $ {
+        public
+    }
+
+    derive_key(root: HKDF::Root, name: Name) = ChaCha20Poly1305::Key {
+        label: [u8; 24] = for index in 0..23, collect {
+            when index {
+                0..11 -> "Sealed file "[index]
+                _ -> name[index - 12]
+            }
+        }
+
+        var bytes: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        HKDF::expand(root, label, bytes.items)
+
+        ChaCha20Poly1305::make_key(bytes.items)
+    }
+
+    @function """
+    Starts to seal a file. The number gives it a name that no other file under this root has.
+    """
+    create(root: HKDF::Root, take number: Nonces::Nonce<12>) = Writer {
+        name = Nonces::spend(number) as Name
+
+        Writer { key = derive_key(root, name), name = name, next = 0 }
+    } $ {
+        public
+    }
+
+    @function """
+    Starts to open the file with this name.
+    """
+    open(root: HKDF::Root, name: Name) = Reader {
+        Reader { key = derive_key(root, name), next = 0, is_whole = true }
+    } $ {
+        public
+    }
+
+    write_place(chunk: u32, is_last: bool) = [u8; 12] {
+        for index in 0..11, collect {
+            when index {
+                0..6 -> 0
+                11 -> bits(is_last, u8)
+                _ -> wrap(chunk >> (80 - (index * 8)), u8)
+            }
+        }
+    }
+
+    seal_chunk(
+        key: ChaCha20Poly1305::Key,
+        place: [u8; 12],
+        change chunk: secret [u8; ..1_073_741_824],
+    ) = [u8; 16] {
+        ChaCha20Poly1305::seal(key, Nonces::make_from_protocol(place), "", chunk).tag
+    }
+
+    @function """
+    Seals the next chunk in place and gives the tag to store beside it. Gives Nothing after 2^32
+    chunks.
+    """
+    write(change writer: Writer, change chunk: secret [u8; ..1_073_741_824]) = Maybe<[u8; 16]> {
+        when writer.next {
+            0xFFFF_FFFF -> Nothing
+            next -> {
+                writer.next = next + 1
+                Some(seal_chunk(writer.key, write_place(next, false), chunk))
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Seals the last chunk in place, which may be empty, and gives its tag.
+    """
+    write_last(take writer: Writer, change chunk: secret [u8; ..1_073_741_824]) = [u8; 16] {
+        place = write_place(writer.next, true)
+
+        seal_chunk(writer.key, place, chunk)
+    } $ {
+        public
+    }
+
+    open_chunk(
+        key: ChaCha20Poly1305::Key,
+        place: [u8; 12],
+        change chunk: secret [u8; ..1_073_741_824],
+        tag: [u8; 16],
+    ) = bool {
+        seal = ChaCha20Poly1305::Seal { nonce = place, tag = tag }
+
+        ChaCha20Poly1305::open(key, seal, "", chunk)
+    }
+
+    @function """
+    Opens the next chunk in place. Gives false and changes nothing when it is not the chunk that
+    belongs here, or when it is the last one. After that the reader refuses every chunk.
+    """
+    read(change reader: Reader, change chunk: secret [u8; ..1_073_741_824], tag: [u8; 16]) = bool {
+        when reader.next {
+            0xFFFF_FFFF -> reader.is_whole = false
+            next -> {
+                place = write_place(next, false)
+                reader.is_whole = reader.is_whole and open_chunk(reader.key, place, chunk, tag)
+                reader.next = next + 1
+            }
+        }
+
+        reader.is_whole
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the last chunk in place. Gives true only when every chunk of the file has opened, and
+    nothing is missing at the end.
+    """
+    read_last(
+        take reader: Reader,
+        change chunk: secret [u8; ..1_073_741_824],
+        tag: [u8; 16],
+    ) = bool {
+        place = write_place(reader.next, true)
+
+        reader.is_whole and open_chunk(reader.key, place, chunk, tag)
+    } $ {
+        public
+    }
+}

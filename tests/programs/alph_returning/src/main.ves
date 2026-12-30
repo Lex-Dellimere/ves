@@ -1,0 +1,343 @@
+use Alph::Command
+use Alph::Once
+use Answers
+use Link
+
+pace: Link::Pace = Link::Pace { patience = 20, longest = 200, idle = 100 }
+
+type Side: record {
+    link: Link::End<32, 8>
+    opened: u32
+    heard: Bounded<u8, 32>
+}
+
+type World: record {
+    rover: Side
+    arm: Side
+    now: u32
+    is_cut: bool
+    lose_until: u32
+}
+
+type Desk: record {
+    first: Command::Asker<25>
+    second: Command::Asker<25>
+    ledger: Once::Ledger<Bounded<u8, 4>, 4>
+    spare: Once::Ledger<Bounded<u8, 4>, 4>
+    done: u32
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+var desk_store: Desk $ {
+    zeroed
+}
+
+say(change out: Stdout, words: [u8; ..128], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+hear(change side: Side, line: [u8; ..32], now: u32) = none {
+    for byte in line {
+        when Link::receive(side.link, byte, now) {
+            Message -> when side.link.arrived.message {
+                [letter] if length(side.heard) < 32 -> Bounded::append(side.heard, letter)
+                _ -> none
+            }
+            Opened(_) -> side.opened = side.opened +% 1
+            _ -> none
+        }
+    }
+}
+
+run_for(change world: World, count: usize) = none {
+    for _ in 1..count {
+        now = world.now +% 1
+        world.now = now
+        var line: Bounded<u8, 32> = Bounded()
+        _ = Link::transmit(world.arm.link, now, line)
+
+        when world.is_cut {
+            true -> none
+            false -> {
+                hear(world.rover, line, now)
+                Bounded::clear(line)
+                _ = Link::transmit(world.rover.link, now, line)
+
+                when now > world.lose_until {
+                    true -> hear(world.arm, line, now)
+                    false -> none
+                }
+            }
+        }
+    }
+}
+
+send_letters(change side: Side, letters: [u8; ..32]) = none {
+    for letter in letters {
+        message: [u8; 1] = [letter]
+        _ = Link::send(side.link, message)
+    }
+}
+
+@function """
+Swaps the rover for one with the same run at 100 moments, with the first 5 milliseconds after it
+lost or not, and counts the swaps in which the arm missed a message or was not told.
+"""
+count_bad_swaps(change world: World, lost: u32) = u32 {
+    for silence in 400..499, reduce bad: u32 = 0 {
+        world.now = 0
+        world.is_cut = false
+        world.lose_until = 0
+        Link::open(world.rover.link, 1, 7, pace, 0)
+        Link::open(world.arm.link, 2, 3, pace, 0)
+        run_for(world, 100)
+        send_letters(world.rover, "abcde")
+        run_for(world, 1000)
+        world.is_cut = true
+        run_for(world, silence)
+        Bounded::clear(world.arm.heard)
+        world.arm.opened = 0
+        now = world.now
+        Link::open(world.rover.link, 1, 7, pace, now)
+        send_letters(world.rover, "ABCDEFGH")
+        world.is_cut = false
+        world.lose_until = now +% lost
+        run_for(world, 1000)
+
+        when length(world.arm.heard) == 8 and world.arm.opened > 0 {
+            true -> bad
+            false -> bad +% 1
+        }
+    }
+}
+
+ask(change asker: Command::Asker<25>) = none {
+    command: [u8; 1] = [1]
+    _ = Command::ask(asker, command)
+}
+
+@function """
+Gives a message to the board that acts, which does every command at once. The answer takes the place
+of the message.
+"""
+act(
+    change ledger: Once::Ledger<Bounded<u8, 4>, 4>,
+    change done: u32,
+    change message: Bounded<u8, 25>,
+) = none {
+    when Command::serve(ledger, message, (_) -> true) {
+        Act(ticket) -> {
+            done = done +% 1
+            _ = Command::finish(ledger, ticket, Answers::make_answer(done), message)
+        }
+        _ -> none
+    }
+}
+
+find_told(reply: Command::Reply) = u32 {
+    when reply {
+        NoReply -> 0
+        Answered -> 1
+        InDoubt -> 2
+        Refused -> 3
+    }
+}
+
+@function """
+Lets an asker and a board that acts talk with nothing lost until there is a reply. Gives 1 for done,
+2 for doubt and 3 for refused.
+"""
+talk(
+    change asker: Command::Asker<25>,
+    change ledger: Once::Ledger<Bounded<u8, 4>, 4>,
+    change done: u32,
+    start: u32,
+) = u32 {
+    for turn in 0..9 {
+        var message: Bounded<u8, 25> = Bounded()
+        now = start +% wrap(turn, u32)
+
+        when Command::transmit(asker, message, now) {
+            true -> {
+                act(ledger, done, message)
+                reply = find_told(Command::hear(asker, message))
+
+                when reply {
+                    0 -> none
+                    _ -> ret reply
+                }
+            }
+            false -> none
+        }
+    }
+
+    0
+}
+
+test_lost_ledger(change out: Stdout, change desk: Desk) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    desk.done = 0
+    Once::clear(desk.ledger, 11)
+    Command::open(desk.first, 7, 100)
+    ask(desk.first)
+    _ = Command::transmit(desk.first, message, 0)
+    act(desk.ledger, desk.done, message)
+    _ = Command::hear(desk.first, message)
+    _ = Command::transmit(desk.first, message, 1)
+    act(desk.ledger, desk.done, message)
+    Once::clear(desk.ledger, 12)
+    reply = talk(desk.first, desk.ledger, desk.done, 200)
+    say(out, "a command whose ledger was lost is in doubt ", reply == 2 and desk.done == 1)
+    ask(desk.first)
+    reply_after = talk(desk.first, desk.ledger, desk.done, 300)
+
+    say(out, "and the next one is done ", reply_after == 1 and desk.done == 2)
+}
+
+test_lost_and_reopened(change out: Stdout, change desk: Desk) = none {
+    desk.done = 0
+    Once::clear(desk.ledger, 11)
+    Command::open(desk.first, 7, 100)
+    ask(desk.first)
+    _ = talk(desk.first, desk.ledger, desk.done, 0)
+    ask(desk.first)
+    Once::clear(desk.ledger, 12)
+    Command::renew(desk.first)
+    reply = talk(desk.first, desk.ledger, desk.done, 100)
+
+    say(out, "a command that never went out is not in doubt ", reply == 1 and desk.done == 2)
+}
+
+@function """
+A ledger that nobody has cleared serves nobody, and the asker must not ask it all the time.
+"""
+test_uncleared(change out: Stdout, change desk: Desk) = none {
+    desk.done = 0
+    desk.ledger.mark = 0
+    desk.ledger.run = 0
+    Command::open(desk.first, 7, 100)
+    ask(desk.first)
+    var message: Bounded<u8, 25> = Bounded()
+
+    asked = for now in 0..249, reduce count: u32 = 0 {
+        when Command::transmit(desk.first, message, now as u32) {
+            true -> {
+                act(desk.ledger, desk.done, message)
+                _ = Command::hear(desk.first, message)
+                count +% 1
+            }
+            false -> count
+        }
+    }
+
+    is_right = asked == 3 and desk.done == 0
+
+    say(out, "a ledger that was never cleared is asked in peace ", is_right)
+}
+
+test_spare_asks(change out: Stdout, change desk: Desk) = none {
+    desk.done = 0
+    Once::clear(desk.ledger, 11)
+    Command::open(desk.first, 7, 100)
+    ask(desk.first)
+    _ = talk(desk.first, desk.ledger, desk.done, 0)
+    Command::open(desk.second, 7, 100)
+    ask(desk.second)
+    reply = talk(desk.second, desk.ledger, desk.done, 100)
+
+    say(out, "a spare with the same run is served ", reply == 1 and desk.done == 2)
+}
+
+test_spare_acts(change out: Stdout, change desk: Desk, other_run: Link::Run) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    desk.done = 0
+    Once::clear(desk.spare, 21)
+    Command::open(desk.second, other_run, 100)
+    ask(desk.second)
+    _ = talk(desk.second, desk.spare, desk.done, 0)
+    Once::clear(desk.ledger, 11)
+    Command::open(desk.first, 7, 100)
+    ask(desk.first)
+    _ = Command::transmit(desk.first, message, 0)
+    act(desk.ledger, desk.done, message)
+    _ = Command::hear(desk.first, message)
+    _ = Command::transmit(desk.first, message, 1)
+    act(desk.ledger, desk.done, message)
+    reply = talk(desk.first, desk.spare, desk.done, 200)
+
+    say(
+        out,
+        "a spare that acts for a lost board does nothing twice ",
+        reply == 2 and desk.done == 2,
+    )
+}
+
+@function """
+A command that a reset cut off is in doubt, and one whose ticket is too old is refused.
+"""
+test_replies(change out: Stdout, change desk: Desk) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    desk.done = 0
+    Once::clear(desk.ledger, 11)
+    Command::open(desk.first, 7, 100)
+    ask(desk.first)
+    _ = talk(desk.first, desk.ledger, desk.done, 0)
+    ask(desk.first)
+    _ = Command::transmit(desk.first, message, 100)
+    _ = Command::serve(desk.ledger, message, (_) -> true)
+    Once::recover(desk.ledger)
+    cut = talk(desk.first, desk.ledger, desk.done, 300)
+    ask(desk.first)
+    desk.ledger.gone = 1000
+    old = talk(desk.first, desk.ledger, desk.done, 500)
+    is_right = cut == 2 and old == 3 and desk.done == 1
+
+    say(out, "a cut command is in doubt and an old one refused ", is_right)
+}
+
+test_two_askers(change out: Stdout, change desk: Desk) = none {
+    var message: Bounded<u8, 25> = Bounded()
+    desk.done = 0
+    Once::clear(desk.ledger, 11)
+    Command::open(desk.first, 7, 100)
+    Command::open(desk.second, 7, 100)
+    ask(desk.first)
+    _ = Command::transmit(desk.first, message, 0)
+    act(desk.ledger, desk.done, message)
+    _ = Command::hear(desk.first, message)
+    _ = Command::transmit(desk.first, message, 1)
+    act(desk.ledger, desk.done, message)
+    ask(desk.second)
+    second_reply = talk(desk.second, desk.ledger, desk.done, 50)
+    first_reply = talk(desk.first, desk.ledger, desk.done, 200)
+    is_right = first_reply == 2 and second_reply == 1 and desk.done == 2
+
+    say(out, "two boards under one number do nothing twice ", is_right)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+    owns desk: Desk = desk_store
+
+    on start {
+        say(out, "a board that returns with its run is noticed ", count_bad_swaps(world, 0) == 0)
+        say(out, "also when its first bytes are lost ", count_bad_swaps(world, 5) == 0)
+        test_lost_ledger(out, desk)
+        test_lost_and_reopened(out, desk)
+        test_uncleared(out, desk)
+        test_spare_asks(out, desk)
+        test_spare_acts(out, desk, 3)
+        test_spare_acts(out, desk, 7)
+        test_two_askers(out, desk)
+        test_replies(out, desk)
+
+        Linux::exit(0)
+    }
+}

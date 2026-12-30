@@ -1,0 +1,1909 @@
+module Source::ItemParser {
+    use Diagnostics::Messages
+    use Diagnostics::Report
+    use Source::Entries
+    use Source::ExpressionParser
+    use Source::Foreign
+    use Source::LooseCalls
+    use Source::ParserHelps
+    use Source::PatternParser
+    use Source::StatementParser
+    use Source::Stream
+    use Source::Tokens
+    use Source::Tree
+    use Source::TypeParser
+    use Source::Words
+    use Work
+
+    type Tag: record {
+        word: u32
+        token: u32
+        text: u32
+    }
+
+    read_tag(change work: Work::Tables) = Tag {
+        start = work.reading.at
+
+        when Stream::accept(work, Words::mark_at_sign) {
+            true -> none
+            false -> ret Tag { word = 0, token = 0, text = 0 }
+        }
+
+        word = Stream::word_now(work)
+
+        is_tag = (word == Words::word_module or word == Words::word_type or
+            word == Words::word_function or word == Words::word_doc)
+
+        when is_tag {
+            true -> Stream::step(work)
+            false -> Stream::fail(work, "module, type, function or doc after the sign @")
+        }
+
+        when Stream::at_line_end(work) {
+            true -> Stream::step(work)
+            false -> none
+        }
+
+        body = work.reading.at
+
+        when Stream::now(work).kind == Doc {
+            true -> Stream::step(work)
+            false -> Stream::fail(work, "text between three quotes")
+        }
+
+        Stream::end_line(work)
+
+        Tag { word = word, token = start, text = body }
+    }
+
+    wanted_tag(kind: Tree::NodeKind) = u32 {
+        when kind {
+            ModuleNode -> Words::word_module
+            TypeItem -> Words::word_type
+            FunctionItem -> Words::word_function
+            _ -> Words::word_doc
+        }
+    }
+
+    add_item_name(change work: Work::Tables, node: u32) = none {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            TypeItem -> Messages::add_text(work.messages, "type ")
+            ReactorItem -> Messages::add_text(work.messages, "reactor ")
+            ModuleNode -> {
+                Messages::add_text(work.messages, "module ")
+                Report::source(work, item.first)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when item.word {
+            0 -> Messages::add_text(work.messages, "this item")
+            _ -> Stream::add_word(work, item.word)
+        }
+    }
+
+    keep_doc(change work: Work::Tables, tag: Tag, node: u32) = none {
+        when tag.word == 0 or work.reading.failed {
+            true -> ret
+            false -> none
+        }
+
+        wanted = wanted_tag(work.tree.nodes[node].kind)
+
+        when wanted == tag.word {
+            true -> Bounded::append(work.tree.docs, Tree::DocLink { node = node, token = tag.text })
+            false -> {
+                Messages::start(work.messages, 1301, tag.token, tag.token +% 1)
+                Messages::add_text(work.messages, "@")
+                Stream::add_word(work, tag.word)
+                Messages::add_text(work.messages, " sits above ")
+                add_item_name(work, node)
+                Messages::add_text(work.messages, ", which takes @")
+                Stream::add_word(work, wanted)
+                Messages::finish(work.messages)
+                work.reading.failed = true
+                work.reading.at = work.reading.end
+            }
+        }
+    }
+
+    is_full(work: Work::Tables) = bool {
+        work.words.is_full or length(work.tokens.list) >= Tokens::most_tokens
+    }
+
+    refuse_size(change work: Work::Tables, first: u32, end: u32) = none {
+        at = max([first, end -| 2])
+        Messages::start(work.messages, 117, at, at)
+
+        when (work.words.is_full, Words::has_every_word(work.words)) {
+            (true, true) -> {
+                Messages::add_text(work.messages, "this program has more different words than the ")
+                Messages::add_text(work.messages, "compiler has room for, which is ")
+                Report::number(work, Words::most_words)
+            }
+            (true, false) -> {
+                Messages::add_text(work.messages, "the names and texts of this program take more ")
+                Messages::add_text(work.messages, "bytes than the compiler has room for, which is ")
+                Report::number(work, Words::most_letters)
+            }
+            (false, _) -> {
+                Messages::add_text(work.messages, "this program has more words and marks than the ")
+                Messages::add_text(work.messages, "compiler has room for, which is ")
+                Report::number(work, Tokens::most_tokens)
+            }
+        }
+
+        Messages::finish(work.messages)
+    }
+
+    read_file(change work: Work::Tables, first: u32, end: u32) = u32 {
+        work.reading.first = first
+        work.reading.at = first
+        work.reading.end = end
+        work.reading.depth = 0
+        work.reading.nested = 0
+        work.reading.head = false
+        work.reading.failed = false
+        work.reading.has_note = false
+        work.reading.is_counted = false
+        work.reading.is_full = false
+        work.messages.quiet = false
+        work.reading.type_names = 0
+        work.reading.module_type_names = 0
+
+        when is_full(work) {
+            true -> {
+                refuse_size(work, first, end)
+                work.reading.at = end
+            }
+            false -> none
+        }
+
+        mark = Stream::start_list(work)
+
+        _ = for _ in first..end, reduce module_path: u32 = 0 {
+            when Stream::now(work).kind == EndOfFile {
+                true -> {
+                    node = Stream::make(work, FileNode, first, 0, module_path, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> none
+            }
+
+            start = work.reading.at
+            tag = read_tag(work)
+
+            when Stream::is(work, Words::word_module) {
+                true -> read_module(work, tag, module_path)
+                false -> {
+                    read_item_line(work, tag, start)
+                    module_path
+                }
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    read_item_line(change work: Work::Tables, tag: Tag, first: u32) = none {
+        work.reading.type_names = 0
+        held = Stream::start_list(work)
+        item = read_item(work)
+        keep_doc(work, tag, item)
+        Stream::end_line(work)
+
+        when Stream::resume_after(work, first) {
+            true -> {
+                work.reading.nested = 0
+                Bounded::shorten(work.tree.waiting, held)
+            }
+            false -> Stream::add_child(work, item)
+        }
+    }
+
+    read_module(change work: Work::Tables, tag: Tag, earlier: u32) = u32 {
+        start = work.reading.at
+
+        when earlier {
+            0 -> none
+            _ -> Stream::stop(work, 206, "a file holds one module, and this is a second one")
+        }
+
+        Stream::step(work)
+        path = ExpressionParser::read_path(work)
+        module_node = Stream::make(work, ModuleNode, start, 0, path, 0, 0, 0)
+        keep_doc(work, tag, module_node)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    Stream::end_line(work)
+
+                    ret module_node
+                }
+                false -> {
+                    first = work.reading.at
+                    inner = read_tag(work)
+                    read_item_line(work, inner, first)
+                }
+            }
+        }
+
+        0
+    }
+
+    is_loose_reaction(work: Work::Tables) = bool {
+        follows = (Stream::is_next(work, 1, Words::word_interrupt) or
+            Stream::is_next(work, 1, Words::word_every) or
+            Stream::is_next(work, 1, Words::word_start))
+
+        Stream::is(work, Words::word_on) and follows
+    }
+
+    read_item(change work: Work::Tables) = u32 {
+        start = work.reading.at
+
+        when is_loose_reaction(work) {
+            true -> {
+                when Stream::opens_stop(work, 110, "a reaction stands inside a reactor") {
+                    true -> ParserHelps::in_reactor(work, work.reading.at)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+
+                ret 0
+            }
+            false -> none
+        }
+
+        when Stream::names_with_keyword(work) {
+            true -> {
+                _ = Stream::small_name(work, "a declaration")
+
+                ret 0
+            }
+            false -> none
+        }
+
+        when Stream::word_now(work) {
+            ^Words::word_use -> read_use(work, start)
+            ^Words::word_type -> read_type(work, start)
+            ^Words::word_reactor -> read_reactor(work, start)
+            ^Words::word_interrupt -> read_interrupt(work, start)
+            ^Words::word_connect -> read_connect(work, start)
+            ^Words::word_extern -> read_extern(work, start)
+            ^Words::word_reserve -> read_reserve(work, start)
+            ^Words::word_check -> read_check(work, start)
+            ^Words::mark_tilde -> read_generator_call(work, start)
+            ^Words::word_var -> read_value(work, start)
+            ^Words::word_unit -> read_mark_item(work, start, UnitItem)
+            ^Words::word_frame -> read_mark_item(work, start, FrameItem)
+            _ -> {
+                when refuse_loose_call(work, "a call stands in an on block of a reactor", 1) {
+                    true -> 0
+                    false -> read_named_item(work, start)
+                }
+            }
+        }
+    }
+
+    read_mark_item(change work: Work::Tables, start: u32, kind: Tree::NodeKind) = u32 {
+        when Stream::is_small_name(work, 1) {
+            true -> {
+                Stream::step(work)
+                word = Stream::small_name(work, "a name")
+                Stream::make(work, kind, start, word, 0, 0, 0, 0)
+            }
+            false -> read_named_item(work, start)
+        }
+    }
+
+    read_use(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        path = ExpressionParser::read_path(work)
+
+        when Stream::is(work, Words::mark_path) and Stream::is_small_name(work, 1) {
+            true -> stop_item_use(work, path)
+            false -> none
+        }
+
+        Stream::make(work, UseNode, start, 0, path, 0, 0, 0)
+    }
+
+    stop_item_use(change work: Work::Tables, path: u32) = none {
+        at = work.reading.at +% 1
+        word = Stream::token_after(work, 1).word
+        Messages::start(work.messages, 204, at, at)
+        Stream::add_word(work, word)
+        Messages::add_text(work.messages, " is a single item, and use names a module")
+        Messages::end_title(work.messages)
+        Messages::add_text(work.messages, "help: this line names the module, and the item is ")
+        Stream::add_word(work, work.tree.nodes[path].word)
+        Messages::add_text(work.messages, "::")
+        Stream::add_word(work, word)
+        Messages::add_text(work.messages, " after that\n    use ")
+        Report::source(work, path)
+        Messages::add_text(work.messages, "\n")
+        Stream::give_up(work)
+    }
+
+    read_named_item(change work: Work::Tables, start: u32) = u32 {
+        opens = (Stream::is(work, Words::mark_open_round) or
+            Stream::is(work, Words::mark_open_square))
+
+        is_record_pattern = (Stream::is_capital_name(work, 0) and
+            Stream::is_next(work, 1, Words::mark_open_brace))
+
+        when opens or is_record_pattern {
+            true -> {
+                pattern = PatternParser::read(work)
+                Stream::expect(work, Words::mark_assign, "=")
+                value = ExpressionParser::read(work)
+
+                ret Stream::make(work, BindItem, start, 0, pattern, value, 0, 0)
+            }
+            false -> none
+        }
+
+        is_member = (Stream::is_capital_name(work, 0) and
+            Stream::is_next(work, 1, Words::mark_path) and Stream::is_small_name(work, 2))
+
+        is_function = (Stream::is_next(work, 1, Words::mark_open_round) and
+            Stream::is_small_name(work, 0))
+
+        when is_member or is_function {
+            true -> read_function(work, start)
+            false -> read_value(work, start)
+        }
+    }
+
+    has_claim(work: Work::Tables, claims: u32, entry: u32, argument: u32) = bool {
+        block = work.tree.nodes[claims]
+
+        for index in 0..(block.count - 1) {
+            claim = work.tree.nodes[Tree::child(work.tree, block, index)]
+            given = work.tree.nodes[Tree::child(work.tree, claim, 0)].word
+
+            when claim.word == entry and (argument == 0 or given == argument) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    read_value(change work: Work::Tables, start: u32) = u32 {
+        flags = when Stream::accept(work, Words::word_var) {
+            true -> Tree::flag_var
+            false -> 0
+        }
+
+        word = Stream::small_name(work, "a declaration")
+        Stream::note_module_name(work, word)
+
+        when Stream::is(work, Words::mark_assign) {
+            true -> {
+                work.reading.at = start
+
+                when Stream::opens_stop(work, 207, "a value outside a function writes its type") {
+                    true -> ParserHelps::typed_value(work, work.reading.at)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+
+        Stream::expect(work, Words::mark_colon, ": and a type, or a parameter list")
+        kind = TypeParser::read(work, false)
+        refuse_function_type(work)
+        StatementParser::refuse_rule(work)
+        refuse_length_behind(work)
+
+        when Stream::accept(work, Words::word_at) {
+            true -> {
+                place = ExpressionParser::read(work)
+                claims = read_claims(work)
+
+                ret Stream::make(work, PlacementItem, start, word, kind, place, claims, 0)
+            }
+            false -> none
+        }
+
+        value = when Stream::accept(work, Words::mark_assign) {
+            true -> ExpressionParser::read(work)
+            false -> 0
+        }
+
+        claims = read_claims(work)
+        check_held(work, kind)
+
+        may_be_empty = (has_claim(work, claims, Words::word_zeroed, 0) or
+            has_claim(work, claims, Words::word_region, Words::word_noinit))
+
+        is_whole = Stream::at_line_end(work) and not work.reading.failed
+
+        when value == 0 and not may_be_empty and is_whole {
+            true -> {
+                work.reading.at = start
+
+                when Stream::opens_stop(
+                    work,
+                    208,
+                    "this value has no = and no claim that lets it start empty",
+                ) {
+                    true -> ParserHelps::first_value(work, work.reading.at)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+
+        Stream::make(work, ValueItem, start, word, kind, value, claims, flags)
+    } $ {
+        public
+    }
+
+    refuse_length_behind(change work: Work::Tables) = none {
+        when Stream::is(work, Words::mark_open_square) {
+            true -> {
+                when Stream::opens_stop(work, 110, "expected =, found [") {
+                    true -> ParserHelps::length_inside(work, work.reading.at)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+    }
+
+    read_claims(change work: Work::Tables) = u32 {
+        start = work.reading.at
+
+        when Stream::accept(work, Words::mark_dollar) {
+            true -> none
+            false -> ret 0
+        }
+
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, ClaimsNode, start, 0, 0, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    claim = read_claim(work)
+                    Stream::add_child(work, claim)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    read_claim(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        token = Stream::now(work)
+
+        when token.kind == Word {
+            true -> Stream::step(work)
+            false -> Stream::fail(work, "an entry of a claims block")
+        }
+
+        mark = Stream::start_list(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::at_line_end(work) {
+                true -> {
+                    Entries::inspect(work, start, length(work.tree.waiting) -| mark)
+                    node = Stream::make(work, ClaimNode, start, token.word, 0, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    refuse_text(work, token.word)
+                    argument = ExpressionParser::read(work)
+                    Stream::add_child(work, argument)
+                    _ = Stream::accept(work, Words::mark_comma)
+                }
+            }
+        }
+
+        0
+    }
+
+    refuse_text(change work: Work::Tables, claim: u32) = none {
+        when Stream::now(work).kind == Quoted and claim != Words::word_name {
+            true -> Stream::fail(work, "a name or a value without quotes")
+            false -> none
+        }
+    }
+
+    read_type(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        word = Stream::capital_name(work, "a type's name")
+        mark = Stream::start_list(work)
+        read_type_parameters(work)
+        Stream::expect(work, Words::mark_colon, ": and what the type is built on")
+        base = read_type_base(work)
+
+        rule = when Stream::accept(work, Words::mark_question) {
+            true -> ExpressionParser::read_head(work)
+            false -> 0
+        }
+
+        claims = read_claims(work)
+        node = Stream::make(work, TypeItem, start, word, base, rule, claims, 0)
+
+        Stream::finish_list(work, node, mark)
+    }
+
+    read_type_parameters(change work: Work::Tables) = none {
+        when Stream::is(work, Words::mark_less) {
+            true -> Stream::open(work, Words::mark_less, "<")
+            false -> ret
+        }
+
+        for _ in work.reading.at..work.reading.end {
+            start = work.reading.at
+
+            node = when Stream::is_capital_name(work, 0) {
+                true -> {
+                    word = Stream::capital_name(work, "a type parameter")
+                    meaning = read_meaning(work)
+                    Stream::make(work, TypeParameter, start, word, 0, 0, 0, meaning)
+                }
+                false -> {
+                    word = Stream::small_name(work, "a type parameter")
+                    Stream::expect(work, Words::mark_colon, ": and a type")
+                    kind = TypeParser::read(work, false)
+                    Stream::make(work, TypeParameter, start, word, kind, 0, 0, 0)
+                }
+            }
+
+            Stream::add_child(work, node)
+
+            when Stream::accept(work, Words::mark_comma) {
+                true -> none
+                false -> {
+                    Stream::close(work, Words::mark_greater, ">")
+
+                    ret
+                }
+            }
+        }
+    }
+
+    read_meaning(change work: Work::Tables) = u64 {
+        when Stream::accept(work, Words::mark_colon) {
+            true -> none
+            false -> ret 0
+        }
+
+        when Stream::accept(work, Words::word_frame) {
+            true -> ret Tree::stands_for_frame
+            false -> none
+        }
+
+        when Stream::accept(work, Words::word_unit) {
+            true -> Tree::stands_for_unit
+            false -> {
+                Stream::fail(work, "frame or unit")
+                0
+            }
+        }
+    }
+
+    read_type_base(change work: Work::Tables) = u32 {
+        start = work.reading.at
+
+        when Stream::word_now(work) {
+            ^Words::word_choice -> read_choice(work, start)
+            ^Words::word_record -> read_record(work, start)
+            ^Words::word_layout -> read_layout(work, start)
+            ^Words::word_journal -> read_journal(work, start)
+            _ -> TypeParser::read(work, false)
+        }
+    }
+
+    read_choice(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+
+        rule = when Stream::accept(work, Words::mark_question) {
+            true -> ExpressionParser::read_head(work)
+            false -> 0
+        }
+
+        Stream::expect(work, Words::mark_arrow, "-> and the type each case resolves to")
+        tag = TypeParser::read(work, false)
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, ChoiceBase, start, 0, rule, tag, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    case_node = read_choice_case(work)
+                    Stream::add_child(work, case_node)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    read_choice_case(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        word = Stream::capital_name(work, "a case")
+
+        tag = when Stream::accept(work, Words::mark_assign) {
+            true -> ExpressionParser::read(work)
+            false -> 0
+        }
+
+        carried = when Stream::accept(work, Words::mark_colon) {
+            true -> TypeParser::read(work, false)
+            false -> 0
+        }
+
+        check_held(work, carried)
+
+        rule = when Stream::accept(work, Words::mark_question) {
+            true -> ExpressionParser::read(work)
+            false -> 0
+        }
+
+        Stream::make(work, ChoiceCase, start, word, carried, rule, tag, 0)
+    }
+
+    read_shared_type(change work: Work::Tables) = u32 {
+        when Stream::is(work, Words::mark_arrow) {
+            true -> {
+                when Stream::opens_stop(
+                    work,
+                    110,
+                    "a record names the type of its fields with of",
+                ) {
+                    true -> ParserHelps::with_word(
+                        work,
+                        work.reading.at,
+                        "of names the type that every field has",
+                        "of",
+                    )
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+
+        when Stream::accept(work, Words::word_of) {
+            true -> none
+            false -> ret 0
+        }
+
+        kind = TypeParser::read(work, false)
+        check_held(work, kind)
+        refuse_function_type(work)
+
+        kind
+    }
+
+    refuse_unused_type(change work: Work::Tables, shared: u32, takers: u32) = none {
+        when shared != 0 and takers == 0 and not work.reading.failed {
+            true -> Report::simple(
+                work,
+                110,
+                shared,
+                "every field here names its own type, so none takes this one",
+            )
+            false -> none
+        }
+    }
+
+    read_record(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        shared = read_shared_type(work)
+        var takers: u32 = 0
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    refuse_unused_type(work, shared, takers)
+                    node = Stream::make(work, RecordBase, start, 0, shared, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    when Stream::is(work, Words::mark_question) {
+                        true -> {
+                            when Stream::opens_stop(work, 110, "expected a field, found ?") {
+                                true -> ParserHelps::rule_behind(work, work.reading.at)
+                                false -> none
+                            }
+
+                            Stream::give_up(work)
+                        }
+                        false -> none
+                    }
+
+                    tag = read_tag(work)
+                    field = read_record_field(work, shared)
+
+                    when shared != 0 and work.tree.nodes[field].first == shared {
+                        true -> takers = takers +% 1
+                        false -> none
+                    }
+
+                    keep_doc(work, tag, field)
+                    Stream::add_child(work, field)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    check_held(change work: Work::Tables, kind: u32) = none {
+        item = work.tree.nodes[kind]
+
+        when item.kind == TypeName and not work.reading.failed {
+            true -> none
+            false -> ret
+        }
+
+        is_built = item.word == Words::word_type or item.word == Words::word_code
+
+        when item.word == Words::word_none or item.word == Words::word_never {
+            true -> Report::named(
+                work,
+                510,
+                kind,
+                item.word,
+                " says that no value comes back, so nothing holds one",
+            )
+            false -> none
+        }
+
+        when is_built {
+            true -> Report::named(
+                work,
+                510,
+                kind,
+                item.word,
+                " is a type of the build, so only a function that writes code takes one",
+            )
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    refuse_function_type(change work: Work::Tables) = none {
+        when Stream::is(work, Words::mark_arrow) {
+            true -> Stream::stop(work, 803, "a function is only an argument, so nothing stores one")
+            false -> none
+        }
+    }
+
+    read_field_type(change work: Work::Tables, shared: u32) = u32 {
+        has_own = Stream::is(work, Words::mark_colon)
+        is_beside = shared != 0 and Stream::now(work).kind != Mark
+
+        when is_beside and not Stream::at_line_end(work) {
+            true -> {
+                when Stream::opens_stop(work, 110, "a second field stands on this line") {
+                    true -> ParserHelps::one_on_each_line(work, work.reading.at)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+
+                ret 0
+            }
+            false -> none
+        }
+
+        is_bare = Stream::at_line_end(work) or Stream::is(work, Words::mark_question)
+
+        when (has_own, is_bare, shared) {
+            (false, true, 0) -> {
+                when Stream::opens_stop(work, 110, "this field has no type") {
+                    true -> ParserHelps::typed_field(work, work.reading.at -| 1)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+
+                ret 0
+            }
+            (false, true, 1..0xFFFF_FFFF) -> ret shared
+            _ -> none
+        }
+
+        Stream::expect(work, Words::mark_colon, ": and a type")
+        kind = TypeParser::read(work, false)
+        check_held(work, kind)
+        refuse_function_type(work)
+
+        kind
+    }
+
+    read_record_field(change work: Work::Tables, shared: u32) = u32 {
+        start = work.reading.at
+        word = Stream::small_name(work, "a field")
+        kind = read_field_type(work, shared)
+
+        rule = when Stream::accept(work, Words::mark_question) {
+            true -> ExpressionParser::read(work)
+            false -> 0
+        }
+
+        Stream::make(work, RecordField, start, word, kind, rule, 0, 0)
+    }
+
+    read_layout(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+
+        when Stream::is(work, Words::word_at) {
+            true -> {
+                when Stream::opens_stop(work, 110, "a layout has no address of its own") {
+                    true -> ParserHelps::placed_layout(work, work.reading.at)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+
+                    state_list = when Stream::accept(work, Words::word_states) {
+                        true -> read_states(work)
+                        false -> 0
+                    }
+
+                    node = Stream::make(work, LayoutBase, start, 0, state_list, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    tag = read_tag(work)
+                    field = read_layout_field(work)
+                    keep_doc(work, tag, field)
+                    Stream::add_child(work, field)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    read_states(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, ListNode, start, 0, 0, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    state_start = work.reading.at
+                    word = Stream::capital_name(work, "a state")
+                    Stream::expect(work, Words::mark_question, "? and a rule")
+                    rule = ExpressionParser::read(work)
+                    state = Stream::make(work, LayoutState, state_start, word, rule, 0, 0, 0)
+                    Stream::add_child(work, state)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    access_flag(word: u32) = u64 {
+        when word {
+            ^Words::word_read -> Tree::field_read
+            ^Words::word_write -> Tree::field_write
+            ^Words::word_acknowledge -> Tree::field_acknowledge
+            ^Words::word_consume -> Tree::field_consume
+            _ -> 0
+        }
+    }
+
+    order_flag(word: u32) = u64 {
+        when word {
+            ^Words::word_big -> Tree::field_big
+            ^Words::word_little -> Tree::field_little
+            _ -> 0
+        }
+    }
+
+    clearing_flag(change work: Work::Tables, access: u64) = u64 {
+        token = Stream::now(work)
+        is_zero = token.kind == Number and token.value == 0
+
+        when is_zero and access == Tree::field_acknowledge {
+            true -> {
+                Stream::step(work)
+                Tree::field_by_zero
+            }
+            false -> 0
+        }
+    }
+
+    read_layout_field(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        word = Stream::small_name(work, "a field")
+        Stream::expect(work, Words::mark_colon, ": and a type")
+        kind = TypeParser::read(work, false)
+        check_held(work, kind)
+        order = order_flag(Stream::word_now(work))
+
+        when order {
+            0 -> none
+            _ -> Stream::step(work)
+        }
+
+        mark = Stream::start_list(work)
+        place = read_position(work)
+
+        access = for _ in 1..3, reduce flags: u64 = 0 {
+            flag = access_flag(Stream::word_now(work))
+
+            when flag {
+                0 -> flags
+                _ -> {
+                    Stream::step(work)
+                    flags | flag | clearing_flag(work, flag)
+                }
+            }
+        }
+
+        waits_on = when Stream::accept(work, Words::word_after) {
+            true -> read_flags(work)
+            false -> 0
+        }
+
+        Stream::add_child(work, waits_on)
+
+        checksum = when Stream::accept(work, Words::word_checksum) {
+            true -> Stream::small_name(work, "the name of a checksum")
+            false -> 0
+        }
+
+        Stream::add_child(work, checksum)
+
+        first_covered = when checksum != 0 and Stream::accept(work, Words::word_from) {
+            true -> Stream::small_name(work, "the first field that the checksum adds up")
+            false -> 0
+        }
+
+        counted = when Stream::accept(work, Words::word_length) {
+            true -> Stream::small_name(work, "the array this field counts")
+            false -> 0
+        }
+
+        Stream::add_child(work, counted)
+        Stream::add_child(work, first_covered)
+        Stream::add_child(work, read_behind(work, counted, Words::mark_star))
+        Stream::add_child(work, read_behind(work, counted, Words::mark_plus))
+        Stream::add_child(work, read_behind(work, counted, Words::mark_minus))
+        flags: u64 = order | place | access
+        node = Stream::make(work, LayoutField, start, word, kind, 0, 0, flags)
+
+        Stream::finish_list(work, node, mark)
+    }
+
+    read_behind(change work: Work::Tables, counted: u32, mark: u32) = u32 {
+        when counted != 0 and Stream::accept(work, mark) {
+            true -> ExpressionParser::read_unary(work)
+            false -> 0
+        }
+    }
+
+    read_position(change work: Work::Tables) = u64 {
+        is_bare = Stream::is(work, Words::word_byte) or Stream::is(work, Words::word_bit)
+
+        when is_bare {
+            true -> {
+                when Stream::opens_stop(work, 110, "at stands before the place of a field") {
+                    true -> ParserHelps::in_front(
+                        work,
+                        work.reading.at,
+                        "at stands in front of the place",
+                        "at",
+                    )
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+
+        when Stream::accept(work, Words::word_at) {
+            true -> none
+            false -> {
+                Stream::add_child(work, 0)
+                Stream::add_child(work, 0)
+
+                ret 0
+            }
+        }
+
+        in_bytes = Stream::accept(work, Words::word_byte)
+
+        when in_bytes {
+            true -> none
+            false -> when Foreign::names(work, Stream::now(work), "bits ") {
+                true -> {
+                    when Stream::opens_stop(
+                        work,
+                        110,
+                        "a field names its first bit, and width says how many it takes",
+                    ) {
+                        true -> ParserHelps::wide_field(work, work.reading.at)
+                        false -> none
+                    }
+
+                    Stream::give_up(work)
+                }
+                false -> Stream::expect(work, Words::word_bit, "byte or bit")
+            }
+        }
+
+        number = ExpressionParser::read(work)
+        Stream::add_child(work, number)
+
+        width = when Stream::accept(work, Words::word_width) {
+            true -> ExpressionParser::read(work)
+            false -> 0
+        }
+
+        Stream::add_child(work, width)
+
+        when in_bytes {
+            true -> Tree::field_at_byte
+            false -> Tree::field_at_bit
+        }
+    }
+
+    read_flags(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        first = read_flag_path(work)
+
+        for _ in 1..16, reduce flags: u32 = first {
+            when Stream::accept(work, Words::word_or) {
+                true -> {
+                    next = read_flag_path(work)
+                    Stream::make(work, BinaryNode, start, Words::word_or, flags, next, 0, 0)
+                }
+                false -> ret flags
+            }
+        }
+    }
+
+    read_flag_path(change work: Work::Tables) = u32 {
+        start = work.reading.at
+
+        when Stream::accept(work, Words::word_not) {
+            true -> {
+                path = read_flag_names(work)
+
+                ret Stream::make(work, NotNode, start, 0, path, 0, 0, 0)
+            }
+            false -> none
+        }
+
+        read_flag_names(work)
+    }
+
+    read_flag_names(change work: Work::Tables) = u32 {
+        start = work.reading.at
+        first = Stream::small_name(work, "a flag")
+        whole = Stream::make(work, NameNode, start, first, 0, 0, 0, 0)
+
+        for _ in 1..16, reduce path: u32 = whole {
+            when Stream::accept(work, Words::mark_dot) {
+                true -> {
+                    word = Stream::small_name(work, "a flag")
+                    Stream::make(work, FieldNode, start, word, path, 0, 0, 0)
+                }
+                false -> ret path
+            }
+        }
+    }
+
+    read_journal(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        Stream::expect(work, Words::word_in, "in and a region")
+        region = Stream::small_name(work, "a region")
+        Stream::expect(work, Words::word_version, "version and a number")
+        version = ExpressionParser::read_literal(work)
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, JournalBase, start, region, version, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    member = read_journal_member(work)
+                    Stream::add_child(work, member)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    read_journal_member(change work: Work::Tables) = u32 {
+        start = work.reading.at
+
+        when Stream::is(work, Words::word_migrate) and Stream::is_next(work, 1, Words::word_from) {
+            true -> ret read_migration(work, start)
+            false -> none
+        }
+
+        word = Stream::small_name(work, "a field or migrate")
+        Stream::expect(work, Words::mark_colon, ": and a type")
+        kind = TypeParser::read(work, false)
+        check_held(work, kind)
+        Stream::expect(work, Words::mark_assign, "= and a default")
+        value = ExpressionParser::read(work)
+
+        Stream::make(work, JournalField, start, word, kind, value, 0, 0)
+    }
+
+    read_migration(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        Stream::step(work)
+        version = ExpressionParser::read_literal(work)
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, MigrationNode, start, 0, version, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    declares = Stream::is(work, Words::word_old) and Stream::is_small_name(work, 1)
+
+                    member = when declares {
+                        true -> {
+                            Stream::step(work)
+                            read_record_field(work, 0)
+                        }
+                        false -> StatementParser::read(work)
+                    }
+
+                    Stream::add_child(work, member)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    read_parameter(change work: Work::Tables) = u32 {
+        start = work.reading.at
+
+        mode = when Stream::word_now(work) {
+            ^Words::word_change -> Tree::mode_change
+            ^Words::word_take -> Tree::mode_take
+            ^Words::word_copy -> Tree::mode_copy
+            _ -> Tree::mode_plain
+        }
+
+        when mode {
+            0 -> none
+            _ -> Stream::step(work)
+        }
+
+        word = Stream::small_name(work, "a parameter")
+        Stream::note_name(work, word)
+        Stream::expect(work, Words::mark_colon, ": and a type")
+        kind = TypeParser::read(work, true)
+
+        Stream::make(work, ParameterNode, start, word, kind, 0, 0, mode)
+    }
+
+    read_parameters(change work: Work::Tables) = none {
+        Stream::open(work, Words::mark_open_round, "(")
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_round) or work.reading.failed {
+                true -> none
+                false -> {
+                    parameter = read_parameter(work)
+                    Stream::add_child(work, parameter)
+
+                    when Stream::is(work, Words::mark_question) {
+                        true -> {
+                            when Stream::opens_stop(work, 110, "expected a comma or ), found ?") {
+                                true -> ParserHelps::rule_of_parameter(work, work.reading.at)
+                                false -> none
+                            }
+
+                            Stream::give_up(work)
+                        }
+                        false -> none
+                    }
+                }
+            }
+
+            when Stream::accept(work, Words::mark_comma) {
+                true -> none
+                false -> {
+                    Stream::close(work, Words::mark_close_round, "a comma or )")
+
+                    ret
+                }
+            }
+        }
+    }
+
+    read_function(change work: Work::Tables, start: u32) = u32 {
+        owner = when Stream::is_capital_name(work, 0) {
+            true -> {
+                held = Stream::capital_name(work, "a type")
+                Stream::expect(work, Words::mark_path, "::")
+                held
+            }
+            false -> 0
+        }
+
+        word = Stream::small_name(work, "a function's name")
+        mark = Stream::start_list(work)
+        each(1..Tree::function_parameters, (_) -> Stream::add_child(work, 0))
+        read_parameters(work)
+        Stream::expect(work, Words::mark_assign, "= and a result type")
+        result = TypeParser::read(work, false)
+
+        rule = when Stream::accept(work, Words::mark_question) {
+            true -> ExpressionParser::read_head(work)
+            false -> 0
+        }
+
+        promise = when Stream::accept(work, Words::mark_promise) {
+            true -> ExpressionParser::read_head(work)
+            false -> 0
+        }
+
+        refuse_second_rule(work, promise)
+
+        body = when Stream::accept(work, Words::mark_arrow) {
+            true -> ExpressionParser::read(work)
+            false -> StatementParser::read_block(work)
+        }
+
+        claims = read_claims(work)
+
+        when work.reading.failed {
+            true -> ret 0
+            false -> none
+        }
+
+        work.tree.waiting[mark + Tree::function_result] = result
+        work.tree.waiting[mark + Tree::function_rule] = rule
+        work.tree.waiting[mark + Tree::function_promise] = promise
+        work.tree.waiting[mark + Tree::function_body] = body
+        work.tree.waiting[mark + Tree::function_claims] = claims
+        node = Stream::make(work, FunctionItem, start, word, 0, 0, 0, owner)
+
+        Stream::finish_list(work, node, mark)
+    }
+
+    refuse_second_rule(change work: Work::Tables, promise: u32) = none {
+        when Stream::is(work, Words::mark_promise) {
+            true -> {
+                when Stream::opens_stop(work, 110, "expected a brace that opens a block, found !") {
+                    true -> ParserHelps::with_word(
+                        work,
+                        work.reading.at,
+                        "a function has one !, and joins its promises with and",
+                        "and",
+                    )
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+
+        when Stream::is(work, Words::mark_question) {
+            true -> when promise {
+                0 -> {
+                    when Stream::opens_stop(
+                        work,
+                        110,
+                        "expected a brace that opens a block, found ?",
+                    ) {
+                        true -> ParserHelps::with_word(
+                            work,
+                            work.reading.at,
+                            "a function has one ?, and joins its rules with and",
+                            "and",
+                        )
+                        false -> none
+                    }
+
+                    Stream::give_up(work)
+                }
+                _ -> {
+                    when Stream::opens_stop(
+                        work,
+                        110,
+                        "expected a brace that opens a block, found ?",
+                    ) {
+                        true -> ParserHelps::rule_first(work, work.reading.at)
+                        false -> none
+                    }
+
+                    Stream::give_up(work)
+                }
+            }
+            false -> none
+        }
+    }
+
+    read_reactor(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        word = Stream::capital_name(work, "a reactor's name")
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, ReactorItem, start, word, 0, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    tag = read_tag(work)
+                    member = read_reactor_member(work)
+                    keep_doc(work, tag, member)
+                    Stream::add_child(work, member)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    refuse_loose_call(change work: Work::Tables, rule: [u8; ..64], depth: u32) = bool {
+        _ = LooseCalls::stands_at(work, work.reading.at) or ret false
+
+        when Stream::opens_stop(work, 110, rule) {
+            true -> LooseCalls::explain(work, work.reading.at, depth)
+            false -> none
+        }
+
+        Stream::give_up(work)
+
+        true
+    }
+
+    read_reactor_member(change work: Work::Tables) = u32 {
+        start = work.reading.at
+
+        when Stream::word_now(work) {
+            ^Words::word_owns -> read_owns(work, start)
+            ^Words::word_input -> read_port(work, start, 0)
+            ^Words::word_output -> read_port(work, start, 1)
+            ^Words::word_on -> read_reaction(work, start)
+            ^Words::word_var -> read_state(work, start, 0)
+            ^Words::word_ghost -> {
+                Stream::step(work)
+                read_state(work, start, Tree::flag_ghost)
+            }
+            ^Words::mark_question -> {
+                Stream::step(work)
+                rule = ExpressionParser::read(work)
+                Stream::make(work, StateRule, start, 0, rule, 0, 0, 0)
+            }
+            _ -> {
+                when refuse_loose_call(work, "a call stands in an on block", 0) {
+                    true -> ret 0
+                    false -> none
+                }
+
+                when Stream::is_next(work, 1, Words::mark_open_round) {
+                    true -> {
+                        when Stream::opens_stop(work, 110, "a reactor holds no functions") {
+                            true -> ParserHelps::function_outside(work, work.reading.at)
+                            false -> none
+                        }
+
+                        Stream::give_up(work)
+                    }
+                    false -> when Stream::is_next(work, 1, Words::mark_colon) {
+                        true -> {
+                            when Stream::opens_stop(
+                                work,
+                                110,
+                                "a value of a reactor starts with var or owns",
+                            ) {
+                                true -> ParserHelps::reactor_value(work, work.reading.at)
+                                false -> none
+                            }
+
+                            Stream::give_up(work)
+                        }
+                        false -> Stream::fail(work, "owns, var, ghost, input, output, ? or on")
+                    }
+                }
+
+                0
+            }
+        }
+    }
+
+    read_owns(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        word = Stream::small_name(work, "a name")
+        Stream::note_name(work, word)
+
+        when Stream::is(work, Words::mark_assign) {
+            true -> {
+                work.reading.at = start
+                Stream::stop(work, 207, "an owns line writes the type of what it takes")
+            }
+            false -> none
+        }
+
+        Stream::expect(work, Words::mark_colon, ": and a type")
+        kind = TypeParser::read(work, false)
+        Stream::expect(work, Words::mark_assign, "=")
+        value = ExpressionParser::read(work)
+
+        Stream::make(work, OwnsNode, start, word, kind, value, 0, 0)
+    }
+
+    read_state(change work: Work::Tables, start: u32, flags: u64) = u32 {
+        Stream::expect(work, Words::word_var, "var")
+        word = Stream::small_name(work, "a name")
+        Stream::note_name(work, word)
+        Stream::expect(work, Words::mark_colon, ": and a type")
+        kind = TypeParser::read(work, false)
+        StatementParser::refuse_rule(work)
+
+        value = when Stream::accept(work, Words::mark_assign) {
+            true -> ExpressionParser::read(work)
+            false -> 0
+        }
+
+        check_held(work, kind)
+
+        Stream::make(work, ValueItem, start, word, kind, value, 0, flags | Tree::flag_var)
+    }
+
+    read_port(change work: Work::Tables, start: u32, direction: u64) = u32 {
+        Stream::step(work)
+        word = Stream::small_name(work, "a port")
+        Stream::expect(work, Words::mark_colon, ": and a type")
+        kind = TypeParser::read(work, false)
+        check_held(work, kind)
+
+        Stream::make(work, PortNode, start, word, kind, 0, 0, direction)
+    }
+
+    read_reaction(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        word = Stream::word_now(work)
+        Stream::step(work)
+
+        when word {
+            ^Words::word_start -> end_reaction(work, start, 0, 0, Tree::on_start)
+            ^Words::word_every -> {
+                period = ExpressionParser::read_literal(work)
+                end_reaction(work, start, 0, period, Tree::on_every)
+            }
+            ^Words::word_interrupt -> {
+                line = Stream::small_name(work, "an interrupt line")
+                end_reaction(work, start, line, 0, Tree::on_interrupt)
+            }
+            ^Words::word_input -> {
+                port = Stream::small_name(work, "a port")
+
+                when Stream::is(work, Words::mark_open_brace) {
+                    true -> {
+                        when Stream::opens_stop(
+                            work,
+                            110,
+                            "a reaction on an input names the value it gets",
+                        ) {
+                            true -> ParserHelps::named_input(work, work.reading.at -| 1)
+                            false -> none
+                        }
+
+                        Stream::give_up(work)
+                    }
+                    false -> none
+                }
+
+                Stream::open(work, Words::mark_open_round, "(")
+                pattern = PatternParser::read(work)
+                Stream::close(work, Words::mark_close_round, ")")
+                end_reaction(work, start, port, pattern, Tree::on_input)
+            }
+            ^Words::word_dma -> read_dma_reaction(work, start)
+            _ -> {
+                work.reading.at = work.reading.at -| 1
+                Stream::fail(work, "start, every, interrupt, input or dma")
+                0
+            }
+        }
+    }
+
+    read_dma_reaction(change work: Work::Tables, start: u32) = u32 {
+        half = Stream::accept(work, Words::word_half)
+
+        when half {
+            true -> none
+            false -> Stream::expect(work, Words::word_full, "half or full")
+        }
+
+        token = Stream::small_name(work, "the var that holds the transfer")
+        Stream::open(work, Words::mark_open_round, "(")
+        pattern = PatternParser::read(work)
+        Stream::close(work, Words::mark_close_round, ")")
+
+        trigger = when half {
+            true -> Tree::on_dma_half
+            false -> Tree::on_dma_full
+        }
+
+        end_reaction(work, start, token, pattern, trigger)
+    }
+
+    end_reaction(
+        change work: Work::Tables,
+        start: u32,
+        word: u32,
+        detail: u32,
+        trigger: u64,
+    ) = u32 {
+        body = StatementParser::read_block(work)
+        claims = read_claims(work)
+
+        Stream::make(work, ReactionNode, start, word, detail, body, claims, trigger)
+    }
+
+    read_interrupt(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        word = Stream::small_name(work, "an interrupt line")
+
+        when Stream::is(work, Words::mark_open_round) {
+            true -> {
+                when Stream::opens_stop(
+                    work,
+                    110,
+                    "a raw interrupt takes nothing and gives nothing",
+                ) {
+                    true -> ParserHelps::bare_interrupt(work, work.reading.at)
+                    false -> none
+                }
+
+                Stream::give_up(work)
+            }
+            false -> none
+        }
+
+        mark = Stream::start_list(work)
+        body_start = work.reading.at
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::word_now(work) {
+                ^Words::word_owns -> {
+                    member = read_owns(work, work.reading.at)
+                    Stream::add_child(work, member)
+                    Stream::end_line(work)
+                }
+                ^Words::word_output -> {
+                    member = read_port(work, work.reading.at, 1)
+                    Stream::add_child(work, member)
+                    Stream::end_line(work)
+                }
+                _ -> {
+                    body = read_rest_of_block(work, body_start)
+                    claims = read_claims(work)
+                    node = Stream::make(work, InterruptItem, start, word, 0, body, claims, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+            }
+        }
+
+        0
+    }
+
+    read_rest_of_block(change work: Work::Tables, start: u32) = u32 {
+        mark = Stream::start_list(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, BlockNode, start, 0, 0, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    statement = StatementParser::read(work)
+                    Stream::add_child(work, statement)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    read_connect(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        mark = Stream::start_list(work)
+        read_port_name(work)
+        Stream::expect(work, Words::mark_arrow, "->")
+        read_port_name(work)
+        node = Stream::make(work, ConnectItem, start, 0, 0, 0, 0, 0)
+
+        Stream::finish_list(work, node, mark)
+    }
+
+    read_port_name(change work: Work::Tables) = none {
+        reactor_word = Stream::capital_name(work, "a reactor")
+        Stream::add_child(work, reactor_word)
+        Stream::expect(work, Words::mark_dot, ". and a port")
+        port = Stream::small_name(work, "a port")
+        Stream::add_child(work, port)
+    }
+
+    read_extern(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        Stream::expect(work, Words::word_c, "c")
+
+        when Stream::now(work).kind {
+            Quoted -> none
+            _ -> Stream::stop_with_help(
+                work,
+                110,
+                "the archive of the C functions stands here in quotes",
+                "help: write extern c \"libsensor.a\" \{ }\n",
+            )
+        }
+
+        library = ExpressionParser::read_literal(work)
+        mark = Stream::start_list(work)
+        StatementParser::open_block(work)
+
+        for _ in work.reading.at..work.reading.end {
+            when Stream::is(work, Words::mark_close_brace) or work.reading.failed {
+                true -> {
+                    StatementParser::close_block(work, 0, false)
+                    node = Stream::make(work, ExternItem, start, 0, library, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+                false -> {
+                    member = read_c_function(work, library)
+                    Stream::add_child(work, member)
+                    Stream::end_line(work)
+                }
+            }
+        }
+
+        0
+    }
+
+    stop_unmeasured(change work: Work::Tables, library: u32, word: u32) = none {
+        at = work.reading.at
+        Messages::start(work.messages, 802, at, at)
+        Stream::add_word(work, work.tree.nodes[library].word)
+        Messages::add_text(work.messages, " has no stack figure for ")
+        Stream::add_word(work, word)
+        Messages::end_title(work.messages)
+
+        ParserHelps::measured(work, at)
+
+        Stream::give_up(work)
+    }
+
+    c_function_name(change work: Work::Tables) = u32 {
+        token = Stream::now(work)
+        is_word = token.kind == Word and token.word != Words::mark_underscore
+        fits = Stream::is_small_name(work, 0) and Stream::is_well_spelled(work, token.word)
+
+        when is_word and not fits {
+            true -> {
+                when Stream::stops_unclosed(work) {
+                    true -> none
+                    false -> stop_c_name(work, token.word)
+                }
+
+                0
+            }
+            false -> Stream::small_name(work, "a C function")
+        }
+    }
+
+    stop_c_name(change work: Work::Tables, word: u32) = none {
+        at = work.reading.at
+        is_keyword = word <= Words::last_keyword
+
+        code: u16 = when is_keyword {
+            true -> 111
+            false -> 112
+        }
+
+        Messages::start(work.messages, code, at, at)
+        Stream::add_word(work, word)
+
+        Messages::add_text(
+            work.messages,
+            when is_keyword {
+                true -> " is a keyword of Ves, and a call needs another name"
+                false -> " holds a capital letter, and a function of Ves has a small name"
+            },
+        )
+
+        Messages::end_title(work.messages)
+        ParserHelps::c_name(work, at, is_keyword)
+        Stream::give_up(work)
+    }
+
+    read_c_function(change work: Work::Tables, library: u32) = u32 {
+        start = work.reading.at
+        word = c_function_name(work)
+        mark = Stream::start_list(work)
+        each(1..Tree::function_parameters, (_) -> Stream::add_child(work, 0))
+        read_parameters(work)
+        Stream::expect(work, Words::mark_assign, "= and a result type")
+        result = TypeParser::read(work, false)
+        claims = read_claims(work)
+
+        when has_claim(work, claims, Words::word_stack, 0) or work.reading.failed {
+            true -> none
+            false -> {
+                work.reading.at = start
+                stop_unmeasured(work, library, word)
+            }
+        }
+
+        when work.reading.failed {
+            true -> ret 0
+            false -> none
+        }
+
+        work.tree.waiting[mark + Tree::function_result] = result
+        work.tree.waiting[mark + Tree::function_claims] = claims
+        node = Stream::make(work, FunctionItem, start, word, 0, 0, 0, 0)
+
+        Stream::finish_list(work, node, mark)
+    }
+
+    read_reserve(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        register = Stream::small_name(work, "a register")
+
+        when Stream::accept(work, Words::word_as) {
+            true -> {
+                word = Stream::small_name(work, "a name")
+                Stream::note_name(work, word)
+                Stream::expect(work, Words::mark_colon, ": and a type")
+                kind = TypeParser::read(work, false)
+                Stream::make(work, ReserveItem, start, register, kind, 0, 0, word)
+            }
+            false -> Stream::make(work, ReserveItem, start, register, 0, 0, 0, 0)
+        }
+    }
+
+    read_check(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        mark = Stream::start_list(work)
+
+        when Stream::accept(work, Words::word_for) {
+            true -> none
+            false -> {
+                fact = ExpressionParser::read(work)
+                node = Stream::make(work, CheckItem, start, 0, fact, 0, 0, 0)
+
+                ret Stream::finish_list(work, node, mark)
+            }
+        }
+
+        Stream::expect(work, Words::word_every, "every")
+
+        for _ in work.reading.at..work.reading.end {
+            parameter = read_parameter(work)
+            Stream::add_child(work, parameter)
+
+            when Stream::accept(work, Words::mark_comma) {
+                true -> none
+                false -> {
+                    Stream::open(work, Words::mark_open_brace, "a brace")
+                    fact = ExpressionParser::read(work)
+                    Stream::close(work, Words::mark_close_brace, "a closing brace")
+                    node = Stream::make(work, CheckItem, start, 0, fact, 0, 0, 0)
+
+                    ret Stream::finish_list(work, node, mark)
+                }
+            }
+        }
+
+        0
+    }
+
+    read_generator_call(change work: Work::Tables, start: u32) = u32 {
+        Stream::step(work)
+        call = ExpressionParser::read(work)
+
+        Stream::make(work, GeneratorCall, start, 0, call, 0, 0, 0)
+    }
+}

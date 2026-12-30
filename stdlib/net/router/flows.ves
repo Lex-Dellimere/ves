@@ -1,0 +1,344 @@
+@module """
+The conversations that go through a router, and who began each one (RFC 3022).
+"""
+module Net::Router::Flows {
+    use Net::IP
+    use Net::Router::Flows::Chains
+    use Net::Router::Flows::Links
+    use Net::Router::Flows::Ports
+    use Net::Router::Reading
+    use Time
+
+    @type """
+    The two ends of a packet. A ping has its number as the port of the end that asks.
+    """
+    type Ends: record {
+        protocol: u8
+        from: IP::Address
+        from_port: u16
+        to: IP::Address
+        to_port: u16
+    } $ {
+        public
+    }
+
+    @type """
+    A conversation that inner began with outer from a side. shown is the port that the outer end
+    sees when the inner network is hidden, and otherwise 0.
+    """
+    type Flow: record {
+        is_used: bool
+        protocol: u8
+        inner: IP::Address
+        inner_port: u16
+        outer: IP::Address
+        outer_port: u16
+        shown: u16
+        side: u8
+        has_answer: bool
+        has_inner_end: bool
+        has_outer_end: bool
+        heard_at: Time::Moment
+    } $ {
+        public
+    }
+
+    @type """
+    How many conversations a table can hold. The ports that they show lie from 32,768 up.
+    """
+    type Size: usize ? 1..32_768 $ {
+        public
+    }
+
+    @type """
+    by_ends leads from both ends of a conversation to its place, and by_port from the port that it
+    shows. turn is the place that was given out last.
+    """
+    type Table<count: Size>: record {
+        flows: [Flow; count]
+        by_ends: Links::Links<count>
+        by_port: Links::Links<count>
+        turn: Place<count>
+    } $ {
+        public
+    }
+
+    @type """
+    The place of a talk in the table.
+    """
+    type Place<count: Size>: usize ? 0..(count - 1) $ {
+        public
+    }
+
+    @type """
+    The conversation of a packet. is_answer says that the packet comes from its outer end.
+    """
+    type Known<count: Size>: record {
+        place: Place<count>
+        is_answer: bool
+    } $ {
+        public
+    }
+
+    minute: Time::Span = 60_000
+
+    @function """
+    Forgets all talks.
+    """
+    clear(change table: Table<count>) = none {
+        for index in 0..(count - 1) {
+            table.flows[index].is_used = false
+        }
+
+        Links::clear(table.by_ends)
+        Links::clear(table.by_port)
+        table.turn = 0
+    } $ {
+        public
+    }
+
+    @function """
+    The ends of a packet that goes the other way.
+    """
+    turn_ends(ends: Ends) = Ends {
+        Ends {
+            protocol = ends.protocol,
+            from = ends.to,
+            from_port = ends.to_port,
+            to = ends.from,
+            to_port = ends.from_port,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives both ends of a talk as the computer behind the router sees them.
+    """
+    find_inner_ends(flow: Flow) = Ends {
+        Ends {
+            protocol = flow.protocol,
+            from = flow.inner,
+            from_port = flow.inner_port,
+            to = flow.outer,
+            to_port = flow.outer_port,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Forgets the conversations that are over. Without a call in 48 days an old one looks new.
+    """
+    forget_old(change table: Table<count>, now: Time::Moment) = none {
+        for index in 0..(count - 1) {
+            when is_alive(table.flows[index], now) {
+                true -> none
+                false -> Chains::remove(table, index)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    How long a quiet conversation is remembered: a stream that is open for two hours and four
+    minutes (RFC 5382, 5), UDP for five minutes (RFC 4787, 4.3), a ping for one (RFC 5508, 3.2).
+    """
+    find_memory(flow: Flow) = Time::Span {
+        is_open = flow.has_answer and not (flow.has_inner_end and flow.has_outer_end)
+
+        when flow.protocol {
+            ^Reading::stream_protocol -> when is_open {
+                true -> 124 * minute
+                false -> 4 * minute
+            }
+            ^Reading::message_protocol -> 5 * minute
+            _ -> minute
+        }
+    }
+
+    @function """
+    Says whether a talk was heard lately enough to keep its place.
+    """
+    is_alive(flow: Flow, now: Time::Moment) = bool {
+        flow.is_used and not Time::is_over(flow.heard_at, now, find_memory(flow))
+    } $ {
+        public
+    }
+
+    @function """
+    Finds the conversation of a packet between two ends that see each other's true addresses.
+    """
+    find_known(table: Table<count>, ends: Ends, now: Time::Moment) = Maybe<Known<count>> {
+        Chains::find_either(table, ends, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Finds the conversation of a packet that comes from its inner end.
+    """
+    find_going_out(table: Table<count>, ends: Ends, now: Time::Moment) = Maybe<Place<count>> {
+        Chains::find(table, ends, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Finds the conversation of a packet that comes from its outer end. is_hidden says that the packet
+    was sent to the router's own address and to the port that it shows.
+    """
+    find_coming_in(
+        table: Table<count>,
+        ends: Ends,
+        is_hidden: bool,
+        now: Time::Moment,
+    ) = Maybe<Place<count>> {
+        when is_hidden {
+            true -> find_shown(table, ends, now)
+            false -> Chains::find(table, turn_ends(ends), now)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The port that the router shows tells the inner end, and only the outer ends that it has begun
+    with may use it.
+    """
+    find_shown(table: Table<count>, ends: Ends, now: Time::Moment) = Maybe<Place<count>> {
+        when ends.to_port {
+            0 -> ret Nothing
+            _ -> none
+        }
+
+        flow = when Chains::find_shown(table, ends.protocol, ends.to_port, now) {
+            Some(place) -> table.flows[place]
+            Nothing -> ret Nothing
+        }
+
+        inner = Ends {
+            protocol = ends.protocol,
+            from = flow.inner,
+            from_port = flow.inner_port,
+            to = ends.from,
+            to_port = ends.from_port,
+        }
+
+        when Chains::find(table, inner, now) {
+            Some(place) if table.flows[place].shown == ends.to_port -> Some(place)
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    Remembers a new conversation. Gives Nothing when the table is full of ones that are alive, so
+    a flood of new ones never ends an old one.
+    """
+    begin(
+        change table: Table<count>,
+        ends: Ends,
+        side: u8,
+        is_hidden: bool,
+        now: Time::Moment,
+    ) = Maybe<Place<count>> {
+        place = when take_next_free(table, now) {
+            Some(place) -> place
+            Nothing -> ret Nothing
+        }
+
+        shown: u16 = when is_hidden {
+            true -> when Ports::choose(table, ends, now) {
+                Some(port) -> port
+                Nothing -> ret Nothing
+            }
+            false -> 0
+        }
+
+        flow = Flow {
+            is_used = true,
+            protocol = ends.protocol,
+            inner = ends.from,
+            inner_port = ends.from_port,
+            outer = ends.to,
+            outer_port = ends.to_port,
+            shown = shown,
+            side = side,
+            has_answer = false,
+            has_inner_end = false,
+            has_outer_end = false,
+            heard_at = now,
+        }
+
+        Chains::remove(table, place)
+        Chains::add(table, place, flow)
+
+        Some(place)
+    } $ {
+        public
+    }
+
+    @function """
+    Moves turn on to the next place whose conversation is over.
+    """
+    take_next_free(change table: Table<count>, now: Time::Moment) = Maybe<Place<count>> {
+        for _ in 1..count {
+            table.turn = (table.turn + 1) % count
+
+            when is_alive(table.flows[table.turn], now) {
+                true -> none
+                false -> ret Some(table.turn)
+            }
+        }
+
+        Nothing
+    }
+
+    @function """
+    Notes a packet of a conversation. is_end says that its sender has ended a stream of TCP.
+    """
+    note(
+        change table: Table<count>,
+        place: Place<count>,
+        is_answer: bool,
+        is_end: bool,
+        now: Time::Moment,
+    ) = none {
+        table.flows[place].heard_at = now
+
+        when is_answer {
+            true -> table.flows[place].has_answer = true
+            false -> none
+        }
+
+        when (is_end, is_answer) {
+            (true, true) -> table.flows[place].has_outer_end = true
+            (true, false) -> table.flows[place].has_inner_end = true
+            (false, _) -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Notes that a stream has ended in both directions at once.
+    """
+    cut(change table: Table<count>, place: Place<count>) = none {
+        table.flows[place].has_inner_end = true
+        table.flows[place].has_outer_end = true
+    } $ {
+        public
+    }
+
+    @function """
+    Notes that the inner end opens a stream between the same ends again.
+    """
+    begin_again(change table: Table<count>, place: Place<count>) = none {
+        table.flows[place].has_answer = false
+        table.flows[place].has_inner_end = false
+        table.flows[place].has_outer_end = false
+    } $ {
+        public
+    }
+}

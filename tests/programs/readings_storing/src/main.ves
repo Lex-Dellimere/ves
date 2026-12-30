@@ -1,0 +1,258 @@
+use Readings
+use Readings::Kept
+use Shelf
+use Show
+
+var store_memory: Kept::Store<5> $ {
+    zeroed
+}
+
+var taker_memory: Readings::Taker<5> $ {
+    zeroed
+}
+
+find_last_number(store: Kept::Store<5>) = u32 {
+    when Kept::find_last(store) {
+        Some(reading) -> reading.number
+        Nothing -> 0
+    }
+}
+
+is_silent(change store: Kept::Store<5>, now: u32) = bool {
+    var message: Bounded<u8, 40> = Bounded()
+
+    not Kept::transmit(store, message, now)
+}
+
+test_first_sector(
+    change out: Stdout,
+    change space: Region,
+    change store: Kept::Store<5>,
+    change taker: Readings::Taker<5>,
+) = none {
+    is_empty = Shelf::open_empty(store, space) and Shelf::add_all(store, space, 10) == 10
+
+    Claims::claim(
+        out,
+        "an empty flash takes readings ",
+        is_empty and Kept::count_waiting(store) == 10,
+    )
+
+    is_newest = find_last_number(store) == 9
+    is_same = Shelf::open_again(store, space) and store.first == 0 and store.end == 12
+    Claims::claim(out, "a start goes on and leaves out two numbers ", is_same and is_newest)
+
+    Readings::clear(taker)
+    is_all = Shelf::hand_over(store, taker, 0, 0) == 10 and Kept::count_waiting(store) == 0
+    is_quiet = all(1..500, (step) -> is_silent(store, 1500 +% step))
+    Claims::claim(out, "all arrive, and the store is quiet ", is_all and is_quiet)
+
+    _ = Shelf::add_all(store, space, 5)
+    Flash::flip(space.start +% 32 +% (13 * 12), 1)
+    is_missing = Shelf::hand_over(store, taker, 3000, 0) == 4 and taker.missed == 3
+
+    Claims::claim(out, "a damaged reading is left out and counted ", is_missing)
+}
+
+@type """
+What a store gives for a number: nothing, the bytes that were kept, or other ones.
+"""
+type Found: choice -> u8 {
+    Gone
+    Right
+    Wrong
+}
+
+look_up(store: Kept::Store<5>, number: u32, right: [u8; 5]) = Found {
+    when Kept::read(store, number) {
+        Some(bytes) -> when bytes == right {
+            true -> Right
+            false -> Wrong
+        }
+        Nothing -> Gone
+    }
+}
+
+@function """
+Changes each bit of one reading in flash, one after the other. The bits behind its fifth byte fill
+up a word and hold nothing.
+"""
+test_each_bit(change out: Stdout, change space: Region, change store: Kept::Store<5>) = none {
+    is_filled = Shelf::open_empty(store, space) and Shelf::add_all(store, space, 4) == 4
+
+    right = when Kept::read(store, 2) {
+        Some(bytes) -> bytes
+        Nothing -> Linux::exit(1)
+    }
+
+    first = space.start +% 32 +% (2 * 12)
+    var is_noticed: bool = is_filled
+
+    for bit in 0..95 {
+        address = first +% (bit / 32 * 4)
+        Flash::flip(address, (1 as u32) << (bit % 32))
+        found = look_up(store, 2, right)
+        Flash::flip(address, (1 as u32) << (bit % 32))
+
+        wanted: Found = when bit {
+            40..63 -> Right
+            _ -> Gone
+        }
+
+        is_noticed = is_noticed and found == wanted
+    }
+
+    Claims::claim(out, "one changed bit anywhere loses a reading ", is_noticed)
+    is_back = look_up(store, 2, right) == Right
+
+    Claims::claim(out, "and only as long as it is changed ", is_back)
+}
+
+test_next_sectors(
+    change out: Stdout,
+    change space: Region,
+    change store: Kept::Store<5>,
+    change taker: Readings::Taker<5>,
+) = none {
+    Flash::flip(space.start +% 4, 0x100)
+    _ = Shelf::add_all(store, space, 400)
+    is_unharmed = Shelf::open_again(store, space) and store.first == 0
+    Claims::claim(out, "one changed bit in a head does no harm ", is_unharmed)
+
+    taken = Shelf::hand_over(store, taker, 5000, 0)
+    is_all = taken == 400 and Kept::count_waiting(store) == 0
+    Claims::claim(out, "the next sector follows ", is_all)
+
+    more: u32 = Shelf::all_slots + 10
+    _ = Shelf::add_all(store, space, more)
+    held = store.end -% store.first
+    is_full = held > more - 10 - Shelf::slots and held <= more - 10
+    is_counted = Kept::count_waiting(store) == held and store.talk.lost == more -% held
+    Claims::claim(out, "a full flash gives up its oldest sector ", is_full and is_counted)
+
+    missed = taker.missed
+    is_taken = Shelf::hand_over(store, taker, 7000, 0) == held
+    is_same_count = taker.missed -% missed == store.talk.lost +% 2
+
+    Claims::claim(out, "the other board counts them and the start ", is_taken and is_same_count)
+}
+
+@function """
+The line loses the message with the first five readings, and the reading behind them is damaged.
+"""
+test_lost_message(
+    change out: Stdout,
+    change space: Region,
+    change store: Kept::Store<5>,
+    change taker: Readings::Taker<5>,
+) = none {
+    _ = Shelf::open_empty(store, space)
+    _ = Shelf::add_all(store, space, 15)
+    Flash::flip(space.start +% 32 +% (5 * 12), 1)
+    Readings::clear(taker)
+    is_right = Shelf::hand_over(store, taker, 0, 2) == 14 and taker.missed == 1
+
+    Claims::claim(out, "a lost message comes again before a damaged reading ", is_right)
+}
+
+@function """
+The power goes while the first reading after a start is written. Tells whether the next start still
+finds the last one before.
+"""
+finds_last_after_cut(change store: Kept::Store<5>, change space: Region) = bool {
+    _ = Shelf::open_again(store, space)
+    Flash::cut_after(7)
+    _ = Shelf::add_all(store, space, 1)
+    Flash::power_on(5)
+
+    Shelf::open_again(store, space) and find_last_number(store) == 99
+}
+
+test_cuts(change out: Stdout, change space: Region, change store: Kept::Store<5>) = none {
+    _ = Shelf::open_empty(store, space)
+    _ = Shelf::add_all(store, space, 100)
+    is_found = all(1..6, (_) -> finds_last_after_cut(store, space))
+
+    Claims::claim(out, "the last reading is found behind any number of cuts ", is_found)
+}
+
+test_damaged_heads(change out: Stdout, change space: Region, change store: Kept::Store<5>) = none {
+    _ = Shelf::open_empty(store, space)
+    _ = Shelf::add_all(store, space, 1000)
+    Shelf::damage_head(space, 1)
+    is_whole = Shelf::open_again(store, space) and Shelf::count_there(store) == 1000
+    Claims::claim(out, "a sector with a damaged head keeps its readings ", is_whole)
+
+    Shelf::damage_head(space, 2)
+    is_found = Shelf::open_again(store, space) and Shelf::count_there(store) == 1000
+    is_behind = store.end == 1002
+
+    Claims::claim(out, "also when it is the newest one ", is_found and is_behind)
+}
+
+@function """
+The flash takes nothing for 100 readings. Two sectors are given up at most, and none of the others.
+"""
+test_failing_flash(change out: Stdout, change space: Region, change store: Kept::Store<5>) = none {
+    _ = Shelf::open_empty(store, space)
+    _ = Shelf::add_all(store, space, Shelf::all_slots)
+    Flash::cut_after(1)
+    is_refused = Shelf::add_all(store, space, 100) == 0
+    is_there = Shelf::count_there(store) >= Shelf::all_slots - 2 * Shelf::slots
+    Flash::power_on(3)
+    is_working = Shelf::add_all(store, space, 100) == 100
+    there = Shelf::count_there(store)
+    is_kept = Shelf::open_again(store, space) and Shelf::count_there(store) == there
+
+    Claims::claim(
+        out,
+        "flash that fails for a while costs few readings ",
+        is_refused and is_there and is_working and is_kept,
+    )
+}
+
+@function """
+The region of one sector has the head of a store that was larger before.
+"""
+test_narrow_region(
+    change out: Stdout,
+    change space: Region,
+    change narrow: Region,
+    change store: Kept::Store<5>,
+) = none {
+    _ = Shelf::open_empty(store, space)
+    _ = Shelf::add_all(store, space, 1)
+
+    for index in 0..7 {
+        word: [u32; 1] = [Flash::read(space.start +% (index *% 4))]
+        _ = Flash::program(narrow.start +% (index *% 4), word, 0)
+    }
+
+    has_no_room = when Kept::open(store, narrow, 99, 50) {
+        NoRoom -> true
+        _ -> false
+    }
+
+    Claims::claim(out, "a region of one sector has no room, whatever it holds ", has_no_room)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns space: Region = flash
+    owns narrow: Region = last_sector
+    owns store: Kept::Store<5> = store_memory
+    owns taker: Readings::Taker<5> = taker_memory
+
+    on start {
+        test_first_sector(out, space, store, taker)
+        test_next_sectors(out, space, store, taker)
+        test_lost_message(out, space, store, taker)
+        test_cuts(out, space, store)
+        test_damaged_heads(out, space, store)
+        test_failing_flash(out, space, store)
+        test_each_bit(out, space, store)
+        test_narrow_region(out, space, narrow, store)
+
+        Linux::exit(0)
+    }
+}

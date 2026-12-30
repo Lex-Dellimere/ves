@@ -1,0 +1,272 @@
+module Bench {
+    use Chance
+    use Journal
+    use Journal::Format
+    use Journal::Opening
+    use Journal::Places
+    use Journal::Sum
+    use Journal::Writing
+
+    type Known: record {
+        value: u32
+        other: u32
+        was_kept: bool
+    } $ {
+        public
+    }
+
+    type Tally: record {
+        wrong: u32
+        starts: u32
+        commits: u32
+        full: u32
+        failed: u32
+        false_alarms: u32
+        first_wrong: u32
+        is_traced: bool
+    } $ {
+        public
+    }
+
+    empty_tally: Tally = Tally {
+        wrong = 0,
+        starts = 0,
+        commits = 0,
+        full = 0,
+        failed = 0,
+        false_alarms = 0,
+        first_wrong = 0,
+        is_traced = false,
+    } $ {
+        public
+    }
+
+    fields: usize = Format::fields / 4
+
+    fill(change words: [u32; w], kind: Opening::Kind, serial: u32) = none {
+        for index in 0..(w - 1) {
+            words[index] = when index {
+                ^fields -> serial
+                _ -> Chance::mixed(serial +% wrap(index, u32))
+            }
+        }
+
+        label = Format::Label {
+            name = kind.name,
+            version = kind.version,
+            shape = kind.shape,
+            state = Format::is_kept,
+            is_copy = false,
+        }
+
+        Format::write_label(words, label)
+    }
+
+    matches(words: [u32; w]) = bool {
+        serial: u32 = when fields < w {
+            true -> words[fields]
+            false -> 0
+        }
+
+        for index in (fields + 1)..(w -| (Format::unit_words +% 2)) {
+            when index < w {
+                true -> when words[index] == Chance::mixed(serial +% wrap(index, u32)) {
+                    true -> none
+                    false -> ret false
+                }
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    note_wrong(change tally: Tally, code: u32) = none {
+        when tally.wrong {
+            0 -> tally.first_wrong = code
+            _ -> none
+        }
+
+        tally.wrong = tally.wrong +% 1
+    } $ {
+        public
+    }
+
+    show_log(log: Writing::Log<s, n, w>) = none {
+        for index in 0..(s - 1) {
+            sector = log.sectors[index]
+            Log::info("  sector {index} generation {sector.generation} used {sector.used}")
+            copies = bits(sector.copies, u8)
+            Log::info("    open {sector.is_open}, copies {copies}")
+        }
+
+        for index in 0..(n - 1) {
+            entry = log.entries[index]
+            Log::info("  journal {index} at {entry.newest.sector} {entry.newest.place}")
+            Log::info("    settled {entry.is_settled}, harmed {entry.is_harmed}")
+        }
+    } $ {
+        public
+    }
+
+    judge(
+        log: Writing::Log<s, n, w>,
+        kinds: [Opening::Kind; ..256],
+        owner: usize,
+        known: Known,
+        change tally: Tally,
+    ) = none {
+        when Opening::found(log, kinds, owner) {
+            Current -> when known.was_kept {
+                true -> none
+                false -> note_wrong(tally, 4)
+            }
+            NeverWritten -> when known.value {
+                0 -> none
+                _ -> note_wrong(tally, 5)
+            }
+            _ -> tally.false_alarms = tally.false_alarms +% 1
+        }
+    }
+
+    read_one(
+        change log: Writing::Log<s, n, w>,
+        plan: Places::Plan,
+        kinds: [Opening::Kind; ..256],
+        owner: usize,
+        change words: [u32; w],
+        change tally: Tally,
+    ) = u32 {
+        when Opening::recover(log, plan, owner, words) {
+            0 -> {
+                fill(words, Opening::own_kind(kinds, owner), 0)
+                Opening::keep_defaults(log, plan, owner, words)
+                0
+            }
+            _ -> when matches(words) and fields < w {
+                true -> words[fields]
+                false -> {
+                    note_wrong(tally, 1)
+                    0
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    recover_one(
+        change log: Writing::Log<s, n, w>,
+        plan: Places::Plan,
+        kinds: [Opening::Kind; ..256],
+        owner: usize,
+        change known: Known,
+        change tally: Tally,
+    ) = none {
+        var words: [u32; w] = map(1..w, (_) -> 0 as u32)
+        value = read_one(log, plan, kinds, owner, words, tally)
+
+        when tally.is_traced {
+            true -> Log::info(
+                "  recover {owner} gives {value}, kept {known.value} or {known.other}",
+            )
+            false -> none
+        }
+
+        when Flash::is_cut() {
+            true -> ret
+            false -> none
+        }
+
+        when value == known.value or value == known.other {
+            true -> none
+            false -> note_wrong(tally, 2)
+        }
+
+        known.was_kept = known.was_kept or value > 0
+        known.value = value
+        known.other = value
+        judge(log, kinds, owner, known, tally)
+    }
+
+    recover_all(
+        change log: Writing::Log<s, n, w>,
+        plan: Places::Plan,
+        kinds: [Opening::Kind; ..256],
+        change known: [Known; n],
+        change tally: Tally,
+    ) = none {
+        log.is_open = false
+        tally.starts = tally.starts +% 1
+        Opening::open(log, plan, kinds)
+        when tally.is_traced {
+            true -> {
+                is_cut = Flash::is_cut()
+                Log::info("start {tally.starts}, cut {is_cut}")
+                show_log(log)
+            }
+            false -> none
+        }
+
+        for owner in 0..(n - 1) {
+            when Flash::is_cut() {
+                true -> none
+                false -> recover_one(log, plan, kinds, owner, known[owner], tally)
+            }
+        }
+    } $ {
+        public
+    }
+
+    commit_one(
+        change log: Writing::Log<s, n, w>,
+        plan: Places::Plan,
+        kinds: [Opening::Kind; ..256],
+        owner: usize,
+        serial: u32,
+        change known: [Known; n],
+        change tally: Tally,
+    ) = Journal::Commit {
+        var words: [u32; w] = map(1..w, (_) -> 0 as u32)
+        fill(words, Opening::own_kind(kinds, owner), serial)
+        when owner < n {
+            true -> known[owner].other = serial
+            false -> ret Failed
+        }
+
+        tally.commits = tally.commits +% 1
+        kept = Writing::commit(log, plan, owner, words)
+        when tally.is_traced {
+            true -> {
+                is_cut = Flash::is_cut()
+                Log::info("commit {owner} value {serial}, cut {is_cut}")
+                show_log(log)
+            }
+            false -> none
+        }
+
+        when Flash::is_cut() {
+            true -> ret kept
+            false -> none
+        }
+
+        when kept {
+            Kept -> {
+                known[owner].value = serial
+                known[owner].was_kept = true
+            }
+            Full -> {
+                known[owner].other = known[owner].value
+                tally.full = tally.full +% 1
+            }
+            Failed -> {
+                tally.failed = tally.failed +% 1
+                note_wrong(tally, 3)
+            }
+        }
+
+        kept
+    } $ {
+        public
+    }
+}

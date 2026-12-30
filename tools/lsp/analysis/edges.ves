@@ -1,0 +1,713 @@
+module LSP::Analysis::Edges {
+    use LSP::Looking::Index
+    use LSP::Analysis::Mending
+    use Source::Files
+    use Source::Tokens
+    use Work
+
+    type Row: record {
+        start: u32
+        letter: u32
+        end: u32
+    }
+
+    header_word: text = "module"
+    three_quotes: text = "\"\"\""
+    path_mark: text = "::"
+    header_tries: u32 = 3
+
+    mend(change work: Work::Tables, change mending: Mending::Table, file: u16, place: u32) = bool {
+        held = work.files.list[file]
+        row = row_at(work, held, place)
+
+        when is_stray(work, held, row) {
+            true -> {
+                erase(work, mending, file, row.letter, row.letter +| 1)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when held.kind == Module and row.letter < row.end {
+            true -> none
+            false -> ret false
+        }
+
+        when is_header(work, held, row) {
+            true -> when (is_right(work, row) and
+                tries_at(mending, file, held.start) < header_tries) {
+                true -> ret false
+                false -> {
+                    drop_header(work, mending, file, row)
+
+                    ret true
+                }
+            }
+            false -> none
+        }
+
+        header = find_header(work, held)
+
+        when header.start > row.start {
+            true -> {
+                erase_above(work, mending, file, row, header)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when is_at_edge(work, row) and Mending::base_indent(work, held) > 0 {
+            true -> none
+            false -> ret false
+        }
+
+        when work.files.bytes[row.letter] == 0x7D {
+            true -> close(work, mending, file)
+            false -> not is_open_at(work, held, row) and erase_item(work, mending, file, row)
+        }
+    } $ {
+        public
+    }
+
+    base_of_module(work: Work::Tables, held: Files::File) = u32 {
+        end = held.start +| held.count
+        top = top_row(work, held)
+        is_named = top.letter < top.end and has_word(work, top.letter, top.end, header_word)
+
+        first = when is_named {
+            true -> next_row(work, min([top.end +| 1, end]), end)
+            false -> top
+        }
+
+        is_item = first.letter < first.end and is_item_start(work.files.bytes[first.letter])
+        base: u32 = first.letter -| first.start
+
+        when is_item and base < 4 {
+            true -> when base == 0 or closes_at(work, first.end, end, base) {
+                true -> base
+                false -> 4
+            }
+            false -> 4
+        }
+    } $ {
+        public
+    }
+
+    closes_at(work: Work::Tables, from: u32, end: u32, base: u32) = bool {
+        _ = for _ in from..end, reduce at: u32 = from {
+            row = next_row(work, at, end)
+            is_closing = row.letter < row.end and work.files.bytes[row.letter] == 0x7D
+
+            when is_closing and row.letter -| row.start == base {
+                true -> ret true
+                false -> none
+            }
+
+            when row.end >= end {
+                true -> ret false
+                false -> row.end +| 1
+            }
+        }
+
+        false
+    }
+
+    erase_item(
+        change work: Work::Tables,
+        change mending: Mending::Table,
+        file: u16,
+        row: Row,
+    ) = bool {
+        held = work.files.list[file]
+        item = Mending::item_from(work, row.start, held.start +| held.count, 0)
+        erase(work, mending, file, row.start, max([item.end, row.end]))
+
+        true
+    }
+
+    is_open_at(work: Work::Tables, held: Files::File, last: Row) = bool {
+        var open: bool = false
+
+        _ = for _ in 0..held.count, reduce at: u32 = held.start {
+            row = next_row(work, at, last.start)
+
+            when is_at_edge(work, row) and row.letter < row.end {
+                true -> {
+                    (is_open, _) = judge(work, row, open)
+                    open = is_open
+                }
+                false -> none
+            }
+
+            when row.end +| 1 >= last.start {
+                true -> ret open
+                false -> row.end +| 1
+            }
+        }
+
+        open
+    }
+
+    typed_brace(work: Work::Tables, number: u32) = u32 {
+        token = work.tokens.list[number]
+        held = work.files.list[token.file]
+
+        when held.kind == Module and is_brace_at_edge(work, held, token) {
+            true -> none
+            false -> ret number
+        }
+
+        for back in 1..number, reduce found: u32 = number {
+            other = work.tokens.list[number - back]
+
+            when other.file == token.file and other.start >= held.start {
+                true -> none
+                false -> ret found
+            }
+
+            is_early = is_brace_at_edge(work, held, other) and has_item_below(work, held, other)
+
+            when is_early {
+                true -> (number - back) as u32
+                false -> found
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_brace_at_edge(work: Work::Tables, held: Files::File, token: Tokens::Token) = bool {
+        when token.count == 1 and work.files.bytes[token.start] == 0x7D {
+            true -> {
+                row = row_at(work, held, token.start)
+                row.letter == token.start and is_at_edge(work, row)
+            }
+            false -> false
+        }
+    }
+
+    has_item_below(work: Work::Tables, held: Files::File, token: Tokens::Token) = bool {
+        end = held.start +| held.count
+        row = row_at(work, held, token.start)
+        below = next_row(work, min([row.end +| 1, end]), end)
+        is_inside = not is_at_edge(work, below) and below.letter < below.end
+        is_alone = spaces_end(work, row.letter +| 1, row.end) == row.end
+
+        is_alone and is_inside and is_item_start(work.files.bytes[below.letter])
+    }
+
+    has_header(work: Work::Tables, file: u16) = bool {
+        header = find_header(work, work.files.list[file])
+
+        header.end > header.start
+    } $ {
+        public
+    }
+
+    is_at_edge(work: Work::Tables, row: Row) = bool {
+        has_mark = row.start < row.end and work.files.bytes[row.start] == 0xEF
+
+        row.letter == row.start or (has_mark and row.letter == row.start +| 3)
+    }
+
+    force(change work: Work::Tables, change mending: Mending::Table, file: u16) = bool {
+        held = work.files.list[file]
+
+        when held.kind == Module {
+            true -> none
+            false -> ret false
+        }
+
+        header = find_header(work, held)
+
+        when header.end > header.start {
+            true -> drop_header(work, mending, file, header)
+            false -> none
+        }
+
+        closes = close(work, mending, file)
+
+        closes or header.end > header.start
+    } $ {
+        public
+    }
+
+    empty(change work: Work::Tables, change mending: Mending::Table, file: u16) = bool {
+        held = work.files.list[file]
+
+        when held.kind == Module or held.kind == Entry {
+            true -> none
+            false -> ret false
+        }
+
+        erase(work, mending, file, held.start, held.start +| held.count)
+        forget_header(mending, file)
+
+        true
+    } $ {
+        public
+    }
+
+    lacks_header(mending: Mending::Table, file: u32) = bool {
+        any(mending.headless, (number) -> number == file)
+    } $ {
+        public
+    }
+
+    forget_header(change mending: Mending::Table, file: u16) = none {
+        when lacks_header(mending, file) or length(mending.headless) >= 4096 {
+            true -> none
+            false -> Bounded::append(mending.headless, file)
+        }
+    } $ {
+        public
+    }
+
+    erase(
+        change work: Work::Tables,
+        change mending: Mending::Table,
+        file: u16,
+        start: u32,
+        end: u32,
+    ) = none {
+        Mending::blank(work, start, end)
+
+        when length(mending.regions) < 4095 {
+            true -> Bounded::append(
+                mending.regions,
+                Mending::Region {
+                    file = file,
+                    start = start,
+                    end = end,
+                    tries = 0,
+                    is_removed = false,
+                },
+            )
+            false -> none
+        }
+    }
+
+    first_row(index: Index::Table, file: u32) = Index::Span {
+        held = index.files[file]
+        end = held.start +| held.count
+
+        for at in held.start..(end - 1) {
+            when is_space(index.bytes[at]) or index.bytes[at] == 0x0A {
+                true -> none
+                false -> {
+                    stop = Mending::line_end(index.bytes, at as u32, end)
+
+                    ret Index::Span {
+                        start = (at -| held.start) as u32,
+                        count = (stop -| at) as u32,
+                    }
+                }
+            }
+        }
+
+        Index::Span { start = 0, count = 0 }
+    } $ {
+        public
+    }
+
+    row_from(work: Work::Tables, start: u32, end: u32) = Row {
+        stop = Mending::line_end(work.files.bytes, start, end)
+
+        for at in start..(stop - 1) {
+            when is_space(work.files.bytes[at]) {
+                true -> none
+                false -> ret Row { start = start, letter = at as u32, end = stop }
+            }
+        }
+
+        Row { start = start, letter = stop, end = stop }
+    }
+
+    row_at(work: Work::Tables, held: Files::File, place: u32) = Row {
+        end = held.start +| held.count
+        inside = max([held.start, min([place, end])]) as u32
+
+        row_from(work, Mending::line_start(work.files.bytes, held.start, inside), end)
+    }
+
+    next_row(work: Work::Tables, from: u32, end: u32) = Row {
+        _ = for _ in 0..(end - from), reduce at: u32 = from {
+            row = row_from(work, at, end)
+
+            when row.letter < row.end or row.end >= end {
+                true -> ret row
+                false -> row.end +| 1
+            }
+        }
+
+        Row { start = end, letter = end, end = end }
+    }
+
+    is_space(byte: u8) = bool {
+        when byte {
+            0x20 -> true
+            0x09 -> true
+            0x0D -> true
+            0xEF -> true
+            0xBB -> true
+            0xBF -> true
+            _ -> false
+        }
+    }
+
+    is_part(byte: u8) = bool {
+        when byte {
+            0x30..0x39 -> true
+            0x41..0x5A -> true
+            0x61..0x7A -> true
+            0x5F -> true
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    name_end(work: Work::Tables, start: u32, end: u32) = u32 {
+        for at in start..(end - 1) {
+            when is_part(work.files.bytes[at]) {
+                true -> none
+                false -> ret at as u32
+            }
+        }
+
+        end
+    }
+
+    spaces_end(work: Work::Tables, start: u32, end: u32) = u32 {
+        for at in start..(end - 1) {
+            when is_space(work.files.bytes[at]) {
+                true -> none
+                false -> ret at as u32
+            }
+        }
+
+        end
+    }
+
+    has_letters(work: Work::Tables, start: u32, end: u32, letters: [u8; ..16]) = bool {
+        when start +| length(letters) as u32 <= end {
+            true -> all(
+                0..(length(letters) - 1),
+                (at) -> work.files.bytes[start + at] == letters[at],
+            )
+            false -> false
+        }
+    }
+
+    has_word(work: Work::Tables, start: u32, end: u32, letters: [u8; ..16]) = bool {
+        stop = start +| length(letters) as u32
+
+        has_letters(work, start, end, letters) and name_end(work, start, end) == stop
+    }
+
+    find_letters(work: Work::Tables, start: u32, end: u32, letters: [u8; ..16]) = u32 {
+        for at in start..(end - 1) {
+            when has_letters(work, at as u32, end, letters) {
+                true -> ret at as u32
+                false -> none
+            }
+        }
+
+        end
+    }
+
+    is_right(work: Work::Tables, row: Row) = bool {
+        when has_word(work, row.letter, row.end, header_word) {
+            true -> none
+            false -> ret false
+        }
+
+        first = spaces_end(work, name_end(work, row.letter, row.end), row.end)
+
+        _ = for _ in first..row.end, reduce start: u32 = first {
+            stop = name_end(work, start, row.end)
+
+            when stop > start and Mending::is_capital(work.files.bytes[start]) {
+                true -> none
+                false -> ret false
+            }
+
+            when has_letters(work, stop, row.end, path_mark) {
+                true -> stop +| 2
+                false -> ret is_opened(work, stop, row.end)
+            }
+        }
+
+        false
+    }
+
+    is_opened(work: Work::Tables, start: u32, end: u32) = bool {
+        brace = spaces_end(work, start, end)
+
+        when brace < end and work.files.bytes[brace] == 0x7B {
+            true -> spaces_end(work, brace +| 1, end) == end
+            false -> false
+        }
+    }
+
+    top_row(work: Work::Tables, held: Files::File) = Row {
+        end = held.start +| held.count
+        first = next_row(work, held.start, end)
+
+        when first.letter < first.end and work.files.bytes[first.letter] == 0x40 {
+            true -> none
+            false -> ret first
+        }
+
+        opening = find_letters(work, first.letter, end, three_quotes)
+        closing = find_letters(work, min([opening +| 3, end]), end, three_quotes)
+
+        next_row(work, min([closing +| 3, end]), end)
+    }
+
+    is_header(work: Work::Tables, held: Files::File, row: Row) = bool {
+        when row.letter < row.end and has_word(work, row.letter, row.end, header_word) {
+            true -> ret true
+            false -> none
+        }
+
+        when row.start == top_row(work, held).start and row.letter < row.end {
+            true -> none
+            false -> ret false
+        }
+
+        is_named = any(
+            row.letter..(row.end - 1),
+            (at) -> (has_word(work, at as u32, row.end, header_word) and
+                not is_part(work.files.bytes[at -| 1])),
+        )
+
+        has_path = find_letters(work, row.letter, row.end, path_mark) < row.end
+        has_value = any(row.letter..(row.end - 1), (at) -> work.files.bytes[at] == 0x3D)
+        is_large = Mending::is_capital(work.files.bytes[row.letter])
+
+        is_named or is_large or (has_path and not has_value) or is_almost(work, row)
+    }
+
+    is_almost(work: Work::Tables, row: Row) = bool {
+        size = name_end(work, row.letter, row.end) -| row.letter
+
+        when size > 0 and size <= 8 {
+            true -> none
+            false -> ret false
+        }
+
+        begins = (size <= 6 and
+            all(0..(size - 1), (at) -> work.files.bytes[row.letter + at] == header_word[at]))
+
+        begins or is_near(work, row.letter, size)
+    }
+
+    is_near(work: Work::Tables, start: u32, size: u32) = bool {
+        var same: u32 = 0
+
+        _ = for at in 0..(size - 1), reduce next: u32 = 0 {
+            found = place_in_header(work.files.bytes[start + at], next)
+
+            when found {
+                6 -> next
+                _ -> {
+                    same = same +| 1
+                    found +| 1
+                }
+            }
+        }
+
+        same >= 5
+    }
+
+    place_in_header(letter: u8, from: u32) = u32 {
+        for at in from..5 {
+            when header_word[at] == letter {
+                true -> ret at as u32
+                false -> none
+            }
+        }
+
+        6
+    }
+
+    find_header(work: Work::Tables, held: Files::File) = Row {
+        end = held.start +| held.count
+
+        _ = for _ in 0..held.count, reduce at: u32 = held.start {
+            row = next_row(work, at, end)
+            is_found = is_at_edge(work, row) and has_word(work, row.letter, row.end, header_word)
+
+            when is_found or row.end >= end {
+                true -> ret when is_found {
+                    true -> row
+                    false -> Row { start = held.start, letter = held.start, end = held.start }
+                }
+                false -> row.end +| 1
+            }
+        }
+
+        Row { start = held.start, letter = held.start, end = held.start }
+    }
+
+    tries_at(mending: Mending::Table, file: u16, start: u32) = u32 {
+        for region in mending.regions {
+            when region.file == file and region.start == start {
+                true -> ret region.tries
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    is_stray(work: Work::Tables, held: Files::File, row: Row) = bool {
+        when row.letter < row.end and work.files.bytes[row.letter] == 0x7D {
+            true -> none
+            false -> ret false
+        }
+
+        next = spaces_end(work, row.letter +| 1, row.end)
+
+        when next < row.end and is_item_start(work.files.bytes[next]) {
+            true -> none
+            false -> ret false
+        }
+
+        end = held.start +| held.count
+        base = Mending::base_indent(work, held)
+        open = open_before(work, held.start, row.letter)
+        after = next_row(work, min([row.end +| 1, end]), end)
+        is_inside = after.letter > after.start and after.letter < after.end
+
+        when row.letter -| row.start {
+            0 -> when base {
+                0 -> open == 0
+                _ -> open <= 1 and is_inside
+            }
+            column -> column == base and open <= 1
+        }
+    }
+
+    is_item_start(byte: u8) = bool {
+        when byte {
+            0x41..0x5A -> true
+            0x61..0x7A -> true
+            0x40 -> true
+            0x7E -> true
+            _ -> false
+        }
+    }
+
+    open_before(work: Work::Tables, start: u32, end: u32) = u32 {
+        var open: u32 = 0
+
+        _ = for at in start..(end - 1), reduce quoted: bool = false {
+            byte = work.files.bytes[at]
+
+            when quoted {
+                true -> byte != 0x22 and byte != 0x0A
+                false -> {
+                    when byte {
+                        0x7B -> open = open +| 1
+                        0x7D -> open = open -| 1
+                        _ -> none
+                    }
+
+                    byte == 0x22
+                }
+            }
+        }
+
+        open
+    }
+
+    drop_header(
+        change work: Work::Tables,
+        change mending: Mending::Table,
+        file: u16,
+        row: Row,
+    ) = none {
+        held = work.files.list[file]
+        first = next_row(work, held.start, held.start +| held.count)
+        is_told = first.start < row.start and work.files.bytes[first.letter] == 0x40
+
+        start = when is_told {
+            true -> first.start
+            false -> row.start
+        }
+
+        erase(work, mending, file, start, row.end)
+        forget_header(mending, file)
+        _ = close(work, mending, file)
+    }
+
+    erase_above(
+        change work: Work::Tables,
+        change mending: Mending::Table,
+        file: u16,
+        row: Row,
+        header: Row,
+    ) = none {
+        first = work.files.list[file].start
+        has_text = find_letters(work, first, header.start, three_quotes) < header.start
+
+        when has_text {
+            true -> erase(work, mending, file, first, header.start)
+            false -> erase(work, mending, file, row.start, row.end)
+        }
+    }
+
+    close(change work: Work::Tables, change mending: Mending::Table, file: u16) = bool {
+        held = work.files.list[file]
+        end = held.start +| held.count
+        var open: bool = false
+        var changed: bool = false
+
+        _ = for _ in 0..held.count, reduce at: u32 = held.start {
+            row = next_row(work, at, end)
+
+            when is_at_edge(work, row) and row.letter < row.end {
+                true -> {
+                    (is_open, kept) = judge(work, row, open)
+                    open = is_open
+
+                    when spaces_end(work, kept, row.end) < row.end {
+                        true -> {
+                            erase(work, mending, file, kept, row.end)
+                            changed = true
+                        }
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+
+            when row.end >= end {
+                true -> ret changed
+                false -> row.end +| 1
+            }
+        }
+
+        changed
+    }
+
+    judge(work: Work::Tables, row: Row, open: bool) = (bool, u32) {
+        opens = Mending::last_letter(work.files.bytes, row.start, row.end) == 0x7B
+        next = spaces_end(work, row.letter +| 1, row.end)
+        has_claims = next < row.end and work.files.bytes[next] == 0x24
+
+        when work.files.bytes[row.letter] {
+            0x7B -> (open, row.letter)
+            0x7D -> when (open, has_claims and opens) {
+                (true, true) -> (true, row.end)
+                (true, false) -> (false, row.letter +| 1)
+                (false, _) -> (false, row.letter)
+            }
+            _ -> (open or opens, row.end)
+        }
+    }
+}

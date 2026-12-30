@@ -1,0 +1,243 @@
+@module """
+Encrypted telemetry frames of CCSDS 355.0-B-2 Annex E1, with AES-256 GCM.
+"""
+module Crypto::SDLSTelemetry {
+    use Crypto::Counters
+    use Crypto::GCM
+    use Crypto::Nonces
+    use Crypto::Replay
+    use Crypto::SDLSHeader
+
+    @doc """
+    How many bytes a frame grows by.
+    """
+    added: usize = 30 $ {
+        public
+    }
+
+    @type """
+    The side that sends telemetry. sender stands in the first 4 bytes of every nonce.
+    """
+    type Sender: record {
+        index: SDLSHeader::Index
+        sender: [u8; 4]
+        key: GCM::Key<32>
+        counter: Counters::Counter
+    } $ {
+        public
+        sealed
+        linear
+        release close_sender
+    }
+
+    @type """
+    The side that takes telemetry.
+    """
+    type Receiver: record {
+        index: SDLSHeader::Index
+        sender: [u8; 4]
+        key: GCM::Key<32>
+        numbers: Replay::Rising
+    } $ {
+        public
+        sealed
+        linear
+        release close_receiver
+    }
+
+    make_sender(
+        index: SDLSHeader::Index,
+        key: secret [u8; 32],
+        name: [u8; 4],
+        take counter: Counters::Counter,
+    ) = Sender {
+        Sender { index = index, sender = name, key = GCM::make_key(key, 16), counter = counter }
+    }
+
+    @function """
+    Opens the sending side for a key that was never used before.
+    """
+    open_sender(
+        index: SDLSHeader::Index,
+        key: secret [u8; 32],
+        name: [u8; 4],
+        step: Counters::Step,
+    ) = Sender {
+        make_sender(index, key, name, Counters::start_for_new_key(1, step))
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the sending side again after a reset, from the limit that was stored last. Gives Nothing
+    when that limit is lost.
+    """
+    reopen_sender(
+        index: SDLSHeader::Index,
+        key: secret [u8; 32],
+        name: [u8; 4],
+        step: Counters::Step,
+        stored: u64,
+    ) = Maybe<Sender> {
+        when Counters::resume(stored, step) {
+            Some(counter) -> Some(make_sender(index, key, name, counter))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the receiving side. It refuses numbers up to last, and more than largest_step above the
+    newest one.
+    """
+    open_receiver(
+        index: SDLSHeader::Index,
+        key: secret [u8; 32],
+        name: [u8; 4],
+        last: u64,
+        largest_step: u64,
+    ) = Receiver {
+        Receiver {
+            index = index,
+            sender = name,
+            key = GCM::make_key(key, 16),
+            numbers = Replay::follow(last, largest_step),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the sending side and erases its key.
+    """
+    close_sender(take sender: Sender) = none {
+        GCM::forget(sender.key)
+
+        Counters::retire(sender.counter)
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the receiving side and erases its key.
+    """
+    close_receiver(take receiver: Receiver) = none {
+        GCM::forget(receiver.key)
+
+        Replay::stop(receiver.numbers)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes numbers ready for the next frames. store writes a limit to flash, reads it back and tells
+    whether it is there. Call it in quiet time.
+    """
+    prepare(change sender: Sender, store: (u64) -> bool) = bool {
+        Counters::prepare(sender.counter, store)
+    } $ {
+        public
+    }
+
+    read_covered_bytes(
+        header: SDLSHeader::Header,
+        frame: [u8; ..2048],
+    ) = [u8; 26] ? length(frame) >= 42 {
+        for at in 0..25, collect {
+            when at < header.size {
+                true -> SDLSHeader::read_covered_byte(header, frame, at)
+                false -> when at < header.size + 2 {
+                    true -> frame[at]
+                    false -> 0
+                }
+            }
+        }
+    }
+
+    @function """
+    Encrypts and signs a frame in place, with 14 bytes of room before its data and 16 after. Gives
+    false for a short frame or when no number is ready.
+    """
+    seal(change sender: Sender, header: SDLSHeader::Header, change frame: [u8; ..2048]) = bool {
+        when length(frame) >= 42 {
+            true -> none
+            false -> ret false
+        }
+
+        nonce = when Counters::take_prepared(sender.counter) {
+            Some(number) -> Nonces::make_from_number(sender.sender, number)
+            Nothing -> ret false
+        }
+
+        data: usize = header.size + 14
+        code: usize = length(frame) - 16
+        frame[header.size] = sender.index >> 8
+        frame[header.size + 1] = wrap(sender.index, u8)
+        extra = read_covered_bytes(header, frame)
+        seal = GCM::seal(sender.key, nonce, extra[0..(data - 1)], frame[data..(code - 1)])
+
+        for (index, byte) in enumerate(seal.nonce) {
+            frame[header.size + 2 + index] = byte
+        }
+
+        for (index, byte) in enumerate(seal.tag) {
+            frame[code + index] = byte
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    read_number(header: SDLSHeader::Header, frame: [u8; ..2048]) = u64 ? length(frame) >= 42 {
+        reduce(6..13, 0, (number, index) -> (number << 8) | frame[header.size + index])
+    }
+
+    is_from(
+        receiver: Receiver,
+        header: SDLSHeader::Header,
+        frame: [u8; ..2048],
+    ) = bool ? length(frame) >= 42 {
+        first: usize = header.size + 2
+        same = all(0..3, (index) -> frame[first + index] == receiver.sender[index])
+
+        same and SDLSHeader::read_index(header, frame) == receiver.index
+    }
+
+    @function """
+    Checks a frame and decrypts its data in place. Gives false and changes nothing when the frame is
+    forged, damaged or old. The data starts 14 bytes after the header and ends 16 before the end.
+    """
+    open(change receiver: Receiver, header: SDLSHeader::Header, change frame: [u8; ..2048]) = bool {
+        when length(frame) >= 42 {
+            true -> none
+            false -> ret false
+        }
+
+        number = read_number(header, frame)
+        is_newer = Replay::would_accept_next(receiver.numbers, number)
+
+        when is_newer and is_from(receiver, header, frame) {
+            true -> none
+            false -> ret false
+        }
+
+        data: usize = header.size + 14
+        code: usize = length(frame) - 16
+
+        seal: GCM::Seal<16> = GCM::Seal {
+            nonce = map(0..11, (index) -> frame[header.size + 2 + index]),
+            tag = map(0..15, (index) -> frame[code + index]),
+        }
+
+        extra = read_covered_bytes(header, frame)
+
+        when GCM::open(receiver.key, seal, extra[0..(data - 1)], frame[data..(code - 1)]) {
+            true -> Replay::accept_next(receiver.numbers, number)
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

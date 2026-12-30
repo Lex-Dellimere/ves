@@ -1,0 +1,606 @@
+module Check::Typing::Conversions {
+    use Base::Wide
+    use Check::Memory::Ages
+    use Check::Contracts::Causes
+    use Check::Evaluation::Constants
+    use Check::Evaluation::Expressions
+    use Check::Typing::Fitting
+    use Check::Typing::FloatConversions
+    use Check::Evaluation::FloatTerms
+    use Check::Evaluation::Operators
+    use Check::Looping::Places
+    use Check::Helps::Rewrites
+    use Check::Contracts::Rules
+    use Check::Naming::Sealing
+    use Check::Evaluation::Terms
+    use Check::Reactions::Turns
+    use Check::Typing::TypeNames
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Check::Typing::Units
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Project::Settings
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    cast(change work: Work::Tables, node: u32, item: Tree::Node) = Terms::Term {
+        kind = TypeReader::read(work, work.scope.module_number, item.second)
+        given = Expressions::value(work, item.first, hint_for(work, kind))
+        wanted = work.types.list[kind]
+
+        when given.form == PlaceTerm and not wanted.scalar {
+            true -> ret own_type(work, node, given, kind)
+            false -> none
+        }
+
+        when is_number_pair(work, given, kind, item.first) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        when FloatConversions::leaves(work, given, kind) {
+            true -> ret FloatConversions::cast(work, node, item.first, given, kind)
+            false -> none
+        }
+
+        value = rounded(work, given.value, given.scale, wanted.scale)
+
+        when Fitting::lies_in(work, value, wanted.low, wanted.high) {
+            true -> count_proof(work, given.kind, wanted, value)
+            false -> cast_test(work, node, item.first, given, value, kind)
+        }
+
+        narrow = Builder::narrowed(work, value, wanted.low, wanted.high)
+        Fitting::keep_rule(work, narrow, kind, node)
+
+        marked(work, given, kind, narrow)
+    } $ {
+        public
+    }
+
+    tested(
+        change work: Work::Tables,
+        node: u32,
+        inner: u32,
+        given: Terms::Term,
+        kind: u32,
+    ) = Terms::Term {
+        entry = work.types.list[kind]
+
+        when Fitting::lies_in(work, given.value, entry.low, entry.high) or entry.form == ExactForm {
+            true -> count_proof(work, given.kind, entry, given.value)
+            false -> cast_test(work, node, inner, given, given.value, kind)
+        }
+
+        when entry.form {
+            ExactForm -> given
+            _ -> {
+                narrow = Builder::narrowed(work, given.value, entry.low, entry.high)
+                ruled(work, given, kind, narrow, node)
+            }
+        }
+    } $ {
+        public
+    }
+
+    hint_for(work: Work::Tables, kind: u32) = u32 {
+        when work.types.list[kind].scale > 0 or Types::is_list(work.types, kind) {
+            true -> kind
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    first_base(work: Work::Tables, kind: u32) = u32 {
+        _ = for _ in 1..1_000_000, reduce at: u32 = kind {
+            entry = work.types.list[at]
+
+            when entry.base == at or entry.base == 0 {
+                true -> ret entry.plain
+                false -> entry.base
+            }
+        }
+
+        kind
+    }
+
+    own_copy(change work: Work::Tables, node: u32, given: Terms::Term) = Terms::Term {
+        place = Places::new_place(work, given.kind)
+        _ = Expressions::store_whole(work, node, given, place)
+
+        place
+    } $ {
+        public
+    }
+
+    own_type(change work: Work::Tables, node: u32, given: Terms::Term, kind: u32) = Terms::Term {
+        entry = work.types.list[kind]
+        have = work.types.list[given.kind]
+        same = first_base(work, kind) == first_base(work, given.kind)
+
+        when same and not entry.linear and not have.linear {
+            true -> none
+            false -> {
+                Fitting::wrong_type(work, given.kind, kind, work.tree.nodes[node].first)
+
+                ret Terms::broken
+            }
+        }
+
+        inner = work.tree.nodes[node].first
+
+        when entry.form == ArrayForm and not units_agree(work, given, kind, inner) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        when Sealing::may_build(work, kind, node) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        var place: Terms::Term = given
+        place.kind = Types::marked_as(work.types, kind, have.marks)
+        place.varies = given.changes or given.varies
+        place.changes = false
+        place.local = 0
+        test_rules(work, node, place, kind)
+
+        place
+    }
+
+    test_rules(change work: Work::Tables, node: u32, place: Terms::Term, kind: u32) = none {
+        _ = for _ in 1..1_000_000, reduce at: u32 = kind {
+            step = work.types.list[at]
+
+            when step.rule {
+                0 -> none
+                _ -> Rules::test_place(work, place, at, node)
+            }
+
+            when step.base == at or step.base == 0 {
+                true -> ret
+                false -> step.base
+            }
+        }
+    }
+
+    help_joined(change work: Work::Tables, units: (u32, u32), same_unit: bool) = none {
+        (from, to) = units
+
+        when (same_unit, from == 0 or to == 0) {
+            (true, _) -> Helps::say(work, "a Transform turns a vector from one frame into another")
+            (false, true) -> Helps::say(work, "a factor with a unit of its own joins the two")
+            (false, false) -> {
+                Report::add(work, "help: a factor with a unit of its own turns ")
+                Units::add_name(work, from)
+                Report::add(work, " into ")
+                Units::add_name(work, to)
+                Report::add(work, "\n")
+            }
+        }
+    }
+
+    units_agree(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = bool {
+        have = work.types.list[given.kind]
+        wanted = work.types.list[kind]
+        same_unit = have.unit == wanted.unit or have.unit == 0 or wanted.unit == 0
+        same_frame = have.state == wanted.state or have.state == 0 or wanted.state == 0
+
+        code: u16 = when same_unit {
+            true -> 611
+            false -> 610
+        }
+
+        is_old = wanted.fresh != 0 and not Ages::is_fresh(work, given, wanted.fresh)
+
+        when same_unit and same_frame and is_old {
+            true -> {
+                Ages::refuse(work, node, wanted.fresh)
+
+                ret false
+            }
+            false -> none
+        }
+
+        when same_unit and same_frame {
+            true -> true
+            false -> {
+                is_open = have.form == ExactForm and FloatTerms::is_float(given)
+
+                shown = when is_open {
+                    true -> {
+                        plain = Types::float_kind(given.scale)
+                        Types::with_detail(work.types, plain, have.unit, have.state)
+                    }
+                    false -> given.kind
+                }
+
+                Report::start(work, code, node)
+                Report::source(work, node)
+                Report::add(work, " is ")
+                TypeNames::add_whole(work, shown)
+                Report::add(work, ", and no conversion turns it into ")
+                TypeNames::add_whole(work, kind)
+                Report::end_title(work)
+                help_joined(work, (have.unit, wanted.unit), same_unit)
+                Report::finish(work)
+                false
+            }
+        }
+    }
+
+    count_proof(change work: Work::Tables, from: u32, target: Types::Entry, value: u32) = none {
+        source = work.types.list[from]
+        may_leave = Wide::is_less(source.low, target.low) or Wide::is_less(target.high, source.high)
+
+        when may_leave {
+            true -> Builder::proven(work, value)
+            false -> none
+        }
+    }
+
+    is_number_pair(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = bool {
+        when given.form == BrokenTerm or kind == Types::broken {
+            true -> ret false
+            false -> none
+        }
+
+        is_pair = (given.form == ValueTerm and Types::is_number(work.types, given.kind) and
+            Types::is_number(work.types, kind))
+
+        when is_pair {
+            true -> units_agree(work, given, kind, node) and Sealing::may_build(work, kind, node)
+            false -> {
+                Fitting::wrong_type(work, given.kind, kind, node)
+                false
+            }
+        }
+    }
+
+    ruled(
+        change work: Work::Tables,
+        given: Terms::Term,
+        kind: u32,
+        value: u32,
+        node: u32,
+    ) = Terms::Term {
+        Fitting::keep_rule(work, value, kind, node)
+
+        marked(work, given, kind, value)
+    } $ {
+        public
+    }
+
+    marked(change work: Work::Tables, given: Terms::Term, kind: u32, value: u32) = Terms::Term {
+        entry = work.types.list[kind]
+        have = work.types.list[given.kind]
+        result = Types::with_marks(work.types, kind, (entry.marks | have.marks) & 3)
+        var term: Terms::Term = Terms::value_of(result, value)
+        term.scale = entry.scale
+
+        term
+    } $ {
+        public
+    }
+
+    help_row(change work: Work::Tables, nodes: (u32, u32), kind: u32) = none {
+        (node, inner) = nodes
+        entry = work.types.list[kind]
+        plan = Rewrites::plan(work, node, Rewrites::Core { node = node, kind = kind })
+        is_whole = entry.form == IntegerForm and entry.rule == 0
+
+        when plan.shape == InPlace and is_whole {
+            true -> none
+            false -> ret
+        }
+
+        Rewrites::start(work, plan)
+        Report::add(work, " when ")
+        Report::source(work, inner)
+        Report::add(work, " is outside that range")
+        Rewrites::open(work, plan)
+        Report::whole_source(work, inner)
+        Rewrites::shut_range(work, plan, nodes, (entry.low, entry.high), entry.scale)
+    }
+
+    cast_test(
+        change work: Work::Tables,
+        node: u32,
+        inner: u32,
+        given: Terms::Term,
+        value: u32,
+        kind: u32,
+    ) = none {
+        entry = work.types.list[kind]
+        low = Builder::low(work, value)
+        high = Builder::high(work, value)
+        never_fits = Wide::is_less(high, entry.low) or Wide::is_less(entry.high, low)
+
+        when never_fits or Settings::needs(work.settings, ErrorsLevel) {
+            true -> {
+                Report::start(work, 508, node)
+                Report::source(work, inner)
+                Report::add(work, " is not proven to fit in ")
+                TypeNames::add(work, kind)
+                Report::end_title(work)
+                Causes::add_ends(work, inner, given, (low, high), entry.scale)
+                TypeNames::add_as_subject(work, kind)
+                TypeNames::add_between(work, entry.low, entry.high, entry.scale)
+                Report::add(work, ".\n")
+                Fitting::add_clamp(work, node, inner, kind)
+
+                when never_fits {
+                    true -> none
+                    false -> help_row(work, (node, inner), kind)
+                }
+
+                Report::finish(work)
+            }
+            false -> {
+                when Wide::is_less(low, entry.low) {
+                    true -> {
+                        end = FloatTerms::constant(work, entry.low, entry.scale)
+                        is_below = Operators::compare(work, Words::mark_less, value, end)
+                        Builder::fault_when(work, is_below, 508)
+                    }
+                    false -> none
+                }
+
+                when Wide::is_less(entry.high, high) {
+                    true -> {
+                        end = FloatTerms::constant(work, entry.high, entry.scale)
+                        is_above = Operators::compare(work, Words::mark_greater, value, end)
+                        Builder::fault_when(work, is_above, 508)
+                    }
+                    false -> none
+                }
+            }
+        }
+    }
+
+    rounded(change work: Work::Tables, value: u32, from: u8, to: u8) = u32 {
+        when Types::is_float_scale(to) and from != to {
+            true -> ret FloatTerms::rescale(work, value, from, to)
+            false -> none
+        }
+
+        when from > to {
+            true -> none
+            false -> ret Fitting::rescale(work, value, from, to)
+        }
+
+        lost: u32 = from -| to
+
+        when lost {
+            0..63 -> none
+            _ -> ret rounded_away(work, value, lost)
+        }
+
+        unit = Wide::power_of_two(lost)
+        half = Wide::power_of_two(lost -| 1)
+        low = Builder::low(work, value)
+        high = Builder::high(work, value)
+        by = Builder::number(work, lost)
+
+        shift: Program::OperationKind = when low.negative {
+            true -> ShiftRightSigned
+            false -> ShiftRight
+        }
+
+        low_whole = Wide::divide_down(low, unit)
+        high_whole = Wide::divide_down(high, unit)
+        whole = Builder::binary(work, shift, value, by, low_whole, high_whole)
+        mask = Builder::constant(work, Wide::subtract(unit, Wide::one))
+        most = Wide::subtract(unit, Wide::one)
+        rest = Builder::binary(work, AndBits, value, mask, Wide::zero, most)
+        one = Builder::number(work, 1)
+        odd = Builder::binary(work, AndBits, whole, one, Wide::zero, Wide::one)
+        lifted = Builder::binary(work, Add, rest, odd, Wide::zero, unit)
+        middle = Builder::constant(work, half)
+        goes_up = Builder::compare(work, Above, lifted, middle)
+        least = Constants::round_even(low, unit)
+
+        Builder::binary(work, Add, whole, goes_up, least, Constants::round_even(high, unit))
+    } $ {
+        public
+    }
+
+    rounded_away(change work: Work::Tables, value: u32, lost: u32) = u32 {
+        nothing = Builder::number(work, 0)
+        may_reach_half = lost == 64 and not Builder::low(work, value).negative
+
+        when may_reach_half {
+            true -> none
+            false -> ret nothing
+        }
+
+        middle = Builder::constant(work, Wide::power_of_two(63))
+        goes_up = Builder::compare(work, Above, value, middle)
+        one = Builder::number(work, 1)
+
+        Builder::select(work, goes_up, one, nothing)
+    }
+
+    clamp_to(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        when is_number_pair(work, given, kind, node) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        when FloatConversions::leaves(work, given, kind) {
+            true -> ret FloatConversions::clamp_to(work, given, kind, node)
+            false -> none
+        }
+
+        entry = work.types.list[kind]
+        value = rounded(work, given.value, given.scale, entry.scale)
+
+        ruled(work, given, kind, Operators::limited(work, value, entry), node)
+    } $ {
+        public
+    }
+
+    wrap_to(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        when is_number_pair(work, given, kind, node) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        when FloatConversions::involves(work, given, kind) {
+            true -> ret FloatConversions::refuse_wrap(work, node)
+            false -> none
+        }
+
+        entry = work.types.list[kind]
+
+        inside = (Wide::is_at_most(entry.low, Builder::low(work, given.value)) and
+            Wide::is_at_most(Builder::high(work, given.value), entry.high))
+
+        when inside and given.scale == entry.scale {
+            true -> ret ruled(work, given, kind, given.value, node)
+            false -> none
+        }
+
+        when given.scale == entry.scale {
+            true -> none
+            false -> {
+                var scaled: Terms::Term = given
+                scaled.value = rounded(work, given.value, given.scale, entry.scale)
+                scaled.scale = entry.scale
+
+                ret wrap_to(work, scaled, kind, node)
+            }
+        }
+
+        count = Wide::add(Wide::subtract(entry.high, entry.low), Wide::one)
+        whole_type = Wide::is_equal(count, Wide::power_of_two(entry.bits))
+
+        value = when whole_type {
+            true -> cut_bits(work, given.value, entry)
+            false -> Turns::around(work, given.value, entry, count)
+        }
+
+        ruled(work, given, kind, value, node)
+    } $ {
+        public
+        depth 16
+    }
+
+    cut_bits(change work: Work::Tables, value: u32, entry: Types::Entry) = u32 {
+        held = work.program.operations[value]
+        same_bits = held.kind == Constant and entry.bits == 64
+
+        when same_bits {
+            true -> ret Builder::constant(work, Builder::read_bits(held.constant, entry.signed))
+            false -> none
+        }
+
+        mask = Builder::constant(work, Wide::subtract(Wide::power_of_two(entry.bits), Wide::one))
+
+        when entry.signed or entry.bits == 64 {
+            true -> {
+                var made: Program::Operation = Builder::ranged(ExtendSign, entry.low, entry.high)
+
+                made.first = value
+                made.constant = entry.bits
+
+                when held.kind == Constant {
+                    true -> fold_sign(work, held.constant, entry)
+                    false -> Builder::pure(work, made)
+                }
+            }
+            false -> Builder::binary(work, AndBits, value, mask, Wide::zero, entry.high)
+        }
+    } $ {
+        public
+    }
+
+    fold_sign(change work: Work::Tables, value: u64, entry: Types::Entry) = u32 {
+        half = Wide::power_of_two((entry.bits - 1) as u32).low
+        low_bits = value & ((half *% 2) -% 1)
+
+        Builder::constant(work, Wide::from_signed((low_bits ^ half) -% half))
+    }
+
+    bits_as(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        entry = work.types.list[kind]
+        have = work.types.list[given.kind]
+
+        when given.form == BrokenTerm or kind == Types::broken {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        is_library = work.names.modules[work.scope.module_number].is_library
+        is_capability = entry.linear or entry.is_device or entry.form == HandleForm
+
+        when is_capability and not is_library {
+            true -> {
+                Report::start(work, 510, node)
+                TypeNames::add(work, kind)
+                Report::add(work, " is a capability, so no number becomes one")
+                Report::finish(work)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        when given.form == PlaceTerm and not entry.scalar {
+            true -> ret own_type(work, node, given, kind)
+            false -> none
+        }
+
+        same_size = have.size == entry.size and entry.scalar and given.form == ValueTerm
+
+        when same_size {
+            true -> none
+            false -> {
+                Report::simple(work, 510, node, "bits takes a number as wide as the type it gives")
+
+                ret Terms::broken
+            }
+        }
+
+        when units_agree(work, given, kind, node) and Sealing::may_build(work, kind, node) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        when FloatConversions::involves(work, given, kind) {
+            true -> ret FloatConversions::bits_as(work, given, kind, node)
+            false -> none
+        }
+
+        plain = Fitting::first_number(work, kind)
+
+        value = when entry.signed == have.signed {
+            true -> given.value
+            false -> cut_bits(work, given.value, plain)
+        }
+
+        when Fitting::lies_in(work, value, entry.low, entry.high) {
+            true -> count_proof(work, given.kind, entry, value)
+            false -> cast_test(work, node, node, given, value, kind)
+        }
+
+        narrow = Builder::narrowed(work, value, entry.low, entry.high)
+        Fitting::keep_rule(work, narrow, kind, node)
+        var number: Terms::Term = marked(work, given, kind, narrow)
+
+        when have.form {
+            ChoiceForm -> number.cases = given.kind
+            _ -> none
+        }
+
+        number
+    } $ {
+        public
+    }
+}

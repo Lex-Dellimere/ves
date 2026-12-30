@@ -1,0 +1,184 @@
+@module """
+Takes the power away at every write of a small workload, and looks at what is left.
+"""
+module Cuts {
+    use FAT
+    use Model
+    use Show
+    use Store
+    use World
+
+    @type """
+    What went wrong over all cuts, and how the file ended whose change was cut.
+    """
+    type Count: record of u32 {
+        wrong
+        as_before
+        as_after
+    }
+
+    run(change out: Stdout, change world: World::World, is_fat32: bool) = none {
+        writes = count_writes(world, is_fat32)
+        var count: Count = Count { wrong = 0, as_before = 0, as_after = 0 }
+
+        for cut in 1..writes {
+            try_cut(world, is_fat32, cut, false, count)
+            try_cut(world, is_fat32, cut, true, count)
+        }
+
+        Show::words(
+            out,
+            when is_fat32 {
+                true -> "FAT32: "
+                false -> "FAT16: "
+            },
+        )
+
+        Show::unsigned(out, writes)
+        Show::words(out, "writes, wrong ")
+        Show::unsigned(out, count.wrong)
+        Show::words(out, "and the log as before ")
+        Show::unsigned(out, count.as_before)
+        Show::words(out, "or as after ")
+        Show::unsigned(out, count.as_after)
+        Show::line(out)
+    } $ {
+        public
+    }
+
+    make_byte(seed: u8, place: u32) = u8 -> wrap(place *% 31, u8) ^ seed ^ wrap(place >> 8, u8)
+
+    make_piece(seed: u8, place: u32, size: u32) = Bounded<u8, 200> {
+        var bytes: Bounded<u8, 200> = Bounded()
+
+        for index in 1..size {
+            when length(bytes) < 200 {
+                true -> Bounded::append(bytes, make_byte(seed, (place +% index) -% 1))
+                false -> none
+            }
+        }
+
+        bytes
+    } $ {
+        public
+    }
+
+    @function """
+    Puts bytes behind a file, 200 at a time, and closes it. Tells whether all of it was done.
+    """
+    append(change world: World::World, path: [u8; ..64], seed: u8, first: u32, count: u32) = bool {
+        FAT::open(world.volume, path, ToAppend)
+        _ = World::finish_job(world) == Finished or ret false
+
+        for piece in 0..(count / 200) {
+            begin = piece *| 200
+            size: u32 = min([count -| begin, 200])
+            FAT::append(world.volume, make_piece(seed, first +% begin, size))
+            _ = World::finish_job(world) == Finished or ret false
+        }
+
+        FAT::close(world.volume)
+
+        World::finish_job(world) == Finished
+    }
+
+    @function """
+    Tells whether a file has a size and the bytes of a seed.
+    """
+    holds(change world: World::World, path: [u8; ..64], seed: u8, count: u32) = bool {
+        FAT::open(world.volume, path, ToRead)
+        _ = World::finish_job(world) == Finished or ret false
+        _ = world.volume.file.size == count or ret false
+
+        var place: u32 = 0
+
+        for _ in 0..(count / 512 + 1) {
+            FAT::read(world.volume)
+
+            when World::finish_job(world) {
+                Finished -> none
+                AtEnd -> ret place == count
+                _ -> ret false
+            }
+
+            for byte in world.volume.text {
+                _ = byte == make_byte(seed, place) or ret false
+                place = place +| 1
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    mount(change world: World::World) = bool {
+        _ = World::start(world) == Finished or ret false
+        FAT::mount(world.volume, world.card.blocks)
+
+        World::finish_job(world) == Finished
+    }
+
+    prepare(change world: World::World, is_fat32: bool) = bool {
+        World::begin(world, Second)
+        Store::format(world.model.store, is_fat32)
+        world.model.writes = 0
+
+        (mount(world) and append(world, "kept file with a long name.txt", 1, 0, 700) and
+            append(world, "log.txt", 2, 0, 300))
+    } $ {
+        public
+    }
+
+    @function """
+    Appends to the log and makes a file. The cut falls into this.
+    """
+    work(change world: World::World) = none {
+        _ = append(world, "log.txt", 2, 300, 900) or ret
+        _ = append(world, "new file with a long name.csv", 3, 0, 600) or ret
+    }
+
+    count_writes(change world: World::World, is_fat32: bool) = u32 {
+        _ = prepare(world, is_fat32) or ret 0
+        before = world.model.writes
+        work(world)
+
+        world.model.writes -| before
+    }
+
+    try_cut(
+        change world: World::World,
+        is_fat32: bool,
+        cut: u32,
+        is_late: bool,
+        change count: Count,
+    ) = none {
+        is_ready = prepare(world, is_fat32)
+        world.model.cut_at = world.model.writes +| cut
+        world.model.is_cut_late = is_late
+        work(world)
+
+        Model::turn_on(world.model)
+        is_mounted = mount(world)
+        is_kept = holds(world, "kept file with a long name.txt", 1, 700)
+
+        size: u32 = when holds(world, "log.txt", 2, 300) {
+            true -> 300
+            false -> 1200
+        }
+
+        is_log_whole = holds(world, "log.txt", 2, size)
+
+        when size {
+            300 -> count.as_before = count.as_before +| 1
+            _ -> count.as_after = count.as_after +| 1
+        }
+
+        goes_on = append(world, "log.txt", 2, size, 700) and holds(world, "log.txt", 2, size +| 700)
+
+        when is_ready and is_mounted and is_kept and is_log_whole and goes_on {
+            true -> none
+            false -> count.wrong = count.wrong +| 1
+        }
+    }
+}

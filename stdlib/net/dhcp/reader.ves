@@ -1,0 +1,209 @@
+@module """
+Reads the bytes of a DHCP message.
+"""
+module Net::DHCP::Reader {
+    use Net::DHCP
+    use Net::DHCP::Writer
+    use Net::Ethernet
+    use Net::IP
+    use Net::IP::Header
+    use Net::UDP
+
+    @doc """
+    Where the fields of a message begin, and where its options do.
+    """
+    card_place: usize = 28
+
+    name_place: usize = 44
+
+    file_place: usize = 108
+
+    mark_place: usize = 236
+
+    options_place: usize = 240
+
+    @doc """
+    The kind of a network card for Ethernet, and the 6 bytes of its name.
+    """
+    ethernet_card: u16 = 0x0106
+
+    question_action: u8 = 1
+
+    answer_action: u8 = 2
+
+    fill_code: u8 = 0
+
+    overload_code: u8 = 52
+
+    end_code: u8 = 255
+
+    @type """
+    An option: its code, and size bytes from the place first on.
+    """
+    type Option: record {
+        code: u8
+        first: usize
+        size: usize
+    }
+
+    read(packet: [u8; ..1500], message: UDP::Message) = Maybe<DHCP::Message> {
+        when is_message(packet, message) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        first = message.first
+        is_question = Header::read_byte(packet, first) == question_action
+        number = read_word(packet, first +| 4)
+
+        card: Ethernet::Card = map(
+            0..5,
+            (index) -> Header::read_byte(packet, first +| card_place +| index),
+        )
+
+        var found: DHCP::Message = DHCP::begin(0, is_question, number, card)
+        found.current = read_address(packet, first +| 12)
+        found.given = read_address(packet, first +| 16)
+        found.relay = read_address(packet, first +| 24)
+        read_all_options(packet, message, found)
+
+        when found.kind {
+            0 -> Nothing
+            _ -> Some(found)
+        }
+    } $ {
+        public
+    }
+
+    is_message(packet: [u8; ..1500], message: UDP::Message) = bool {
+        first = message.first
+        is_long = message.count > options_place and first +| message.count <= length(packet)
+        is_card = Header::read_pair(packet, first +| 1) == ethernet_card
+        is_marked = read_word(packet, first +| mark_place) == Writer::mark
+
+        is_action = when Header::read_byte(packet, first) {
+            ^question_action -> true
+            ^answer_action -> true
+            _ -> false
+        }
+
+        is_long and is_card and is_marked and is_action
+    }
+
+    @function """
+    The fields for a file and for a name may hold options too, and are read in this order (RFC 2131,
+    4.1).
+    """
+    read_all_options(
+        packet: [u8; ..1500],
+        message: UDP::Message,
+        change found: DHCP::Message,
+    ) = none {
+        first = message.first
+        options = first +| options_place
+        file = first +| file_place
+        name = first +| name_place
+        overload = find_overload(packet, options, first +| message.count)
+        read_options(packet, options, first +| message.count, found)
+
+        when overload {
+            1 -> read_options(packet, file, first +| mark_place, found)
+            2 -> read_options(packet, name, file, found)
+            3 -> {
+                read_options(packet, file, first +| mark_place, found)
+                read_options(packet, name, file, found)
+            }
+            _ -> none
+        }
+    }
+
+    @function """
+    Skips the filling. Gives Nothing at the end, and for an option that is cut.
+    """
+    find_option(packet: [u8; ..1500], first: usize, end: usize) = Maybe<Option> {
+        for place in first..end {
+            code = Header::read_byte(packet, place)
+            size: usize = Header::read_byte(packet, place +| 1)
+            value = place +| 2
+
+            when code {
+                ^fill_code -> none
+                ^end_code -> ret Nothing
+                _ -> when value +| size <= end {
+                    true -> ret Some(Option { code = code, first = value, size = size })
+                    false -> ret Nothing
+                }
+            }
+        }
+
+        Nothing
+    }
+
+    @function """
+    Which other fields hold options: 1 for the file, 2 for the name, 3 for both, 0 for none.
+    """
+    find_overload(packet: [u8; ..1500], first: usize, end: usize) = u8 {
+        var place: usize = first
+
+        for _ in first..end {
+            option = when find_option(packet, place, end) {
+                Some(option) -> option
+                Nothing -> ret 0
+            }
+
+            when option.code == overload_code and option.size == 1 {
+                true -> ret Header::read_byte(packet, option.first)
+                false -> place = option.first +| option.size
+            }
+        }
+
+        0
+    }
+
+    read_options(
+        packet: [u8; ..1500],
+        first: usize,
+        end: usize,
+        change found: DHCP::Message,
+    ) = none {
+        var place: usize = first
+
+        for _ in first..end {
+            option = when find_option(packet, place, end) {
+                Some(option) -> option
+                Nothing -> ret
+            }
+
+            read_option(packet, option, found)
+            place = option.first +| option.size
+        }
+    }
+
+    @function """
+    An option with a wrong size counts for nothing.
+    """
+    read_option(packet: [u8; ..1500], option: Option, change found: DHCP::Message) = none {
+        place = option.first
+
+        when (option.code, option.size) {
+            (1, 4) -> found.mask = read_address(packet, place)
+            (3, 4..255) -> found.way_out = read_address(packet, place)
+            (6, 4..255) -> found.names = read_address(packet, place)
+            (50, 4) -> found.wanted = read_address(packet, place)
+            (51, 4) -> found.seconds = read_word(packet, place)
+            (53, 1) -> found.kind = Header::read_byte(packet, place)
+            (54, 4) -> found.server = read_address(packet, place)
+            _ -> none
+        }
+    }
+
+    read_word(packet: [u8; ..1500], place: usize) = u32 {
+        high = (Header::read_pair(packet, place) as u32) << 16
+
+        high | Header::read_pair(packet, place +| 2)
+    }
+
+    read_address(packet: [u8; ..1500], place: usize) = IP::Address {
+        map(0..3, (index) -> Header::read_byte(packet, place +| index))
+    }
+}

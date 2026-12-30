@@ -1,0 +1,335 @@
+module Check::Sharing::KeptReads {
+    use Check::Sharing::ChosenValues
+    use Check::Sharing::DecidedWrites
+    use Check::Ownership::DroppedSteps
+    use Check::Calling::ForeignResults
+    use Check::Sharing::KeptPlaces
+    use Check::Sharing::SeenBits
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Prove::Facts
+    use Work
+
+    type Found: record {
+        read: u32
+        write: u32
+    } $ {
+        public
+    }
+
+    most_rounds: u32 = 1_000_000
+
+    find(change work: Work::Tables, number: u32) = Found {
+        KeptPlaces::open(work, number)
+        ChosenValues::note(work)
+        DecidedWrites::note(work, number)
+        settle(work)
+        KeptPlaces::start_judging(work)
+        settle(work)
+        SeenBits::inspect(work, number)
+
+        Found { read = work.kept_reads.read, write = work.kept_reads.write }
+    } $ {
+        public
+    }
+
+    spread(change work: Work::Tables, number: u32) = none {
+        KeptPlaces::open(work, number)
+
+        for _ in 1..most_rounds {
+            work.kept_reads.has_grown = false
+            follow_all(work)
+            _ = work.kept_reads.has_grown or ret
+        }
+    } $ {
+        public
+    }
+
+    follow_all(change work: Work::Tables) = none {
+        for function in 1..(length(work.program.functions) -| 1) {
+            when work.program.functions[function].is_done {
+                true -> follow(work, wrap(function, u32))
+                false -> none
+            }
+        }
+    }
+
+    settle(change work: Work::Tables) = none {
+        for _ in 1..most_rounds {
+            work.kept_reads.has_grown = false
+            follow_all(work)
+            follow_choices(work)
+            DecidedWrites::follow(work)
+
+            when work.kept_reads.has_grown and work.kept_reads.write == 0 {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    follow(change work: Work::Tables, function: u32) = none {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            follow_one(work, function, (held.first_operation +% index) -% 1)
+        }
+    }
+
+    follow_choices(change work: Work::Tables) = none {
+        for index in 0..(length(work.kept_reads.choices) - 1) {
+            chosen = work.kept_reads.choices[index]
+            KeptPlaces::keep(work, chosen.merge, KeptPlaces::of_value(work, chosen.condition))
+        }
+    }
+
+    follow_one(change work: Work::Tables, function: u32, at: u32) = none {
+        operation = work.program.operations[at]
+
+        when operation.kind {
+            Load -> KeptPlaces::keep(work, at, loaded(work, function, at, operation))
+            AtomicAdd -> {
+                KeptPlaces::keep(work, at, loaded(work, function, at, operation))
+                turn(work, function, at, operation)
+            }
+            AtomicSwap -> {
+                KeptPlaces::keep(work, at, loaded(work, function, at, operation))
+                swap(work, function, at, operation)
+            }
+            Store -> store(work, function, at, operation)
+            CopyMemory -> copy_over(work, function, at, operation)
+            Return -> give(work, function, operation)
+            Call -> call(work, function, at, operation)
+            Parameter -> KeptPlaces::keep(
+                work,
+                at,
+                KeptPlaces::of_parameter(operation.constant, false),
+            )
+            Merge -> KeptPlaces::keep(work, at, merged(work, operation))
+            Native -> none
+            _ -> KeptPlaces::keep(work, at, worked_out(work, operation))
+        }
+    }
+
+    loaded(
+        change work: Work::Tables,
+        function: u32,
+        at: u32,
+        operation: Program::Operation,
+    ) = KeptPlaces::Source {
+        moved: u64 = when operation.kind {
+            Load -> operation.constant
+            _ -> 0
+        }
+
+        range = KeptPlaces::range_at(work, operation.first, moved, operation.width)
+
+        KeptPlaces::read_here(work, function, range, at)
+    }
+
+    turn(change work: Work::Tables, function: u32, at: u32, operation: Program::Operation) = none {
+        is_dropped = DroppedSteps::use_of(work, at) == Dropped
+
+        when is_dropped and DroppedSteps::turns_bits(operation) {
+            true -> {
+                range = KeptPlaces::range_at(work, operation.first, 0, operation.width)
+                source = KeptPlaces::of_value(work, operation.second)
+                KeptPlaces::write_when(work, function, range, source, at, (false, false, true))
+            }
+            false -> none
+        }
+    }
+
+    swap(change work: Work::Tables, function: u32, at: u32, operation: Program::Operation) = none {
+        used = DroppedSteps::use_of(work, at)
+
+        when used == UsedHere or not DroppedSteps::is_swap(work, operation) {
+            true -> none
+            false -> {
+                range = KeptPlaces::range_at(work, operation.first, 0, operation.width)
+                source = KeptPlaces::of_value(work, operation.second)
+
+                KeptPlaces::write_when(
+                    work,
+                    function,
+                    range,
+                    source,
+                    at,
+                    (used == HandedBack, false, false),
+                )
+            }
+        }
+    }
+
+    store(change work: Work::Tables, function: u32, at: u32, operation: Program::Operation) = none {
+        range = KeptPlaces::range_at(work, operation.first, operation.constant, operation.width)
+        source = KeptPlaces::of_value(work, operation.second)
+        KeptPlaces::write(work, function, range, source, at)
+    }
+
+    copy_over(
+        change work: Work::Tables,
+        function: u32,
+        at: u32,
+        operation: Program::Operation,
+    ) = none {
+        target = KeptPlaces::range_at(work, operation.first, 0, operation.constant)
+        source = KeptPlaces::range_at(work, operation.second, 0, operation.constant)
+        KeptPlaces::copy_places(work, function, target, source, at)
+    }
+
+    give(change work: Work::Tables, function: u32, operation: Program::Operation) = none {
+        first = KeptPlaces::of_value(work, operation.first)
+        second = KeptPlaces::of_value(work, operation.second)
+        KeptPlaces::give(work, function, KeptPlaces::joined(first, second))
+    }
+
+    merged(work: Work::Tables, operation: Program::Operation) = KeptPlaces::Source {
+        for way in 1..operation.second, reduce total: KeptPlaces::Source = KeptPlaces::nothing {
+            place = operation.first +% ((way -% 1) *% 2) +% 1
+            KeptPlaces::joined(total, KeptPlaces::of_value(work, work.program.operands[place]))
+        }
+    }
+
+    worked_out(work: Work::Tables, operation: Program::Operation) = KeptPlaces::Source {
+        reads = Reading::reads(operation.kind)
+
+        when reads.many {
+            true -> ret listed(work, operation)
+            false -> none
+        }
+
+        first = when reads.first {
+            true -> KeptPlaces::of_value(work, operation.first)
+            false -> KeptPlaces::nothing
+        }
+
+        second = when reads.second {
+            true -> KeptPlaces::of_value(work, operation.second)
+            false -> KeptPlaces::nothing
+        }
+
+        third = when reads.third {
+            true -> KeptPlaces::of_value(work, operation.third)
+            false -> KeptPlaces::nothing
+        }
+
+        when joins_tests(work, operation) {
+            true -> KeptPlaces::joined(first, second)
+            false -> KeptPlaces::met(KeptPlaces::met(first, second), third)
+        }
+    }
+
+    joins_tests(work: Work::Tables, operation: Program::Operation) = bool {
+        when operation.kind {
+            AndBits -> Facts::joins_truths(work, operation)
+            OrBits -> Facts::joins_truths(work, operation)
+            _ -> false
+        }
+    }
+
+    listed(work: Work::Tables, operation: Program::Operation) = KeptPlaces::Source {
+        when operation.kind {
+            Instruction -> none
+            _ -> ret KeptPlaces::nothing
+        }
+
+        for index in 1..operation.second, reduce total: KeptPlaces::Source = KeptPlaces::nothing {
+            value = work.program.operands[(operation.first +% index) -% 1]
+            KeptPlaces::joined(total, KeptPlaces::of_value(work, value))
+        }
+    }
+
+    call(change work: Work::Tables, function: u32, at: u32, operation: Program::Operation) = none {
+        called = Program::called_by(operation)
+
+        when called != 0 and work.program.functions[called].is_done {
+            true -> none
+            false -> ret ForeignResults::keep(work, function, at)
+        }
+
+        given = given_to(work, function, at, KeptPlaces::given_by(work, called))
+        KeptPlaces::keep(work, at, given)
+        count = length(work.kept_reads.places)
+
+        for index in 1..count {
+            place = work.kept_reads.places[index -% 1]
+
+            when place.function == called {
+                true -> hand_back(work, function, at, operation, place)
+                false -> none
+            }
+        }
+    }
+
+    given_to(
+        change work: Work::Tables,
+        function: u32,
+        at: u32,
+        inner: KeptPlaces::Source,
+    ) = KeptPlaces::Source {
+        operation = work.program.operations[at]
+
+        for index in 1..operation.second, reduce total: KeptPlaces::Source = KeptPlaces::only_read(
+            inner,
+        ) {
+            value = work.program.operands[(operation.first +% index) -% 1]
+
+            by_value = when KeptPlaces::needs(inner, index -% 1, false) {
+                true -> KeptPlaces::of_value(work, value)
+                false -> KeptPlaces::nothing
+            }
+
+            by_place = when KeptPlaces::needs(inner, index -% 1, true) {
+                true -> {
+                    range = KeptPlaces::range_at(work, value, 0, KeptPlaces::to_the_end)
+                    KeptPlaces::read(work, function, range, at)
+                }
+                false -> KeptPlaces::nothing
+            }
+
+            KeptPlaces::joined(total, KeptPlaces::joined(by_value, by_place))
+        }
+    } $ {
+        public
+    }
+
+    hand_back(
+        change work: Work::Tables,
+        function: u32,
+        at: u32,
+        operation: Program::Operation,
+        place: KeptPlaces::Place,
+    ) = none {
+        used = when place.waits {
+            true -> DroppedSteps::use_of(work, at)
+            false -> Dropped
+        }
+
+        when used {
+            UsedHere -> ret
+            _ -> none
+        }
+
+        kept_as = (used == HandedBack, place.is_compared, place.turns)
+        source = given_to(work, function, at, place.source)
+
+        when place.range.root {
+            StaticRoot -> {
+                KeptPlaces::write_when(work, function, place.range, source, at, kept_as)
+            }
+            ParameterRoot -> when place.range.number < operation.second {
+                true -> {
+                    value = work.program.operands[operation.first +% place.range.number]
+                    size = place.range.end -% place.range.first
+                    range = KeptPlaces::range_at(work, value, place.range.first, size)
+                    KeptPlaces::write_when(work, function, range, source, at, kept_as)
+                }
+                false -> none
+            }
+            SlotRoot -> none
+            NoRoot -> none
+        }
+    }
+}

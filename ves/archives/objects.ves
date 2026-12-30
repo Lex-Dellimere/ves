@@ -1,0 +1,310 @@
+module Archives::Objects {
+    use Archives::Bytes
+    use Archives::Contents
+    use Archives::Groups
+    use Archives::Refusing
+    use Archives::Relocations
+    use Machine::Registers::Backend
+    use Source::Words
+    use Work
+
+    elf_mark: u32 = 0x464C_457F
+    wide_little_one: u32 = 0x01_0102
+    narrow_little_one: u32 = 0x01_0101
+    is_relocatable: u16 = 1
+    symbol_table: u32 = 2
+    name_table: u32 = 3
+
+    no_bytes: u32 = 8 $ {
+        public
+    }
+
+    most_align: u64 = 4096
+    undefined: u16 = 0
+    common: u16 = 0xFFF2
+    binding_strong: u8 = 1
+
+    read(change work: Work::Tables, number: u32) = bool {
+        when is_object(work, number) {
+            true -> none
+            false -> ret false
+        }
+
+        when find_sections(work, number) {
+            true -> none
+            false -> ret false
+        }
+
+        for section in 1..work.archives.members[number].section_count {
+            when inspect_section(work, number, section -% 1) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        find_tables(work, number)
+        Groups::read(work, number)
+        first: u32 = length(work.archives.definitions)
+        has_symbols = work.archives.members[number].symbol_section != 0
+        is_good = not has_symbols or read_symbols(work, number)
+        count: u32 = length(work.archives.definitions)
+        work.archives.members[number].first_definition = first
+        work.archives.members[number].definition_count = count -% first
+
+        is_good
+    } $ {
+        public
+    }
+
+    find_tables(change work: Work::Tables, number: u32) = none {
+        held = work.archives.members[number]
+
+        for back in 1..held.section_count {
+            table = held.section_count -% back
+            section = Bytes::section(work, held, table)
+
+            when Relocations::is_table(section.kind) and section.info < held.section_count {
+                true -> {
+                    place = held.first_place +% section.info
+                    before = work.archives.tables[place]
+                    work.archives.next_tables[held.first_place +% table] = before
+                    work.archives.tables[place] = table
+                }
+                false -> none
+            }
+        }
+    }
+
+    refuse(change work: Work::Tables, number: u32, message: [u8; ..256]) = bool {
+        Refusing::member(work, number, message)
+
+        false
+    }
+
+    is_object(change work: Work::Tables, number: u32) = bool {
+        held = work.archives.members[number]
+        start: u64 = held.start
+        header_size = Bytes::either(work, 64, 52)
+        is_elf = held.count >= header_size and Bytes::word(work, start) == elf_mark
+
+        when is_elf {
+            true -> none
+            false -> ret refuse(work, number, " is no ELF object")
+        }
+
+        mark = Bytes::either(work, wide_little_one, narrow_little_one)
+        is_width = (Bytes::word(work, start +% 4) & 0xFF_FFFF) == mark
+        is_for_target = Bytes::half(work, start +% 18) == Backend::elf_machine(work)
+
+        when is_width and is_for_target {
+            true -> none
+            false -> ret refuse(work, number, " was built for another processor than the target")
+        }
+
+        when Bytes::half(work, start +% 16) {
+            ^is_relocatable -> true
+            _ -> refuse(work, number, " is a linked file, and an archive holds objects")
+        }
+    }
+
+    find_sections(change work: Work::Tables, number: u32) = bool {
+        held = work.archives.members[number]
+        start: u64 = held.start
+        place = Bytes::address(work, start +% Bytes::either(work, 40, 32))
+        fields = start +% Bytes::either(work, 58, 46)
+        count: u32 = Bytes::half(work, fields +% 2)
+        titles: u32 = Bytes::half(work, fields +% 4)
+        section_size = Bytes::section_size(work)
+
+        is_sound = (Bytes::half(work, fields) == section_size and count > 0 and count < 0xFF00 and
+            titles < count and Bytes::fits(held, place, count *% section_size))
+
+        has_room = length(work.archives.places) +% count <= Contents::most_sections
+
+        when is_sound and has_room {
+            true -> none
+            false -> ret refuse(work, number, " has a section table that lies outside it")
+        }
+
+        work.archives.members[number].sections = held.start +% wrap(place, u32)
+        work.archives.members[number].section_count = count
+        work.archives.members[number].first_place = length(work.archives.places)
+        each(1..count, (_) -> Bounded::append(work.archives.places, 0))
+        each(1..count, (_) -> Bounded::append(work.archives.groups, 0))
+        each(1..count, (_) -> Bounded::append(work.archives.tables, 0))
+        each(1..count, (_) -> Bounded::append(work.archives.next_tables, 0))
+        found = work.archives.members[number]
+        section = Bytes::section(work, found, titles)
+
+        when section.kind == name_table and is_name_table(work, found, section) {
+            true -> none
+            false -> ret refuse(work, number, " has no names for its sections")
+        }
+
+        work.archives.members[number].titles = held.start +% wrap(section.offset, u32)
+        work.archives.members[number].titles_count = wrap(section.size, u32)
+
+        true
+    }
+
+    is_name_table(work: Work::Tables, held: Contents::Member, section: Contents::Section) = bool {
+        when section.size > 0 and Bytes::fits(held, section.offset, section.size) {
+            true -> none
+            false -> ret false
+        }
+
+        last = (held.start +% section.offset) +% (section.size -% 1)
+
+        Bytes::byte(work, last) == 0
+    }
+
+    inspect_section(change work: Work::Tables, number: u32, index: u32) = bool {
+        held = work.archives.members[number]
+        section = Bytes::section(work, held, index)
+        takes_no_room = section.kind == 0 or section.kind == no_bytes
+
+        when takes_no_room or Bytes::fits(held, section.offset, section.size) {
+            true -> none
+            false -> ret refuse(work, number, " has a section that lies outside it")
+        }
+
+        is_power = (section.align & (section.align -% 1)) == 0
+
+        when is_power and section.align <= most_align {
+            true -> none
+            false -> ret refuse(work, number, " has a section with an alignment above 4096 bytes")
+        }
+
+        when section.kind {
+            ^symbol_table -> take_symbols(work, number, index, section)
+            _ -> true
+        }
+    }
+
+    take_symbols(
+        change work: Work::Tables,
+        number: u32,
+        index: u32,
+        section: Contents::Section,
+    ) = bool {
+        held = work.archives.members[number]
+
+        is_sound = (held.symbol_section == 0 and section.entry_size == Bytes::symbol_size(work) and
+            section.size % Bytes::symbol_size(work) == 0 and section.link < held.section_count)
+
+        when is_sound {
+            true -> none
+            false -> ret refuse(work, number, " has a broken symbol table")
+        }
+
+        names = Bytes::section(work, held, section.link)
+
+        when names.kind == name_table and is_name_table(work, held, names) {
+            true -> none
+            false -> ret refuse(work, number, " has no names for its symbols")
+        }
+
+        count: u64 = section.size / Bytes::symbol_size(work)
+        work.archives.members[number].symbol_section = index
+        work.archives.members[number].symbols = held.start +% wrap(section.offset, u32)
+        work.archives.members[number].symbol_count = wrap(count, u32)
+        work.archives.members[number].names = held.start +% wrap(names.offset, u32)
+        work.archives.members[number].names_count = wrap(names.size, u32)
+
+        true
+    }
+
+    read_symbols(change work: Work::Tables, number: u32) = bool {
+        for index in 2..work.archives.members[number].symbol_count {
+            symbol = index -% 1
+            held = Bytes::symbol(work, work.archives.members[number], symbol)
+            is_defined = held.binding != 0 and held.section != undefined
+
+            when is_defined and not define(work, number, symbol, held) {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    define(change work: Work::Tables, number: u32, symbol: u32, held: Contents::Symbol) = bool {
+        when length(work.archives.definitions) < Contents::most_definitions {
+            true -> none
+            false -> ret refuse(work, number, " defines more names than this compiler reads")
+        }
+
+        when word_of(work, number, held) {
+            0 -> ret refuse(work, number, " has a symbol whose name lies outside it")
+            word -> {
+                strength: Contents::Strength = when (held.section == common, held.binding) {
+                    (true, _) -> Common
+                    (false, ^binding_strong) -> Strong
+                    _ -> Weak
+                }
+
+                Bounded::append(
+                    work.archives.definitions,
+                    Contents::Definition {
+                        word = word,
+                        member = number,
+                        symbol = symbol,
+                        strength = strength,
+                        group = group_of(work, number, held.section),
+                        next = head_of(work, word),
+                    },
+                )
+
+                work.archives.heads[word] = length(work.archives.definitions)
+                true
+            }
+        }
+    }
+
+    group_of(work: Work::Tables, number: u32, section: u16) = u32 {
+        member = work.archives.members[number]
+
+        when section < member.section_count {
+            true -> work.archives.groups[member.first_place +% section]
+            false -> 0
+        }
+    }
+
+    head_of(change work: Work::Tables, word: u32) = u32 {
+        each(length(work.archives.heads)..word, (_) -> Bounded::append(work.archives.heads, 0))
+
+        work.archives.heads[word]
+    }
+
+    word_of(change work: Work::Tables, number: u32, held: Contents::Symbol) = u32 {
+        member = work.archives.members[number]
+
+        name_in(work, member.names, member.names_count, held.name)
+    } $ {
+        public
+    }
+
+    title_of(change work: Work::Tables, number: u32, held: Contents::Section) = u32 {
+        member = work.archives.members[number]
+
+        name_in(work, member.titles, member.titles_count, held.name)
+    } $ {
+        public
+    }
+
+    name_in(change work: Work::Tables, names: u32, count: u32, distance: u32) = u32 {
+        when distance != 0 and distance < count {
+            true -> none
+            false -> ret 0
+        }
+
+        start = names +% distance
+        size = Bytes::size_of_name(work, start, count -% distance)
+
+        when size {
+            0 -> 0
+            _ -> Words::add(work.words, work.archives.bytes, start, size)
+        }
+    }
+}

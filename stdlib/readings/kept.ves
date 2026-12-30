@@ -1,0 +1,210 @@
+@module """
+Keeps the measurements of a board in flash, so they stay through a reset and without power.
+"""
+module Readings::Kept {
+    use Readings
+    use Readings::KeptPlaces
+    use Readings::KeptSectors
+    use Readings::KeptStart
+    use Readings::Slots
+    use Readings::Talk
+    use Time
+
+    @type """
+    The bytes of a reading.
+    """
+    type Size: usize ? 1..119 $ {
+        public
+    }
+
+    @type """
+    Readings of size bytes in a ring of sectors. base is the number of the first one in the sector
+    in use. The two slots before end may be half written while has_doubt.
+    """
+    type Store<size: Size>: record {
+        start: usize
+        sector_size: usize
+        sectors: u32
+        slots: u32
+        sector: u32
+        base: u32
+        first: u32
+        end: u32
+        is_erased: bool
+        has_doubt: bool
+        failures: u8
+        talk: Talk::Talk<size>
+    } $ {
+        public
+    }
+
+    @type """
+    NoRoom means that the region has fewer than two sectors of one size, and add keeps nothing.
+    """
+    type Opening: choice -> u8 {
+        Empty
+        WentOn
+        NoRoom
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on with the readings that the region holds, or begins an empty store with the mark, which
+    no store had before. The other board is asked again after patience.
+    """
+    open(
+        change store: Store<size>,
+        change region: Region,
+        mark: u32,
+        patience: Time::Span,
+    ) = Opening ? patience > 0 {
+        KeptStart::lay_out(store, region)
+
+        opening = when KeptStart::find_newest(store) {
+            Some((sector, head)) -> {
+                KeptStart::go_on(store, sector, head)
+                Talk::open(store.talk, head.mark, store.first, patience)
+                WentOn
+            }
+            Nothing -> {
+                Talk::open(store.talk, mark, 0, patience)
+                Empty
+            }
+        }
+
+        when KeptPlaces::has_room(store) {
+            true -> opening
+            false -> NoRoom
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives true when the reading stands in flash. The processor waits meanwhile, and once in each
+    sector for an erase, up to 240 ms on a Pico 2.
+    """
+    add(change store: Store<size>, change region: Region, reading: [u8; size]) = bool {
+        when KeptPlaces::has_room(store) and region.start == store.start {
+            true -> none
+            false -> ret false
+        }
+
+        when store.end -% store.base >= store.slots or store.failures == 1 {
+            true -> KeptSectors::take_next_sector(store)
+            false -> none
+        }
+
+        when KeptSectors::prepare(store) {
+            true -> none
+            false -> {
+                store.failures = min([store.failures +| 1, 2])
+
+                ret false
+            }
+        }
+
+        number = store.end
+        store.end = number +% 1
+        store.failures = 0
+        address = KeptPlaces::find_slot(store, store.sector, number -% store.base)
+
+        Slots::write(address, store.talk.mark, number, reading)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a reading by its number, or Nothing when it is gone, damaged or was never written.
+    """
+    read(store: Store<size>, number: u32) = Maybe<[u8; size]> {
+        when number -% store.first < store.end -% store.first and store.slots >= 1 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        back: u32 = when number -% store.base < store.slots {
+            true -> 0
+            false -> ((store.base -% number) -% 1) / max([store.slots, 1]) +| 1
+        }
+
+        slot = number -% (store.base -% (back *% store.slots))
+        address = KeptPlaces::find_slot(store, KeptPlaces::find_sector_before(store, back), slot)
+
+        Slots::read(address, store.talk.mark, number)
+    } $ {
+        public
+    }
+
+    @function """
+    The newest reading, which tells a program after its start where it had been.
+    """
+    find_last(store: Store<size>) = Maybe<Readings::Reading<size>> {
+        held = min([store.end -% store.first, store.sectors *| store.slots])
+
+        for back in 1..held {
+            number = store.end -% back
+
+            when read(store, number) {
+                Some(bytes) -> ret Some(Readings::Reading { number = number, bytes = bytes })
+                Nothing -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    @function """
+    Call it each time the link has opened, so the other board is asked which reading it needs next.
+    """
+    renew(change store: Store<size>) = none {
+        Talk::ask(store.talk)
+    } $ {
+        public
+    }
+
+    @function """
+    How many readings the other board is not yet known to have. After a start that is every one,
+    until the other board has answered.
+    """
+    count_waiting(store: Store<size>) = u32 {
+        store.end -% store.talk.had
+    } $ {
+        public
+    }
+
+    @function """
+    Gives true when it has filled the message with the next readings. Call it only when the message
+    can go out now, as Link::is_open and Link::has_room tell together.
+    """
+    transmit(
+        change store: Store<size>,
+        change message: Bounded<u8, room>,
+        now: Time::Moment,
+    ) = bool {
+        held: Store<size> = store
+
+        Talk::transmit(
+            store.talk,
+            message,
+            now,
+            held.first,
+            held.end,
+            (number) -> read(held, number),
+        )
+    } $ {
+        public
+    }
+
+    @function """
+    Gives true when the message was an answer of the other board. Any other message stays as it is.
+    """
+    hear(change store: Store<size>, change message: Bounded<u8, room>) = bool {
+        Talk::hear(store.talk, message, store.first, store.end)
+    } $ {
+        public
+    }
+}

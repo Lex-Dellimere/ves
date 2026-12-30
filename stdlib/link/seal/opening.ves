@@ -1,0 +1,157 @@
+@module """
+Opens what the other board has sealed, and refuses what is false, damaged or old.
+"""
+module Link::Seal::Opening {
+    use Crypto::ChaCha20Poly1305
+    use Link::Seal
+    use Link::Seal::Envelope
+    use Link::Seal::Keys
+    use Link::Seal::Meeting
+
+    @type """
+    The seal at the end of a message.
+    """
+    type Seen: record {
+        number: u32
+        tag: [u8; 16]
+        kind: Envelope::Kind
+    }
+
+    open(change session: Seal::Session, change message: Bounded<u8, room>) = Seal::Content {
+        seen = when take_seal(message) {
+            Some(seen) -> seen
+            Nothing -> ret Refused
+        }
+
+        when seen.kind {
+            IsMessage -> take_message(session, message, seen)
+            IsUpdate -> take_update(session, message, seen)
+            IsGreeting -> meet(session, message, seen, find_own_listener(session))
+            IsQuestion -> meet(session, message, seen, Meeting::nobody)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the seal off the end of a message. Gives Nothing when it has none.
+    """
+    take_seal(change message: Bounded<u8, room>) = Maybe<Seen> {
+        count = length(message)
+
+        when count < Envelope::size {
+            true -> ret Nothing
+            false -> none
+        }
+
+        first: usize = count - Envelope::size
+
+        seen = when Envelope::Bytes::view(message[first..(count - 1)]) {
+            Ok(bytes) -> Seen { number = bytes.number, tag = bytes.tag, kind = bytes.kind }
+            Bad(_) -> ret Nothing
+        }
+
+        Bounded::shorten(message, first)
+
+        Some(seen)
+    }
+
+    take_message(
+        change session: Seal::Session,
+        change message: Bounded<u8, room>,
+        seen: Seen,
+    ) = Seal::Content {
+        is_newer = seen.number > session.talk.last_message
+
+        when is_newer and is_for_this(session, message, seen) {
+            true -> {
+                session.talk.is_met = true
+                session.talk.last_message = seen.number
+                Message
+            }
+            false -> Refused
+        }
+    }
+
+    take_update(
+        change session: Seal::Session,
+        change message: Bounded<u8, room>,
+        seen: Seen,
+    ) = Seal::Content {
+        is_newer = seen.number > session.talk.last_update
+
+        when is_newer and is_for_this(session, message, seen) {
+            true -> {
+                session.talk.is_met = true
+                session.talk.last_update = seen.number
+                Update
+            }
+            false -> Refused
+        }
+    }
+
+    find_own_listener(session: Seal::Session) = Meeting::Listener {
+        Meeting::Listener { mark = session.sender.mark, ticket = session.talk.ticket }
+    }
+
+    @function """
+    Opens a message in place, and tells whether the other board sealed it for this start and ticket.
+    """
+    is_for_this(session: Seal::Session, change message: Bounded<u8, room>, seen: Seen) = bool {
+        when Meeting::is_known(session.talk) and session.talk.ticket > 0 {
+            true -> none
+            false -> ret false
+        }
+
+        seal = ChaCha20Poly1305::Seal { nonce = Keys::make_nonce(seen.number), tag = seen.tag }
+        covered = Envelope::cover(find_own_listener(session), seen.kind, 0)
+
+        ChaCha20Poly1305::open(session.taker.key, seal, covered, message)
+    }
+
+    @function """
+    Reads a greeting. Its mark names the key that it must be sealed with, and that key stays when
+    the board that sent it becomes the one to listen to.
+    """
+    meet(
+        change session: Seal::Session,
+        message: Bounded<u8, room>,
+        seen: Seen,
+        for_whom: Meeting::Listener,
+    ) = Seal::Content {
+        from = when read_sender(message) {
+            Some(from) -> from
+            Nothing -> ret Refused
+        }
+
+        var empty: Bounded<u8, 1> = Bounded()
+        covered = Envelope::cover(for_whom, seen.kind, from.ticket)
+        seal = ChaCha20Poly1305::Seal { nonce = Keys::make_nonce(seen.number), tag = seen.tag }
+        key = Keys::make_key(session.root, session.other_board, session.board, from.mark)
+        is_answer = seen.kind == IsGreeting
+        is_genuine = ChaCha20Poly1305::open(key, seal, covered, empty)
+
+        when is_genuine and Meeting::hear(session.talk, from, seen.number, is_answer) {
+            true -> {
+                Keys::replace(session.taker, key)
+                Greeting
+            }
+            false -> {
+                ChaCha20Poly1305::forget(key)
+                Refused
+            }
+        }
+    }
+
+    @function """
+    Gives Nothing for a greeting of another length and for the mark of nobody.
+    """
+    read_sender(message: Bounded<u8, room>) = Maybe<Meeting::Listener> {
+        when Envelope::Greeting::view(message) {
+            Ok(greeting) if length(message) == 20 and greeting.mark != Meeting::nobody.mark -> {
+                Some(Meeting::Listener { mark = greeting.mark, ticket = greeting.ticket })
+            }
+            _ -> Nothing
+        }
+    }
+}

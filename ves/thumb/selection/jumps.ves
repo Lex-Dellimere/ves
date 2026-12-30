@@ -1,0 +1,371 @@
+module Thumb::Selection::Jumps {
+    use Image::Image
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Selection::Compares
+    use Thumb::Encoding::Encoder
+    use Thumb::Selection::Operands
+    use Thumb::Encoding::Patching
+    use Thumb::Selection::Patterns
+    use Thumb::Encoding::Registers
+    use Thumb::Calls::Sites
+    use Thumb::Calls::State
+    use Thumb::Calls::Threads
+    use Work
+
+    place_of(work: Work::Tables, block: u32) = u32 {
+        work.thumb.through[Shape::block_index(work, block)]
+    }
+
+    type Zero: record {
+        register: u8
+        is_equal: bool
+        is_usable: bool
+    }
+
+    no_zero: Zero = Zero { register = 0, is_equal = false, is_usable = false }
+
+    zero_test(change work: Work::Tables, operand: u32) = Zero {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when Shape::role_of(work, value) {
+            Joined -> none
+            _ -> {
+                register = Operands::in_register(work, value)
+
+                ret Zero {
+                    register = register,
+                    is_equal = false,
+                    is_usable = Encoder::is_low(register),
+                }
+            }
+        }
+
+        is_simple = held.kind == Compare and not Operands::is_joined(work, held.first)
+
+        when is_simple and not Patterns::faces_other_way(work, held) {
+            true -> none
+            false -> ret no_zero
+        }
+
+        when Patterns::zero_equality(work, held) {
+            Some(is_equal) -> {
+                register = Operands::in_register(work, held.first)
+
+                Zero {
+                    register = register,
+                    is_equal = is_equal,
+                    is_usable = Encoder::is_low(register),
+                }
+            }
+            Nothing -> no_zero
+        }
+    }
+
+    write_jump(change work: Work::Tables, code: u8, distance: u32) = State::JumpForm {
+        is_plain = code == Encoder::always
+
+        is_short = when is_plain {
+            true -> Sites::is_within(distance, 2000, 2000)
+            false -> Sites::is_within(distance, 240, 240)
+        }
+
+        when (is_plain, is_short) {
+            (true, true) -> {
+                Encoder::half(work, 0xE000)
+                ShortJump
+            }
+            (true, false) -> {
+                Encoder::pair(work, 0xF000, 0x9000)
+                LongJump
+            }
+            (false, true) -> {
+                Encoder::half(work, 0xD000 | ((code as u32) *% 256))
+                ShortCondition
+            }
+            (false, false) -> {
+                Encoder::pair(work, 0xF000 | ((code as u32) *% 64), 0x8000)
+                LongCondition
+            }
+        }
+    }
+
+    jump(change work: Work::Tables, target: u32, code: u8) = none {
+        Registers::give_back(work)
+        site = Sites::next(work)
+        distance = Sites::block_distance(work, site, place_of(work, target))
+        at: u32 = length(work.image.code)
+        form = write_jump(work, code, distance)
+
+        Bounded::append(
+            work.thumb.jumps,
+            State::Jump { at = at, block = place_of(work, target), form = form },
+        )
+    } $ {
+        public
+    }
+
+    is_near(distance: u32) = bool -> distance >= 4 and distance <= 120
+
+    write_zero_test(change work: Work::Tables, zero: Zero, jumps_on_zero: bool) = none {
+        start: u32 = when jumps_on_zero {
+            true -> 0xB100
+            false -> 0xB900
+        }
+
+        Encoder::half(work, start | zero.register)
+    }
+
+    branch(change work: Work::Tables, operation: Program::Operation, next: u32) = none {
+        when place_of(work, operation.second) == place_of(work, operation.third) {
+            true -> {
+                when Threads::is_next(work, operation.second, next) {
+                    true -> none
+                    false -> jump(work, operation.second, Encoder::always)
+                }
+
+                work.thumb.tested = false
+
+                ret
+            }
+            false -> none
+        }
+
+        is_turned = Threads::is_next(work, operation.second, next)
+
+        target = when is_turned {
+            true -> operation.third
+            false -> operation.second
+        }
+
+        when work.thumb.tested {
+            true -> {
+                work.thumb.tested = false
+                jump_when(work, target, work.thumb.tested_code, is_turned)
+            }
+            false -> test_and_jump(work, operation, target, is_turned)
+        }
+
+        when is_turned or Threads::is_next(work, operation.third, next) {
+            true -> none
+            false -> jump(work, operation.third, Encoder::always)
+        }
+    } $ {
+        public
+    }
+
+    jump_when(change work: Work::Tables, target: u32, code: u8, is_turned: bool) = none {
+        jump(
+            work,
+            target,
+            when is_turned {
+                true -> code ^ 1
+                false -> code
+            },
+        )
+    }
+
+    test_and_jump(
+        change work: Work::Tables,
+        operation: Program::Operation,
+        target: u32,
+        is_turned: bool,
+    ) = none {
+        zero = zero_test(work, operation.first)
+        site: u32 = length(work.thumb.sites)
+        is_usable = zero.is_usable and not Encoder::has_flags(work, zero.register)
+
+        distance = when is_usable and work.thumb.pass > 0 {
+            true -> Sites::block_distance(work, site, place_of(work, target))
+            false -> Sites::far
+        }
+
+        when is_near(distance) {
+            true -> {
+                Registers::give_back(work)
+                _ = Sites::next(work)
+
+                Bounded::append(
+                    work.thumb.jumps,
+                    State::Jump {
+                        at = length(work.image.code),
+                        block = place_of(work, target),
+                        form = ZeroTest,
+                    },
+                )
+
+                write_zero_test(work, zero, zero.is_equal != is_turned)
+            }
+            false -> jump_when(work, target, Compares::test(work, operation.first), is_turned)
+        }
+    }
+
+    stub_distance(work: Work::Tables, site: u32, index: usize) = u32 {
+        when work.thumb.pass {
+            0 -> Sites::far
+            _ -> when work.thumb.old_stub_places[index] {
+                0 -> Sites::far
+                place -> Sites::distance(work, site, place)
+            }
+        }
+    }
+
+    fault_when(change work: Work::Tables, operation: Program::Operation) = none {
+        index = length(work.thumb.stubs)
+        zero = zero_test(work, operation.first)
+        site: u32 = length(work.thumb.sites)
+        distance = stub_distance(work, site, index)
+
+        when zero.is_usable and is_near(distance) {
+            true -> {
+                Registers::give_back(work)
+                _ = Sites::next(work)
+                add_stub(work, operation, ZeroTest)
+                write_zero_test(work, zero, zero.is_equal)
+
+                ret
+            }
+            false -> none
+        }
+
+        code = Compares::test(work, operation.first)
+        Registers::give_back(work)
+        _ = Sites::next(work)
+
+        when (distance <= 240, work.thumb.pass) {
+            (true, _) -> {
+                add_stub(work, operation, ShortCondition)
+                Encoder::half(work, 0xD000 | ((code as u32) *% 256))
+            }
+            (false, 0) -> {
+                add_stub(work, operation, LongCondition)
+                Encoder::pair(work, 0xF000 | ((code as u32) *% 64), 0x8000)
+            }
+            _ -> {
+                add_stub(work, operation, LongJump)
+                Encoder::choose(work, code, false)
+                call_fault(work, operation.constant, operation.node)
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_stub(
+        change work: Work::Tables,
+        operation: Program::Operation,
+        form: State::JumpForm,
+    ) = none {
+        Bounded::append(
+            work.thumb.stubs,
+            State::Stub {
+                at = length(work.image.code),
+                code = wrap(operation.constant, u32),
+                node = operation.node,
+                form = form,
+            },
+        )
+    }
+
+    call_fault(change work: Work::Tables, code: u64, node: u32) = none {
+        call(work, work.image.fault_function)
+
+        Bounded::append(
+            work.image.faults,
+            Image::FaultPlace { at = length(work.image.code), code = wrap(code, u32), node = node },
+        )
+    }
+
+    write_stubs(change work: Work::Tables) = none {
+        for index in 1..length(work.thumb.stubs) {
+            stub = work.thumb.stubs[index -% 1]
+            here: u32 = length(work.image.code)
+
+            when stub.form {
+                LongJump -> Bounded::append(work.thumb.stub_places, 0)
+                _ -> {
+                    Bounded::append(work.thumb.stub_places, here)
+                    settle(work, stub.at, here, stub.form)
+                    call_fault(work, stub.code, stub.node)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, function: u32) = none {
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = length(work.image.code),
+                target = function,
+                distance = 0,
+                kind = CallFixup,
+                form = Patching::call_form,
+            },
+        )
+
+        Encoder::pair(work, 0xF000, 0xD000)
+    } $ {
+        public
+    }
+
+    settle_jumps(change work: Work::Tables) = none {
+        for index in 1..length(work.thumb.jumps) {
+            held = work.thumb.jumps[index -% 1]
+            target = work.thumb.blocks[held.block]
+            settle(work, held.at, target, held.form)
+        }
+    } $ {
+        public
+    }
+
+    settle(change work: Work::Tables, at: u32, target: u32, form: State::JumpForm) = none {
+        distance = (target -% at) -% 4
+
+        when form {
+            ShortJump -> {
+                Sites::demand(work, Sites::is_within(distance, 2048, 2046))
+                Sites::add_bits(work, at, (distance >> 1) & 0x7FF)
+            }
+            ShortCondition -> {
+                Sites::demand(work, Sites::is_within(distance, 256, 254))
+                Sites::add_bits(work, at, (distance >> 1) & 0xFF)
+            }
+            ZeroTest -> settle_zero(work, at, distance)
+            LongJump -> settle_long(work, at, distance)
+            LongCondition -> {
+                Sites::demand(work, Sites::is_within(distance, 0x10_0000, 0xF_FFFE))
+                Sites::add_bits(work, at, long_sign(distance) | ((distance >> 12) & 0x3F))
+                first: u32 = (distance >> 18) & 1
+                second: u32 = (distance >> 19) & 1
+                lower: u32 = (distance >> 1) & 0x7FF
+                Sites::add_bits(work, at +% 2, (first *% 0x2000) | (second *% 0x800) | lower)
+            }
+        }
+    }
+
+    long_sign(distance: u32) = u32 -> ((distance >> 24) & 1) *% 0x400
+
+    settle_long(change work: Work::Tables, at: u32, distance: u32) = none {
+        sign: u32 = (distance >> 24) & 1
+        first: u32 = ((distance >> 23) & 1) ^ sign ^ 1
+        second: u32 = ((distance >> 22) & 1) ^ sign ^ 1
+        Sites::add_bits(work, at, long_sign(distance) | ((distance >> 12) & 0x3FF))
+        lower: u32 = (distance >> 1) & 0x7FF
+        Sites::add_bits(work, at +% 2, (first *% 0x2000) | (second *% 0x800) | lower)
+    }
+
+    settle_zero(change work: Work::Tables, at: u32, distance: u32) = none {
+        when distance {
+            0xFFFF_FFFE -> Sites::write_half(work, at, 0xBF00)
+            _ -> {
+                Sites::demand(work, distance <= 126)
+                count: u32 = distance >> 1
+                Sites::add_bits(work, at, ((count & 0x20) *% 16) | ((count & 0x1F) *% 8))
+            }
+        }
+    }
+}

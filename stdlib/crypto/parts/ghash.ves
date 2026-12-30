@@ -1,0 +1,152 @@
+@module """
+The hash GHASH of NIST SP 800-38D. It multiplies only where 32 bits of a product are enough.
+"""
+module Crypto::Parts::GHASH {
+    use Crypto::Parts::Blocks
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    reverse_bits(word: secret u32) = secret u32 {
+        halves = (word >> 16) | (word << 16)
+        bytes = ((halves >> 8) & 0x00FF_00FF) | ((halves & 0x00FF_00FF) << 8)
+        fours = ((bytes >> 4) & 0x0F0F_0F0F) | ((bytes & 0x0F0F_0F0F) << 4)
+        pairs = ((fours >> 2) & 0x3333_3333) | ((fours & 0x3333_3333) << 2)
+
+        ((pairs >> 1) & 0x5555_5555) | ((pairs & 0x5555_5555) << 1)
+    }
+
+    @function """
+    Gives the lower half of a product without carries. Each factor keeps every fourth bit, so the
+    carries of a plain product stay between them.
+    """
+    multiply_words(one: secret u32, two: secret u32) = secret u32 {
+        one_0 = one & 0x1111_1111
+        one_1 = one & 0x2222_2222
+        one_2 = one & 0x4444_4444
+        one_3 = one & 0x8888_8888
+        two_0 = two & 0x1111_1111
+        two_1 = two & 0x2222_2222
+        two_2 = two & 0x4444_4444
+        two_3 = two & 0x8888_8888
+        sum_0 = (one_0 *% two_0) ^ (one_1 *% two_3) ^ (one_2 *% two_2) ^ (one_3 *% two_1)
+        sum_1 = (one_0 *% two_1) ^ (one_1 *% two_0) ^ (one_2 *% two_3) ^ (one_3 *% two_2)
+        sum_2 = (one_0 *% two_2) ^ (one_1 *% two_1) ^ (one_2 *% two_0) ^ (one_3 *% two_3)
+        sum_3 = (one_0 *% two_3) ^ (one_1 *% two_2) ^ (one_2 *% two_1) ^ (one_3 *% two_0)
+        low = (sum_0 & 0x1111_1111) | (sum_1 & 0x2222_2222)
+
+        low | (sum_2 & 0x4444_4444) | (sum_3 & 0x8888_8888)
+    }
+
+    multiply_lists(one: secret [u32; 4], two: secret [u32; 4]) = Secrets::Held<u32, 7> {
+        low_0 = multiply_words(one[0], two[0])
+        low_2 = multiply_words(one[1], two[1])
+        low_1 = multiply_words(one[0] ^ one[1], two[0] ^ two[1]) ^ low_0 ^ low_2
+        high_0 = multiply_words(one[2], two[2])
+        high_2 = multiply_words(one[3], two[3])
+        high_1 = multiply_words(one[2] ^ one[3], two[2] ^ two[3]) ^ high_0 ^ high_2
+        one_even = one[0] ^ one[2]
+        one_odd = one[1] ^ one[3]
+        two_even = two[0] ^ two[2]
+        two_odd = two[1] ^ two[3]
+        both_0 = multiply_words(one_even, two_even)
+        both_2 = multiply_words(one_odd, two_odd)
+        both_1 = multiply_words(one_even ^ one_odd, two_even ^ two_odd) ^ both_0 ^ both_2
+
+        Secrets::Held {
+            items = [
+                low_0,
+                low_1,
+                low_2 ^ both_0 ^ low_0 ^ high_0,
+                both_1 ^ low_1 ^ high_1,
+                high_0 ^ both_2 ^ low_2 ^ high_2,
+                high_1,
+                high_2,
+            ],
+        }
+    }
+
+    reverse_words(words: secret [u32; 4]) = Secrets::Held<u32, 4> {
+        Secrets::Held { items = map(0..3, (index) -> reverse_bits(words[index])) }
+    }
+
+    fold(word: secret u32) = secret u32 -> word ^ (word >> 1) ^ (word >> 2) ^ (word >> 7)
+
+    carry(word: secret u32) = secret u32 -> (word << 31) ^ (word << 30) ^ (word << 25)
+
+    @function """
+    Takes the bits above x^127 back by x^128 = x^7 + x^2 + x + 1. The first word holds x^0.
+    """
+    reduce_product(change total: secret [u32; 4], product: secret [u32; 8]) = none {
+        word_7 = product[7]
+        word_6 = product[6]
+        word_5 = product[5]
+        word_4 = product[4] ^ carry(word_7)
+        total[3] = product[3] ^ fold(word_7) ^ carry(word_6)
+        total[2] = product[2] ^ fold(word_6) ^ carry(word_5)
+        total[1] = product[1] ^ fold(word_5) ^ carry(word_4)
+        total[0] = product[0] ^ fold(word_4)
+    }
+
+    join(before: secret u32, upper: secret u32, lower: secret u32) = secret u32 {
+        (before << 1) ^ (reverse_bits(upper) & 0xFFFF_FFFE) ^ (lower >> 31)
+    }
+
+    @function """
+    Multiplies a total by the hash key. The upper halves of the products come from the same work on
+    reversed words.
+    """
+    multiply(change total: secret [u32; 4], key: secret [u32; 4]) = none {
+        lower = multiply_lists(total, key)
+        turned_total = reverse_words(total)
+        turned_key = reverse_words(key)
+        upper = multiply_lists(turned_total.items, turned_key.items)
+
+        product: Secrets::Held<u32, 8> = Secrets::Held {
+            items = [
+                join(0, upper.items[0], lower.items[0]),
+                join(lower.items[0], upper.items[1], lower.items[1]),
+                join(lower.items[1], upper.items[2], lower.items[2]),
+                join(lower.items[2], upper.items[3], lower.items[3]),
+                join(lower.items[3], upper.items[4], lower.items[4]),
+                join(lower.items[4], upper.items[5], lower.items[5]),
+                join(lower.items[5], upper.items[6], lower.items[6]),
+                lower.items[6] << 1,
+            ],
+        }
+
+        reduce_product(total, product.items)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds bytes to a total, with zeros after them up to a whole block.
+    """
+    add(
+        change total: secret [u32; 4],
+        key: secret [u32; 4],
+        message: secret [u8; ..1_073_741_824],
+    ) = none {
+        blocks: usize = length(message) / 16
+
+        for number in 0..(blocks - 1) {
+            for index in 0..3 {
+                word = Words::read_big_word(message, (number * 16) + (index * 4))
+                total[index] = total[index] ^ word
+            }
+
+            multiply(total, key)
+        }
+
+        for (index, byte) in enumerate(message[(blocks * 16)..(length(message) - 1)]) {
+            Blocks::add_byte(total, index & 15, byte)
+        }
+
+        when length(message) & 15 {
+            0 -> none
+            _ -> multiply(total, key)
+        }
+    } $ {
+        public
+    }
+}

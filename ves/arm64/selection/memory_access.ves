@@ -1,0 +1,539 @@
+module Arm64::Selection::MemoryAccess {
+    use Arm64::Plans::AddressPlans
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Frame
+    use Arm64::Selection::Helpers
+    use Arm64::Selection::Numbers
+    use Arm64::Selection::Operands
+    use Arm64::Plans::Placing
+    use Arm64::Encoding::Registers
+    use Arm64::Selection::State
+    use Arm64::Plans::Uses
+    use Arm64::Encoding::Writer
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    type Address: record {
+        base: u8
+        distance: u64
+        static_number: u32
+    } $ {
+        public
+    }
+
+    based(change work: Work::Tables, operand: u32, distance: u64) = Address {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        register = Operands::held_register(work, value)
+
+        when register != Encoder::no_register and held.kind == StaticAddress {
+            true -> ret Address { base = register, distance = distance, static_number = 0 }
+            false -> none
+        }
+
+        when held.kind {
+            FrameAddress -> Address {
+                base = Encoder::stack,
+                distance = distance +% Frame::slot_distance(work, held.constant),
+                static_number = 0,
+            }
+            StaticAddress -> {
+                spare = Registers::spare(work)
+                static_number = wrap(held.constant, u32)
+
+                when distance < AddressPlans::most_beside_static {
+                    true -> none
+                    false -> {
+                        Numbers::load_static(work, spare, static_number, 0)
+
+                        ret Address { base = spare, distance = distance, static_number = 0 }
+                    }
+                }
+
+                when work.arm64.is_near {
+                    true -> {
+                        Numbers::load_static(work, spare, static_number, wrap(distance, u32))
+
+                        ret Address { base = spare, distance = 0, static_number = 0 }
+                    }
+                    false -> none
+                }
+
+                Numbers::page_of(work, spare, static_number, wrap(distance, u32))
+                Address { base = spare, distance = distance, static_number = static_number }
+            }
+            _ -> {
+                base = Operands::in_true_register(work, value)
+                Address { base = base, distance = distance, static_number = 0 }
+            }
+        }
+    }
+
+    is_even_place(work: Work::Tables, address: Address, size: u32) = bool {
+        held = work.program.statics[address.static_number]
+        unit: u64 = 1 << (size & 3)
+
+        held.align >= unit and address.distance % unit == 0
+    }
+
+    near(change work: Work::Tables, address: Address, size: u32) = Address {
+        when address.static_number {
+            0 -> none
+            static_number -> {
+                when is_even_place(work, address, size) {
+                    true -> ret address
+                    false -> none
+                }
+
+                form = Writer::low_form
+                Writer::fixup(work, StaticFixup, form, static_number, wrap(address.distance, u32))
+                code = Encoder::code(AddNumber, true)
+                Writer::put(work, Encoder::registers(code, address.base, address.base, 0))
+
+                ret Address { base = address.base, distance = 0, static_number = 0 }
+            }
+        }
+
+        when Writer::reaches(size, address.distance) {
+            true -> ret address
+            false -> none
+        }
+
+        spare = Registers::spare(work)
+        low = address.distance & 0xFFF
+        unit: u64 = 1 << (size & 3)
+        is_even = low % unit == 0
+
+        chosen: (u64, u64) = when is_even {
+            true -> (address.distance -% low, low)
+            false -> (address.distance, 0)
+        }
+
+        (high, rest) = chosen
+
+        add_far(work, spare, address.base, high)
+
+        Address { base = spare, distance = rest, static_number = 0 }
+    }
+
+    add_far(change work: Work::Tables, to: u8, base: u8, distance: u64) = none {
+        less = 0 -% distance
+
+        when distance < 0x100_0000 or less < 0x100_0000 {
+            true -> Numbers::add(work, to, base, distance)
+            false -> {
+                Numbers::load(work, to, distance)
+                code = Encoder::code(AddExtended, true) | Encoder::extended(LongExtend, 0)
+                Writer::put(work, Encoder::registers(code, to, base, to))
+            }
+        }
+    }
+
+    reach(
+        change work: Work::Tables,
+        access: Encoder::Access,
+        register: u8,
+        address: Address,
+    ) = none {
+        when address.static_number {
+            0 -> {
+                distance = wrap(address.distance, u32)
+                Writer::near(work, access, register, address.base, distance)
+            }
+            _ -> {
+                form: u8 = Writer::access_form + wrap(access.size & 3, u8)
+                distance = wrap(address.distance, u32)
+                Writer::fixup(work, StaticFixup, form, address.static_number, distance)
+                code = Encoder::near_access(access, 0)
+                Writer::put(work, Encoder::registers(code, register, address.base, 0))
+                Writer::seal(work)
+            }
+        }
+    }
+
+    seal_device(change work: Work::Tables, operation: Program::Operation) = none {
+        when operation.device {
+            true -> Writer::seal(work)
+            false -> none
+        }
+    }
+
+    load(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        plan = work.arm64.plans[Shape::index_of(work, number)]
+        size = AddressPlans::size_of(operation.second)
+
+        access = Encoder::Access {
+            size = size,
+            is_load = true,
+            is_signed = operation.negative and size < 3,
+        }
+
+        when AddressPlans::is_shared(work, operation) {
+            true -> {
+                load_shared(work, number, operation, plan)
+
+                ret
+            }
+            false -> none
+        }
+
+        when AddressPlans::loads_beside(work, operation, plan) {
+            true -> {
+                load_beside(work, number, access, plan)
+
+                ret
+            }
+            false -> none
+        }
+
+        seal_device(work, operation)
+
+        when plan.second {
+            0 -> {
+                far = based(work, plan.first, plan.number)
+                address = near(work, far, size)
+                to = Operands::target(work, number)
+                reach(work, access, to, address)
+                seal_device(work, operation)
+                Operands::keep(work, number, to)
+            }
+            _ -> {
+                base = Operands::in_true_register(work, plan.first)
+                index = Operands::in_register(work, plan.second)
+                to = Operands::target(work, number)
+                put_indexed(work, access, to, base, index, plan.code)
+                Operands::keep(work, number, to)
+            }
+        }
+    } $ {
+        public
+    }
+
+    whole_place(change work: Work::Tables, plan: State::Plan) = u8 {
+        when plan.second {
+            0 -> {
+                far = based(work, plan.first, plan.number)
+                far_place(work, far)
+            }
+            _ -> {
+                base = Operands::in_true_register(work, plan.first)
+                index = Operands::in_register(work, plan.second)
+                spare = Registers::spare(work)
+                code = Encoder::code(Add, true)
+                Writer::put(work, Encoder::registers(code, spare, base, index))
+                spare
+            }
+        }
+    }
+
+    far_place(change work: Work::Tables, far: Address) = u8 {
+        when (far.static_number, far.distance, far.base == Encoder::stack) {
+            (0, 0, false) -> ret far.base
+            (0, _, true) -> {
+                spare = Registers::spare(work)
+                add_far(work, spare, far.base, far.distance)
+
+                ret spare
+            }
+            (0, 1..0xFFFF_FFFF_FFFF_FFFF, false) -> {
+                spare = Registers::spare(work)
+                add_far(work, spare, far.base, far.distance)
+
+                ret spare
+            }
+            _ -> none
+        }
+
+        form = Writer::low_form
+        distance = wrap(far.distance, u32)
+        Writer::fixup(work, StaticFixup, form, far.static_number, distance)
+        code = Encoder::code(AddNumber, true)
+        Writer::put(work, Encoder::registers(code, far.base, far.base, 0))
+
+        far.base
+    }
+
+    load_shared(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        plan: State::Plan,
+    ) = none {
+        size = AddressPlans::size_of(operation.second)
+        place = whole_place(work, plan)
+        to = Operands::target(work, number)
+        Writer::seal(work)
+        Writer::put(work, Encoder::registers(Encoder::ordered_access(size, true), to, place, 0))
+        Writer::seal(work)
+
+        when operation.negative and size < 3 {
+            true -> {
+                code = Uses::cut_code(8 << (size & 3), true)
+                Writer::put(work, Encoder::registers(code, to, to, 0))
+            }
+            false -> none
+        }
+
+        Operands::keep(work, number, to)
+    }
+
+    store_shared(change work: Work::Tables, value: u8, size: u32, plan: State::Plan) = none {
+        place = whole_place(work, plan)
+        Writer::seal(work)
+        Writer::put(work, Encoder::registers(Encoder::ordered_access(size, false), value, place, 0))
+        Writer::seal(work)
+    }
+
+    load_beside(
+        change work: Work::Tables,
+        number: u32,
+        access: Encoder::Access,
+        plan: State::Plan,
+    ) = none {
+        static_number = wrap(Operands::operation(work, plan.first).constant, u32)
+        to = Operands::target(work, number)
+        form = Writer::literal_form
+        Writer::fixup(work, StaticFixup, form, static_number, wrap(plan.number, u32))
+        Writer::put(work, Encoder::load_beside(access) | (to as u32))
+        Writer::seal(work)
+        Operands::keep(work, number, to)
+    }
+
+    put_indexed(
+        change work: Work::Tables,
+        access: Encoder::Access,
+        register: u8,
+        base: u8,
+        index: u8,
+        shape: u32,
+    ) = none {
+        code = Encoder::unscaled_access(access, 0) | (shape & 0x0020_F800)
+        Writer::put(work, Encoder::registers(code, register, base, index))
+        Writer::seal(work)
+    }
+
+    store(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        plan = work.arm64.plans[Shape::index_of(work, number)]
+        size = AddressPlans::size_of(operation.width)
+        access = Encoder::Access { size = size, is_load = false, is_signed = false }
+        value = Operands::in_register(work, plan.third)
+
+        when AddressPlans::is_shared(work, operation) {
+            true -> {
+                store_shared(work, value, size, plan)
+
+                ret
+            }
+            false -> none
+        }
+
+        seal_device(work, operation)
+
+        when plan.second {
+            0 -> {
+                far = based(work, plan.first, plan.number)
+                address = near(work, far, size)
+                reach(work, access, value, address)
+                seal_device(work, operation)
+            }
+            _ -> {
+                base = Operands::in_true_register(work, plan.first)
+                index = Operands::in_register(work, plan.second)
+                put_indexed(work, access, value, base, index, plan.code)
+            }
+        }
+    } $ {
+        public
+    }
+
+    copy_object(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        unit = AddressPlans::unit_of(work, operation)
+
+        when AddressPlans::is_called(work, operation) {
+            true -> {
+                Placing::add(work, operation.first, Frame::departure(0))
+                Placing::add(work, operation.second, Frame::departure(1))
+                Placing::run(work)
+                Helpers::call(work, Helpers::copies, unit, operation.constant)
+
+                ret
+            }
+            false -> none
+        }
+
+        plan = work.arm64.plans[Shape::index_of(work, number)]
+        to = block_base(work, plan.first, plan.number, operation.constant, unit)
+        from = block_base(work, plan.second, plan.distance, operation.constant, unit)
+        Writer::seal(work)
+        move_block(work, from, to, wrap(operation.constant, u32), unit)
+        Writer::seal(work)
+    } $ {
+        public
+    }
+
+    block_base(
+        change work: Work::Tables,
+        operand: u32,
+        distance: u64,
+        size: u64,
+        unit: u32,
+    ) = Address {
+        far = based(work, operand, distance)
+
+        address = when far.static_number {
+            0 -> far
+            _ -> near(work, far, 0)
+        }
+
+        whole = when address.static_number {
+            0 -> address
+            static_number -> {
+                Writer::fixup(
+                    work,
+                    StaticFixup,
+                    Writer::low_form,
+                    static_number,
+                    wrap(address.distance, u32),
+                )
+
+                code = Encoder::code(AddNumber, true)
+                Writer::put(work, Encoder::registers(code, address.base, address.base, 0))
+                Address { base = address.base, distance = 0, static_number = 0 }
+            }
+        }
+
+        most: u64 = when unit {
+            8 -> 512
+            _ -> 256
+        }
+
+        is_even = whole.distance % max([unit, 1]) == 0
+
+        when is_even and whole.distance +% size <= most {
+            true -> ret whole
+            false -> none
+        }
+
+        spare = Registers::spare(work)
+        add_far(work, spare, whole.base, whole.distance)
+
+        Address { base = spare, distance = 0, static_number = 0 }
+    }
+
+    block_access(size: u32, is_load: bool) = Encoder::Access {
+        Encoder::Access { size = size, is_load = is_load, is_signed = false }
+    }
+
+    part_size(left: u32, unit: u32) = u32 {
+        when min([left, unit]) {
+            0..1 -> 0
+            2..3 -> 1
+            4..7 -> 2
+            _ -> 3
+        }
+    }
+
+    put_pair(
+        change work: Work::Tables,
+        access: Encoder::Access,
+        registers: (u8, u8),
+        address: Address,
+        done: u32,
+    ) = none {
+        (low, high) = registers
+        units: u32 = (wrap(address.distance, u32) +% done) >> (access.size & 3)
+        code = Encoder::pair_access(access, AtDistance, units, high)
+        Writer::put(work, Encoder::registers(code, low, address.base, 0))
+    }
+
+    pairs_up(left: u32, unit: u32) = bool -> unit >= 4 and left >= unit *% 2
+
+    move_block(change work: Work::Tables, from: Address, to: Address, size: u32, unit: u32) = none {
+        first = Registers::spare(work)
+        has_two = pairs_up(size, unit) and Registers::has_free(work, 1)
+
+        second = when has_two {
+            true -> Registers::spare(work)
+            false -> first
+        }
+
+        _ = for _ in 1..80, reduce done: u32 = 0 {
+            left = size -% done
+
+            when (left, has_two and pairs_up(left, unit)) {
+                (0, _) -> ret
+                (1..0xFFFF_FFFF, true) -> {
+                    part = part_size(left, unit)
+                    put_pair(work, block_access(part, true), (first, second), from, done)
+                    put_pair(work, block_access(part, false), (first, second), to, done)
+                    done +% (unit *% 2)
+                }
+                _ -> {
+                    part = part_size(left, unit)
+                    step: u32 = 1 << (part & 3)
+                    put_part(work, true, part, first, from, done)
+                    put_part(work, false, part, first, to, done)
+                    done +% step
+                }
+            }
+        }
+    }
+
+    put_part(
+        change work: Work::Tables,
+        is_load: bool,
+        part: u32,
+        register: u8,
+        address: Address,
+        done: u32,
+    ) = none {
+        units = (wrap(address.distance, u32) +% done) >> (part & 3)
+        code = Encoder::near_access(block_access(part, is_load), units)
+        Writer::put(work, Encoder::registers(code, register, address.base, 0))
+    }
+
+    clear_object(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        unit = AddressPlans::unit_of(work, operation)
+
+        when AddressPlans::is_called(work, operation) {
+            true -> {
+                Placing::add(work, operation.first, Frame::departure(0))
+                Placing::run(work)
+                Helpers::call(work, Helpers::clears, unit, operation.constant)
+
+                ret
+            }
+            false -> none
+        }
+
+        plan = work.arm64.plans[Shape::index_of(work, number)]
+        to = block_base(work, plan.first, plan.number, operation.constant, unit)
+        size: u32 = wrap(operation.constant, u32)
+        zero = Encoder::zero
+
+        _ = for _ in 1..80, reduce done: u32 = 0 {
+            left = size -% done
+            part = part_size(left, unit)
+
+            when (left, pairs_up(left, unit)) {
+                (0, _) -> {
+                    Writer::seal(work)
+
+                    ret
+                }
+                (1..0xFFFF_FFFF, true) -> {
+                    put_pair(work, block_access(part, false), (zero, zero), to, done)
+                    done +% (unit *% 2)
+                }
+                _ -> {
+                    step: u32 = 1 << (part & 3)
+                    put_part(work, false, part, zero, to, done)
+                    done +% step
+                }
+            }
+        }
+    } $ {
+        public
+    }
+}

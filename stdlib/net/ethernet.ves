@@ -1,0 +1,242 @@
+@module """
+Ethernet frames for a board with a network card, and the cards that belong to addresses.
+"""
+module Net::Ethernet {
+    use Net::Ethernet::Neighbors
+    use Net::Ethernet::Question
+    use Net::IP
+    use Time
+
+    @type """
+    The six numbers that name a network card.
+    """
+    type Card: [u8; 6] $ {
+        public
+    }
+
+    @type """
+    What stands before a packet: the card it goes to, the one it comes from, and what it is.
+    """
+    type Front: [u8; 14] $ {
+        public
+    }
+
+    @type """
+    The board's end of a cable, with up to count neighbors.
+    """
+    type Port<count: usize>: record {
+        card: Card
+        address: IP::Address
+        neighbors: [Neighbors::Neighbor; count]
+    } $ {
+        public
+    }
+
+    @type """
+    What a frame was. Answer: send the front and the answer that receive has filled. Packet: it
+    carries an IP packet.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Answer
+        Packet
+    } $ {
+        public
+    }
+
+    @doc """
+    The address of a frame for every card on the cable.
+    """
+    everybody: Card = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF] $ {
+        public
+    }
+
+    @doc """
+    The bytes in front of what a frame carries: two addresses and the kind.
+    """
+    front_size: usize = 14 $ {
+        public
+    }
+
+    @doc """
+    The smallest frame that a cable carries, without its sum. The driver of a card adds zeros to a
+    shorter one.
+    """
+    least: usize = 60 $ {
+        public
+    }
+
+    @doc """
+    What a frame carries: an IP packet, or a question or an answer of ARP.
+    """
+    ip_kind: u16 = 0x0800
+
+    arp_kind: u16 = 0x0806
+
+    @function """
+    Sets the hardware address and the IP address of this side, and forgets all neighbors.
+    """
+    open(change port: Port<count>, card: Card, address: IP::Address) = none {
+        port.card = card
+        port.address = address
+
+        Neighbors::forget_all(port.neighbors)
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a frame. A question for this board's address is answered in answer, which goes behind
+    answer_front and needs room for 28 bytes. An IP packet stays in packet.
+    """
+    receive(
+        change port: Port<count>,
+        front: Front,
+        packet: [u8; ..1500],
+        now: Time::Moment,
+        change answer_front: Front,
+        change answer: Bounded<u8, room>,
+    ) = News {
+        Neighbors::age(port.neighbors, now)
+        to: Card = map(0..5, (index) -> front[index])
+        from = read_sender(front)
+        is_for_us = to == port.card or to == everybody
+
+        when is_for_us and from != port.card and is_single(from) {
+            true -> none
+            false -> ret NoNews
+        }
+
+        when ((front[12] as u16) << 8) | front[13] {
+            ^arp_kind -> hear_question(port, packet, now, answer_front, answer)
+            ^ip_kind -> when length(packet) {
+                0 -> NoNews
+                _ -> Packet
+            }
+            _ -> NoNews
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a card is one, since an odd first number stands for a group of them.
+    """
+    is_single(card: Card) = bool -> (card[0] & 1) == 0
+
+    @function """
+    Reads a question or an answer. Its sender becomes a neighbor when it speaks to this board, or
+    was one before (RFC 826).
+    """
+    hear_question(
+        change port: Port<count>,
+        packet: [u8; ..1500],
+        now: Time::Moment,
+        change answer_front: Front,
+        change answer: Bounded<u8, room>,
+    ) = News {
+        question = when Question::read(packet) {
+            Some(question) -> question
+            Nothing -> ret NoNews
+        }
+
+        is_ours = question.to == port.address and port.address != nobody
+
+        when is_single(question.from_card) {
+            true -> none
+            false -> ret NoNews
+        }
+
+        when is_ours or Neighbors::knows(port.neighbors, question.from) {
+            true -> learn(port, question.from, question.from_card, now)
+            false -> none
+        }
+
+        when is_ours and question.action == Question::asks and room >= Question::size {
+            true -> {
+                to = question.from_card
+                answer_front = make_front(to, port.card, arp_kind)
+                own = port.card
+                Question::write(answer, Question::answers, own, port.address, to, question.from)
+                Answer
+            }
+            false -> NoNews
+        }
+    }
+
+    nobody: IP::Address = [0, 0, 0, 0]
+
+    @function """
+    Notes the card of a neighbor, in the place of the one that was quiet for longest when all are
+    taken. Call it for the sender of a packet that came straight from it.
+    """
+    learn(change port: Port<count>, address: IP::Address, card: Card, now: Time::Moment) = none {
+        when address != nobody and address != port.address and is_single(card) {
+            true -> Neighbors::note(port.neighbors, address, card, now)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the hardware address of the card that sent a frame.
+    """
+    read_sender(front: Front) = Card {
+        map(0..5, (index) -> front[index + 6])
+    } $ {
+        public
+    }
+
+    @function """
+    The front for a packet back to the card that a frame came from.
+    """
+    make_answer_front(port: Port<count>, front: Front) = Front {
+        make_front(read_sender(front), port.card, ip_kind)
+    } $ {
+        public
+    }
+
+    @function """
+    The front for a packet to a neighbor or to everybody, or Nothing when the neighbor's card is not
+    known. Then send what ask gives, and the packet again once the neighbor has answered.
+    """
+    find_front(port: Port<count>, address: IP::Address, now: Time::Moment) = Maybe<Front> {
+        when address == IP::everybody {
+            true -> ret Some(make_front(everybody, port.card, ip_kind))
+            false -> none
+        }
+
+        when Neighbors::find_card(port.neighbors, address, now) {
+            Some(card) -> Some(make_front(card, port.card, ip_kind))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a question to everybody who has an address, and gives the front for it. The question
+    needs room for 28 bytes.
+    """
+    ask(port: Port<count>, change question: Bounded<u8, room>, address: IP::Address) = Front {
+        no_card: Card = [0, 0, 0, 0, 0, 0]
+        Question::write(question, Question::asks, port.card, port.address, no_card, address)
+
+        make_front(everybody, port.card, arp_kind)
+    } $ {
+        public
+    }
+
+    make_front(to: Card, from: Card, kind: u16) = Front {
+        map(
+            0..13,
+            (index) -> when index {
+                0..5 -> to[index]
+                6..11 -> from[index - 6]
+                12 -> wrap(kind >> 8, u8)
+                _ -> wrap(kind, u8)
+            },
+        )
+    }
+}

@@ -1,0 +1,196 @@
+@module """
+Writes the records of the client.
+"""
+module TLS::Sending {
+    use TLS
+    use TLS::Message
+    use TLS::Traffic
+    use TLS::Words
+
+    alert_kind: u8 = 21
+
+    message_kind: u8 = 22
+
+    data_kind: u8 = 23
+
+    @doc """
+    The number of the alert that says that an end sends nothing more.
+    """
+    close_notify: u8 = 0
+
+    @doc """
+    The bytes of the longest record that a client owes.
+    """
+    least_room: usize = 80
+
+    pay_debt(change client: TLS::Client, change line: Bounded<u8, room>) = bool {
+        debt = client.debt
+
+        when length(line) +| least_room <= room {
+            true -> none
+            false -> ret false
+        }
+
+        when (debt.has_finish, debt.has_new_keys, debt.has_alert) {
+            (true, _, _) -> {
+                client.debt.has_finish = debt.has_certificate
+                client.debt.has_certificate = false
+
+                when debt.has_certificate {
+                    true -> seal(client, message_kind, Message::no_certificate, line)
+                    false -> finish(client, line)
+                }
+            }
+            (false, true, _) -> {
+                client.debt.has_new_keys = false
+                renew(client, line)
+            }
+            (false, false, true) -> {
+                client.debt.has_alert = false
+                give_alert(client, debt.alert, line)
+            }
+            (false, false, false) -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the handshake. All that follows is sealed with the keys for data.
+    """
+    finish(change client: TLS::Client, change line: Bounded<u8, room>) = bool {
+        var words: Bounded<u8, 36> = Bounded()
+        Words::put_all(words, [Message::finished, 0, 0, 32])
+        Words::put_all(words, client.own_proof)
+        is_sealed = seal(client, message_kind, words, line)
+        Traffic::replace(client.sender, exchange(client.root, TLS::make_no_root()))
+
+        is_sealed
+    }
+
+    @function """
+    Takes new keys for this end, and may ask the server for new ones too (RFC 8446, 4.6.3).
+    """
+    renew(change client: TLS::Client, change line: Bounded<u8, room>) = bool {
+        wish: u8 = when client.debt.asks_for_keys {
+            true -> 1
+            false -> 0
+        }
+
+        is_sealed = seal(client, message_kind, [Message::new_keys, 0, 0, 1, wish], line)
+        client.has_asked = client.has_asked or client.debt.asks_for_keys
+        client.debt.asks_for_keys = false
+        Traffic::renew(client.sender)
+
+        is_sealed
+    }
+
+    @function """
+    An alert before the server has greeted is readable, since no keys are there yet.
+    """
+    give_alert(change client: TLS::Client, number: u8, change line: Bounded<u8, room>) = bool {
+        level: u8 = when number {
+            ^close_notify -> 1
+            _ -> 2
+        }
+
+        client.has_ended = true
+
+        when client.has_keys {
+            true -> {
+                is_sealed = seal(client, alert_kind, [level, number], line)
+                Traffic::drop(client.sender)
+
+                ret is_sealed
+            }
+            false -> none
+        }
+
+        Words::put_all(line, [alert_kind, 3, 3, 0, 2, level, number])
+
+        true
+    }
+
+    send(
+        change client: TLS::Client,
+        message: [u8; ..16_384],
+        change line: Bounded<u8, room>,
+    ) = bool {
+        is_open = client.stage == Open and not client.has_ended
+
+        is_free = not client.debt.has_finish and not client.debt.has_new_keys
+
+        when is_open and is_free and length(message) <= client.most {
+            true -> none
+            false -> ret false
+        }
+
+        is_sealed = seal(client, data_kind, message, line)
+        client.debt.has_new_keys = Traffic::is_worn(client.sender)
+
+        is_sealed
+    } $ {
+        public
+    }
+
+    @function """
+    Adds one sealed record to a line: its front, the message, its kind and the tag. Leaves the line
+    as it was when it gives false, so nobody sends a readable message by mistake.
+    """
+    seal(
+        change client: TLS::Client,
+        kind: u8,
+        message: [u8; ..16_384],
+        change line: Bounded<u8, room>,
+    ) = bool {
+        begin = length(line)
+        size: usize = length(message) + 17
+        front: [u8; 5] = [data_kind, 3, 3, wrap(size >> 8, u8), wrap(size, u8)]
+
+        when begin + size + 5 <= room {
+            true -> Words::put_all(line, front)
+            false -> ret false
+        }
+
+        when length(line) + length(message) <= room {
+            true -> Bounded::append_all(line, message)
+            false -> none
+        }
+
+        Words::put(line, kind)
+        first: usize = begin + 5
+
+        when length(line) == begin + size - 11 and first < length(line) {
+            true -> none
+            false -> ret take_back(line, begin)
+        }
+
+        tag = when Traffic::seal(client.sender, front, line[first..(length(line) - 1)]) {
+            Some(tag) -> tag
+            Nothing -> ret take_back(line, begin)
+        }
+
+        Words::put_all(line, tag)
+
+        true
+    }
+
+    @function """
+    Erases what stands behind the first begin bytes of a line, since it may be readable.
+    """
+    take_back(change line: Bounded<u8, room>, begin: usize) = bool {
+        for (place, _) in enumerate(line) {
+            when place >= begin and place < length(line) {
+                true -> line[place] = 0
+                false -> none
+            }
+        }
+
+        when begin <= length(line) {
+            true -> Bounded::shorten(line, begin)
+            false -> Bounded::clear(line)
+        }
+
+        false
+    }
+}

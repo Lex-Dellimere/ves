@@ -1,0 +1,224 @@
+@module """
+Signed telecommand frames of CCSDS 355.0-B-2 Annex E2, with AES-256 CMAC.
+"""
+module Crypto::SDLSCommands {
+    use Crypto::CMAC
+    use Crypto::Counters
+    use Crypto::Replay
+    use Crypto::SDLSHeader
+    use Crypto::Secrets
+
+    @doc """
+    How many bytes a frame grows by.
+    """
+    added: usize = 22 $ {
+        public
+    }
+
+    @type """
+    The side that sends commands.
+    """
+    type Sender: record {
+        index: SDLSHeader::Index
+        key: CMAC::Key<32>
+        counter: Counters::Counter
+    } $ {
+        public
+        sealed
+        linear
+        release close_sender
+    }
+
+    @type """
+    The side that takes commands. Its last number must survive a reset, or old commands pass again.
+    """
+    type Receiver: record {
+        index: SDLSHeader::Index
+        key: CMAC::Key<32>
+        numbers: Replay::Rising
+    } $ {
+        public
+        sealed
+        linear
+        release close_receiver
+    }
+
+    make_sender(
+        index: SDLSHeader::Index,
+        key: secret [u8; 32],
+        take counter: Counters::Counter,
+    ) = Sender {
+        Sender { index = index, key = CMAC::make_key(key, 16), counter = counter }
+    }
+
+    @function """
+    Opens the sending side for a key that was never used before.
+    """
+    open_sender(index: SDLSHeader::Index, key: secret [u8; 32], step: Counters::Step) = Sender {
+        make_sender(index, key, Counters::start_for_new_key(1, step))
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the sending side again after a reset, from the limit that was stored last. Gives Nothing
+    when that limit is lost.
+    """
+    reopen_sender(
+        index: SDLSHeader::Index,
+        key: secret [u8; 32],
+        step: Counters::Step,
+        stored: u64,
+    ) = Maybe<Sender> {
+        when Counters::resume(stored, step) {
+            Some(counter) -> Some(make_sender(index, key, counter))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the receiving side. It refuses numbers up to last, and more than largest_step above the
+    newest one.
+    """
+    open_receiver(
+        index: SDLSHeader::Index,
+        key: secret [u8; 32],
+        last: u32,
+        largest_step: u32,
+    ) = Receiver {
+        Receiver {
+            index = index,
+            key = CMAC::make_key(key, 16),
+            numbers = Replay::follow(last, largest_step),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the sending side and erases its key.
+    """
+    close_sender(take sender: Sender) = none {
+        CMAC::forget(sender.key)
+
+        Counters::retire(sender.counter)
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the receiving side and erases its key.
+    """
+    close_receiver(take receiver: Receiver) = none {
+        CMAC::forget(receiver.key)
+
+        Replay::stop(receiver.numbers)
+    } $ {
+        public
+    }
+
+    make_code(
+        key: CMAC::Key<32>,
+        header: SDLSHeader::Header,
+        frame: [u8; ..2048],
+    ) = secret [u8; 16] ? length(frame) >= 34 {
+        var mac = CMAC::start()
+
+        for at in 0..(header.size - 1) {
+            CMAC::add(mac, key, [SDLSHeader::read_covered_byte(header, frame, at)])
+        }
+
+        CMAC::add(mac, key, frame[header.size..(length(frame) - 17)])
+
+        CMAC::finish(mac, key)
+    }
+
+    @function """
+    Makes numbers ready for the next frames. store writes a limit to flash, reads it back and tells
+    whether it is there. Call it in quiet time.
+    """
+    prepare(change sender: Sender, store: (u64) -> bool) = bool {
+        Counters::prepare(sender.counter, store)
+    } $ {
+        public
+    }
+
+    write_number(
+        change frame: [u8; ..2048],
+        at: usize,
+        number: u32,
+    ) = none ? at <= 14 and length(frame) >= 34 {
+        for index in 0..3 {
+            frame[at + index] = wrap(number >> (24 - (index * 8)), u8)
+        }
+    }
+
+    @function """
+    Signs a frame in place, with 6 bytes of room before its data and 16 after. Gives false for a
+    short frame or when no number is ready.
+    """
+    sign(change sender: Sender, header: SDLSHeader::Header, change frame: [u8; ..2048]) = bool {
+        when length(frame) >= 34 {
+            true -> none
+            false -> ret false
+        }
+
+        number: u32 = when Counters::take_prepared(sender.counter) {
+            Some(next) -> when Counters::spend(next) {
+                value if value <= 0xFFFF_FFFF -> value
+                _ -> ret false
+            }
+            Nothing -> ret false
+        }
+
+        frame[header.size] = sender.index >> 8
+        frame[header.size + 1] = wrap(sender.index, u8)
+        write_number(frame, header.size + 2, number)
+        first: usize = length(frame) - 16
+
+        for (index, byte) in enumerate(declassify(make_code(sender.key, header, frame))) {
+            frame[first + index] = byte
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a frame is signed with the key and newer than every frame before. Use nothing of
+    the frame when it is not. The data starts 6 bytes after the header and ends 16 before the end.
+    """
+    accept(change receiver: Receiver, header: SDLSHeader::Header, frame: [u8; ..2048]) = bool {
+        when length(frame) >= 34 {
+            true -> none
+            false -> ret false
+        }
+
+        code = make_code(receiver.key, header, frame)
+        first: usize = length(frame) - 16
+        is_signed = Secrets::is_equal(code, frame[first..(length(frame) - 1)])
+
+        when is_signed and SDLSHeader::read_index(header, frame) == receiver.index {
+            true -> Replay::accept_next(receiver.numbers, read_number(header, frame))
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    read_number(header: SDLSHeader::Header, frame: [u8; ..2048]) = u64 ? length(frame) >= 34 {
+        reduce(2..5, 0, (number, index) -> (number << 8) | frame[header.size + index])
+    }
+
+    @function """
+    Gives the newest number that was accepted, to be stored.
+    """
+    read_newest(receiver: Receiver) = u32 {
+        wrap(receiver.numbers.last, u32)
+    } $ {
+        public
+    }
+}

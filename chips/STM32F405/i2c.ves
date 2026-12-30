@@ -1,0 +1,377 @@
+@module """
+A bus of two wires, driven by this chip. Each function gives false when a device does not answer or the
+bus does not get on within its time, and then leaves the bus free. A device may hold the clock line
+for up to 20 ms in front of each byte, or for as long as I2C::set_longest_wait says.
+
+    wires: I2C = i2c1 $ {
+        pins pb6, pb7
+    }
+
+    owns bus: I2C = wires
+    owns clock: Clock = apb1_clock
+
+    on start {
+        bus = I2C::start(bus, clock)
+        is_there = I2C::write(bus, 0x68, [0x6B, 0])
+        Log::info("{is_there}")
+    }
+"""
+module I2C {
+    use BusLines
+    use BusWaits
+    use StuckBus
+
+    @type """
+    The address of a device, without the bit for the direction.
+    """
+    type Address: u8 ? 0..127 $ {
+        public
+    }
+
+    @function """
+    Turns a bus on at 100 kilobits a second. The clock of the bus must lie between 2 and 50 MHz. When
+    a device that was cut off holds the data line low, it frees the bus first, as free_lines does.
+    """
+    start(take bus: I2C in Off, clock: Clock) = I2C in On {
+        megahertz: u32 = Clock::hertz(clock) / 1_000_000
+        BusWaits::forget(number_of(bus))
+
+        when is_stuck(bus) {
+            true -> {
+                _ = clock_lines_free(bus)
+                reset(bus)
+            }
+            false -> none
+        }
+
+        bus.settings.clock_megahertz = clamp(megahertz, Megahertz)
+        bus.half_period = clamp(megahertz *| 5, HalfPeriod)
+        bus.rise_time = clamp(megahertz +| 1, RiseTime)
+        bus.control.enable = true
+
+        bus
+    } $ {
+        public
+    }
+
+    type Megahertz: u8 ? 2..50
+
+    type HalfPeriod: u16 ? 4..4095
+
+    type RiseTime: u8 ? 2..63
+
+    number_of(bus: I2C) = usize -> (bits(bus, usize) >> 10) & 3
+
+    is_stuck(bus: I2C) = bool {
+        when BusLines::find_data(bus) {
+            Some(data) -> not BusLines::is_high(data)
+            Nothing -> false
+        }
+    }
+
+    clock_lines_free(bus: I2C) = bool {
+        when (BusLines::find_clock(bus), BusLines::find_data(bus)) {
+            (Some(clock), Some(data)) -> StuckBus::free(clock, data)
+            _ -> false
+        }
+    }
+
+    @function """
+    Forgets what the device believes about the bus. After a broken transfer it may see a busy bus for
+    ever.
+    """
+    reset(change bus: I2C) = none {
+        bus.control.reset = true
+        bus.control.reset = false
+    }
+
+    settings: usize = 4
+    half_period: usize = 28
+    rise_time: usize = 32
+
+    @function """
+    Frees a bus after a device was cut off in a transfer and holds the data line low: up to nine
+    pulses of the clock, and a stop. It says whether both lines are high again. When they are not,
+    only a reset of the device or its supply helps.
+    """
+    free_lines(change bus: I2C in On) = bool {
+        home = bits(bus, usize)
+        held = map([settings, half_period, rise_time], (place) -> Native::load_word(home +% place))
+        is_free = clock_lines_free(bus)
+        reset(bus)
+        Native::store_word(home +% settings, held[0])
+        Native::store_word(home +% half_period, held[1])
+        Native::store_word(home +% rise_time, held[2])
+        bus.control.enable = true
+
+        is_free
+    } $ {
+        public
+    }
+
+    @function """
+    Sets how long a device may hold the clock line in front of each byte. The bus starts with 20
+    milliseconds. A transfer that has to wait longer gives false.
+    """
+    set_longest_wait(change bus: I2C in On, span: BusWaits::Span) = none {
+        BusWaits::choose(number_of(bus), span)
+    } $ {
+        public
+    }
+
+    @function """
+    Waits until something holds, and gives false when the longest wait of a bus is over.
+    """
+    comes(number: usize, is_there: () -> bool) = bool {
+        for _ in 1..BusWaits::parts_of(number) {
+            when wait is_there() within 1_600 cycles {
+                Done(_) -> ret true
+                Late -> none
+            }
+        }
+
+        false
+    }
+
+    status_of(bus: I2C) = usize -> bits(bus, usize) +% 20
+
+    @function """
+    Forgets a refused byte, a lost bus and a bus error. Writing 0 clears these flags.
+    """
+    clear_errors(bus: I2C) = none -> Native::store_word(status_of(bus), 0)
+
+    @function """
+    Waits until a bit of the status is set, or gives false when a device refused, the bus was lost or the
+    time ran out.
+    """
+    reaches(bus: I2C, mask: usize) = bool {
+        place = status_of(bus)
+        errors: usize = 0x0700
+        ends = errors | mask
+        has_end = comes(number_of(bus), () -> (Native::load_word(place) & ends) != 0)
+
+        has_end and (Native::load_word(place) & errors) == 0
+    }
+
+    @function """
+    Waits until the stop of the transfer before is out and the bus is free. While a stop is asked for, a
+    write to the control register may ask for a second one.
+    """
+    is_free(change bus: I2C in On) = bool {
+        is_quiet = comes(number_of(bus), () -> not bus.control.stop and not bus.bus.busy)
+
+        when is_quiet {
+            true -> bus.control.next_only = false
+            false -> none
+        }
+
+        is_quiet
+    }
+
+    @function """
+    Sends the start and the address. Reading both parts of the status then lets the bus go on.
+    """
+    call(change bus: I2C in On, address: Address, reads: bool) = bool {
+        bus.control.start = true
+
+        when reaches(bus, 0x01) {
+            true -> none
+            false -> ret false
+        }
+
+        way: u8 = when reads {
+            true -> 1
+            false -> 0
+        }
+
+        bus.outgoing = (address * 2 + way) as u8
+
+        reaches(bus, 0x02)
+    }
+
+    let_go_on(bus: I2C) = none {
+        _ = Native::load_word(status_of(bus))
+        _ = Native::load_word(bits(bus, usize) +% 24)
+    }
+
+    stop(change bus: I2C in On) = none {
+        bus.control.stop = true
+        clear_errors(bus)
+    }
+
+    send_bytes(change bus: I2C in On, sent: [u8; ..256]) = bool {
+        for byte in sent {
+            when reaches(bus, 0x80) {
+                true -> bus.outgoing = byte
+                false -> ret false
+            }
+        }
+
+        reaches(bus, 0x04)
+    }
+
+    @function """
+    Sends bytes to a device.
+    """
+    write(change bus: I2C in On, address: Address, sent: [u8; ..256]) = bool {
+        when is_free(bus) {
+            true -> none
+            false -> ret false
+        }
+
+        good = when call(bus, address, false) {
+            true -> {
+                let_go_on(bus)
+                send_bytes(bus, sent)
+            }
+            false -> false
+        }
+
+        stop(bus)
+
+        good
+    } $ {
+        public
+    }
+
+    data_of(bus: I2C) = u8 -> wrap(Native::load_word(bits(bus, usize) +% 16), u8)
+
+    @function """
+    Reads one byte. The bus must know before the byte comes that no other follows.
+    """
+    read_last(change bus: I2C in On, change received: untrusted [u8; ..256]) = bool {
+        bus.control.acknowledge_bytes = false
+        let_go_on(bus)
+        bus.control.stop = true
+
+        when reaches(bus, 0x40) and length(received) > 0 {
+            true -> {
+                received[0] = data_of(bus)
+                true
+            }
+            false -> false
+        }
+    }
+
+    @function """
+    Reads two bytes or more. The last two wait in the bus together, so that the stop goes out in time.
+    """
+    read_many(change bus: I2C in On, change received: untrusted [u8; ..256]) = bool {
+        count = length(received)
+
+        when count {
+            2 -> {
+                bus.control.next_only = true
+                bus.control.acknowledge_bytes = false
+            }
+            _ -> bus.control.acknowledge_bytes = true
+        }
+
+        let_go_on(bus)
+
+        for index in 0..(count - 1) {
+            left: usize = count - index
+
+            mask: usize = when left {
+                1 -> 0x40
+                2 -> 0x04
+                3 -> 0x04
+                _ -> 0x40
+            }
+
+            when reaches(bus, mask) {
+                true -> none
+                false -> ret false
+            }
+
+            when left {
+                2 -> bus.control.stop = true
+                3 -> bus.control.acknowledge_bytes = false
+                _ -> none
+            }
+
+            received[index] = data_of(bus)
+        }
+
+        true
+    }
+
+    fetch(change bus: I2C in On, address: Address, change received: untrusted [u8; ..256]) = bool {
+        when call(bus, address, true) {
+            true -> none
+            false -> ret false
+        }
+
+        when length(received) {
+            1 -> read_last(bus, received)
+            _ -> read_many(bus, received)
+        }
+    }
+
+    end(change bus: I2C in On, good: bool) = bool {
+        when good {
+            true -> none
+            false -> stop(bus)
+        }
+
+        good
+    }
+
+    @function """
+    Fills a list with bytes from a device.
+    """
+    read(change bus: I2C in On, address: Address, change received: untrusted [u8; ..256]) = bool {
+        when length(received) {
+            0 -> true
+            _ -> {
+                when is_free(bus) {
+                    true -> none
+                    false -> ret false
+                }
+
+                good = fetch(bus, address, received)
+                end(bus, good)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends bytes to a device and then fills a list from it, with no stop in between. Most sensors take the
+    number of a register first and give its value then.
+    """
+    write_read(
+        change bus: I2C in On,
+        address: Address,
+        sent: [u8; ..256],
+        change received: untrusted [u8; ..256],
+    ) = bool {
+        when length(received) {
+            0 -> ret write(bus, address, sent)
+            _ -> none
+        }
+
+        when is_free(bus) {
+            true -> none
+            false -> ret false
+        }
+
+        is_sent = when call(bus, address, false) {
+            true -> {
+                let_go_on(bus)
+                send_bytes(bus, sent)
+            }
+            false -> false
+        }
+
+        good = when is_sent {
+            true -> fetch(bus, address, received)
+            false -> false
+        }
+
+        end(bus, good)
+    } $ {
+        public
+    }
+}

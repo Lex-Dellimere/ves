@@ -1,0 +1,288 @@
+@module """
+Three boards with a common secret on one line, and somebody who records it.
+"""
+module World {
+    use Alph::Cluster
+    use Alph::Cluster::Plan
+    use Alph::Cluster::Ring
+    use Crypto::HKDF
+    use Crypto::Random
+    use Dice
+    use Marks
+
+    plan: [Plan::Duty<3>; 1] = [Plan::Duty { boards = [0, 1, 2], kind = Exclusive, load = 30 }] $ {
+        public
+    }
+
+    pace: Cluster::Pace = Cluster::Pace { beat = 50, silence = 200, settle = 250, lease = 300 } $ {
+        public
+    }
+
+    type World: record {
+        clusters: [Cluster::Cluster<3, 1>; 3]
+        is_on: [bool; 3]
+        now: u32
+        lose: u32
+        replays: u32
+        recorded: [Bounded<u8, 64>; 256]
+        place: usize
+        kept_hello: Bounded<u8, 64>
+        has_hello: bool
+        plays_hello: bool
+        is_alone: bool
+        is_muted: bool
+        lost_hellos: u32
+        births: [u32; 3]
+        born: [u32; 256]
+        newest: [[u32; 3]; 3]
+        went_back: u32
+    } $ {
+        public
+    }
+
+    type Rings: record {
+        zero: Ring::Ring<3>
+        one: Ring::Ring<3>
+        two: Ring::Ring<3>
+    } $ {
+        public
+        open
+        linear
+    }
+
+    read_byte(packet: Bounded<u8, 64>, place: usize) = u8 {
+        when place < length(packet) {
+            true -> packet[place]
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    make_ring(change source: Random::Source, me: u8, like: Cluster::Cluster<3, 1>) = Ring::Ring<3> {
+        Ring::begin(HKDF::extract("a rover", "its secret"), me, Marks::draw(source), like)
+    } $ {
+        public
+    }
+
+    put_ring(change held: Ring::Ring<3>, take ring: Ring::Ring<3>) = none {
+        Ring::close(held)
+        held = ring
+    } $ {
+        public
+    }
+
+    start(
+        change world: World,
+        change rings: Rings,
+        change source: Random::Source,
+        me: u8,
+    ) = none ? me <= 2 {
+        now = world.now
+        Cluster::begin(world.clusters[me], plan, me, world.births[me], pace, now)
+        like = world.clusters[me]
+        world.is_on[me] = true
+        world.births[me] = world.births[me] +% 1
+        world.newest[me] = [0, 0, 0]
+        ring = make_ring(source, me, like)
+
+        when me {
+            0 -> put_ring(rings.zero, ring)
+            1 -> put_ring(rings.one, ring)
+            2 -> put_ring(rings.two, ring)
+        }
+    } $ {
+        public
+    }
+
+    begin(change world: World, change rings: Rings, change source: Random::Source) = none {
+        world.lose = 0
+        world.replays = 0
+        world.plays_hello = false
+        world.is_alone = false
+        world.is_muted = false
+        world.lost_hellos = 0
+        each(0..2, (me) -> start(world, rings, source, me as u8))
+    } $ {
+        public
+    }
+
+    hear(
+        change world: World,
+        change ring: Ring::Ring<3>,
+        me: usize,
+        packet: Bounded<u8, 64>,
+        birth: u32,
+    ) = none ? me <= 2 {
+        var opened: Bounded<u8, 64> = packet
+        now = world.now
+        speaker: usize = read_byte(packet, length(packet) -| 22)
+
+        when Ring::open(ring, world.clusters[me], opened) {
+            Packet -> {
+                note_birth(world, me, speaker, birth)
+                _ = Cluster::hear(world.clusters[me], opened, now)
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    No listener may go back to an earlier start of a board.
+    """
+    note_birth(change world: World, me: usize, speaker: usize, birth: u32) = none ? me <= 2 {
+        when speaker <= 2 {
+            true -> when birth < world.newest[me][speaker] {
+                true -> world.went_back = world.went_back +% 1
+                false -> world.newest[me][speaker] = birth
+            }
+            false -> none
+        }
+    }
+
+    deliver(
+        change world: World,
+        change rings: Rings,
+        from: usize,
+        packet: Bounded<u8, 64>,
+        birth: u32,
+    ) = none {
+        for me in 0..2 {
+            is_question = read_byte(packet, length(packet) -| 1) == 0xD7
+            is_held = world.is_muted and from == 0 and not is_question
+            is_cut = is_held or (world.is_alone and (from == 0 or me == 0))
+
+            when me != from and world.is_on[me] and not is_cut {
+                true -> when me {
+                    0 -> hear(world, rings.zero, me, packet, birth)
+                    1 -> hear(world, rings.one, me, packet, birth)
+                    2 -> hear(world, rings.two, me, packet, birth)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    make(change world: World, change ring: Ring::Ring<3>, me: usize) = Bounded<u8, 64> ? me <= 2 {
+        now = world.now
+        cluster = world.clusters[me]
+        var packet: Bounded<u8, 64> = Bounded()
+
+        when Ring::transmit(ring, cluster, now, packet) {
+            true -> ret packet
+            false -> none
+        }
+
+        Bounded::clear(packet)
+
+        when Cluster::transmit(world.clusters[me], plan, now, packet) {
+            true -> {
+                _ = Ring::seal(ring, packet)
+            }
+            false -> Bounded::clear(packet)
+        }
+
+        packet
+    }
+
+    @function """
+    One millisecond. The attacker keeps the last 256 packets and plays some of them again.
+    """
+    step(change world: World, change rings: Rings, change dice: Dice::Source) = none {
+        world.now = world.now +% 1
+
+        for me in 0..2 {
+            packet: Bounded<u8, 64> = when (world.is_on[me], me) {
+                (false, _) -> Bounded()
+                (true, 0) -> make(world, rings.zero, me)
+                (true, 1) -> make(world, rings.one, me)
+                (true, 2) -> make(world, rings.two, me)
+            }
+
+            when length(packet) {
+                0 -> none
+                _ -> send(world, rings, dice, me, packet)
+            }
+        }
+
+        when Dice::take_below(dice, 1000) < world.replays {
+            true -> {
+                place: usize = Dice::take_next(dice) & 255
+                old = world.recorded[place]
+                deliver(world, rings, 3, old, world.born[place])
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    run(change world: World, change rings: Rings, change dice: Dice::Source, count: usize) = none {
+        each(1..count, (_) -> step(world, rings, dice))
+    } $ {
+        public
+    }
+
+    find_holder(world: World) = u8 {
+        for me in 0..2, reduce found: u8 = 255 {
+            is_holder = world.is_on[me] and Cluster::holds(world.clusters[me], plan, 0, world.now)
+
+            when (is_holder, found) {
+                (true, 255) -> me as u8
+                (true, 0..254) -> 254
+                (false, _) -> found
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a packet on the line. When asked to, the attacker plays an old hello before each one of
+    board 0, or takes some of its hellos away.
+    """
+    send(
+        change world: World,
+        change rings: Rings,
+        change dice: Dice::Source,
+        me: usize,
+        packet: Bounded<u8, 64>,
+    ) = none ? me <= 2 {
+        world.recorded[world.place & 255] = packet
+        world.born[world.place & 255] = world.births[me]
+        world.place = world.place +% 1
+        old = world.kept_hello
+
+        when world.plays_hello and me == 0 {
+            true -> deliver(world, rings, 3, old, 0)
+            false -> none
+        }
+
+        is_hello = me == 0 and read_byte(packet, length(packet) -| 1) == 0xD5
+        is_dropped = is_hello and world.lost_hellos > 0
+
+        when is_dropped {
+            true -> world.lost_hellos = world.lost_hellos -| 1
+            false -> none
+        }
+
+        when is_dropped or Dice::take_below(dice, 1000) < world.lose {
+            true -> none
+            false -> deliver(world, rings, me, packet, world.births[me])
+        }
+    }
+
+    open_rings(change source: Random::Source, like: Cluster::Cluster<3, 1>) = Rings {
+        Rings {
+            zero = make_ring(source, 0, like),
+            one = make_ring(source, 1, like),
+            two = make_ring(source, 2, like),
+        }
+    } $ {
+        public
+    }
+}

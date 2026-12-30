@@ -1,0 +1,302 @@
+@module """
+The parameter sets and the keys of ML-KEM, FIPS 203 sections 7.1 to 7.3 and 8.
+"""
+module Crypto::MLKEMKeys {
+    use Crypto::Parts::MLKEMField
+    use Crypto::Parts::MLKEMPolynomials
+    use Crypto::Parts::MLKEMProducts
+    use Crypto::Secrets
+    use Crypto::SHA3
+
+    @type """
+    The 64 secret random bytes of one key.
+    """
+    type RandomSeed: record {
+        bytes: secret [u8; 64]
+    } $ {
+        public
+        linear
+        sealed
+        release forget_seed
+    }
+
+    @function """
+    Makes the seed of one key from 64 bytes that a random source gave.
+    """
+    make_seed(bytes: secret [u8; 64]) = RandomSeed {
+        RandomSeed { bytes = bytes }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a seed that is not wanted any more.
+    """
+    forget_seed(take seed: RandomSeed) = none {
+        seed.bytes = map(0..63, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @type """
+    How far the first noise of a set reaches, eta 1 of the standard.
+    """
+    type NoiseWidth: usize ? 2..3 $ {
+        public
+    }
+
+    @type """
+    A parameter set: rank polynomials in each vector, and the bits of a coefficient in the two
+    parts of a cipher text.
+    """
+    type Level<rank: usize, vector_bits: usize, scalar_bits: usize>: record {
+        noise: NoiseWidth
+    } $ {
+        public
+        sealed
+    }
+
+    @doc """
+    ML-KEM-512, with public keys of 800 bytes and cipher texts of 768.
+    """
+    level_512: Level<2, 10, 4> = Level { noise = 3 } $ {
+        public
+    }
+
+    @doc """
+    ML-KEM-768, with public keys of 1184 bytes and cipher texts of 1088.
+    """
+    level_768: Level<3, 10, 4> = Level { noise = 2 } $ {
+        public
+    }
+
+    @doc """
+    ML-KEM-1024, with public keys of 1568 bytes and cipher texts of 1568.
+    """
+    level_1024: Level<4, 11, 5> = Level { noise = 2 } $ {
+        public
+    }
+
+    @type """
+    A public key that has passed the checks of FIPS 203 section 7.2.
+    """
+    type PublicKey<rank: usize>: record {
+        vector: [[u8; 384]; rank]
+        seed: [u8; 32]
+    } $ {
+        public
+        sealed
+    }
+
+    @type """
+    A secret key with its public key. The build erases it where its owner's path ends.
+    """
+    type SecretKey<rank: usize>: record {
+        vector: secret [[u8; 384]; rank]
+        public_key: PublicKey<rank>
+        digest: [u8; 32]
+        fallback: secret [u8; 32]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: SecretKey<rank>) = none {
+        for index in 0..(rank - 1) {
+            key.vector[index] = map(0..383, (_) -> 0)
+        }
+
+        key.fallback = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    make_zero_polynomial() = Secrets::Held<MLKEMField::Coefficient, 256> {
+        Secrets::Held { items = map(0..255, (_) -> 0) }
+    }
+
+    @function """
+    Gives the SHA3-256 of a public key.
+    """
+    hash_key(key: PublicKey<rank>) = [u8; 32] {
+        var hasher = SHA3::start_256()
+        each(0..(rank - 1), (index) -> SHA3::add(hasher, key.vector[index]))
+        SHA3::add(hasher, key.seed)
+
+        declassify(SHA3::finish(hasher))
+    } $ {
+        public
+    }
+
+    fill_secrets(change key: SecretKey<rank>, seed: secret [u8; 32], noise: NoiseWidth) = none {
+        var row = make_zero_polynomial()
+
+        for index in 0..(rank - 1) {
+            MLKEMPolynomials::clear(row.items)
+            MLKEMPolynomials::add_noise(row.items, seed, wrap(index, u8), noise)
+            MLKEMPolynomials::transform(row.items)
+            MLKEMPolynomials::store(row.items, 12, key.vector[index])
+        }
+    }
+
+    fill_public_key(change key: SecretKey<rank>, seed: secret [u8; 32], noise: NoiseWidth) = none {
+        var total = make_zero_polynomial()
+        var other = make_zero_polynomial()
+
+        for row in 0..(rank - 1) {
+            MLKEMPolynomials::clear(total.items)
+
+            for column in 0..(rank - 1) {
+                MLKEMPolynomials::load(other.items, 12, key.vector[column])
+
+                MLKEMProducts::add_entry(
+                    total.items,
+                    key.public_key.seed,
+                    wrap(column, u8),
+                    wrap(row, u8),
+                    other.items,
+                )
+            }
+
+            MLKEMPolynomials::scale(total.items, 1353)
+            MLKEMPolynomials::clear(other.items)
+            MLKEMPolynomials::add_noise(other.items, seed, wrap(rank + row, u8), noise)
+            MLKEMPolynomials::transform(other.items)
+            MLKEMPolynomials::add(total.items, other.items)
+            MLKEMPolynomials::publish(total.items, 12, key.public_key.vector[row])
+        }
+    }
+
+    @function """
+    Makes a key from 64 random bytes, the seeds d and z of the standard, which are used for one key.
+    """
+    generate(
+        level: Level<rank, vector_bits, scalar_bits>,
+        take seed: RandomSeed,
+    ) = SecretKey<rank> {
+        var hasher = SHA3::start_512()
+        SHA3::add(hasher, seed.bytes[0..31])
+        SHA3::add(hasher, [wrap(rank, u8)])
+        parts: Secrets::Held<u8, 64> = Secrets::Held { items = SHA3::finish(hasher) }
+
+        var key: SecretKey<rank> = SecretKey {
+            vector = map(0..(rank - 1), (_) -> map(0..383, (_) -> 0)),
+            public_key = PublicKey {
+                vector = map(0..(rank - 1), (_) -> map(0..383, (_) -> 0)),
+                seed = map(0..31, (index) -> declassify(parts.items[index])),
+            },
+            digest = map(0..31, (_) -> 0),
+            fallback = map(0..31, (index) -> seed.bytes[index + 32]),
+        }
+
+        fill_secrets(key, parts.items[32..63], level.noise)
+        fill_public_key(key, parts.items[32..63], level.noise)
+        key.digest = hash_key(key.public_key)
+
+        key
+    } $ {
+        public
+    }
+
+    @function """
+    Checks and reads a public key. Gives Nothing for a wrong length or a coefficient above
+    3328.
+    """
+    read_public_key(
+        level: Level<rank, vector_bits, scalar_bits>,
+        bytes: [u8; ..1_073_741_824],
+    ) = Maybe<PublicKey<rank>> {
+        when length(bytes) == (rank * 384) + 32 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        for number in 0..((rank * 128) - 1) {
+            first: u32 = bytes[number * 3]
+            middle: u32 = bytes[(number * 3) + 1]
+            last: u32 = bytes[(number * 3) + 2]
+            low = first | ((middle & 15) << 8)
+            high = (middle >> 4) | (last << 4)
+
+            when low <= 3328 and high <= 3328 {
+                true -> none
+                false -> ret Nothing
+            }
+        }
+
+        Some(PublicKey {
+            vector = map(0..(rank - 1), (row) -> map(0..383, (at) -> bytes[(row * 384) + at])),
+            seed = map(0..31, (at) -> bytes[(rank * 384) + at]),
+        })
+    } $ {
+        public
+    }
+
+    @function """
+    Checks and reads a secret key in the long form of the standard. Gives Nothing for a wrong length
+    or when its hash does not match its public part.
+    """
+    read_secret_key(
+        level: Level<rank, vector_bits, scalar_bits>,
+        bytes: secret [u8; ..1_073_741_824],
+    ) = Maybe<SecretKey<rank>> {
+        when length(bytes) == (rank * 768) + 96 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        start: usize = rank * 384
+        end: usize = rank * 768
+
+        key: SecretKey<rank> = SecretKey {
+            vector = map(0..(rank - 1), (row) -> map(0..383, (at) -> bytes[(row * 384) + at])),
+            public_key = PublicKey {
+                vector = map(
+                    0..(rank - 1),
+                    (row) -> map(0..383, (at) -> declassify(bytes[start + (row * 384) + at])),
+                ),
+                seed = map(0..31, (at) -> declassify(bytes[end + at])),
+            },
+            digest = map(0..31, (at) -> declassify(bytes[end + 32 + at])),
+            fallback = map(0..31, (at) -> bytes[end + 64 + at]),
+        }
+
+        when Secrets::is_equal(hash_key(key.public_key), key.digest) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        Some(key)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a public key. Gives false and changes nothing when the list has the wrong length.
+    """
+    write_public_key(key: PublicKey<rank>, change bytes: [u8; ..1_073_741_824]) = bool {
+        when length(bytes) == (rank * 384) + 32 {
+            true -> none
+            false -> ret false
+        }
+
+        for row in 0..(rank - 1) {
+            for at in 0..383 {
+                bytes[(row * 384) + at] = key.vector[row][at]
+            }
+        }
+
+        for at in 0..31 {
+            bytes[(rank * 384) + at] = key.seed[at]
+        }
+
+        true
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,313 @@
+module Check::Contracts::RegionProofs {
+    use Base::Wide
+    use Check::Ownership::EndingsInFaults
+    use Check::Calling::Functions
+    use Check::Naming::Names
+    use Check::Looping::SlotWriters
+    use IR::Builder
+    use IR::Program
+    use Source::Words
+    use Work
+
+    type Access: record {
+        region: u32
+        address: u32
+        count: Wide::Wide
+        size: u64
+        align: u64
+    }
+
+    type Step: record {
+        load: u32
+        most: u64
+        unit: u64
+    }
+
+    allocator_align: u64 = 8
+
+    outside_region: u64 = 906
+
+    most_offset: u64 = 0xFFFF_FFFF
+
+    settle(change work: Work::Tables) = none {
+        when work.reserved.allocator {
+            0 -> ret
+            _ -> none
+        }
+
+        for function in 1..(length(work.program.functions) - 1) {
+            when work.program.functions[function].is_done {
+                true -> settle_function(work, function as u32)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    settle_function(change work: Work::Tables, function: u32) = none {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            at = held.first_operation +% index -% 1
+            operation = work.program.operations[at]
+
+            when operation.kind == FaultWhen and operation.constant == outside_region {
+                true -> settle_check(work, function, at)
+                false -> none
+            }
+        }
+    }
+
+    settle_check(change work: Work::Tables, function: u32, at: u32) = none {
+        condition = Builder::source_of(work, work.program.operations[at].first)
+        compare = work.program.operations[condition]
+
+        when compare.kind == Compare and compare.condition == Equal {
+            true -> none
+            false -> ret
+        }
+
+        other = work.program.operations[Builder::source_of(work, compare.second)]
+        call = Builder::source_of(work, compare.first)
+        is_test = other.kind == Constant and other.constant == 0
+
+        when is_test and work.program.operations[call].kind == Call {
+            true -> none
+            false -> ret
+        }
+
+        access = when access_of(work, call) {
+            Some(access) -> access
+            Nothing -> ret
+        }
+
+        when lies_inside(work, function, access) {
+            true -> {
+                EndingsInFaults::note_proven(work, function, at)
+                make_constant(work, call, 1)
+                make_constant(work, condition, 0)
+                make_constant(work, at, 0)
+
+                work.program.functions[function].proofs = (
+                    work.program.functions[function].proofs +| 1)
+            }
+            false -> none
+        }
+    }
+
+    make_constant(change work: Work::Tables, at: u32, value: u64) = none {
+        held = work.program.operations[at]
+        var made: Program::Operation = Program::empty
+        made.kind = Constant
+        made.constant = value
+        made.low = value
+        made.high = value
+        made.width = max([held.width, 1])
+        made.next = held.next
+        made.node = held.node
+        work.program.operations[at] = made
+    }
+
+    given_to(work: Work::Tables, call: u32, index: u32) = u32 {
+        work.program.operands[work.program.operations[call].first +% index]
+    }
+
+    function_of(change work: Work::Tables, module_word: u32, word: u32) = u32 {
+        home = when Names::find_library(work.names, module_word) {
+            Some(found) -> found
+            Nothing -> ret 0
+        }
+
+        number = when Names::find_in(work.names, home, 0, word) {
+            Some(found) -> found
+            Nothing -> ret 0
+        }
+
+        work.signatures.list[Functions::signature(work, number)].function
+    }
+
+    is_memory_test(change work: Work::Tables, called: u32, word: u32) = bool {
+        called == function_of(work, Words::name_memory, word)
+    }
+
+    access_of(change work: Work::Tables, call: u32) = Maybe<Access> {
+        called = Program::called_by(work.program.operations[call])
+
+        is_one = (is_memory_test(work, called, Words::word_holds) or
+            is_memory_test(work, called, Words::word_may_change))
+
+        is_item = is_memory_test(work, called, Words::word_holds_item)
+        is_list = is_memory_test(work, called, Words::word_holds_items)
+
+        when called != 0 and (is_one or is_item or is_list) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        next: u32 = when is_one {
+            true -> 2
+            false -> 3
+        }
+
+        one = Wide::one
+
+        count = when (is_one, is_item) {
+            (true, _) -> one
+            (false, true) -> Wide::add(Builder::high(work, given_to(work, call, 2)), one)
+            (false, false) -> Builder::high(work, given_to(work, call, 2))
+        }
+
+        size = given_to(work, call, next)
+        align = given_to(work, call, next +% 1)
+
+        when Builder::is_constant(work, size) and Builder::is_constant(work, align) {
+            true -> Some(Access {
+                region = given_to(work, call, 0),
+                address = given_to(work, call, 1),
+                count = count,
+                size = Builder::low(work, size).low,
+                align = Builder::low(work, align).low,
+            })
+            false -> Nothing
+        }
+    }
+
+    lies_inside(change work: Work::Tables, function: u32, access: Access) = bool {
+        place = when SlotWriters::place_of(work, access.region) {
+            Some(place) -> place
+            Nothing -> ret false
+        }
+
+        origin = when SlotWriters::origin_of(work, function, place, 0) {
+            Some(origin) -> origin
+            Nothing -> ret false
+        }
+
+        step = when step_of(work, access.address, 0) {
+            Some(step) -> step
+            Nothing -> ret false
+        }
+
+        is_start = is_start_of(work, function, step.load, origin)
+
+        is_short = (is_small(access.count) and access.size <= most_offset and access.align != 0 and
+            step.most <= most_offset)
+
+        when is_start and is_short {
+            true -> none
+            false -> ret false
+        }
+
+        room = Builder::low(work, given_to(work, origin.call, 2)).low
+        needed = access.count.low *| access.size
+        is_aligned = allocator_align % access.align == 0 and step.unit % access.align == 0
+
+        is_aligned and step.most +| needed <= room
+    }
+
+    is_start_of(
+        change work: Work::Tables,
+        function: u32,
+        load: u32,
+        wanted: SlotWriters::Origin,
+    ) = bool {
+        held = work.program.operations[load]
+
+        var place: SlotWriters::Place = when SlotWriters::place_of(work, held.first) {
+            Some(place) -> place
+            Nothing -> ret false
+        }
+
+        place.offset = place.offset +% held.constant
+        is_word = held.width == work.types.address_bits / 8
+
+        when SlotWriters::origin_of(work, function, place, 0) {
+            Some(origin) -> is_word and origin == wanted
+            Nothing -> false
+        }
+    }
+
+    step_of(work: Work::Tables, value: u32, level: u32) = Maybe<Step> {
+        at = Builder::source_of(work, value)
+        held = work.program.operations[at]
+
+        when level > 16 {
+            true -> ret Nothing
+            false -> none
+        }
+
+        when held.kind {
+            Load -> Some(Step { load = at, most = 0, unit = 0 })
+            Add -> when step_of(work, held.first, level +% 1) {
+                Some(step) -> moved(work, step, held.second)
+                Nothing -> when step_of(work, held.second, level +% 1) {
+                    Some(step) -> moved(work, step, held.first)
+                    Nothing -> Nothing
+                }
+            }
+            _ -> Nothing
+        }
+    } $ {
+        depth 40
+    }
+
+    moved(work: Work::Tables, step: Step, offset: u32) = Maybe<Step> {
+        most = Builder::high(work, offset)
+
+        when is_small(most) and not work.program.operations[offset].negative {
+            true -> none
+            false -> ret Nothing
+        }
+
+        Some(Step {
+            load = step.load,
+            most = step.most +| most.low,
+            unit = lowest_bit(step.unit | unit_of(work, offset, 0)),
+        })
+    }
+
+    is_small(number: Wide::Wide) = bool {
+        number.high == 0 and not number.negative and number.low <= most_offset
+    }
+
+    lowest_bit(value: u64) = u64 -> value & (0 -% value)
+
+    unit_of(work: Work::Tables, value: u32, level: u32) = u64 {
+        held = work.program.operations[Builder::source_of(work, value)]
+
+        when level > 16 {
+            true -> ret 1
+            false -> none
+        }
+
+        when held.kind {
+            Constant -> lowest_bit(held.constant)
+            Multiply -> {
+                first = unit_of(work, held.first, level +% 1)
+                second = unit_of(work, held.second, level +% 1)
+                product = first *| second
+
+                when first == 0 or second == 0 {
+                    true -> 0
+                    false -> min([product, 0x8000_0000])
+                }
+            }
+            Add -> {
+                first = unit_of(work, held.first, level +% 1)
+                lowest_bit(first | unit_of(work, held.second, level +% 1))
+            }
+            ShiftLeft -> {
+                by = work.program.operations[Builder::source_of(work, held.second)]
+
+                when by.kind == Constant and by.constant < 16 {
+                    true -> min([unit_of(work, held.first, level +% 1) << by.constant, 0x8000_0000])
+                    false -> 1
+                }
+            }
+            _ -> 1
+        }
+    } $ {
+        depth 40
+    }
+}

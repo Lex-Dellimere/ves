@@ -1,0 +1,179 @@
+@module """
+Raw noise from the ring oscillator of the RP2350, for Crypto::Random alone.
+"""
+module Crypto::Units::RP2350Noise {
+    @type """
+    The registers of the noise source at 0x400F_0000.
+    """
+    type TRNG: layout {
+        is_full: bool at bit 2080 read
+        clear: u32 at byte 0x108 write
+        chain: u32 at byte 0x10C
+        words: secret [u32; 6] at byte 0x114 read
+        is_on: bool at byte 0x12C
+        distance: u32 at byte 0x130
+        checks_off: u32 at byte 0x138
+        restart: u32 at byte 0x140 write
+    } $ {
+        public
+        sealed
+    }
+
+    @type """
+    The number of clock cycles between two bits. The data sheet allows no fewer than 17 here.
+    """
+    type Distance: u32 ? 17..10_000 $ {
+        public
+    }
+
+    @type """
+    Which of the four chains of inverters makes the noise, and the distance between two bits. A
+    measured quality holds only for the setting it was measured with.
+    """
+    type Setting: record {
+        chain: u32 ? 0..3
+        distance: Distance
+    } $ {
+        public
+    }
+
+    @type """
+    A noise source that runs. It holds the unit, and stop gives the unit back.
+    """
+    type Listener: record {
+        device: TRNG
+        setting: Setting
+        words: secret [u32; 6]
+        next: usize ? 0..192
+    } $ {
+        public
+        sealed
+        linear
+        release stop
+    }
+
+    type Place: usize ? 0..191
+
+    all_off: u32 = 0xE
+
+    await_reset(device: TRNG) = none {
+        for _ in 1..1000 {
+            _ = device.distance
+        }
+    }
+
+    has_setting(device: TRNG, setting: Setting) = bool {
+        (device.is_on and device.chain == setting.chain and device.distance == setting.distance and
+            device.checks_off == all_off)
+    }
+
+    turn_off(change device: TRNG) = none {
+        device.is_on = false
+        device.restart = 1
+
+        await_reset(device)
+    }
+
+    set_up(change device: TRNG, setting: Setting) = none {
+        turn_off(device)
+
+        for _ in 1..10_000 {
+            device.clear = 0xF
+            device.chain = setting.chain
+            device.distance = setting.distance
+            device.checks_off = all_off
+            device.is_on = true
+
+            when has_setting(device, setting) {
+                true -> ret
+                false -> none
+            }
+        }
+    }
+
+    take_group(change listener: Listener) = bool {
+        listener.device.clear = 1
+        var difference: secret u32 = 0
+
+        for index in 0..5 {
+            word = listener.device.words[index]
+            difference = difference | (word ^ listener.words[index])
+            listener.words[index] = word
+        }
+
+        declassify(difference != 0)
+    }
+
+    fill(change listener: Listener) = bool {
+        for _ in 1..(listener.setting.distance / 1000 + 2) {
+            is_full = when wait listener.device.is_full within 200_000 cycles {
+                Done(_) -> true
+                Late -> false
+            }
+
+            when (has_setting(listener.device, listener.setting), is_full) {
+                (true, true) -> ret take_group(listener)
+                (true, false) -> none
+                (false, _) -> set_up(listener.device, listener.setting)
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Takes the unit, resets it and starts the oscillator with the checks of the unit off. The first
+    192 bits are dropped.
+    """
+    start(take device: TRNG, setting: Setting) = Listener {
+        set_up(device, setting)
+
+        var listener = Listener {
+            device = device,
+            setting = setting,
+            words = map(0..5, (_) -> 0),
+            next = 192,
+        }
+
+        _ = fill(listener)
+        listener.next = 192
+
+        listener
+    } $ {
+        public
+    }
+
+    @function """
+    Turns the oscillator off and gives the unit back, which then holds none of the noise.
+    """
+    stop(take listener: Listener) = TRNG {
+        turn_off(listener.device)
+        listener.words = map(0..5, (_) -> 0)
+        Listener { device, setting, words, next } = listener
+        _ = (setting, words, next)
+
+        device
+    } $ {
+        public
+    }
+
+    @function """
+    Gives one raw bit, or Nothing when the unit stalled or repeated 192 bits. Every 192nd call waits
+    for 192 times the distance in clock cycles.
+    """
+    sample(change listener: Listener) = Maybe<secret u32> {
+        place: Place = when listener.next {
+            0..191 -> listener.next
+            _ -> when fill(listener) {
+                true -> 0
+                false -> ret Nothing
+            }
+        }
+
+        listener.next = place + 1
+
+        Some((listener.words[place >> 5] >> (place & 31)) & 1)
+    } $ {
+        public
+    }
+}

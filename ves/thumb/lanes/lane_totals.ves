@@ -1,0 +1,440 @@
+module Thumb::Lanes::LaneTotals {
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorSteps
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Encoding::Immediates
+    use Thumb::Lanes::LaneCodes
+    use Thumb::Lanes::LaneFolds
+    use Thumb::Lanes::LaneProducts
+    use Thumb::Selection::Moves
+    use Thumb::Selection::Numbers
+    use Thumb::Calls::State
+    use Thumb::Lanes::VectorNumbers
+    use Thumb::Lanes::VectorPlaces
+    use Thumb::Lanes::VectorState
+    use Work
+
+    byte_signs: u32 = 0x8080_8080
+    half_signs: u32 = 0x8000_8000
+    most_distance: u64 = 255
+    word_end: u64 = 0xFFFF_FFFF
+
+    type Bias: record {
+        shift: u32
+        adds: bool
+    }
+
+    index_of(step: VectorSteps::Step) = u32 -> wrap(step.constant, u32) & 7
+
+    total_of(work: Work::Tables, step: VectorSteps::Step) = VectorState::Total {
+        work.thumb_vectors.totals[index_of(step)]
+    }
+
+    is_sum(kind: VectorSteps::StepKind) = bool -> kind == TotalAdd or kind == TotalSubtract
+
+    has_signed_bytes(step: VectorSteps::Step) = bool {
+        is_sum(step.kind) and step.from == 1 and step.width > 1 and step.is_signed
+    }
+
+    has_signed_halves(step: VectorSteps::Step) = bool -> step.width <= 2 or step.fit == FitsSigned
+
+    has_large_halves(step: VectorSteps::Step) = bool {
+        is_wide = step.width == 8 and step.kind == TotalAdd
+
+        step.from == 2 and is_wide and not has_signed_halves(step)
+    }
+
+    bias_of(step: VectorSteps::Step) = Maybe<Bias> {
+        when (has_signed_bytes(step), has_large_halves(step)) {
+            (true, _) -> Some(Bias { shift = 7, adds = step.kind == TotalSubtract })
+            (false, true) -> Some(Bias { shift = 15, adds = true })
+            (false, false) -> Nothing
+        }
+    }
+
+    has_bias(work: Work::Tables) = bool {
+        for number in 1..work.thumb_vectors.step_count {
+            when bias_of(VectorState::step_of(work, number)) {
+                Some(_) -> ret true
+                Nothing -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    fits_word(work: Work::Tables, wanted: VectorSteps::Step) = bool {
+        most = for number in 1..work.thumb_vectors.step_count, reduce total: u64 = 0 {
+            step = VectorState::step_of(work, number)
+            is_ours = step.kind == TotalAdd and step.constant == wanted.constant
+
+            when is_ours and step.from == 1 {
+                true -> total +| (work.thumb_vectors.most_items *| most_distance)
+                false -> total
+            }
+        }
+
+        most <= word_end
+    }
+
+    open_all(change work: Work::Tables) = none {
+        for number in 1..work.thumb_vectors.step_count {
+            step = VectorState::step_of(work, number)
+
+            is_new = (VectorSteps::is_total(step.kind) and
+                total_of(work, step).low == VectorState::gone)
+
+            when is_new {
+                true -> open_total(work, step)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    open_total(change work: Work::Tables, step: VectorSteps::Step) = none {
+        index = index_of(step)
+        low = VectorState::take_total(work)
+        work.thumb_vectors.totals[index].low = low
+        work.thumb_vectors.totals[index].width = step.width
+        VectorPlaces::move_in(work, step.operand, low)
+
+        when step.width {
+            8 -> {
+                high = VectorState::take_total(work)
+                work.thumb_vectors.totals[index].high = high
+                VectorPlaces::move_upper_in(work, step.operand, high)
+            }
+            _ -> none
+        }
+    }
+
+    write_starts(change work: Work::Tables) = none {
+        for number in 1..work.thumb_vectors.step_count {
+            step = VectorState::step_of(work, number)
+            total = total_of(work, step)
+            is_wide = step.kind == TotalAdd and step.from == 1 and step.width == 8
+            is_new = is_wide and total.part == VectorState::gone
+
+            when is_new and fits_word(work, step) {
+                true -> {
+                    part = VectorState::take_any(work)
+                    Numbers::load(work, part, 0)
+                    work.thumb_vectors.totals[index_of(step)].part = part
+                }
+                false -> none
+            }
+
+            when bias_of(step) {
+                Some(bias) -> write_bias(work, total, bias)
+                Nothing -> none
+            }
+
+            when LaneFolds::is_fold(step.kind) and not total_of(work, step).is_open {
+                true -> {
+                    LaneFolds::open(work, step, total.low)
+                    work.thumb_vectors.totals[index_of(step)].is_open = true
+                }
+                false -> none
+            }
+        }
+
+        when work.thumb_vectors.repeats {
+            true -> none
+            false -> {
+                VectorState::free(work, work.thumb_vectors.counter)
+                work.thumb_vectors.counter = VectorState::gone
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_bias(change work: Work::Tables, total: VectorState::Total, bias: Bias) = none {
+        counter = work.thumb_vectors.counter
+        is_wide = total.width == 8
+
+        first: Encoder::Logic = when bias.adds {
+            true -> AddLogic
+            false -> SubtractLogic
+        }
+
+        low = total.low
+        Encoder::logic_shifted(work, first, is_wide, low, low, counter, LeftShift, bias.shift)
+
+        when is_wide {
+            true -> none
+            false -> ret
+        }
+
+        second = carry_logic(bias.adds)
+        high = total.high
+        above = 32 -% bias.shift
+        Encoder::logic_shifted(work, second, false, high, high, counter, RightShift, above)
+    }
+
+    carry_logic(adds: bool) = Encoder::Logic {
+        when adds {
+            true -> AddCarryLogic
+            false -> SubtractCarryLogic
+        }
+    }
+
+    turn_signs(change work: Work::Tables, to: u8, from: u8, signs: u32) = none {
+        when Immediates::encode(signs) {
+            Some(field) -> Encoder::logic_number(work, XorLogic, false, to, from, field)
+            Nothing -> VectorState::fail(work)
+        }
+    }
+
+    add_word(
+        change work: Work::Tables,
+        total: VectorState::Total,
+        register: u8,
+        is_signed: bool,
+        adds: bool,
+    ) = none {
+        low = total.low
+
+        when (total.width == 8, adds) {
+            (false, true) -> {
+                Encoder::add_registers(work, low, low, register)
+
+                ret
+            }
+            (false, false) -> {
+                Encoder::subtract_registers(work, low, low, register)
+
+                ret
+            }
+            _ -> none
+        }
+
+        first: Encoder::Logic = when adds {
+            true -> AddLogic
+            false -> SubtractLogic
+        }
+
+        second = carry_logic(adds)
+        high = total.high
+        Encoder::logic_shifted(work, first, true, low, low, register, LeftShift, 0)
+
+        when is_signed {
+            true -> Encoder::logic_shifted(
+                work,
+                second,
+                false,
+                high,
+                high,
+                register,
+                SignedShift,
+                31,
+            )
+            false -> Encoder::logic_number(work, second, false, high, high, 0)
+        }
+    }
+
+    add_step(change work: Work::Tables, step: VectorSteps::Step) = none {
+        total = total_of(work, step)
+
+        for part in 0..(VectorState::parts_of(work, step.from) - 1) {
+            when step.kind {
+                TotalProducts -> LaneProducts::add_part(work, step, total, part)
+                TotalAdd -> add_part(work, step, total, part)
+                TotalSubtract -> add_part(work, step, total, part)
+                _ -> {
+                    source = VectorState::part(work, step.first, part)
+                    LaneFolds::add_part(work, step, total.low, source)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_part(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: VectorState::Total,
+        part: u32,
+    ) = none {
+        source = VectorState::part(work, step.first, part)
+        adds = step.kind == TotalAdd
+
+        when step.from {
+            1 -> add_bytes(work, step, total, source, part)
+            2 -> add_halves(work, step, total, source, part)
+            4 -> add_word(work, total, source, step.is_signed, adds)
+            _ -> VectorState::fail(work)
+        }
+    }
+
+    add_bytes(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: VectorState::Total,
+        source: u8,
+        part: u32,
+    ) = none {
+        zero = VectorNumbers::held(work, 0)
+
+        register = when has_signed_bytes(step) {
+            true -> {
+                made = VectorState::take_over(work, step.first, part)
+                turn_signs(work, made, source, byte_signs)
+                made
+            }
+            false -> source
+        }
+
+        into = when total.width {
+            8 -> total.part
+            _ -> total.low
+        }
+
+        when into != VectorState::gone and step.kind == TotalAdd {
+            true -> LaneCodes::add_distances(work, into, register, zero, into)
+            false -> {
+                held = VectorState::take_any(work)
+                LaneCodes::distances(work, held, register, zero)
+                add_word(work, total, held, false, step.kind == TotalAdd)
+                VectorState::free(work, held)
+            }
+        }
+
+        when has_signed_bytes(step) {
+            true -> VectorState::free(work, register)
+            false -> none
+        }
+    }
+
+    add_halves(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: VectorState::Total,
+        source: u8,
+        part: u32,
+    ) = none {
+        ones = when has_signed_halves(step) or has_large_halves(step) {
+            true -> VectorNumbers::held(work, LaneCodes::half_ones)
+            false -> VectorState::gone
+        }
+
+        low = total.low
+
+        when (step.kind == TotalAdd, has_signed_halves(step), total.width == 8) {
+            (true, true, false) -> LaneCodes::add_products(work, low, source, ones, low)
+            (true, true, true) -> {
+                LaneCodes::add_wide_products(work, low, total.high, source, ones)
+            }
+            (true, false, false) -> {
+                LaneCodes::add_half(work, low, low, source, 0)
+                LaneCodes::add_half(work, low, low, source, 2)
+            }
+            (true, false, true) -> {
+                made = VectorState::take_over(work, step.first, part)
+                turn_signs(work, made, source, half_signs)
+                LaneCodes::add_wide_products(work, low, total.high, made, ones)
+                VectorState::free(work, made)
+            }
+            (false, is_signed, _) -> {
+                held = VectorState::take_any(work)
+
+                when is_signed {
+                    true -> LaneCodes::products(work, held, source, ones)
+                    false -> {
+                        LaneCodes::take_one(work, 2, false, held, source, 0)
+                        LaneCodes::add_half(work, held, held, source, 2)
+                    }
+                }
+
+                add_word(work, total, held, is_signed, false)
+                VectorState::free(work, held)
+            }
+        }
+    }
+
+    fold_all(change work: Work::Tables) = none {
+        for index in 0..7 {
+            total = work.thumb_vectors.totals[index]
+
+            when total.part {
+                ^VectorState::gone -> none
+                _ -> add_word(work, total, total.part, false, true)
+            }
+        }
+
+        for number in 1..work.thumb_vectors.step_count {
+            step = VectorState::step_of(work, number)
+
+            when VectorSteps::is_total(step.kind) and total_of(work, step).is_open {
+                true -> {
+                    LaneFolds::close(work, step, total_of(work, step).low)
+                    work.thumb_vectors.totals[index_of(step)].is_open = false
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep_all(change work: Work::Tables, number: u32) = none {
+        _ = for _ in 1..64, reduce at: u32 = work.program.operations[number].next {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == VectorTotal {
+                true -> none
+                false -> {
+                    Moves::run(work)
+
+                    ret
+                }
+            }
+
+            value = work.shape.values[Shape::index_of(work, at)]
+
+            when value.role == Plain and value.use_count != 0 and value.location != 0 {
+                true -> keep_one(work, at)
+                false -> none
+            }
+
+            held.next
+        }
+
+        work.thumb.failed = true
+    } $ {
+        public
+    }
+
+    keep_one(change work: Work::Tables, number: u32) = none {
+        held = work.program.operations[number]
+        total = work.thumb_vectors.totals[held.constant & 7]
+
+        register = when held.constant & VectorNodes::upper_half {
+            0 -> total.low
+            _ -> total.high
+        }
+
+        when register {
+            ^VectorState::gone -> {
+                work.thumb.failed = true
+
+                ret
+            }
+            _ -> none
+        }
+
+        when total.width {
+            1..2 -> Encoder::extend(work, total.width, held.negative, register, register)
+            _ -> none
+        }
+
+        Moves::add_place(work, Frame::spot(work, number), State::in_register(register))
+    }
+}

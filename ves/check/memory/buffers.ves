@@ -1,0 +1,394 @@
+module Check::Memory::Buffers {
+    use Base::Wide
+    use Check::Typing::AnyBits
+    use Check::Evaluation::Asking
+    use Check::Calling::Calls
+    use Check::Evaluation::Destinations
+    use Check::Typing::Fitting
+    use Check::Calling::ListCalls
+    use Check::Naming::Lookup
+    use Check::Naming::Names
+    use Check::Layouts::OutsideBits
+    use Check::Looping::Places
+    use Check::Helps::Rewrites
+    use Check::Naming::Scope
+    use Check::Evaluation::Statements
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Typing::Wanted
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    cache_line: u64 = 32
+
+    make(change work: Work::Tables, list: u32, node: u32) = u32 {
+        entry = work.types.list[list]
+
+        when entry.form {
+            ArrayForm -> none
+            BrokenForm -> ret list
+            _ -> {
+                Report::simple(work, 510, node, "dma takes an array, such as dma [u8; 64]")
+
+                ret 0
+            }
+        }
+
+        when AnyBits::refusing(work, entry.item) {
+            0 -> none
+            _ -> {
+                OutsideBits::refuse(work, node, entry.item, "a DMA buffer")
+
+                ret 0
+            }
+        }
+
+        mark: u8 = entry.marks & 2
+
+        when Types::find_made(work.types, 12, entry.plain, mark) {
+            Some(kind) -> ret kind
+            Nothing -> none
+        }
+
+        var made: Types::Entry = work.types.list[Types::size_type]
+        made.form = BufferForm
+        made.word = 0
+        made.base = 0
+        made.plain = 0
+        made.item = Types::marked_as(work.types, entry.item, mark)
+        made.count = entry.count
+        made.linear = true
+        made.layout_size = entry.size
+        kind = Types::add(work.types, made)
+        Types::keep_made(work.types, 12, entry.plain, mark, kind)
+
+        kind
+    } $ {
+        public
+    }
+
+    is_buffer(work: Work::Tables, kind: u32) = bool {
+        work.types.list[kind].form == BufferForm
+    } $ {
+        public
+    }
+
+    holds_pool(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        when entry.linear {
+            true -> none
+            false -> ret false
+        }
+
+        when entry.form {
+            ArrayForm -> ret holds_pool(work, entry.item)
+            BoundedForm -> ret holds_pool(work, entry.item)
+            RecordForm -> none
+            TupleForm -> none
+            ChoiceForm -> none
+            _ -> ret false
+        }
+
+        is_pool = entry.form == RecordForm and entry.word == Words::name_pool
+
+        (is_pool or
+            any(
+                0..(entry.member_count - 1),
+                (index) -> holds_pool(work, Types::member(work.types, kind, index).kind),
+            ))
+    } $ {
+        public
+        depth 256
+    }
+
+    holds(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        when entry.is_storage {
+            true -> ret true
+            false -> none
+        }
+
+        when entry.form {
+            BufferForm -> true
+            ArrayForm -> holds(work, entry.item)
+            RecordForm -> any(
+                0..(entry.member_count - 1),
+                (index) -> holds(work, Types::member(work.types, kind, index as u32).kind),
+            )
+            _ -> false
+        }
+    } $ {
+        public
+        depth 256
+    }
+
+    storage_size(work: Work::Tables, kind: u32) = u64 {
+        Types::round_up(work.types.list[kind].layout_size, cache_line)
+    } $ {
+        public
+    }
+
+    storage_align(change work: Work::Tables, size: u64) = u64 {
+        when Asking::answer(work, Words::name_dma, "align_of", size) {
+            Some(wanted) -> max([wanted, cache_line])
+            Nothing -> cache_line
+        }
+    } $ {
+        public
+    }
+
+    storage(change work: Work::Tables, kind: u32, node: u32) = u32 {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            BufferForm -> none
+            BrokenForm -> ret 0
+            _ -> {
+                Report::simple(work, 510, node, "Storage takes the type of a dma buffer")
+
+                ret 0
+            }
+        }
+
+        when Types::find_made(work.types, 13, entry.plain, 0) {
+            Some(made) -> ret made
+            Nothing -> none
+        }
+
+        size = storage_size(work, kind)
+        bytes = Types::make_list(work.types, ArrayForm, Types::unsigned_8, size)
+        var made: Types::Entry = work.types.list[bytes]
+        made.align = cache_line
+        made.plain = 0
+        made.base = bytes
+        made.region = entry.region
+        made.unit = kind
+        made.is_storage = true
+        result = Types::add(work.types, made)
+        Types::keep_made(work.types, 13, entry.plain, 0, result)
+
+        result
+    } $ {
+        public
+    }
+
+    opened(change work: Work::Tables, term: Terms::Term) = Terms::Term {
+        entry = work.types.list[term.kind]
+
+        when entry.form == BufferForm {
+            true -> none
+            false -> ret term
+        }
+
+        held = Fitting::loaded(work, term)
+
+        when held.form {
+            ValueTerm -> none
+            _ -> ret term
+        }
+
+        item = Types::marked_as(work.types, entry.item, 1)
+        list = Types::make_list(work.types, ArrayForm, item, entry.count)
+        var place: Terms::Term = Terms::place_of(list, held.value, 0, 0, term.changes)
+        place.node = term.node
+        place.owner = owner_of(work, term)
+
+        place
+    } $ {
+        public
+    }
+
+    owner_of(work: Work::Tables, term: Terms::Term) = u32 {
+        name = Statements::root_name(work, term.node)
+
+        named = when name {
+            0 -> 0
+            _ -> Scope::find(work, name)
+        }
+
+        when named {
+            0 -> when term.owner {
+                0 -> term.local
+                _ -> term.owner
+            }
+            _ -> named
+        }
+    }
+
+    is_token(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        entry.form == HandleForm and entry.word == Words::name_dma_token
+    } $ {
+        public
+    }
+
+    is_open_token(work: Work::Tables, kind: u32) = bool {
+        is_token(work, kind) and work.types.list[kind].unit == 0
+    } $ {
+        public
+    }
+
+    own_buffer(work: Work::Tables) = u32 {
+        for held in work.names.list {
+            when held.kind == TypeName and Report::is_own(work, held.node) {
+                true -> when work.types.list[held.kind_number].form {
+                    BufferForm -> ret held.word
+                    _ -> none
+                }
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    help_token(change work: Work::Tables, node: u32) = none {
+        local = work.locals[Scope::find(work, work.tree.nodes[node].word)]
+        parameter = work.tree.nodes[local.node]
+        buffer = own_buffer(work)
+
+        when parameter.kind == ParameterNode and parameter.first != 0 {
+            true -> none
+            false -> ret Helps::example(work, "a type that names the buffer", "DMAToken<Frame>")
+        }
+
+        function = Destinations::parent_of(work, local.node)
+        Report::add(work, "help: the type of ")
+        Report::word(work, local.word)
+        Report::add(work, " says which buffer it gives back")
+        Rewrites::open_type(work, function, parameter.first)
+        Report::add(work, "DMAToken<")
+
+        when buffer {
+            0 -> Report::add(work, "Frame")
+            _ -> Report::word(work, buffer)
+        }
+
+        Report::add(work, ">")
+        Rewrites::shut_type(work, function, parameter.first)
+    }
+
+    refuse_open_token(change work: Work::Tables, mark: u32, count: u32) = bool {
+        for number in 0..(count - 1) {
+            given = work.terms[mark + number]
+
+            when is_open_token(work, given.kind) {
+                true -> {
+                    node = given.node
+                    Report::start(work, 510, node)
+                    Report::source(work, node)
+
+                    Report::add(
+                        work,
+                        " may hold any buffer, since no transfer has set it before this line",
+                    )
+
+                    Report::end_title(work)
+                    help_token(work, node)
+                    Report::finish(work)
+
+                    ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    token_of(change work: Work::Tables, node: u32) = Terms::Term {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NameNode -> none
+            _ -> ret Terms::broken
+        }
+
+        local = Scope::find(work, item.word)
+        is_live = local != 0 and not work.locals[local].moved
+
+        when is_live and is_token(work, work.locals[local].kind) {
+            true -> Scope::term_of(work, local)
+            false -> Terms::broken
+        }
+    } $ {
+        public
+    }
+
+    held_kind(change work: Work::Tables, token: Terms::Term, node: u32) = u32 {
+        kind = work.types.list[token.kind].unit
+
+        when kind {
+            0 -> {
+                Report::start(work, 510, node)
+                Report::source(work, node)
+                Report::add(work, " may hold any buffer, so nothing is known of what it gives back")
+                Report::end_title(work)
+                Helps::say(work, "the function that starts the transfer can wait for its token too")
+                Report::finish(work)
+                0
+            }
+            _ -> kind
+        }
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, node: u32, word: u32, given: Terms::Term) = Terms::Term {
+        home = when Names::find_library(work.names, Words::name_dma) {
+            Some(number) -> number
+            Nothing -> {
+                Report::simple(work, 201, node, "the target has no module DMA")
+
+                ret Terms::broken
+            }
+        }
+
+        when Names::find_in(work.names, home, 0, word) {
+            Some(function) -> {
+                mark: u32 = length(work.terms)
+                var term: Terms::Term = given
+                term.node = node
+                Bounded::append(work.terms, term)
+                result = Calls::call_known(work, node, function, mark, Wanted::value(0))
+                Bounded::shorten(work.terms, mark)
+                result
+            }
+            Nothing -> {
+                Lookup::unknown(work, node, word)
+                Terms::broken
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_transfer(work: Work::Tables, declaration: u32) = bool {
+        home = work.names.list[declaration].module_number
+
+        when Names::find_library(work.names, Words::name_dma) {
+            Some(number) -> number == home
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    note_transfer(change work: Work::Tables, term: Terms::Term, declaration: u32) = none {
+        when term.local != 0 and is_buffer(work, term.kind) and is_transfer(work, declaration) {
+            true -> work.locals[term.local].is_transferred = true
+            false -> none
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,328 @@
+module ConstantTime::Places {
+    use ConstantTime::Effects
+    use ConstantTime::Spans
+    use ConstantTime::State
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Secrecy::Secrets
+    use Machine::Registers::Shape
+    use Work
+
+    stack_register(work: Work::Tables) = u32 {
+        when work.settings.machine {
+            X86Machine -> 4
+            RISCVMachine -> 2
+            Arm64Machine -> 31
+            _ -> 13
+        }
+    } $ {
+        public
+    }
+
+    frame_size(work: Work::Tables) = u32 {
+        when work.settings.machine {
+            X86Machine -> work.frame.size
+            RISCVMachine -> work.riscv.size
+            Arm64Machine -> work.arm64.size
+            _ -> work.thumb.size
+        }
+    } $ {
+        public
+    }
+
+    saved_size(work: Work::Tables) = u32 {
+        when work.settings.machine {
+            X86Machine -> work.frame.saved_size
+            RISCVMachine -> work.riscv.saved_size
+            Arm64Machine -> work.arm64.saved_size
+            _ -> work.thumb.saved_size
+        }
+    }
+
+    spill_base(work: Work::Tables) = u32 {
+        when work.settings.machine {
+            X86Machine -> work.frame.spill_base
+            RISCVMachine -> work.riscv.spill_base
+            Arm64Machine -> work.arm64.spill_base
+            _ -> work.thumb.spill_base
+        }
+    }
+
+    slot_base(work: Work::Tables) = u32 {
+        when work.settings.machine {
+            X86Machine -> work.frame.slot_base
+            RISCVMachine -> work.riscv.slot_base
+            Arm64Machine -> work.arm64.spill_base +% (work.registers.spill_count *% 8)
+            _ -> work.thumb.slot_base
+        }
+    }
+
+    slot_end(work: Work::Tables) = u32 {
+        is_whole = work.settings.machine == Arm64Machine and work.arm64.saved_first
+
+        when is_whole {
+            true -> frame_size(work) +% saved_size(work)
+            false -> frame_size(work)
+        }
+    }
+
+    public_at_entry(work: Work::Tables) = u64 {
+        when work.settings.machine {
+            X86Machine -> 0x10
+            RISCVMachine -> 0x1F
+            Arm64Machine -> 0xC000_0000
+            _ -> 0x6000
+        }
+    }
+
+    kept_registers(work: Work::Tables) = u64 {
+        when work.settings.machine {
+            X86Machine -> 0xF038
+            RISCVMachine -> 0x0FFC_031F
+            Arm64Machine -> 0xFFF8_0000
+            _ -> 0x2FF0
+        }
+    }
+
+    all_registers(work: Work::Tables) = u64 -> whole(work, 0xFFFF_FFFF)
+
+    whole(work: Work::Tables, registers: u64) = u64 {
+        when work.settings.machine {
+            X86Machine -> (registers & 0xFFFF) | ((registers & 0xFFFF) << 48)
+            _ -> registers
+        }
+    } $ {
+        public
+    }
+
+    enter_function(change work: Work::Tables) = none {
+        public = whole(work, public_at_entry(work))
+        State::set_registers(work, all_registers(work) ^ public, true)
+        count = Secrets::register_arguments(work)
+
+        for index in 1..count {
+            place = index -% 1
+            register = whole(work, Secrets::argument_register(work, place))
+            State::set_registers(work, register, takes_secret(work, place))
+        }
+    } $ {
+        public
+    }
+
+    takes_secret(work: Work::Tables, place: u32) = bool {
+        for index in 1..work.shape.count {
+            held = work.program.operations[(work.shape.first +% index) -% 1]
+
+            when held.kind == Parameter and held.constant == place {
+                true -> ret held.is_secret
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    is_on_stack(work: Work::Tables, effect: Effects::Effect) = bool {
+        effect.is_exact and effect.base == stack_register(work)
+    }
+
+    frame_distance(work: Work::Tables, distance: u32) = u32 {
+        total = frame_size(work) +% saved_size(work)
+
+        (total -% work.constant_time.depth) +% distance
+    }
+
+    is_opened(work: Work::Tables, distance: u32) = bool {
+        word = State::word_size(work)
+        base = spill_base(work)
+
+        any(work.constant_time.opened_spills, (spill) -> base +% (spill *% word) == distance)
+    }
+
+    is_closed(work: Work::Tables, distance: u32) = bool {
+        word = State::word_size(work)
+        base = spill_base(work)
+
+        any(work.constant_time.closed_spills, (spill) -> base +% (spill *% word) == distance)
+    }
+
+    return_room(work: Work::Tables) = u32 {
+        when work.settings.machine {
+            X86Machine -> 8
+            _ -> 0
+        }
+    }
+
+    loads_secret(change work: Work::Tables, operation: u32, effect: Effects::Effect) = bool {
+        when is_on_stack(work, effect) {
+            true -> none
+            false -> ret Spans::gives_secret(work, operation)
+        }
+
+        distance = frame_distance(work, effect.distance)
+        total = frame_size(work) +% saved_size(work)
+
+        when distance {
+            0..0x7FFF_FFFF if distance >= total -> {
+                above = (distance -% total) -% return_room(work)
+                place = (above / State::word_size(work)) +% Secrets::register_arguments(work)
+
+                ret takes_secret(work, place)
+            }
+            _ -> none
+        }
+
+        is_slot = distance >= slot_base(work) and distance < slot_end(work)
+
+        when (is_slot, is_opened(work, distance)) {
+            (true, _) -> Spans::gives_secret(work, operation)
+            (false, true) -> false
+            (false, false) -> {
+                held = State::frame_holds(work, effect.distance, effect.width)
+                held or is_closed(work, distance)
+            }
+        }
+    }
+
+    reads_secret(change work: Work::Tables, operation: u32, effect: Effects::Effect) = bool {
+        only_compares = effect.writes == Effects::flags
+
+        when (effect.is_fixed, effect.access) {
+            (true, _) -> ret false
+            (false, Loads) -> none
+            (false, Both) -> none
+            _ -> ret when only_compares {
+                true -> State::compares_secret(work, effect.reads)
+                false -> State::holds_any(work, effect.reads)
+            }
+        }
+
+        State::holds_any(work, effect.reads) or loads_secret(work, operation, effect)
+    } $ {
+        public
+    }
+
+    carry(
+        change work: Work::Tables,
+        operation: u32,
+        effect: Effects::Effect,
+        is_chosen: bool,
+    ) = none {
+        when (effect.is_pair, effect.list) {
+            (true, _) -> {
+                after = effect.distance +% effect.width
+                carry_one(work, operation, effect, effect.first_half, effect.distance)
+                carry_one(work, operation, effect, effect.second_half, after)
+
+                ret
+            }
+            (false, 0) -> none
+            (false, 1..0xFFFF_FFFF) -> {
+                carry_list(work, operation, effect)
+
+                ret
+            }
+        }
+
+        reads = reads_secret(work, operation, effect)
+        chooses = is_chosen and State::holds_any(work, Effects::flags)
+        State::set_registers(work, effect.writes, reads or chooses)
+        others = effect.writes ^ no_change
+        work.constant_time.opened = work.constant_time.opened & others
+        work.constant_time.closed = work.constant_time.closed & others
+        writes_memory = effect.access == Stores or effect.access == Both
+
+        when writes_memory and is_on_stack(work, effect) {
+            true -> State::set_frame(work, effect.distance, effect.width, reads or is_chosen)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    no_change: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+    set_public(change work: Work::Tables, value: u32) = none {
+        location = work.shape.values[Shape::index_of(work, value)].location
+
+        when location {
+            0 -> none
+            1..32 -> {
+                register = whole(work, Effects::bit(location -% 1))
+                State::set_registers(work, register, false)
+            }
+            _ -> {
+                word = State::word_size(work)
+                spill = location -% Allocation::first_spill
+                distance = spill_base(work) +% (spill *% word)
+                total = frame_size(work) +% saved_size(work)
+                here = (distance -% total) +% work.constant_time.depth
+                State::set_frame(work, here, word, false)
+            }
+        }
+    } $ {
+        public
+    }
+
+    carry_list(change work: Work::Tables, operation: u32, effect: Effects::Effect) = none {
+        _ = for register in 0..31, reduce distance: u32 = effect.distance {
+            named = Effects::bit(register)
+
+            when (effect.list as u64) & named {
+                0 -> distance
+                _ -> {
+                    carry_one(work, operation, effect, whole(work, named), distance)
+                    distance +% effect.width
+                }
+            }
+        }
+    }
+
+    carry_one(
+        change work: Work::Tables,
+        operation: u32,
+        effect: Effects::Effect,
+        named: u64,
+        distance: u32,
+    ) = none {
+        var one: Effects::Effect = effect
+        one.distance = distance
+
+        when (effect.access, is_on_stack(work, effect)) {
+            (Loads, _) -> {
+                holds = loads_secret(work, operation, one)
+                State::set_registers(work, named, holds)
+            }
+            (Stores, true) -> {
+                holds = State::holds_any(work, named)
+                State::set_frame(work, distance, effect.width, holds)
+            }
+            _ -> none
+        }
+    }
+
+    take_result(change work: Work::Tables, operation: u32, callee_holds: bool) = none {
+        held = work.program.operations[operation]
+        kept = whole(work, kept_registers(work))
+        changed = (all_registers(work) ^ kept) | Effects::flags
+
+        when callee_holds or held.is_secret {
+            true -> State::set_registers(work, changed, true)
+            false -> none
+        }
+
+        results = whole(work, Secrets::result_registers(work))
+        State::set_registers(work, results, held.is_secret)
+        work.constant_time.opened = 0
+        work.constant_time.closed = 0
+    } $ {
+        public
+    }
+
+    take_answer(change work: Work::Tables) = none {
+        results = whole(work, Secrets::result_registers(work))
+        State::set_registers(work, results, false)
+    } $ {
+        public
+    }
+}

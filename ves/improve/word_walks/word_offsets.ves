@@ -1,0 +1,228 @@
+module Improve::WordWalks::WordOffsets {
+    use Improve::Storage::CopyUnits
+    use Improve::Arithmetic::Folding
+    use Improve::WordWalks::WordFacts
+    use Improve::WordWalks::WordState
+    use IR::Program
+    use Work
+
+    type Shift: u64 ? 0..63
+
+    type Origin: record {
+        counter: u32
+        first: u32
+        word: u64
+    } $ {
+        public
+    }
+
+    most_steps: u32 = 7
+
+    unknown: WordState::Start = WordState::Start { terms = Bounded(), offset = 0, is_known = false }
+
+    at_word: WordState::Start = WordState::Start { terms = Bounded(), offset = 0, is_known = true }
+
+    read(work: Work::Tables, origin: Origin, value: u32) = WordState::Start {
+        start_of(work, origin, value, most_steps)
+    } $ {
+        public
+    }
+
+    is_fixed(start: WordState::Start) = bool {
+        start.is_known and length(start.terms) == 0
+    } $ {
+        public
+    }
+
+    start_of(work: Work::Tables, origin: Origin, value: u32, depth: u32) = WordState::Start {
+        source = Folding::plain_source(work, value)
+        _ = depth > 0 or ret term_of(work, source)
+        rest = depth -| 1
+
+        when source == origin.counter {
+            true -> ret start_of(work, origin, origin.first, rest)
+            false -> none
+        }
+
+        held = work.program.operations[source]
+        word = origin.word
+
+        when held.kind {
+            Constant -> fixed_at(held.constant & (word -% 1))
+            StaticAddress -> object_at(work, source, word)
+            FrameAddress -> object_at(work, source, word)
+            Add -> {
+                one = start_of(work, origin, held.first, rest)
+                sum_of(one, start_of(work, origin, held.second, rest), 1, word)
+            }
+            Subtract -> {
+                one = start_of(work, origin, held.first, rest)
+                sum_of(one, start_of(work, origin, held.second, rest), word -% 1, word)
+            }
+            OrBits -> {
+                one = start_of(work, origin, held.first, rest)
+                two = start_of(work, origin, held.second, rest)
+
+                when is_fixed(one) and is_fixed(two) {
+                    true -> fixed_at(one.offset | two.offset)
+                    false -> term_of(work, source)
+                }
+            }
+            _ -> when factor_of(work, held, word) {
+                Some(factor) -> {
+                    one = start_of(work, origin, held.first, rest)
+                    sum_of(at_word, one, factor, word)
+                }
+                Nothing -> term_of(work, source)
+            }
+        }
+    } $ {
+        depth 8
+    }
+
+    factor_of(work: Work::Tables, held: Program::Operation, word: u64) = Maybe<u64> {
+        is_calculation = Folding::is_calculation(held.kind)
+        _ = (is_calculation and Folding::is_number(work, held.second)) or ret Nothing
+        bits = Folding::bits_of(work, held.second)
+        one: u64 = 1
+
+        when held.kind {
+            Multiply -> Some(bits)
+            ShiftLeft -> Some(one << clamp(bits, Shift))
+            AndBits -> when bits & (word -% 1) {
+                0 -> Some(0)
+                _ -> Nothing
+            }
+            _ -> Nothing
+        }
+    }
+
+    fixed_at(offset: u64) = WordState::Start {
+        var start: WordState::Start = at_word
+        start.offset = offset
+
+        start
+    }
+
+    object_at(work: Work::Tables, source: u32, word: u64) = WordState::Start {
+        when CopyUnits::can_align(work, source, word) {
+            true -> at_word
+            false -> term_of(work, source)
+        }
+    }
+
+    term_of(work: Work::Tables, source: u32) = WordState::Start {
+        held = work.program.operations[source]
+        is_steady = WordFacts::fact_of(work, source).nature == Steady
+        _ = (is_steady and not held.is_secret and not held.is_float) or ret unknown
+        var start: WordState::Start = at_word
+        Bounded::append(start.terms, WordState::Term { value = source, factor = 1 })
+
+        start
+    }
+
+    sum_of(
+        one: WordState::Start,
+        two: WordState::Start,
+        factor: u64,
+        word: u64,
+    ) = WordState::Start {
+        _ = (one.is_known and two.is_known) or ret unknown
+        var sum: WordState::Start = one
+        sum.offset = (one.offset +% (two.offset *% factor)) & (word -% 1)
+
+        for term in two.terms {
+            sum = with_term(sum, term.value, (term.factor *% factor) & (word -% 1), word)
+        }
+
+        sum
+    }
+
+    with_term(start: WordState::Start, value: u32, factor: u64, word: u64) = WordState::Start {
+        _ = (start.is_known and factor != 0) or ret start
+        var sum: WordState::Start = fixed_at(start.offset)
+        var added: u64 = factor
+
+        for term in start.terms {
+            when term.value < value {
+                true -> put(sum, term.value, term.factor)
+                false -> none
+            }
+
+            when term.value == value {
+                true -> added = (term.factor +% factor) & (word -% 1)
+                false -> none
+            }
+        }
+
+        put(sum, value, added)
+
+        for term in start.terms {
+            when term.value > value {
+                true -> put(sum, term.value, term.factor)
+                false -> none
+            }
+        }
+
+        sum
+    }
+
+    put(change sum: WordState::Start, value: u32, factor: u64) = none {
+        when (factor, length(sum.terms) < WordState::most_terms) {
+            (0, _) -> none
+            (1..0xFFFF_FFFF_FFFF_FFFF, true) -> {
+                Bounded::append(sum.terms, WordState::Term { value = value, factor = factor })
+            }
+            (1..0xFFFF_FFFF_FFFF_FFFF, false) -> sum.is_known = false
+        }
+    }
+
+    raise_objects(change work: Work::Tables, origin: Origin, value: u32) = none {
+        raise_behind(work, origin, value, most_steps)
+    } $ {
+        public
+    }
+
+    raise_behind(change work: Work::Tables, origin: Origin, value: u32, depth: u32) = none {
+        source = Folding::plain_source(work, value)
+        _ = depth > 0 or ret
+        rest = depth -| 1
+
+        when source == origin.counter {
+            true -> ret raise_behind(work, origin, origin.first, rest)
+            false -> none
+        }
+
+        held = work.program.operations[source]
+
+        when held.kind {
+            StaticAddress -> raise_object(work, source, origin.word)
+            FrameAddress -> raise_object(work, source, origin.word)
+            Add -> raise_both(work, origin, held, rest)
+            Subtract -> raise_both(work, origin, held, rest)
+            OrBits -> raise_both(work, origin, held, rest)
+            _ -> none
+        }
+    } $ {
+        depth 16
+    }
+
+    raise_both(
+        change work: Work::Tables,
+        origin: Origin,
+        held: Program::Operation,
+        depth: u32,
+    ) = none {
+        raise_behind(work, origin, held.first, depth)
+        raise_behind(work, origin, held.second, depth)
+    } $ {
+        depth 16
+    }
+
+    raise_object(change work: Work::Tables, source: u32, word: u64) = none {
+        when CopyUnits::can_align(work, source, word) {
+            true -> CopyUnits::align(work, source, word)
+            false -> none
+        }
+    }
+}

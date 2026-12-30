@@ -1,0 +1,315 @@
+module Check::Looping::SlotWriters {
+    use Check::Calling::Functions
+    use Check::Naming::Names
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Source::Words
+    use Work
+
+    type Place: record {
+        slot: u64
+        offset: u64
+    } $ {
+        public
+    }
+
+    type Origin: record {
+        call: u32
+        offset: u64
+    } $ {
+        public
+    }
+
+    type Target: record {
+        kind: Program::OperationKind
+        number: u64
+    }
+
+    type Use: choice -> u8 {
+        Apart
+        Written
+        Lost
+    }
+
+    deepest: u32 = 12
+
+    place_of(work: Work::Tables, address: u32) = Maybe<Place> {
+        find_place(work, address, 0, 0)
+    } $ {
+        public
+    }
+
+    find_place(work: Work::Tables, address: u32, moved: u64, level: u32) = Maybe<Place> {
+        held = work.program.operations[Builder::source_of(work, address)]
+
+        when level > deepest {
+            true -> ret Nothing
+            false -> none
+        }
+
+        when held.kind {
+            FrameAddress -> Some(Place { slot = held.constant, offset = moved })
+            Add -> {
+                step = work.program.operations[Builder::source_of(work, held.second)]
+
+                when step.kind {
+                    Constant -> find_place(work, held.first, moved +% step.constant, level +% 1)
+                    _ -> Nothing
+                }
+            }
+            _ -> Nothing
+        }
+    } $ {
+        depth 40
+    }
+
+    origin_of(change work: Work::Tables, function: u32, place: Place, level: u32) = Maybe<Origin> {
+        writer = when level > deepest {
+            true -> 0
+            false -> only_writer(work, function, place.slot)
+        }
+
+        held = work.program.operations[writer]
+
+        when writer {
+            0 -> ret Nothing
+            _ -> none
+        }
+
+        when held.kind {
+            Call -> when place_of(work, given_first(work, held)) {
+                Some(result) -> when result.offset {
+                    0 -> Some(Origin { call = writer, offset = place.offset })
+                    _ -> Nothing
+                }
+                Nothing -> Nothing
+            }
+            CopyMemory -> {
+                to = when place_of(work, held.first) {
+                    Some(to) -> to
+                    Nothing -> ret Nothing
+                }
+
+                var from: Place = when place_of(work, held.second) {
+                    Some(from) -> from
+                    Nothing -> ret Nothing
+                }
+
+                is_whole = (to.offset <= place.offset and
+                    held.constant +| to.offset >= place.offset +| region_size(work))
+
+                from.offset = from.offset +% (place.offset -% to.offset)
+
+                when is_whole {
+                    true -> origin_of(work, function, from, level +% 1)
+                    false -> Nothing
+                }
+            }
+            _ -> Nothing
+        }
+    } $ {
+        public
+        depth 40
+    }
+
+    given_first(work: Work::Tables, held: Program::Operation) = u32 {
+        work.program.operands[held.first]
+    }
+
+    region_size(work: Work::Tables) = u64 -> work.types.address_bits / 8
+
+    type Uses: record {
+        writer: u32
+        is_lost: bool
+    }
+
+    none_yet: Uses = Uses { writer = 0, is_lost = false }
+
+    lost: Uses = Uses { writer = 0, is_lost = true }
+
+    only_writer(change work: Work::Tables, function: u32, slot: u64) = u32 {
+        uses = uses_of(work, function, Target { kind = FrameAddress, number = slot }, 0)
+
+        when uses.is_lost {
+            true -> 0
+            false -> uses.writer
+        }
+    }
+
+    uses_of(change work: Work::Tables, function: u32, target: Target, level: u32) = Uses {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count, reduce uses: Uses = none_yet {
+            at = held.first_operation +% index -% 1
+
+            when use_at(work, at, target, level) {
+                Apart -> uses
+                Written -> when uses.writer {
+                    0 -> Uses { writer = at, is_lost = false }
+                    _ -> ret lost
+                }
+                Lost -> ret lost
+            }
+        }
+    } $ {
+        depth 40
+    }
+
+    use_at(change work: Work::Tables, at: u32, target: Target, level: u32) = Use {
+        operation = work.program.operations[at]
+
+        when operation.kind {
+            Known -> Apart
+            Add -> Apart
+            Subtract -> Apart
+            Load -> Apart
+            Compare -> Apart
+            SameMemory -> Apart
+            CopyMemory -> when touches(work, operation.first, target, 0) {
+                true -> Written
+                false -> Apart
+            }
+            Merge -> merged_use(work, operation, target)
+            Call -> given_use(work, operation, target, level)
+            _ -> plain_use(work, operation, target)
+        }
+    } $ {
+        depth 40
+    }
+
+    plain_use(work: Work::Tables, operation: Program::Operation, target: Target) = Use {
+        reads = Reading::reads(operation.kind)
+        in_first = reads.first and touches(work, operation.first, target, 0)
+        in_second = reads.second and touches(work, operation.second, target, 0)
+        in_third = reads.third and touches(work, operation.third, target, 0)
+
+        in_list = (reads.many and
+            any(
+                1..operation.second,
+                (index) -> touches(
+                    work,
+                    work.program.operands[operation.first +% wrap(index, u32) -% 1],
+                    target,
+                    0,
+                ),
+            ))
+
+        is_store = when operation.kind {
+            Store -> true
+            ClearMemory -> true
+            AtomicAdd -> true
+            AtomicSwap -> true
+            _ -> false
+        }
+
+        when in_second or in_third or in_list or (in_first and not is_store) {
+            true -> ret Lost
+            false -> none
+        }
+
+        when in_first {
+            true -> Written
+            false -> Apart
+        }
+    }
+
+    merged_use(work: Work::Tables, operation: Program::Operation, target: Target) = Use {
+        is_joined = any(
+            1..operation.second,
+            (index) -> touches(
+                work,
+                work.program.operands[operation.first +% (wrap(index, u32) *% 2) -% 1],
+                target,
+                0,
+            ),
+        )
+
+        when is_joined {
+            true -> Lost
+            false -> Apart
+        }
+    }
+
+    given_use(
+        change work: Work::Tables,
+        operation: Program::Operation,
+        target: Target,
+        level: u32,
+    ) = Use {
+        called = Program::called_by(operation)
+
+        for index in 1..operation.second, reduce use_so_far: Use = Apart {
+            given = work.program.operands[operation.first +% index -% 1]
+
+            when touches(work, given, target, 0) {
+                true -> {
+                    is_result = index == 1 and gives_region(work, called)
+                    is_read = is_result or only_reads(work, called, index -% 1, level +% 1)
+
+                    when (is_read, is_result, use_so_far) {
+                        (false, _, _) -> ret Lost
+                        (true, false, _) -> use_so_far
+                        (true, true, _) -> Written
+                    }
+                }
+                false -> use_so_far
+            }
+        }
+    } $ {
+        depth 40
+    }
+
+    only_reads(change work: Work::Tables, function: u32, parameter: u32, level: u32) = bool {
+        is_open = level > deepest or not work.program.functions[function].is_done
+
+        when is_open {
+            true -> ret false
+            false -> none
+        }
+
+        uses = uses_of(work, function, Target { kind = Parameter, number = parameter }, level)
+
+        uses.writer == 0 and not uses.is_lost
+    } $ {
+        depth 40
+    }
+
+    gives_region(change work: Work::Tables, function: u32) = bool {
+        home = when Names::find_library(work.names, Words::name_allocator) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        number = when Names::find_in(work.names, home, 0, Words::word_get) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        index = Functions::signature(work, number)
+
+        function != 0 and work.signatures.list[index].function == function
+    }
+
+    touches(work: Work::Tables, value: u32, target: Target, level: u32) = bool {
+        held = work.program.operations[Builder::source_of(work, value)]
+
+        when level > deepest {
+            true -> ret true
+            false -> none
+        }
+
+        when held.kind == target.kind and held.constant == target.number {
+            true -> ret true
+            false -> none
+        }
+
+        when held.kind == Add or held.kind == Subtract {
+            true -> (touches(work, held.first, target, level +% 1) or
+                touches(work, held.second, target, level +% 1))
+            false -> false
+        }
+    } $ {
+        depth 40
+    }
+}

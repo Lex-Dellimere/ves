@@ -1,0 +1,216 @@
+module Thumb::Encoding::Instructions {
+    use IR::Program
+    use Machine::Registers::InstructionPatterns
+    use Machine::Registers::Shape
+    use Thumb::Calls::Calls
+    use Thumb::Encoding::Encoder
+    use Thumb::Selection::Operands
+    use Thumb::Encoding::Registers
+    use Thumb::Selection::Selection
+    use Work
+
+    most_operands: u32 = 3
+
+    list(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        for index in 1..held.second {
+            operand = work.program.operands[(held.first +% index) -% 1]
+
+            when InstructionPatterns::has_letter(work, held.constant, 0x60 +% index) {
+                true -> Selection::list(work, operand, number)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_parts(change work: Work::Tables, pattern: u64, fields: [u32; 5]) = none {
+        whole = InstructionPatterns::size_of(work, pattern)
+
+        _ = for _ in 1..8, reduce first: u32 = 0 {
+            when first < whole {
+                true -> none
+                false -> ret
+            }
+
+            end = InstructionPatterns::end_of(work, pattern, first)
+            part = (first, end)
+            (bits, size) = InstructionPatterns::fill(work, pattern, part, fields, 4)
+
+            when size {
+                16 -> Encoder::half(work, bits)
+                _ -> Encoder::pair(work, bits >> 16, bits & 0xFFFF)
+            }
+
+            end +% 1
+        }
+    }
+
+    list_shared(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        Selection::list(work, held.first, number)
+        Selection::list(work, held.second, number)
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        var fields: [u32; 5] = [0, 0, 0, 0, 0]
+
+        for index in 1..min([held.second, most_operands]) {
+            operand = work.program.operands[(held.first +% index) -% 1]
+
+            fields[index] = when InstructionPatterns::has_letter(
+                work,
+                held.constant,
+                0x60 +% index,
+            ) {
+                true -> Operands::in_register(work, operand)
+                false -> when Operands::number_of(work, operand) {
+                    Some(value) -> value
+                    Nothing -> 0
+                }
+            }
+        }
+
+        has_high = Calls::gives_high(work, number, held)
+        use_count = work.shape.values[Shape::index_of(work, number)].use_count
+        only_high = has_high and use_count == 1
+
+        first = Result {
+            number = number,
+            is_given = InstructionPatterns::has_letter(work, held.constant, 0x64),
+            is_used = use_count > 0 and not only_high,
+        }
+
+        second = Result {
+            number = held.next,
+            is_given = InstructionPatterns::gives_pair(work, held.constant),
+            is_used = has_high,
+        }
+
+        fields[0] = register_for(work, first)
+        fields[4] = register_for(work, second)
+        write_parts(work, held.constant, fields)
+        keep_result(work, first, fields[0])
+        keep_result(work, second, fields[4])
+    } $ {
+        public
+    }
+
+    type Result: record {
+        number: u32
+        is_given: bool
+        is_used: bool
+    }
+
+    register_for(change work: Work::Tables, result: Result) = u8 {
+        when (result.is_given, result.is_used) {
+            (false, _) -> 0
+            (true, true) -> Operands::target(work, result.number)
+            (true, false) -> Registers::spare(work)
+        }
+    }
+
+    keep_result(change work: Work::Tables, result: Result, from: u32) = none {
+        when result.is_given and result.is_used {
+            true -> Operands::keep(work, result.number, clamp(from, u8))
+            false -> none
+        }
+    }
+
+    change_shared(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        address = Operands::in_register(work, held.first)
+        given = Operands::in_register(work, held.second)
+        old = Registers::spare(work)
+
+        next = when held.kind {
+            AtomicSwap -> given
+            _ -> Registers::spare(work)
+        }
+
+        failed = Registers::spare(work)
+        again: u32 = length(work.image.code)
+        exclusive(work, 0xE8D0, held.width, address, old, 15)
+
+        when held.kind {
+            AtomicSwap -> none
+            _ -> Encoder::logic_shifted(
+                work,
+                logic_of(held.constant),
+                false,
+                next,
+                old,
+                given,
+                LeftShift,
+                0,
+            )
+        }
+
+        exclusive(work, 0xE8C0, held.width, address, next, failed)
+        Encoder::pair(work, 0xF1B0 | (failed as u32), 0x0F00)
+        distance = (again -% length(work.image.code)) -% 4
+        Encoder::half(work, 0xD100 | ((distance >> 1) & 0xFF))
+
+        when work.shape.values[Shape::index_of(work, number)].use_count {
+            0 -> none
+            _ -> {
+                with_sign(work, old, held)
+                Operands::keep(work, number, old)
+            }
+        }
+    } $ {
+        public
+    }
+
+    with_sign(change work: Work::Tables, register: u8, held: Program::Operation) = none {
+        code: u32 = when (held.negative, held.width) {
+            (true, 1) -> 0xFA4F
+            (true, 2) -> 0xFA0F
+            _ -> 0
+        }
+
+        when code {
+            0 -> none
+            _ -> Encoder::pair(work, code, 0xF080 | ((register as u32) *% 256) | register)
+        }
+    }
+
+    logic_of(action: u64) = Encoder::Logic {
+        when action {
+            1 -> AndLogic
+            2 -> OrLogic
+            3 -> XorLogic
+            _ -> AddLogic
+        }
+    }
+
+    exclusive(
+        change work: Work::Tables,
+        code: u32,
+        width: u8,
+        address: u8,
+        moved: u8,
+        failed: u8,
+    ) = none {
+        moved_field: u32 = (moved as u32) *% 4096
+
+        when width {
+            4 -> {
+                given: u32 = when failed {
+                    15 -> 0xF00
+                    _ -> (failed as u32) *% 256
+                }
+
+                Encoder::pair(work, (code -% 0x80) | address, moved_field | given)
+            }
+            _ -> {
+                size: u32 = when width {
+                    1 -> 0x40
+                    _ -> 0x50
+                }
+
+                Encoder::pair(work, code | address, moved_field | 0xF00 | size | failed)
+            }
+        }
+    }
+}

@@ -1,0 +1,305 @@
+@module """
+What a segment from the other end does to a stream, by the stage that the stream is in.
+"""
+module Net::TCP::Hearing {
+    use Net::IP
+    use Net::TCP
+    use Net::TCP::Incoming
+    use Net::TCP::Outgoing
+    use Net::TCP::Ring
+    use Net::TCP::Segment
+    use Net::TCP::Timer
+    use Time
+
+    @function """
+    Lets a stream that listens take a wish. Gives false for an answer, since nothing was asked.
+    """
+    greet(
+        change stream: TCP::Stream<room>,
+        segment: Segment::Segment,
+        from: IP::Address,
+        now: Time::Moment,
+    ) = bool {
+        is_reset = Segment::has(segment, Segment::resets)
+        is_wish = Segment::has(segment, Segment::begins)
+
+        when (is_reset, Segment::has(segment, Segment::answers), is_wish) {
+            (true, _, _) -> true
+            (false, true, _) -> false
+            (false, false, false) -> true
+            (false, false, true) -> {
+                stream.address = from
+                stream.port = segment.from_port
+                stream.stage = Answering
+                Timer::restart(stream.outgoing.timer, now)
+                meet(stream, segment)
+                true
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Notes where the bytes of the other end begin, and how much it takes.
+    """
+    meet(change stream: TCP::Stream<room>, segment: Segment::Segment) = none {
+        Incoming::begin(stream.incoming, segment.number +% 1)
+
+        Outgoing::meet(stream.outgoing, segment)
+    }
+
+    @function """
+    Reads the answer to a wish of this end. Gives false when it answers something else.
+    """
+    hear_welcome(
+        change stream: TCP::Stream<room>,
+        segment: Segment::Segment,
+        now: Time::Moment,
+    ) = bool {
+        is_answer = Segment::has(segment, Segment::answers)
+        is_right = is_answer and answers_wish(stream, segment)
+
+        when (Segment::has(segment, Segment::resets), is_answer, is_right) {
+            (true, _, true) -> {
+                stream.stage = Closed
+
+                ret true
+            }
+            (true, _, false) -> ret true
+            (false, true, false) -> ret false
+            _ -> none
+        }
+
+        when Segment::has(segment, Segment::begins) {
+            true -> none
+            false -> ret true
+        }
+
+        meet(stream, segment)
+        stream.incoming.owes_answer = true
+
+        when is_answer {
+            true -> open(stream, now)
+            false -> {
+                stream.stage = Answering
+                Outgoing::go_back(stream.outgoing)
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a segment answers the first one of this end, which has gone out.
+    """
+    answers_wish(stream: TCP::Stream<room>, segment: Segment::Segment) = bool {
+        is_next = segment.answer == stream.outgoing.number +% 1
+
+        is_next and Outgoing::count_on_way(stream.outgoing) > 0
+    }
+
+    @function """
+    The other end has the first segment of this one, so bytes may go both ways.
+    """
+    open(change stream: TCP::Stream<room>, now: Time::Moment) = none {
+        stream.stage = Open
+        stream.opened_at = now
+
+        Outgoing::confirm_begin(stream.outgoing, now)
+    }
+
+    @function """
+    Reads a segment of a stream that both ends know. Gives false for a wrong answer to a welcome,
+    which has to be refused (RFC 9293, 3.10.7.4).
+    """
+    hear(
+        change stream: TCP::Stream<room>,
+        packet: [u8; ..1500],
+        segment: Segment::Segment,
+        now: Time::Moment,
+    ) = bool {
+        ahead = segment.number -% stream.incoming.expected
+        is_reset = Segment::has(segment, Segment::resets)
+
+        when (is_reset, Segment::has(segment, Segment::begins)) {
+            (true, _) -> hear_reset(stream, ahead)
+            (false, true) -> hear_begin_again(stream, segment, ahead, now)
+            (false, false) -> when Incoming::may_belong(stream.incoming, ahead) {
+                true -> ret hear_answer(stream, packet, segment, now)
+                false -> stream.incoming.owes_answer = true
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the stream when the reset has the number that comes next. For another one near it this end
+    asks back, so nobody can end a stream by a guess (RFC 9293, 3.10.7.4).
+    """
+    hear_reset(change stream: TCP::Stream<room>, ahead: u32) = none {
+        when ahead {
+            0 -> stop(stream)
+            _ -> {
+                owes = stream.incoming.owes_answer
+                stream.incoming.owes_answer = owes or ahead < room
+            }
+        }
+    }
+
+    @function """
+    Ends a stream at once. Bytes that have come can still be read.
+    """
+    stop(change stream: TCP::Stream<room>) = none {
+        stream.stage = Closed
+
+        Ring::empty(stream.outgoing.ring)
+    } $ {
+        public
+    }
+
+    @function """
+    The other end begins once more: it repeats its wish, it opens at the same time as this end, or
+    it has started again. The last one learns from an answer that this end knows an older stream.
+    """
+    hear_begin_again(
+        change stream: TCP::Stream<room>,
+        segment: Segment::Segment,
+        ahead: u32,
+        now: Time::Moment,
+    ) = none {
+        is_same = stream.stage == Answering and ahead == 0xFFFF_FFFF
+        is_welcome = Segment::has(segment, Segment::answers) and answers_wish(stream, segment)
+
+        when (is_same, is_welcome) {
+            (true, true) -> {
+                open(stream, now)
+                stream.incoming.owes_answer = true
+            }
+            (true, false) -> Outgoing::go_back(stream.outgoing)
+            (false, _) -> stream.incoming.owes_answer = true
+        }
+    }
+
+    @function """
+    Reads what a segment confirms, and then its bytes. One without an answer is left out.
+    """
+    hear_answer(
+        change stream: TCP::Stream<room>,
+        packet: [u8; ..1500],
+        segment: Segment::Segment,
+        now: Time::Moment,
+    ) = bool {
+        when Segment::has(segment, Segment::answers) {
+            true -> none
+            false -> ret true
+        }
+
+        when (stream.stage, answers_wish(stream, segment)) {
+            (Answering, true) -> {
+                open(stream, now)
+                Outgoing::hear_window(stream.outgoing, segment)
+            }
+            (Answering, false) -> ret false
+            _ -> when take_answer(stream, segment, now) {
+                true -> none
+                false -> ret true
+            }
+        }
+
+        take_bytes(stream, packet, segment, now)
+        settle(stream, now)
+
+        true
+    }
+
+    @function """
+    Takes what the other end confirms. Gives false when it never got that from this end, or so long
+    ago that somebody else may have guessed it (RFC 5961, 5.2).
+    """
+    take_answer(
+        change stream: TCP::Stream<room>,
+        segment: Segment::Segment,
+        now: Time::Moment,
+    ) = bool {
+        count = segment.answer -% stream.outgoing.number
+        is_known = count <= Outgoing::count_on_way(stream.outgoing)
+
+        when (is_known, 0 -% count <= Incoming::farthest_back) {
+            (true, _) -> none
+            (false, true) -> ret true
+            (false, false) -> {
+                stream.incoming.owes_answer = true
+
+                ret false
+            }
+        }
+
+        when count {
+            0 -> hear_no_progress(stream, segment)
+            _ -> Outgoing::confirm(stream.outgoing, count, now)
+        }
+
+        Outgoing::hear_window(stream.outgoing, segment)
+
+        true
+    }
+
+    @function """
+    The other end answers and confirms nothing new. While it takes no bytes, every answer says that
+    it is still there, and the stream stays open (RFC 9293, 3.8.6.1).
+    """
+    hear_no_progress(change stream: TCP::Stream<room>, segment: Segment::Segment) = none {
+        when segment.window == 0 or stream.outgoing.window.size == 0 {
+            true -> Timer::forget_tries(stream.outgoing.timer)
+            false -> none
+        }
+
+        Outgoing::hear_repeat(stream.outgoing, segment)
+    }
+
+    @function """
+    Takes the bytes of a segment, and notes when the other end was heard last. A stream that rests
+    counts only a repeated end.
+    """
+    take_bytes(
+        change stream: TCP::Stream<room>,
+        packet: [u8; ..1500],
+        segment: Segment::Segment,
+        now: Time::Moment,
+    ) = none {
+        ahead = segment.number -% stream.incoming.expected
+
+        when stream.stage == Open or Segment::has(segment, Segment::ends) {
+            true -> stream.heard_at = now
+            false -> none
+        }
+
+        when Incoming::take_segment(stream.incoming, packet, segment, ahead) {
+            true -> stream.was_ended_first = not stream.outgoing.has_sent_end
+            false -> none
+        }
+    }
+
+    @function """
+    Lets a stream rest once both ends have sent all. The end that was the second to stop closes at
+    once.
+    """
+    settle(change stream: TCP::Stream<room>, now: Time::Moment) = none {
+        is_over = stream.outgoing.is_end_known and stream.incoming.has_ended
+
+        when (stream.stage == Open and is_over, stream.was_ended_first) {
+            (true, true) -> stream.stage = Closed
+            (true, false) -> {
+                stream.stage = Resting
+                stream.heard_at = now
+            }
+            (false, _) -> none
+        }
+    }
+}

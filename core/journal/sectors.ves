@@ -1,0 +1,214 @@
+@module """
+How a sector is erased and taken into use again.
+"""
+module Journal::Sectors {
+    use Journal::Format
+    use Journal::Places
+    use Journal::Records
+    use Journal::Writing
+
+    @function """
+    The generation of the next sector, or 0 when none is left.
+    """
+    next_generation(log: Writing::Log<s, n, w>) = u32 {
+        last = reduce(log.sectors, 0 as u32, (most, sector) -> max([most, sector.generation]))
+
+        when last < Format::last_generation {
+            true -> last +% 1
+            false -> 0
+        }
+    }
+
+    write_word(address: usize, word: u32) = bool {
+        unit: [u32; Format::unit_words] = for index in 0..(Format::unit_words - 1), collect {
+            when index {
+                0 -> word
+                _ -> 0
+            }
+        }
+
+        Records::program_unit(address, unit)
+    }
+
+    write_head(address: usize, head: Format::Head) = bool {
+        var words: [u32; Format::head_words] = map(1..Format::head_words, (_) -> 0 as u32)
+        Format::write_head(words, head)
+
+        for index in 0..((Format::head_words / Format::unit_words) - 1) {
+            first = index *% Format::unit_words
+
+            unit: [u32; Format::unit_words] = for at in 0..(Format::unit_words - 1), collect {
+                when first +% at < Format::head_words {
+                    true -> words[first +% at]
+                    false -> 0
+                }
+            }
+
+            when Records::program_unit(address +% (first *% 4), unit) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        write_word(address +% Format::head_seal, Format::head_seal_word(head.generation))
+    }
+
+    clear_head(address: usize) = none {
+        unit: [u32; Format::unit_words] = map(1..Format::unit_words, (_) -> 0 as u32)
+
+        for index in 0..((Format::head_words / Format::unit_words) - 1) {
+            _ = Flash::program(address +% (index *% Flash::unit), unit, 0)
+        }
+    }
+
+    @function """
+    Erases a sector that no longer counts and writes its head. The mark that gives it up comes first
+    and the zeros over its head second. So nothing is written into it once its head is in doubt, and
+    its head can't be read once the erase has begun.
+    """
+    renew(change log: Writing::Log<s, n, w>, plan: Places::Plan, number: usize) = bool {
+        generation = next_generation(log)
+
+        when number < s and generation > 0 {
+            true -> none
+            false -> ret false
+        }
+
+        address = Places::sector_start(plan, number)
+        place_size = Writing::wanted_size(log, plan)
+
+        when Places::are_blank(address +% Format::retired, Format::unit_words) {
+            true -> {
+                _ = write_word(address +% Format::retired, Format::retired_word)
+            }
+            false -> none
+        }
+
+        clear_head(address)
+
+        log.sectors[number] = Places::Sector {
+            generation = 0,
+            place_size = place_size,
+            used = 0,
+            is_open = false,
+            copies = Unfinished,
+        }
+
+        for index in 0..(n - 1) {
+            when log.entries[index].readable.sector == number {
+                true -> log.entries[index].is_readable = false
+                false -> none
+            }
+        }
+
+        head = Format::Head { generation = generation, place_size = place_size }
+
+        is_done = (Flash::erase(address) and Places::are_blank(address, plan.sector_size / 4) and
+            write_head(address, head))
+
+        when is_done {
+            true -> {
+                log.sectors[number].generation = generation
+                log.sectors[number].is_open = true
+            }
+            false -> none
+        }
+
+        is_done
+    }
+
+    rank(sector: Places::Sector) = u32 {
+        when sector.generation {
+            0 -> when sector.used {
+                0 -> 0
+                _ -> 1
+            }
+            generation -> min([generation, Format::last_generation]) +% 2
+        }
+    }
+
+    @function """
+    Says whether an erase of this sector was begun and did not end. A supply that fails at every
+    erase would wear the sector out in a few hours when each start began one.
+    """
+    was_cut(log: Writing::Log<s, n, w>, plan: Places::Plan, number: usize) = bool {
+        address = Places::sector_start(plan, number)
+
+        when number < s {
+            true -> (log.sectors[number].generation == 0 and
+                not Places::are_blank(address, Format::head_words))
+            false -> false
+        }
+    }
+
+    @function """
+    Writes each value that this program can still read behind a record it can't read, and that
+    stands in this sector alone, into the current sector. The number s stands for every sector but
+    the current one. Gives false when a value found no room.
+    """
+    save_values(change log: Writing::Log<s, n, w>, plan: Places::Plan, number: usize) = bool {
+        for index in 0..(n - 1) {
+            var entry: Writing::Entry = log.entries[index]
+            home = entry.readable.sector
+            is_there = home == number or (number >= s and home != log.current)
+
+            when is_there and entry.is_readable and Writing::has_unread(entry) {
+                true -> when Writing::carry_behind(log, plan, log.current, false, entry) {
+                    Settled -> log.entries[index] = entry
+                    _ -> ret false
+                }
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    @type """
+    Why a sector is needed. Early: later commits may want it, so an erase that was cut is not begun
+    again yet. Needed: a start can't settle without it. Asked: the program calls for it.
+    """
+    type Reason: choice -> u8 {
+        Early
+        Needed
+        Asked
+    } $ {
+        public
+    }
+
+    @function """
+    Sees to it that a sector stands ready to go on in. Every sector but the current one may be
+    erased for it, and the one longest out of use goes first. Gives false when the flash did not
+    erase, and when a value would be lost that the program did not ask to give up.
+    """
+    make_room(change log: Writing::Log<s, n, w>, plan: Places::Plan, reason: Reason) = bool {
+        when Writing::next_sector(log, plan) < s {
+            true -> ret true
+            false -> none
+        }
+
+        (chosen, _) = for index in 0..(s - 1), reduce best: (usize, u32) = (s, 0xFFFF_FFFF) {
+            (earlier, lowest) = best
+            own = rank(log.sectors[index])
+
+            when index == log.current or own >= lowest {
+                true -> (earlier, lowest)
+                false -> (index, own)
+            }
+        }
+
+        can_wait = Writing::takes_values(log, plan) and was_cut(log, plan, chosen)
+
+        when reason == Early and can_wait {
+            true -> ret false
+            false -> none
+        }
+
+        when save_values(log, plan, chosen) or reason == Asked {
+            true -> renew(log, plan, chosen)
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,332 @@
+use HTTP
+use HTTP::WebServer
+use Net::Card::NCM
+use Net::DHCP
+use Net::DHCP::Server
+use Net::Ethernet
+use Net::IP
+use Net::IP::Header
+use Net::TCP
+use Net::UDP
+use Page
+
+@type """
+The network of one cable. arrived is the block that is being read, and leaving the one that waits
+for the cable. Nothing else is read or sent while leaving is not empty.
+"""
+type Network: record {
+    port: Ethernet::Port<4>
+    host: IP::Host
+    server: Server::Server<4>
+    arrived: Bounded<u8, 2048>
+    reader: NCM::Reader
+    leaving: Bounded<u8, 2048>
+    number: u16
+}
+
+var web_memory: WebServer::WebServer<4, 4096, 64> $ {
+    zeroed
+}
+
+var question_memory: HTTP::Question<64> $ {
+    zeroed
+}
+
+var network_memory: Network $ {
+    zeroed
+}
+
+@doc """
+The address of the board, and the names of the two ends of the cable.
+"""
+own_address: IP::Address = [10, 7, 0, 1]
+
+own_card: Ethernet::Card = [2, 0, 0, 0, 7, 1]
+
+laptop_card: Ethernet::Card = [2, 0, 0, 0, 7, 2]
+
+@function """
+The temperature of the chip in hundredths of a degree Celsius, from 64 samples. The sensor gives
+706,000 microvolts at 27 degrees and 1,721 fewer for each degree more.
+"""
+measure(change converter: ADC in On) = i16 {
+    total = for _ in 1..64, reduce total: u32 = 0 {
+        when ADC::read(converter, 4) {
+            Done(steps) -> total +| (validate(steps) & 0xFFF)
+            Late -> total
+        }
+    }
+
+    microvolts: u32 = clamp((total as u64) *| 3_300_000 / (64 * 4096), u32)
+    above = clamp(microvolts, i32) -| 706_000
+
+    clamp(2700 - (above as i64) * 100 / 1721, i16)
+}
+
+@function """
+Does what a visitor asks for, and shows the page or says why not.
+"""
+answer(
+    change web: WebServer::WebServer<4, 4096, 64>,
+    ticket: WebServer::Ticket,
+    question: HTTP::Question<64>,
+    change led: Pin,
+    hundredths: i16,
+) = none {
+    seconds = wrap(Bare::time_now() / 1_000_000_000, u32)
+    status = carry_out(question, led)
+    var page: Bounded<u8, 1400> = Bounded()
+
+    when status {
+        Fine -> Page::write(page, hundredths, seconds, GPIO::read(led))
+        NotFound -> Page::write_nothing(page)
+        _ -> Page::write_refusal(page)
+    }
+
+    _ = WebServer::answer(web, ticket, status, "text/html", page)
+}
+
+@function """
+/on and /off switch the light, but only for a POST. A browser may load a link before anybody has
+clicked it, and so do programs that show a preview.
+"""
+carry_out(question: HTTP::Question<64>, change led: Pin) = HTTP::Status {
+    is_reading = question.method == Get or question.method == Head
+
+    when question.path {
+        [0x2F] -> when is_reading {
+            true -> Fine
+            false -> OnlyGet
+        }
+        [0x2F, 0x6F, 0x6E] -> switch_light(question.method, led, true)
+        [0x2F, 0x6F, 0x66, 0x66] -> switch_light(question.method, led, false)
+        _ -> NotFound
+    }
+}
+
+switch_light(method: HTTP::Method, change led: Pin, is_on: bool) = HTTP::Status {
+    when method {
+        Post -> none
+        _ -> ret OnlyPost
+    }
+
+    when is_on {
+        true -> GPIO::high(led)
+        false -> GPIO::low(led)
+    }
+
+    Fine
+}
+
+@doc """
+A network card for the laptop that has a web page on it. The laptop gets its address from the board,
+and the page is at http://10.7.0.1. The log goes over the same cable.
+"""
+reactor Main {
+    owns led: Pin = Board::led
+    owns converter: ADC = adc
+    owns web: WebServer::WebServer<4, 4096, 64> = web_memory
+    owns question: HTTP::Question<64> = question_memory
+    owns network: Network = network_memory
+    var hundredths: i16 = 0
+    var mark: u32 = 1
+    var was_connected: bool = false
+
+    on start {
+        converter = ADC::start(converter)
+
+        for _ in 1..8 {
+            mark = mark *% 31 +% bits(measure(converter) as i32, u32)
+        }
+
+        hundredths = measure(converter)
+        WebServer::open(web, 80)
+        Ethernet::open(network.port, own_card, own_address)
+        IP::open(network.host, own_address)
+        Server::clear(network.server)
+        network.server.first = [10, 7, 0, 2]
+        network.server.bits = 24
+        network.server.span = 3_600_000
+
+        USBNetwork::start(laptop_card)
+    }
+
+    on every 1s {
+        hundredths = measure(converter)
+        is_connected = USBNetwork::is_connected()
+
+        when is_connected == was_connected {
+            true -> none
+            false -> when is_connected {
+                true -> Log::info("the laptop uses the network card")
+                false -> Log::info("the network card is not in use")
+            }
+        }
+
+        was_connected = is_connected
+    }
+
+    on every 1ms {
+        now = wrap(Bare::time_now() / 1_000_000, u32)
+        mark = mark *% 1_664_525 +% now +% 1_013_904_223
+        take_frames(network, web, now)
+        WebServer::update(web, mark, now)
+
+        when WebServer::take_question(web, question) {
+            Some(ticket) -> answer(web, ticket, question, led, hundredths)
+            Nothing -> none
+        }
+
+        for _ in 1..4 {
+            when can_send(network) {
+                true -> none
+                false -> ret
+            }
+
+            var packet: Bounded<u8, 1500> = Bounded()
+
+            when WebServer::transmit(web, network.host, now, packet) {
+                true -> send(network, packet, now)
+                false -> ret
+            }
+        }
+    }
+}
+
+@function """
+Gives the block that waits to the cable. Gives true when there is room for another one.
+"""
+can_send(change network: Network) = bool {
+    when length(network.leaving) == 0 {
+        true -> ret true
+        false -> none
+    }
+
+    when USBNetwork::send(network.leaving) {
+        true -> {
+            Bounded::clear(network.leaving)
+            true
+        }
+        false -> false
+    }
+}
+
+put_frame(change network: Network, front: Ethernet::Front, packet: [u8; ..1500]) = none {
+    network.number = network.number +% 1
+    _ = NCM::write(network.leaving, network.number, front, packet)
+}
+
+@function """
+Sends a packet to the laptop. When its card is not known yet, the board asks for it, and whoever
+sent the packet sends it again.
+"""
+send(change network: Network, packet: [u8; ..1500], now: u32) = none {
+    to: IP::Address = map(0..3, (index) -> Header::read_byte(packet, index + 16))
+
+    when Ethernet::find_front(network.port, to, now) {
+        Some(front) -> put_frame(network, front, packet)
+        Nothing -> {
+            var question: Bounded<u8, 28> = Bounded()
+            front = Ethernet::ask(network.port, question, to)
+            put_frame(network, front, question)
+        }
+    }
+}
+
+@function """
+Reads what the laptop has sent, up to eight frames, as long as an answer to each one has room.
+"""
+take_frames(
+    change network: Network,
+    change web: WebServer::WebServer<4, 4096, 64>,
+    now: u32,
+) = none {
+    for _ in 1..8 {
+        when can_send(network) and take_frame(network, web, now) {
+            true -> none
+            false -> ret
+        }
+    }
+}
+
+@function """
+Reads the next frame that has come. Gives false when there is none.
+"""
+take_frame(
+    change network: Network,
+    change web: WebServer::WebServer<4, 4096, 64>,
+    now: u32,
+) = bool {
+    var front: Ethernet::Front = map(0..13, (_) -> 0)
+    var packet: Bounded<u8, 1500> = Bounded()
+
+    when NCM::receive(network.reader, network.arrived, front, packet) {
+        true -> none
+        false -> {
+            is_new = USBNetwork::receive(network.arrived)
+
+            when is_new {
+                true -> network.reader = NCM::open(network.arrived)
+                false -> none
+            }
+
+            ret is_new
+        }
+    }
+
+    var back: Ethernet::Front = front
+    var answer: Bounded<u8, 28> = Bounded()
+
+    when Ethernet::receive(network.port, front, packet, now, back, answer) {
+        NoNews -> none
+        Answer -> put_frame(network, back, answer)
+        Packet -> {
+            from: IP::Address = map(0..3, (index) -> Header::read_byte(packet, index + 12))
+            Ethernet::learn(network.port, from, Ethernet::read_sender(front), now)
+            hear(network, packet, web, now)
+        }
+    }
+
+    true
+}
+
+@function """
+Gives a packet to what it is for: a ping, a question for an address, or a visitor.
+"""
+hear(
+    change network: Network,
+    packet: Bounded<u8, 1500>,
+    change web: WebServer::WebServer<4, 4096, 64>,
+    now: u32,
+) = none {
+    var answer: Bounded<u8, 1500> = Bounded()
+
+    part = when IP::receive(network.host, packet, answer) {
+        NoNews -> ret
+        Answer -> {
+            send(network, answer, now)
+
+            ret
+        }
+        Came(part) -> part
+    }
+
+    when UDP::read(packet, part) {
+        Some(message) -> {
+            when Server::receive(network.server, network.host, packet, message, now, answer) {
+                true -> send(network, answer, now)
+                false -> none
+            }
+
+            ret
+        }
+        Nothing -> none
+    }
+
+    is_taken = WebServer::receive(web, packet, part, now)
+
+    when not is_taken and TCP::refuse(network.host, packet, part, answer) {
+        true -> send(network, answer, now)
+        false -> none
+    }
+}

@@ -1,0 +1,196 @@
+@module """
+Two boards with one motor. Only the first one has it, since each needs the vote of the other.
+"""
+module Passing {
+    use Alph::Cluster
+    use Alph::Cluster::Notes
+    use Alph::Cluster::Plan
+
+    type Board: record {
+        cluster: Cluster::Cluster<2, 1>
+        notes: Notes::Notes<1, 4>
+        is_on: bool
+        is_deaf_to_notes: bool
+    } $ {
+        public
+    }
+
+    type Pair: record {
+        boards: [Board; 2]
+        now: u32
+    } $ {
+        public
+    }
+
+    plan: [Plan::Duty<2>; 1] = [Plan::Duty { boards = [0, 1], kind = Exclusive, load = 10 }]
+
+    pace: Cluster::Pace = Cluster::Pace { beat = 20, silence = 100, settle = 200, lease = 100 }
+
+    start(change pair: Pair, board: usize, count: u32) = none ? board < 2 {
+        Cluster::begin(pair.boards[board].cluster, plan, board as u8, count, pace, pair.now)
+        Notes::clear(pair.boards[board].notes)
+        pair.boards[board].is_on = true
+    }
+
+    run(change pair: Pair, milliseconds: u32) = none {
+        for _ in 1..milliseconds {
+            pair.now = pair.now +% 1
+            each(0..1, (board) -> say(pair, board))
+        }
+    }
+
+    say(change pair: Pair, board: usize) = none ? board < 2 {
+        when pair.boards[board].is_on {
+            true -> none
+            false -> ret
+        }
+
+        var packet: Bounded<u8, 32> = Bounded()
+
+        when Cluster::transmit(pair.boards[board].cluster, plan, pair.now, packet) {
+            true -> hear(pair, 1 - board, packet)
+            false -> none
+        }
+
+        cluster = pair.boards[board].cluster
+
+        when Notes::transmit(pair.boards[board].notes, cluster, plan, pair.now, packet) {
+            true -> hear(pair, 1 - board, packet)
+            false -> none
+        }
+    }
+
+    hear(change pair: Pair, board: usize, packet: [u8; ..32]) = none ? board < 2 {
+        when pair.boards[board].is_on {
+            true -> none
+            false -> ret
+        }
+
+        when pair.boards[board].is_deaf_to_notes and is_note(packet) {
+            true -> ret
+            false -> none
+        }
+
+        cluster = pair.boards[board].cluster
+
+        when Notes::hear(pair.boards[board].notes, cluster, packet) {
+            true -> none
+            false -> {
+                _ = Cluster::hear(pair.boards[board].cluster, packet, pair.now)
+            }
+        }
+    }
+
+    is_note(packet: [u8; ..32]) = bool {
+        when packet {
+            [0xD2, ..] -> true
+            _ -> false
+        }
+    }
+
+    holds(pair: Pair, board: usize) = bool ? board < 2 {
+        Cluster::holds(pair.boards[board].cluster, plan, 0, pair.now)
+    }
+
+    read(pair: Pair, board: usize) = Bounded<u8, 4> ? board < 2 {
+        Notes::read(pair.boards[board].notes, 0)
+    }
+
+    write(change pair: Pair, value: u8) = bool {
+        cluster = pair.boards[0].cluster
+
+        Notes::write(pair.boards[0].notes, cluster, plan, 0, [value], pair.now)
+    }
+
+    @function """
+    Two notes of starts that are gone meet. Both boards end with the later one.
+    """
+    test_two_notes(change out: Stdout, change pair: Pair) = none {
+        for board in 0..1 {
+            pair.boards[board].notes.notes[0].board = 0
+            pair.boards[board].notes.notes[0].start = 9
+            pair.boards[board].notes.notes[0].is_mine = false
+            pair.boards[board].notes.notes[0].term = 7000 + board as u32
+            Bounded::clear(pair.boards[board].notes.notes[0].bytes)
+            Bounded::append(pair.boards[board].notes.notes[0].bytes, board as u8)
+        }
+
+        run(pair, 500)
+
+        is_same = read(pair, 0) == [1] and read(pair, 1) == [1]
+        Claims::claim(out, "of two notes that are left the later one stays ", is_same)
+    }
+
+    @function """
+    A note that is written once and lost on its way comes again, and one of another cluster counts
+    for nothing.
+    """
+    test_lost_note(change out: Stdout, change pair: Pair) = none {
+        pair.boards[1].is_deaf_to_notes = true
+        is_written = write(pair, 43)
+        run(pair, 30)
+        pair.boards[1].is_deaf_to_notes = false
+        is_missed = read(pair, 1) != [43]
+        run(pair, 200)
+        is_there = is_written and is_missed and read(pair, 1) == [43]
+        Claims::claim(out, "a note that was lost is said again ", is_there)
+
+        var packet: Bounded<u8, 32> = Bounded()
+        _ = write(pair, 44)
+        cluster = pair.boards[0].cluster
+        _ = Notes::transmit(pair.boards[0].notes, cluster, plan, pair.now, packet)
+
+        when length(packet) > 3 {
+            true -> packet[3] = packet[3] ^ 1
+            false -> none
+        }
+
+        listener = pair.boards[1].cluster
+        is_heard = Notes::hear(pair.boards[1].notes, listener, packet)
+
+        Claims::claim(
+            out,
+            "a note of another cluster is none ",
+            not is_heard and read(pair, 1) == [43],
+        )
+    }
+
+    test_all(change out: Stdout, change pair: Pair) = none {
+        pair.now = 5000
+        start(pair, 0, 1)
+        start(pair, 1, 1)
+        run(pair, 1000)
+        is_written = write(pair, 42)
+        run(pair, 200)
+        is_known = is_written and read(pair, 1) == [42]
+        test_lost_note(out, pair)
+        _ = write(pair, 42)
+        run(pair, 200)
+        pair.boards[0].is_on = false
+        run(pair, 500)
+        is_idle = not holds(pair, 1)
+        start(pair, 0, 2)
+        is_empty = length(read(pair, 0)) == 0
+        run(pair, 1000)
+        is_back = holds(pair, 0) and read(pair, 0) == [42]
+        is_lost = is_known and is_idle and is_empty
+
+        Claims::claim(
+            out,
+            "a board that nobody can stand in for gets its note back ",
+            is_lost and is_back,
+        )
+
+        test_two_notes(out, pair)
+        pair.boards[1].is_on = false
+        run(pair, 500)
+        start(pair, 0, 3)
+        start(pair, 1, 2)
+        run(pair, 1000)
+        is_gone = holds(pair, 0) and length(read(pair, 0)) == 0
+
+        Claims::claim(out, "and no note outlives all who knew it ", is_gone)
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,753 @@
+module Arm64::Selection::Constants {
+    use Arm64::Plans::AddressPlans
+    use Arm64::Selection::Numbers
+    use Arm64::Selection::Operands
+    use Arm64::Selection::State
+    use Arm64::Plans::Uses
+    use Arm64::Encoding::Writer
+    use IR::Program
+    use Machine::Registers::Dominators
+    use Machine::Registers::Shape
+    use Work
+
+    type Slot: choice -> u8 {
+        FirstSlot
+        SecondSlot
+        ThirdSlot
+        ListSlot
+    } $ {
+        public
+    }
+
+    type Request: record {
+        holder: u32
+        slot: Slot
+        user: u32
+        cost: u32
+        next: u32
+    } $ {
+        public
+    }
+
+    type Group: record {
+        value: u32
+        first: u32
+        last: u32
+    } $ {
+        public
+    }
+
+    type Span: record {
+        first: u32
+        last: u32
+    } $ {
+        public
+    }
+
+    most_groups: usize = 200
+
+    no_request: Request = Request { holder = 0, slot = FirstSlot, user = 0, cost = 0, next = 0 }
+
+    find(change work: Work::Tables) = none {
+        Bounded::clear(work.arm64.requests)
+        Bounded::clear(work.arm64.groups)
+        Bounded::clear(work.arm64.loops)
+        Bounded::clear(work.arm64.call_places)
+        Bounded::append(work.arm64.requests, no_request)
+        work.arm64.whole_count = 0
+        find_depths(work)
+        each(work.shape.order, (block) -> read_block(work, block))
+        each(1..length(work.arm64.groups), (index) -> settle(work, index -% 1))
+        Shape::renumber(work)
+    } $ {
+        public
+    }
+
+    find_depths(change work: Work::Tables) = none {
+        Bounded::clear(work.arm64.depths)
+        each(1..work.shape.block_count, (_) -> Bounded::append(work.arm64.depths, 0))
+        Bounded::clear(work.arm64.readers)
+        each(1..length(work.shape.values), (_) -> Bounded::append(work.arm64.readers, 0))
+
+        for block in work.shape.order {
+            held = work.shape.places[Shape::block_index(work, block)]
+
+            _ = for _ in 1..held.way_count, reduce at: u32 = held.ways {
+                way = work.shape.ways[at]
+                from = work.shape.places[Shape::block_index(work, way.from)]
+
+                when from.first >= held.first {
+                    true -> deepen(work, held.first, from.first, from.last)
+                    false -> none
+                }
+
+                way.next
+            }
+        }
+    }
+
+    deepen(change work: Work::Tables, first: u32, last: u32, end: u32) = none {
+        Bounded::append(work.arm64.loops, Span { first = first, last = end })
+
+        for index in 1..length(work.shape.places) {
+            held = work.shape.places[index -% 1]
+
+            when held.reached and held.first >= first and held.first <= last {
+                true -> work.arm64.depths[index -% 1] = work.arm64.depths[index -% 1] +| 1
+                false -> none
+            }
+        }
+    }
+
+    weight_of(depth: u32) = u32 {
+        when depth {
+            0 -> 1
+            1 -> 8
+            2 -> 64
+            _ -> 512
+        }
+    }
+
+    read_block(change work: Work::Tables, block: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            when Shape::role_of(work, at) {
+                Plain -> read_operation(work, at)
+                _ -> none
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    read_operation(change work: Work::Tables, number: u32) = none {
+        operation = work.program.operations[number]
+        note_call(work, number, operation)
+
+        when operation.kind {
+            Branch -> read_test(work, operation.first, number)
+            FaultWhen -> read_test(work, operation.first, number)
+            Call -> read_list(work, number, operation)
+            Native -> read_list(work, number, operation)
+            VectorLoop -> read_lanes(work, number, operation)
+            Merge -> read_ways(work, operation)
+            _ -> read_plan(work, number, number)
+        }
+    }
+
+    cost_moved(work: Work::Tables, operand: u32) = u32 {
+        held = Operands::operation(work, operand)
+
+        when held.kind {
+            StaticAddress -> cost_of(work, operand) -| 1
+            Constant -> Numbers::size_of(held.constant) -| 1
+            _ -> 0
+        }
+    }
+
+    read_moved(change work: Work::Tables, place: u32, user: u32) = none {
+        value = work.program.operands[place]
+        cost = cost_moved(work, value)
+
+        when cost {
+            0 -> none
+            _ -> add(work, value, place, ListSlot, user, cost)
+        }
+    }
+
+    read_list(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        for index in 1..operation.second {
+            read_moved(work, operation.first +% index -% 1, number)
+        }
+    }
+
+    cost_in_lanes(work: Work::Tables, loop_number: u32, begin: u32, operand: u32) = u32 {
+        held = Operands::operation(work, operand)
+        is_direct = work.vectors.loops[loop_number].is_once and Operands::is_number(work, begin)
+
+        when (held.kind == StaticAddress, is_direct) {
+            (true, true) -> cost_of(work, operand)
+            (true, false) -> cost_of(work, operand) -| 1
+            (false, _) -> 0
+        }
+    }
+
+    read_lanes(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        loop_number: u32 = wrap(operation.constant, u32)
+        begin = work.program.operands[operation.first +% 1]
+
+        for index in 1..operation.second {
+            place = operation.first +% index -% 1
+            operand = work.program.operands[place]
+
+            when cost_in_lanes(work, loop_number, begin, operand) {
+                0 -> none
+                cost -> add(work, operand, place, ListSlot, number, cost)
+            }
+        }
+    }
+
+    read_ways(change work: Work::Tables, operation: Program::Operation) = none {
+        for way in 1..operation.second {
+            place = operation.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+
+            when block != 0 and work.shape.places[Shape::block_index(work, block)].reached {
+                true -> read_moved(work, place +% 1, work.program.blocks[block].last)
+                false -> none
+            }
+        }
+    }
+
+    note_call(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        is_call = when operation.kind {
+            Call -> true
+            Native -> true
+            AtomicAdd -> true
+            AtomicSwap -> true
+            CopyMemory -> AddressPlans::is_called(work, operation)
+            ClearMemory -> AddressPlans::is_called(work, operation)
+            _ -> false
+        }
+
+        place = place_of(work, number)
+
+        when is_call {
+            true -> Bounded::append(work.arm64.call_places, place)
+            false -> none
+        }
+    }
+
+    end_after(work: Work::Tables, start: u32, place: u32) = u32 {
+        for span in work.arm64.loops, reduce end: u32 = place {
+            when span.first > start and span.first <= place and place <= span.last {
+                true -> max([end, span.last])
+                false -> end
+            }
+        }
+    }
+
+    has_call(work: Work::Tables, start: u32, end: u32) = bool {
+        any(work.arm64.call_places, (place) -> place >= start and place < end)
+    }
+
+    read_test(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> read_plan(work, value, user)
+            _ -> none
+        }
+    } $ {
+        depth 200
+    }
+
+    size_of_access(work: Work::Tables, number: u32) = u32 {
+        operation = work.program.operations[number]
+
+        bytes: u64 = when operation.kind {
+            Load -> operation.second
+            Store -> operation.width
+            _ -> 8
+        }
+
+        when bytes {
+            1 -> 0
+            2 -> 1
+            4 -> 2
+            _ -> 3
+        }
+    }
+
+    several: u32 = 0xFFFF_FFFF
+
+    note_reader(change work: Work::Tables, number: u32, user: u32) = none {
+        index = Shape::index_of(work, number)
+        before = work.arm64.readers[index]
+
+        work.arm64.readers[index] = when before == 0 or before == user {
+            true -> user
+            false -> several
+        }
+    }
+
+    has_several_readers(work: Work::Tables, request: Request) = bool {
+        when request.slot {
+            ListSlot -> false
+            _ -> work.arm64.readers[Shape::index_of(work, request.holder)] == several
+        }
+    }
+
+    read_plan(change work: Work::Tables, number: u32, user: u32) = none {
+        note_reader(work, number, user)
+        plan = work.arm64.plans[Shape::index_of(work, number)]
+
+        when plan.form {
+            NoPlan -> none
+            FrameSum -> none
+            StaticSum -> add(work, plan.first, number, FirstSlot, user, 1)
+            BothTest -> {
+                read_test(work, plan.first, user)
+                read_test(work, plan.second, user)
+            }
+            EitherTest -> {
+                read_test(work, plan.first, user)
+                read_test(work, plan.second, user)
+            }
+            ChooseOne -> {
+                read_test(work, plan.first, user)
+                read_operand(work, plan.second, number, SecondSlot, user)
+                read_operand(work, plan.third, number, ThirdSlot, user)
+            }
+            ReachMemory -> read_address(work, number, plan, user)
+            _ -> {
+                read_operand(work, plan.first, number, FirstSlot, user)
+                read_operand(work, plan.second, number, SecondSlot, user)
+                read_operand(work, plan.third, number, ThirdSlot, user)
+            }
+        }
+    } $ {
+        depth 200
+    }
+
+    read_address(change work: Work::Tables, number: u32, plan: State::Plan, user: u32) = none {
+        base = Operands::operation(work, plan.first)
+        size = size_of_access(work, number)
+
+        when (base.kind, plan.second) {
+            (StaticAddress, 0) -> {
+                operation = work.program.operations[number]
+                is_beside = AddressPlans::loads_beside(work, operation, plan)
+
+                when Writer::reaches(size, plan.number) and not is_beside {
+                    true -> add(work, plan.first, number, FirstSlot, user, 1)
+                    false -> none
+                }
+            }
+            (FrameAddress, 0) -> none
+            _ -> read_operand(work, plan.first, number, FirstSlot, user)
+        }
+
+        read_operand(work, plan.second, number, SecondSlot, user)
+        read_operand(work, plan.third, number, ThirdSlot, user)
+    }
+
+    read_operand(
+        change work: Work::Tables,
+        operand: u32,
+        holder: u32,
+        slot: Slot,
+        user: u32,
+    ) = none {
+        when operand {
+            0 -> ret
+            _ -> none
+        }
+
+        held = Operands::operation(work, operand)
+
+        cost: u32 = when held.kind {
+            Constant -> when held.constant {
+                0 -> 0
+                value -> Numbers::size_of(value)
+            }
+            StaticAddress -> cost_of(work, operand)
+            FrameAddress -> 1
+            _ -> 0
+        }
+
+        when cost {
+            0 -> none
+            _ -> add(work, operand, holder, slot, user, cost)
+        }
+    }
+
+    add(
+        change work: Work::Tables,
+        operand: u32,
+        holder: u32,
+        slot: Slot,
+        user: u32,
+        cost: u32,
+    ) = none {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        request = Request { holder = holder, slot = slot, user = user, cost = cost, next = 0 }
+        number: u32 = length(work.arm64.requests)
+
+        for index in 1..length(work.arm64.groups) {
+            group = work.arm64.groups[index -% 1]
+            other = work.program.operations[group.value]
+
+            when other.kind == held.kind and other.constant == held.constant {
+                true -> {
+                    work.arm64.requests[group.last].next = number
+                    work.arm64.groups[index -% 1].last = number
+                    Bounded::append(work.arm64.requests, request)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        when length(work.arm64.groups) < most_groups {
+            true -> {
+                Bounded::append(
+                    work.arm64.groups,
+                    Group { value = value, first = number, last = number },
+                )
+
+                Bounded::append(work.arm64.requests, request)
+            }
+            false -> none
+        }
+    }
+
+    home_of(work: Work::Tables, user: u32) = u32 {
+        work.shape.values[Shape::index_of(work, user)].home
+    }
+
+    above(work: Work::Tables, block: u32) = u32 {
+        upper = work.dominators.above[Shape::block_index(work, block)]
+
+        when upper {
+            0 -> block
+            _ -> work.shape.places[upper -% 1].block
+        }
+    }
+
+    common(work: Work::Tables, one: u32, two: u32) = u32 {
+        for _ in 1..100_000, reduce at: u32 = one {
+            when Dominators::is_above(work, at, two) {
+                true -> ret at
+                false -> above(work, at)
+            }
+        }
+    }
+
+    depth_of(work: Work::Tables, block: u32) = u32 {
+        work.arm64.depths[Shape::block_index(work, block)]
+    }
+
+    lifted(work: Work::Tables, block: u32) = u32 {
+        (_, best) = for _ in 1..100_000, reduce state: (u32, u32) = (block, block) {
+            (at, best) = state
+            next = above(work, at)
+
+            when depth_of(work, best) == 0 or next == at {
+                true -> ret best
+                false -> none
+            }
+
+            when depth_of(work, next) < depth_of(work, best) {
+                true -> (next, next)
+                false -> (next, best)
+            }
+        }
+
+        best
+    }
+
+    cost_of(work: Work::Tables, value: u32) = u32 {
+        held = Operands::operation(work, value)
+
+        when held.kind {
+            StaticAddress -> when work.arm64.is_near {
+                true -> 1
+                false -> 2
+            }
+            FrameAddress -> 1
+            _ -> Numbers::size_of(held.constant)
+        }
+    }
+
+    type Stretch: record {
+        first: u32
+        last: u32
+        home: u32
+        saved: u32
+    }
+
+    type Worth: record {
+        block: u32
+        before: u32
+        gain: u32
+        crosses: bool
+    }
+
+    start_stretch(work: Work::Tables, number: u32) = Stretch {
+        request = work.arm64.requests[number]
+        block = home_of(work, request.user)
+        saved = request.cost *% weight_of(depth_of(work, block))
+
+        Stretch { first = number, last = number, home = block, saved = saved }
+    }
+
+    widened(work: Work::Tables, stretch: Stretch, number: u32) = Stretch {
+        more = start_stretch(work, number)
+
+        Stretch {
+            first = stretch.first,
+            last = number,
+            home = common(work, stretch.home, more.home),
+            saved = stretch.saved +| more.saved,
+        }
+    }
+
+    after(work: Work::Tables, stretch: Stretch, number: u32) = u32 {
+        when number == stretch.last {
+            true -> 0
+            false -> work.arm64.requests[number].next
+        }
+    }
+
+    first_user(work: Work::Tables, stretch: Stretch, block: u32) = u32 {
+        last = work.program.blocks[block].last
+
+        (_, found) = for _ in 1..10_000_000, reduce state: (u32, u32) = (stretch.first, last) {
+            (at, best) = state
+
+            when at {
+                0 -> ret best
+                _ -> none
+            }
+
+            user = work.arm64.requests[at].user
+            is_earlier = place_of(work, user) < place_of(work, best)
+            next = after(work, stretch, at)
+
+            when home_of(work, user) == block and is_earlier {
+                true -> (next, user)
+                false -> (next, best)
+            }
+        }
+
+        found
+    }
+
+    crosses_call(work: Work::Tables, stretch: Stretch, start: u32) = bool {
+        (_, end) = for _ in 1..10_000_000, reduce state: (u32, u32) = (stretch.first, start) {
+            (at, end) = state
+
+            when at {
+                0 -> ret has_call(work, start, end)
+                _ -> none
+            }
+
+            place = place_of(work, work.arm64.requests[at].user)
+            reached = end_after(work, start, place)
+            (after(work, stretch, at), max([end, reached]))
+        }
+
+        has_call(work, start, end)
+    }
+
+    worth_of(work: Work::Tables, value: u32, stretch: Stretch) = Worth {
+        block = lifted(work, stretch.home)
+
+        before = when block == stretch.home {
+            true -> first_user(work, stretch, block)
+            false -> work.program.blocks[block].last
+        }
+
+        spent = cost_of(work, value) *% weight_of(depth_of(work, block))
+
+        Worth {
+            block = block,
+            before = before,
+            gain = stretch.saved -| spent,
+            crosses = crosses_call(work, stretch, place_of(work, before)),
+        }
+    }
+
+    whole_stretch(work: Work::Tables, group: Group) = Stretch {
+        start = start_stretch(work, group.first)
+
+        (_, whole) = for _ in 1..10_000_000, reduce state: (u32, Stretch) = (group.first, start) {
+            (at, stretch) = state
+            next = work.arm64.requests[at].next
+
+            when next {
+                0 -> ret stretch
+                _ -> (next, widened(work, stretch, next))
+            }
+        }
+
+        whole
+    }
+
+    kept_register_cost: u32 = 2
+    least_beyond_parts: u32 = 4
+    most_whole: u32 = 4
+
+    settle(change work: Work::Tables, index: usize) = none {
+        group = work.arm64.groups[index]
+        whole = whole_stretch(work, group)
+        worth = worth_of(work, group.value, whole)
+
+        when worth.crosses {
+            true -> none
+            false -> {
+                hold_if_worth(work, group.value, whole, worth, false)
+
+                ret
+            }
+        }
+
+        parts = settle_parts(work, group, false)
+        wanted = parts +| kept_register_cost +| least_beyond_parts
+
+        when worth.gain >= wanted and work.arm64.whole_count < most_whole {
+            true -> {
+                work.arm64.whole_count = work.arm64.whole_count +% 1
+                hold_if_worth(work, group.value, whole, worth, false)
+            }
+            false -> {
+                _ = settle_parts(work, group, true)
+            }
+        }
+    }
+
+    settle_parts(change work: Work::Tables, group: Group, holds: bool) = u32 {
+        var part: Stretch = start_stretch(work, group.first)
+        var gain: u32 = 0
+
+        _ = for _ in 1..10_000_000, reduce at: u32 = work.arm64.requests[group.first].next {
+            when at {
+                0 -> ret gain +| end_part(work, group, part, holds)
+                _ -> none
+            }
+
+            next = work.arm64.requests[at].next
+            wider = widened(work, part, at)
+
+            when worth_of(work, group.value, wider).crosses {
+                true -> {
+                    gain = gain +| end_part(work, group, part, holds)
+                    part = start_stretch(work, at)
+                }
+                false -> part = wider
+            }
+
+            next
+        }
+
+        gain
+    }
+
+    end_part(change work: Work::Tables, group: Group, part: Stretch, holds: bool) = u32 {
+        worth = worth_of(work, group.value, part)
+
+        when worth.crosses {
+            true -> ret 0
+            false -> none
+        }
+
+        when holds {
+            true -> hold_if_worth(work, group.value, part, worth, true)
+            false -> none
+        }
+
+        worth.gain
+    }
+
+    hold_if_worth(
+        change work: Work::Tables,
+        value: u32,
+        stretch: Stretch,
+        worth: Worth,
+        is_part: bool,
+    ) = none {
+        when worth.gain {
+            0 -> ret
+            _ -> none
+        }
+
+        number = insert(work, value, worth.block, worth.before)
+
+        _ = for _ in 1..10_000_000, reduce at: u32 = stretch.first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            request = work.arm64.requests[at]
+
+            when is_part and has_several_readers(work, request) {
+                true -> none
+                false -> change_slot(work, request, number)
+            }
+
+            after(work, stretch, at)
+        }
+    }
+
+    change_slot(change work: Work::Tables, request: Request, number: u32) = none {
+        when request.slot {
+            ListSlot -> {
+                work.program.operands[request.holder] = number
+
+                ret
+            }
+            _ -> none
+        }
+
+        index = Shape::index_of(work, request.holder)
+
+        when request.slot {
+            FirstSlot -> work.arm64.plans[index].first = number
+            SecondSlot -> work.arm64.plans[index].second = number
+            _ -> work.arm64.plans[index].third = number
+        }
+    }
+
+    place_of(work: Work::Tables, number: u32) = u32 {
+        work.shape.values[Shape::index_of(work, number)].place
+    }
+
+    before_of(work: Work::Tables, block: u32, wanted: u32) = u32 {
+        first = work.program.blocks[block].first
+
+        (_, found) = for _ in 1..10_000_000, reduce state: (u32, u32) = (first, 0) {
+            (at, before) = state
+
+            when at == wanted or at == 0 {
+                true -> ret before
+                false -> none
+            }
+
+            (work.program.operations[at].next, at)
+        }
+
+        found
+    }
+
+    insert(change work: Work::Tables, value: u32, block: u32, wanted: u32) = u32 {
+        number: u32 = length(work.program.operations)
+        var made: Program::Operation = work.program.operations[value]
+        made.next = wanted
+        made.node = work.program.operations[wanted].node
+
+        when before_of(work, block, wanted) {
+            0 -> work.program.blocks[block].first = number
+            before -> work.program.operations[before].next = number
+        }
+
+        Bounded::append(work.program.operations, made)
+        var shape: Shape::Value = work.shape.values[Shape::index_of(work, value)]
+        shape.role = Plain
+        shape.home = block
+        shape.place = place_of(work, wanted)
+        Bounded::append(work.shape.values, shape)
+        Bounded::append(work.arm64.plans, State::empty_plan)
+        Bounded::append(work.arm64.needs, State::empty_need)
+        work.shape.count = work.shape.count +% 1
+
+        number
+    }
+}

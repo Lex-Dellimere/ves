@@ -1,0 +1,319 @@
+@module """
+AES-CCM of NIST SP 800-38C on the AES accelerator of the ESP32-C6.
+"""
+module Crypto::Units::ESP32C6AES {
+    use Crypto::CCM
+    use Crypto::Nonces
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+    use Crypto::Units::BlockCCM
+
+    @type """
+    The registers of the accelerator at 0x6008_8000. A word holds its first byte lowest.
+    """
+    type AES: layout {
+        key: secret [u32; 8] at byte 0
+        given: secret [u32; 4] at byte 32
+        result: secret [u32; 4] at byte 48 read after not is_working
+        mode: u32 at byte 64
+        trigger: bool at byte 72 write
+        is_working: bool at bit 608 read
+        dma_has_ended: bool at bit 609 read
+        uses_dma: u32 at byte 144
+        leaves_dma: bool at byte 184 write
+    } $ {
+        public
+        sealed
+    }
+
+    @type """
+    A key of 16 or 32 bytes for this unit. The build erases it where its owner's path ends.
+    """
+    type Key<key_size: usize>: record {
+        bytes: secret [u8; key_size]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @function """
+    Makes a key from 16 or 32 secret bytes.
+    """
+    make_key(
+        bytes: secret [u8; key_size],
+    ) = Key<key_size> ? length(bytes) == 16 or length(bytes) == 32 {
+        Key { bytes = bytes }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: Key<key_size>) = none {
+        key.bytes = map(0..(key_size - 1), (_) -> 0)
+    } $ {
+        public
+    }
+
+    wait_for_rest(change device: AES) = bool {
+        when wait not device.is_working within 20_000 cycles {
+            Done(_) -> none
+            Late -> ret false
+        }
+
+        when device.dma_has_ended {
+            true -> device.leaves_dma = true
+            false -> none
+        }
+
+        device.uses_dma = 0
+
+        true
+    }
+
+    load_key(change device: AES, key: Key<key_size>) = none {
+        device.mode = when key_size {
+            16 -> 0
+            _ -> 2
+        }
+
+        for index in 0..((key_size / 4) - 1) {
+            device.key[index] = Words::read_little_word(key.bytes, index * 4)
+        }
+    }
+
+    encrypt(change device: AES, change works: bool, block: secret [u32; 4]) = secret [u32; 4] {
+        when works {
+            true -> none
+            false -> ret map(0..3, (_) -> 0)
+        }
+
+        for (index, word) in enumerate(block) {
+            device.given[index] = word
+        }
+
+        device.trigger = true
+
+        when wait not device.is_working within 20_000 cycles {
+            Done(_) -> map(0..3, (index) -> device.result[index])
+            Late -> {
+                works = false
+                map(0..3, (_) -> 0)
+            }
+        }
+    }
+
+    clear_unit(change device: AES, works: bool) = none {
+        for index in 0..7 {
+            device.key[index] = 0
+        }
+
+        for index in 0..3 {
+            device.given[index] = 0
+        }
+
+        device.mode = 0
+
+        when works {
+            true -> {
+                device.trigger = true
+                _ = wait_for_rest(device)
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Clears what a fault or another program left in the unit. Gives false when the unit has stalled.
+    """
+    start(change device: AES) = bool {
+        works = wait_for_rest(device)
+        clear_unit(device, works)
+
+        works
+    } $ {
+        public
+    }
+
+    make_tag(
+        change device: AES,
+        change works: bool,
+        first: secret [u32; 4],
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+        work: BlockCCM::Work,
+        tag_size: BlockCCM::TagSize,
+    ) = secret [u8; 16] {
+        BlockCCM::make_tag(
+            first,
+            extra,
+            message,
+            work,
+            tag_size,
+            (block) -> encrypt(device, works, block),
+        )
+    }
+
+    apply(
+        change device: AES,
+        change works: bool,
+        first: secret [u32; 4],
+        change message: secret [u8; ..1_073_741_824],
+    ) = none {
+        BlockCCM::apply(first, message, (block) -> encrypt(device, works, block))
+    }
+
+    seal_whole(
+        change device: AES,
+        key: Key<key_size>,
+        nonce: [u8; ..13],
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+        tag_size: BlockCCM::TagSize,
+    ) = Maybe<[u8; 16]> {
+        var works = wait_for_rest(device)
+        load_key(device, key)
+        first = BlockCCM::make_first_block(nonce)
+        tag = make_tag(device, works, first, extra, message, Sealing, tag_size)
+        clear_unit(device, works)
+
+        when works {
+            true -> Some(declassify(tag))
+            false -> {
+                BlockCCM::erase(message)
+                Nothing
+            }
+        }
+    }
+
+    @function """
+    Seals a message in place with a tag of 16 bytes. The seal also covers extra, which stays
+    readable. Gives Nothing when the unit stalled, and then the message is erased.
+    """
+    seal(
+        change device: AES,
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<nonce_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Maybe<CCM::Seal<nonce_size, 16>> ? (length(nonce.bytes) >= 7 and
+        (length(nonce.bytes) <= 12 or length(message) <= 65_535) and
+        (length(nonce.bytes) <= 11 or length(message) <= 16_777_215)) {
+        number = Nonces::spend(nonce)
+
+        when seal_whole(device, key, number, extra, message, 16) {
+            Some(tag) -> Some(CCM::Seal { nonce = number, tag = tag })
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a message in place with a tag of 8 bytes, as seal does.
+    """
+    seal_with_8_byte_tag(
+        change device: AES,
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<nonce_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Maybe<CCM::Seal<nonce_size, 8>> ? (length(nonce.bytes) >= 7 and
+        (length(nonce.bytes) <= 12 or length(message) <= 65_535) and
+        (length(nonce.bytes) <= 11 or length(message) <= 16_777_215)) {
+        number = Nonces::spend(nonce)
+
+        when seal_whole(device, key, number, extra, message, 8) {
+            Some(tag) -> Some(CCM::Seal { nonce = number, tag = tag[0..7] })
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a message in place with a tag of 4 bytes, as seal does. One forged message in 2^32 passes,
+    so a link that uses it counts the messages it refuses.
+    """
+    seal_with_4_byte_tag(
+        change device: AES,
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<nonce_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Maybe<CCM::Seal<nonce_size, 4>> ? (length(nonce.bytes) >= 7 and
+        (length(nonce.bytes) <= 12 or length(message) <= 65_535) and
+        (length(nonce.bytes) <= 11 or length(message) <= 16_777_215)) {
+        number = Nonces::spend(nonce)
+
+        when seal_whole(device, key, number, extra, message, 4) {
+            Some(tag) -> Some(CCM::Seal { nonce = number, tag = tag[0..3] })
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a sealed message in place. Gives false when the seal is wrong or the unit stalled. A wrong
+    seal changes nothing, and a unit that stalls after a right one leaves the message erased.
+    """
+    open(
+        change device: AES,
+        key: Key<key_size>,
+        seal: CCM::Seal<nonce_size, tag_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = bool ? length(seal.tag) == 4 or length(seal.tag) == 8 or length(seal.tag) == 16 {
+        when BlockCCM::is_short_enough(length(message), length(seal.nonce)) {
+            true -> none
+            false -> ret false
+        }
+
+        var works = wait_for_rest(device)
+        load_key(device, key)
+        first = BlockCCM::make_first_block(seal.nonce)
+        tag = make_tag(device, works, first, extra, message, Checking, length(seal.tag))
+        opens = works and Secrets::is_equal(tag[0..(length(seal.tag) - 1)], seal.tag)
+
+        when opens {
+            true -> apply(device, works, first, message)
+            false -> none
+        }
+
+        when opens and not works {
+            true -> BlockCCM::erase(message)
+            false -> none
+        }
+
+        clear_unit(device, works)
+
+        opens and works
+    } $ {
+        public
+    }
+
+    @function """
+    Seals one message with the unit and with the software, for use at start-up. Gives false when the
+    two differ or the unit stalled.
+    """
+    matches_software(change device: AES) = bool {
+        bytes: [u8; 32] = map(0..31, (index) -> wrap(index, u8))
+        number: [u8; 13] = map(0..12, (index) -> wrap(index, u8))
+        var one: [u8; 20] = map(0..19, (index) -> wrap(index, u8))
+        var two: [u8; 20] = one
+        fast = make_key(bytes)
+        slow = CCM::make_key(bytes)
+        wanted = CCM::seal(slow, Nonces::make_from_protocol(number), "extra", two)
+
+        when seal(device, fast, Nonces::make_from_protocol(number), "extra", one) {
+            Some(given) -> given.tag == wanted.tag and one == two
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+}

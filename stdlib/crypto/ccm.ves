@@ -1,0 +1,351 @@
+@module """
+The sealed message AES-CCM of NIST SP 800-38C.
+"""
+module Crypto::CCM {
+    use Crypto::Nonces
+    use Crypto::Parts::AES
+    use Crypto::Parts::AESCounter
+    use Crypto::Parts::Blocks
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    @type """
+    A key of 16 or 32 bytes for this cipher and no other. The build erases it where its owner's path
+    ends.
+    """
+    type Key<key_size: usize>: record {
+        schedule: secret [u32; key_size + 28]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    What travels beside a sealed message: a nonce of 7 to 13 bytes and a tag of 4, 8 or 16.
+    """
+    type Seal<key_size: usize, t: usize>: record {
+        nonce: [u8; key_size]
+        tag: [u8; t]
+    } $ {
+        public
+    }
+
+    type TagSize: usize ? 4..16
+
+    type Count: usize ? 0..1_073_741_824
+
+    type Work: choice -> u8 {
+        Sealing
+        Checking
+    }
+
+    type Chain: record {
+        total: secret [u32; 4]
+        stream: secret [u32; 4]
+        first: secret [u32; 4]
+        held: Blocks::Place
+    } $ {
+        linear
+        release drop
+    }
+
+    drop(take chain: Chain) = none {
+        chain.total = map(0..3, (_) -> 0)
+        chain.stream = map(0..3, (_) -> 0)
+        chain.first = map(0..3, (_) -> 0)
+    }
+
+    @function """
+    Makes a key from 16 or 32 secret bytes.
+    """
+    make_key(
+        bytes: secret [u8; key_size],
+    ) = Key<key_size> ? length(bytes) == 16 or length(bytes) == 32 {
+        var made: Key<key_size> = Key { schedule = map(0..(key_size + 27), (_) -> 0) }
+        AES::expand(made.schedule, bytes)
+
+        Key { schedule = made.schedule }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: Key<key_size>) = none {
+        key.schedule = map(0..(key_size + 27), (_) -> 0)
+    } $ {
+        public
+    }
+
+    find_longest_message(nonce_size: usize) = usize {
+        when nonce_size {
+            13 -> 65_535
+            12 -> 16_777_215
+            _ -> 1_073_741_824
+        }
+    }
+
+    make_first_block(nonce: [u8; ..13]) = secret [u32; 4] {
+        var block: secret [u32; 4] = map(0..3, (_) -> 0)
+        Blocks::add_byte(block, 0, wrap(14 - length(nonce), u8))
+        each(enumerate(nonce), ((index, byte)) -> Blocks::add_byte(block, index + 1, byte))
+
+        block
+    }
+
+    start(first: secret [u32; 4], extra: usize, message: usize, tag: TagSize) = Chain {
+        var chain = Chain { total = first, stream = map(0..3, (_) -> 0), first = first, held = 0 }
+
+        flags: u8 = when extra {
+            0 -> 0
+            _ -> 64
+        }
+
+        Blocks::add_byte(chain.total, 0, flags | wrap((tag - 2) * 4, u8))
+        chain.total[3] = chain.total[3] ^ wrap(message, u32)
+
+        chain
+    }
+
+    step(
+        change chain: Chain,
+        schedule: secret [u32; ..60],
+        stream_block: u32,
+    ) = none ? length(schedule) >= 44 {
+        var blocks: Secrets::Held<u32, 8> = Secrets::Held {
+            items = map(
+                0..7,
+                (index) -> when index {
+                    0..3 -> chain.total[index]
+                    _ -> chain.first[index - 4]
+                },
+            ),
+        }
+
+        blocks.items[7] = blocks.items[7] | stream_block
+        AES::encrypt_two(schedule, blocks.items)
+
+        for index in 0..3 {
+            chain.total[index] = blocks.items[index]
+            chain.stream[index] = blocks.items[index + 4]
+        }
+
+        chain.held = 0
+    }
+
+    take_byte(
+        change chain: Chain,
+        schedule: secret [u32; ..60],
+        stream_block: u32,
+        byte: secret u8,
+    ) = none ? length(schedule) >= 44 {
+        Blocks::add_byte(chain.total, chain.held, byte)
+
+        when chain.held {
+            15 -> step(chain, schedule, stream_block)
+            held -> chain.held = held + 1
+        }
+    }
+
+    take_extra(
+        change chain: Chain,
+        schedule: secret [u32; ..60],
+        stream_block: u32,
+        extra: [u8; ..1_073_741_824],
+    ) = none ? length(schedule) >= 44 {
+        size = length(extra)
+
+        when size {
+            0 -> ret
+            1..0xFEFF -> none
+            _ -> {
+                take_byte(chain, schedule, stream_block, 0xFF)
+                take_byte(chain, schedule, stream_block, 0xFE)
+                take_byte(chain, schedule, stream_block, wrap(size >> 24, u8))
+                take_byte(chain, schedule, stream_block, wrap(size >> 16, u8))
+            }
+        }
+
+        take_byte(chain, schedule, stream_block, wrap(size >> 8, u8))
+        take_byte(chain, schedule, stream_block, wrap(size, u8))
+        each(extra, (byte) -> take_byte(chain, schedule, stream_block, byte))
+
+        when chain.held {
+            0 -> none
+            _ -> step(chain, schedule, stream_block)
+        }
+    }
+
+    find_stream_block(index: Count, size: Count) = u32 {
+        when index < size {
+            true -> wrap(index >> 4, u32) + 1
+            false -> 0
+        }
+    }
+
+    take_message(
+        change chain: Chain,
+        schedule: secret [u32; ..60],
+        work: Work,
+        change message: secret [u8; ..1_073_741_824],
+    ) = none ? length(schedule) >= 44 {
+        size = length(message)
+        blocks: usize = size / 16
+
+        for number in 0..(blocks - 1) {
+            for index in 0..3 {
+                at: usize = (number * 16) + (index * 4)
+                given = Words::read_big_word(message, at)
+                turned = given ^ chain.stream[index]
+
+                plain = when work {
+                    Sealing -> {
+                        Words::put_big_word(message, at, turned)
+                        given
+                    }
+                    Checking -> turned
+                }
+
+                chain.total[index] = chain.total[index] ^ plain
+            }
+
+            step(chain, schedule, find_stream_block((number + 1) * 16, size))
+        }
+
+        for index in (blocks * 16)..(size - 1) {
+            given = message[index]
+            turned = given ^ Blocks::read_byte(chain.stream, chain.held)
+
+            plain = when work {
+                Sealing -> {
+                    message[index] = turned
+                    given
+                }
+                Checking -> turned
+            }
+
+            take_byte(chain, schedule, find_stream_block(index + 1, size), plain)
+        }
+
+        when chain.held {
+            0 -> none
+            _ -> step(chain, schedule, 0)
+        }
+    }
+
+    make_tag(
+        schedule: secret [u32; ..60],
+        first: secret [u32; 4],
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+        work: Work,
+        tag_size: TagSize,
+    ) = secret [u8; 16] ? length(schedule) >= 44 {
+        var chain = start(first, length(extra), length(message), tag_size)
+        stream_block = find_stream_block(0, length(message))
+        step(chain, schedule, stream_block)
+        take_extra(chain, schedule, stream_block, extra)
+        take_message(chain, schedule, work, message)
+        Blocks::add_block(chain.total, chain.stream)
+
+        map(0..15, (place) -> Blocks::read_byte(chain.total, place))
+    }
+
+    @function """
+    Seals a message in place with a tag of 16 bytes. The seal also covers extra, which stays
+    readable. A nonce of 13 bytes allows 65,535 bytes, and one of 12 bytes allows 16,777,215.
+    """
+    seal(
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<nonce_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Seal<nonce_size, 16> ? (length(nonce.bytes) >= 7 and
+        (length(nonce.bytes) <= 12 or length(message) <= 65_535) and
+        (length(nonce.bytes) <= 11 or length(message) <= 16_777_215)) {
+        number = Nonces::spend(nonce)
+        first = make_first_block(number)
+        tag = make_tag(key.schedule, first, extra, message, Sealing, 16)
+
+        Seal { nonce = number, tag = declassify(tag) }
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a message in place with a tag of 8 bytes.
+    """
+    seal_with_8_byte_tag(
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<nonce_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Seal<nonce_size, 8> ? (length(nonce.bytes) >= 7 and
+        (length(nonce.bytes) <= 12 or length(message) <= 65_535) and
+        (length(nonce.bytes) <= 11 or length(message) <= 16_777_215)) {
+        number = Nonces::spend(nonce)
+        first = make_first_block(number)
+        tag = declassify(make_tag(key.schedule, first, extra, message, Sealing, 8))
+
+        Seal { nonce = number, tag = tag[0..7] }
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a message in place with a tag of 4 bytes. One forged message in 2^32 passes, so a link
+    that uses it counts the messages it refuses.
+    """
+    seal_with_4_byte_tag(
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<nonce_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Seal<nonce_size, 4> ? (length(nonce.bytes) >= 7 and
+        (length(nonce.bytes) <= 12 or length(message) <= 65_535) and
+        (length(nonce.bytes) <= 11 or length(message) <= 16_777_215)) {
+        number = Nonces::spend(nonce)
+        first = make_first_block(number)
+        tag = declassify(make_tag(key.schedule, first, extra, message, Sealing, 4))
+
+        Seal { nonce = number, tag = tag[0..3] }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a sealed message in place. Gives false when the seal is wrong, and then changes nothing.
+    """
+    open(
+        key: Key<key_size>,
+        seal: Seal<nonce_size, tag_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = bool ? (length(seal.nonce) >= 7 and
+        (length(seal.tag) == 4 or length(seal.tag) == 8 or length(seal.tag) == 16)) {
+        when length(message) <= find_longest_message(length(seal.nonce)) {
+            true -> none
+            false -> ret false
+        }
+
+        first = make_first_block(seal.nonce)
+
+        tag: Secrets::Held<u8, 16> = Secrets::Held {
+            items = make_tag(key.schedule, first, extra, message, Checking, length(seal.tag)),
+        }
+
+        when Secrets::is_equal(tag.items[0..(length(seal.tag) - 1)], seal.tag) {
+            true -> {
+                var stream: Secrets::Held<u32, 8> = Secrets::Held { items = map(0..7, (_) -> 0) }
+                AESCounter::apply(key.schedule, first, stream.items, BlockOne, message)
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

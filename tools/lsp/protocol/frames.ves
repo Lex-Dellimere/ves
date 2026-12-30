@@ -1,0 +1,208 @@
+module LSP::Protocol::Frames {
+    most_letters: usize = 33_554_432
+    most_header: usize = 8192
+
+    type Table: record {
+        letters: Bounded<u8, most_letters>
+        taken: u32
+        waiting: u64
+        dropping: u64
+    } $ {
+        public
+    }
+
+    type Frame: choice -> u8 {
+        Whole: Span
+        Part
+        TooLarge
+    } $ {
+        public
+    }
+
+    type Span: record {
+        start: u32
+        end: u32
+    } $ {
+        public
+    }
+
+    read(change frames: Table, change source: Stdin) = bool {
+        make_room(frames)
+
+        Linux::read_input(source, frames.letters) > 0
+    } $ {
+        public
+    }
+
+    make_room(change frames: Table) = none {
+        whole = length(frames.letters)
+        taken = frames.taken
+
+        when taken {
+            0 -> ret
+            _ -> none
+        }
+
+        rest = whole -| taken
+
+        for index in 0..(rest - 1) {
+            letter = frames.letters[taken + index]
+            frames.letters[index] = letter
+        }
+
+        Bounded::shorten(frames.letters, rest)
+        frames.taken = 0
+    }
+
+    next(change frames: Table) = Frame {
+        for _ in 0..length(frames.letters) {
+            drop_letters(frames)
+
+            when frames.dropping > 0 {
+                true -> ret Part
+                false -> none
+            }
+
+            when frames.waiting {
+                0 -> when read_header(frames) {
+                    true -> none
+                    false -> ret Part
+                }
+                _ -> ret read_body(frames)
+            }
+
+            when frames.waiting > most_letters - most_header {
+                true -> {
+                    frames.dropping = frames.waiting
+                    frames.waiting = 0
+
+                    ret TooLarge
+                }
+                false -> none
+            }
+        }
+
+        Part
+    } $ {
+        public
+    }
+
+    drop_letters(change frames: Table) = none {
+        there = length(frames.letters) -| frames.taken
+        dropped = min([frames.dropping, there])
+        frames.taken = clamp(frames.taken + dropped, u32)
+        frames.dropping = frames.dropping -| dropped
+    }
+
+    read_body(change frames: Table) = Frame {
+        start = frames.taken
+        end = frames.waiting +| start
+
+        when end <= length(frames.letters) {
+            true -> {
+                frames.taken = end as u32
+                frames.waiting = 0
+                Whole(Span { start = start, end = frames.taken })
+            }
+            false -> Part
+        }
+    }
+
+    line_end(frames: Table) = Maybe<u32> {
+        for at in frames.taken..(length(frames.letters) - 1) {
+            when frames.letters[at] {
+                0x0A -> ret Some(at as u32)
+                _ -> none
+            }
+        }
+
+        Nothing
+    }
+
+    read_header(change frames: Table) = bool {
+        first = frames.taken
+
+        _ = for _ in 0..length(frames.letters), reduce size: u64 = 0 {
+            end = line_end(frames)
+
+            when end {
+                Nothing -> {
+                    keep_header(frames, first, size)
+
+                    ret false
+                }
+                Some(at) -> {
+                    start = frames.taken
+                    frames.taken = at +| 1
+                    count = (at - start) as u32
+                    is_empty = count == 0 or (count == 1 and frames.letters[start] == 0x0D)
+
+                    when is_empty and size > 0 {
+                        true -> {
+                            frames.waiting = size
+
+                            ret true
+                        }
+                        false -> none
+                    }
+
+                    given = read_size(frames, start, at)
+
+                    when given {
+                        0 -> size
+                        _ -> given
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
+    keep_header(change frames: Table, first: u32, size: u64) = none {
+        rest = length(frames.letters) -| frames.taken
+
+        when rest > most_header {
+            true -> frames.taken = length(frames.letters) as u32
+            false -> none
+        }
+
+        when size {
+            0 -> none
+            _ -> frames.taken = first
+        }
+    }
+
+    read_size(frames: Table, start: u32, end: u32) = u64 {
+        name: text = "content-length:"
+        size = length(name)
+
+        when (end - start) > size {
+            true -> none
+            false -> ret 0
+        }
+
+        for (index, letter) in enumerate(name) {
+            given = frames.letters[start + index]
+
+            small = when given {
+                0x41..0x5A -> given + 0x20
+                _ -> given
+            }
+
+            when small == letter {
+                true -> none
+                false -> ret 0
+            }
+        }
+
+        for at in (start + size)..(end - 1), reduce total: u64 = 0 {
+            when frames.letters[at] {
+                0x20 -> total
+                0x0D -> total
+                0x30..0x39 -> (total *| 10) +| (frames.letters[at] - 0x30)
+                _ -> ret 0
+            }
+        }
+    }
+}

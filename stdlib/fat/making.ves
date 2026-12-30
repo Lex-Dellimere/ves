@@ -1,0 +1,308 @@
+@module """
+Writes the name of a new file, so that a loss of power leaves all of it or nothing.
+"""
+module FAT::Making {
+    use FAT
+    use FAT::Contents
+    use FAT::Entry
+    use FAT::Folder
+    use FAT::Growth
+    use FAT::Letters
+    use FAT::LongName
+    use FAT::Shape
+    use FAT::ShortName
+    use FAT::Stage
+    use FAT::Stamp
+    use FAT::Table
+
+    type Needed: u8 ? 0..16
+
+    type Gap: record {
+        block: u32
+        slot: Entry::Slot
+        is_at_end: bool
+    }
+
+    @type """
+    What a search notes for a new file: needed places, all in one block, a run of free ones in front
+    of the search, and old_end, a block whose last places stay free.
+    """
+    type Making: record {
+        needed: Needed
+        run: Needed
+        gap: Maybe<Gap>
+        old_end: Maybe<u32>
+        alias: ShortName::Alias
+        tails: ShortName::Tails
+    } $ {
+        public
+    }
+
+    @function """
+    Begins the notes when the path ends in this folder.
+    """
+    prepare(change volume: FAT::Volume) = none {
+        volume.making.needed = 0
+        volume.making.run = 0
+        volume.making.gap = Nothing
+        volume.making.old_end = Nothing
+        volume.making.tails = 0
+
+        when volume.job.aim {
+            OpeningToAppend if Folder::is_last_part(volume) -> none
+            _ -> ret
+        }
+
+        first = volume.search.first
+        size = volume.search.size
+
+        when size <= 195 and first + size <= length(volume.text) {
+            true -> none
+            false -> ret
+        }
+
+        alias = ShortName::make_alias(volume.text[first..(first + size - 1)])
+
+        parts: u8 = when alias.is_same {
+            true -> 0
+            false -> LongName::count_parts(volume.text[first..(first + size - 1)])
+        }
+
+        volume.making.alias = alias
+        volume.making.needed = clamp(parts + 1, Needed)
+    } $ {
+        public
+    }
+
+    @function """
+    Counts the free places in front of a place of the same block.
+    """
+    count_run(volume: FAT::Volume, slot: Entry::Slot) = Needed {
+        when slot {
+            0 -> 0
+            _ -> volume.making.run
+        }
+    }
+
+    note_taken(change volume: FAT::Volume) = none {
+        volume.making.run = 0
+    } $ {
+        public
+    }
+
+    note_free(change volume: FAT::Volume, slot: Entry::Slot) = none {
+        run = clamp(count_run(volume, slot) + 1, Needed)
+        volume.making.run = run
+
+        when run == volume.making.needed {
+            true -> note_gap(volume, clamp(slot + 1 - run, Entry::Slot), false)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    note_gap(change volume: FAT::Volume, slot: Entry::Slot, is_at_end: bool) = none {
+        when volume.making.gap {
+            Some(_) -> none
+            Nothing -> volume.making.gap = Some(Gap {
+                block = volume.buffer.number,
+                slot = slot,
+                is_at_end = is_at_end,
+            })
+        }
+    }
+
+    @function """
+    Notes that this place and all behind it are free. A name that fills the block to its end would
+    lead to the next one, so it goes there, where the rest is emptied with it.
+    """
+    note_end(change volume: FAT::Volume, slot: Entry::Slot) = none {
+        first = clamp(slot -| count_run(volume, slot), Entry::Slot)
+        places: u8 = 16 - first
+        needed = volume.making.needed
+
+        when places > needed or (places == needed and not has_next_block(volume)) {
+            true -> note_gap(volume, first, true)
+            false -> volume.making.old_end = Some(volume.buffer.number)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the cluster, or the first folder of FAT16, goes on behind this block.
+    """
+    has_next_block(volume: FAT::Volume) = bool {
+        blocks = when volume.search.cluster {
+            0 -> volume.shape.root_blocks
+            _ -> Shape::count_blocks(volume.shape)
+        }
+
+        volume.search.step +| 1 < blocks
+    }
+
+    note_name(change volume: FAT::Volume, name: [u8; 11]) = none {
+        when volume.making.needed > 1 {
+            true -> ShortName::note_tail(volume.making.alias, volume.making.tails, name)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Chooses where the new name goes: into a gap, into the block behind the last name, or into a new
+    cluster. has_end says that the search stopped before the last block.
+    """
+    find_room(change volume: FAT::Volume, has_end: bool) = Stage::Want {
+        first = volume.search.first
+        size = volume.search.size
+        _ = (size <= 195 and first + size <= length(volume.text)) or ret Finish(WrongName)
+
+        _ = Letters::may_name(volume.text[first..(first + size - 1)]) or ret Finish(WrongName)
+
+        when volume.making.gap {
+            Some(gap) -> ret Stage::go(volume, NewEntry, Load(gap.block))
+            Nothing -> none
+        }
+
+        when has_end {
+            true -> pass_end(volume)
+            false -> when volume.search.cluster {
+                0 -> Finish(NoRoom)
+                cluster -> Growth::begin(volume, cluster, true)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Goes to the block behind the one with the last name.
+    """
+    pass_end(change volume: FAT::Volume) = Stage::Want {
+        when has_next_block(volume) {
+            true -> {
+                volume.search.step = volume.search.step +| 1
+
+                Stage::go(volume, NewEntry, Renew(Folder::find_block(volume)))
+            }
+            false -> when volume.search.cluster {
+                0 -> Finish(NoRoom)
+                cluster -> {
+                    block = Table::find_block(volume.shape, cluster)
+
+                    Stage::go(volume, RoomLink, Load(block))
+                }
+            }
+        }
+    }
+
+    follow(change volume: FAT::Volume) = Stage::Want {
+        when Table::follow(volume.shape, volume.block, volume.search.cluster) {
+            Next(cluster) -> begin_cluster(volume, cluster)
+            Last -> Growth::begin(volume, volume.search.cluster, true)
+            Broken -> Finish(Damaged)
+        }
+    } $ {
+        public
+    }
+
+    begin_cluster(change volume: FAT::Volume, cluster: u32) = Stage::Want {
+        volume.search.cluster = cluster
+        volume.search.step = 0
+
+        Stage::go(volume, NewEntry, Renew(Folder::find_block(volume)))
+    } $ {
+        public
+    }
+
+    @function """
+    Writes all parts of the name and the entry into one block.
+    """
+    write_entry(change volume: FAT::Volume) = Stage::Want {
+        short = when ShortName::choose_name(volume.making.alias, volume.making.tails) {
+            Some(short) -> short
+            Nothing -> ret Finish(NoRoom)
+        }
+
+        (first, is_at_end) = when volume.making.gap {
+            Some(gap) -> (gap.slot, gap.is_at_end)
+            Nothing -> (0 as Entry::Slot, false)
+        }
+
+        parts: u8 = volume.making.needed -| 1
+        last = clamp(first + parts, Entry::Slot)
+        begin = volume.search.first
+        size = volume.search.size
+        _ = begin + size <= length(volume.text) or ret Finish(WrongName)
+
+        write_parts(
+            volume.block,
+            first,
+            parts,
+            volume.text[begin..(begin + size - 1)],
+            ShortName::add_up(short),
+        )
+
+        Entry::write_new(volume.block, last, short, Stamp::fill_empty(volume.now))
+
+        when is_at_end and last < 15 {
+            true -> Entry::write_mark(volume.block, clamp(last + 1, Entry::Slot), 0)
+            false -> none
+        }
+
+        Stage::note_change(volume)
+        Contents::begin_file(volume, last)
+
+        when volume.making.old_end {
+            Some(block) if not is_at_end -> Stage::go(volume, OldEnd, Load(block))
+            _ -> Settle(Finished)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes the parts of a long name, the last one first.
+    """
+    write_parts(
+        change block: [u8; 512],
+        slot: Entry::Slot,
+        parts: u8,
+        name: [u8; ..512],
+        sum: u8,
+    ) = none {
+        for index in 1..parts {
+            part = LongName::make_part(name, clamp(parts + 1 - index, LongName::Order), sum)
+            Entry::write_part(block, clamp(slot + index - 1, Entry::Slot), part)
+        }
+    }
+
+    @function """
+    Marks the free places at the end of a block as free ones among others, since names stand behind
+    them.
+    """
+    fill_old_end(change volume: FAT::Volume) = Stage::Want {
+        var is_behind: bool = false
+
+        for slot in 0..15 {
+            when Entry::look(volume.block, slot) {
+                End -> is_behind = true
+                _ -> none
+            }
+
+            when is_behind {
+                true -> Entry::write_mark(volume.block, slot, Entry::free_mark)
+                false -> none
+            }
+        }
+
+        Stage::note_change(volume)
+
+        Settle(Finished)
+    } $ {
+        public
+    }
+}

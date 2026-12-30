@@ -1,0 +1,352 @@
+@module """
+Lets ves live look into a program over the port of its log. A build with kept values takes this file
+in place of the one that does nothing. A request and its answer begin with the byte 2. Then come
+letters, a # and two digits for the sum of the letters, as in the protocol of GDB. The first letter
+of an answer is that of its request, so the host knows which one it belongs to.
+"""
+module HostLink {
+    @doc """
+    The priority of the port's interrupt, from 0 to 15. The host can stop every reaction with it.
+    """
+    level: u32 = 0
+
+    request_size: usize = 64
+
+    request: [u8; 64] $ {
+        zeroed
+    }
+
+    state: [usize; 6] $ {
+        zeroed
+    }
+
+    @doc """
+    The numbers of the words in state. phase counts through a request: outside, its letters, and the
+    two digits of its sum.
+    """
+    phase: usize = 0
+
+    count: usize = 1
+    given_sum: usize = 2
+    stands: usize = 3
+    answer_sum: usize = 4
+
+    @doc """
+    Holds 0 while the program runs, and its exit code plus 1 once it has ended.
+    """
+    end_code: usize = 5
+
+    outside: usize = 0
+    in_letters: usize = 1
+    at_first_digit: usize = 2
+
+    first_byte: u8 = 2
+    end_byte: u8 = 0x23
+
+    get(slot: usize) = usize -> Native::load_word(bits(ref state, usize) +% (slot *% 4))
+
+    put(slot: usize, value: usize) = none {
+        Native::store_word(bits(ref state, usize) +% (slot *% 4), value)
+    }
+
+    @function """
+    Starts the port, so that the host can ask a program that writes no log.
+    """
+    prepare() = none -> USBSerial::start()
+
+    value_of(digit: usize) = usize {
+        when digit {
+            0x30..0x39 -> digit -% 0x30
+            0x61..0x66 -> digit -% 0x57
+            _ -> 0
+        }
+    }
+
+    letter(index: usize) = usize {
+        when index < get(count) {
+            true -> Native::load_byte(bits(ref request, usize) +% index)
+            false -> 0
+        }
+    }
+
+    begin_request() = none {
+        put(phase, in_letters)
+        put(count, 0)
+    }
+
+    add_letter(byte: u8) = none {
+        size = get(count)
+
+        when size < request_size {
+            true -> {
+                Native::store_byte(bits(ref request, usize) +% size, byte)
+                put(count, size +% 1)
+            }
+            false -> put(phase, outside)
+        }
+    }
+
+    sum_of_request() = usize {
+        sum = for index in 1..get(count), reduce sum: usize = 0 {
+            sum +% letter(index -% 1)
+        }
+
+        sum & 0xFF
+    }
+
+    say(byte: u8) = none {
+        put(answer_sum, get(answer_sum) +% byte)
+        USBSerial::append(byte)
+    }
+
+    digit(value: usize) = u8 {
+        part: u8 = wrap(value & 15, u8)
+
+        when part {
+            0..9 -> 0x30 + part
+            10..15 -> 0x57 + part
+            _ -> 0x30
+        }
+    }
+
+    say_byte(value: usize) = none {
+        say(digit(value >> 4))
+        say(digit(value))
+    }
+
+    say_word(value: usize) = none -> each(0..3, (index) -> say_byte(value >> (index * 8)))
+
+    begin_answer() = none {
+        USBSerial::append(first_byte)
+        put(answer_sum, 0)
+        say(wrap(letter(0), u8))
+    }
+
+    end_answer() = none {
+        sum = get(answer_sum)
+        USBSerial::append(end_byte)
+        USBSerial::append(digit(sum >> 4))
+        USBSerial::append(digit(sum))
+    }
+
+    say_two(first: u8, second: u8) = none {
+        begin_answer()
+        say(first)
+        say(second)
+        end_answer()
+    }
+
+    @function """
+    Reads a number with base 16 from a place of the request, and gives it with the place behind the
+    letter that ends it.
+    """
+    number_at(start: usize) = (usize, usize) {
+        _ = for index in start..(request_size - 1), reduce total: usize = 0 {
+            byte = letter(index)
+            is_digit = (byte >= 0x30 and byte <= 0x39) or (byte >= 0x61 and byte <= 0x66)
+
+            when is_digit {
+                true -> (total << 4) | value_of(byte)
+                false -> ret (total, index +% 1)
+            }
+        }
+
+        (0, request_size)
+    }
+
+    most_at_once: usize = 512
+
+    @function """
+    Reads elsewhere can stop the core or change a device, so only the memories of the chip and the
+    count of its timer are open.
+    """
+    is_open(place: usize, size: usize) = bool {
+        last = place +% size -% 1
+        in_clock = size == 4 and (place == clock_high or place == clock_low)
+        in_memory = MemoryMap::can_be_read(place) and MemoryMap::can_be_read(last)
+
+        in_clock or (size <= most_at_once and in_memory)
+    }
+
+    tell_memory() = none {
+        (place, next) = number_at(2)
+        (size, _) = number_at(next)
+
+        when is_open(place, size) {
+            true -> none
+            false -> ret say_two(0x45, 0x31)
+        }
+
+        begin_answer()
+        each(1..size, (index) -> say_byte(Native::load_byte(place +% index -% 1)))
+        end_answer()
+    }
+
+    change_memory() = none {
+        (place, next) = number_at(2)
+        (size, start) = number_at(next)
+        is_good = is_open(place, size) and place >= 0x2000_0000 and size <= 8
+
+        when is_good and Following::is_free() {
+            true -> none
+            false -> ret say_two(0x45, 0x31)
+        }
+
+        for index in 1..size {
+            at = start +% ((index -% 1) *% 2)
+            byte = (value_of(letter(at)) *% 16) +% value_of(letter(at +% 1))
+            Following::keep(index -% 1, wrap(byte, u8))
+        }
+
+        when Following::write(place, size) {
+            true -> say_two(0x4F, 0x4B)
+            false -> say_two(0x4F, 0x57)
+        }
+    }
+
+    @function """
+    Gives the place of the stack in this function and the address in its caller where it goes back.
+    """
+    here() = (usize, usize) -> (StackPointer::now(), Native::caller())
+
+    tell_place() = none {
+        (stack, address) = here()
+        begin_answer()
+        say_word(stack)
+        say_word(address)
+        end_answer()
+    }
+
+    tell_state() = none {
+        when get(stands) {
+            0 -> say_two(0x4F, 0x4B)
+            _ -> say_two(0x54, 0x32)
+        }
+    }
+
+    write_end() = none {
+        when get(end_code) {
+            0 -> none
+            code -> {
+                begin_answer()
+                say(0x57)
+                say_byte(code -% 1)
+                end_answer()
+            }
+        }
+    }
+
+    @function """
+    Notes that the program has ended with a code, and tells the host. Interrupts are held.
+    """
+    tell_end(code: u8) = none {
+        put(end_code, code + 1)
+        write_end()
+    }
+
+    answer_request() = none {
+        when letter(1) {
+            0x6D -> tell_memory()
+            0x4D -> change_memory()
+            0x67 -> tell_place()
+            0x68 -> {
+                put(stands, 1)
+                tell_state()
+            }
+            0x63 -> {
+                put(stands, 0)
+                tell_state()
+            }
+            _ -> {
+                tell_state()
+                write_end()
+            }
+        }
+    }
+
+    @function """
+    Takes a byte from the host when it belongs to a request, and says whether it does. The last byte
+    of a request brings its answer, so requests that arrive together all get one.
+    """
+    takes(byte: u8) = bool {
+        now = get(phase)
+
+        when byte == first_byte {
+            true -> {
+                begin_request()
+
+                ret true
+            }
+            false -> none
+        }
+
+        when now {
+            ^outside -> ret false
+            ^in_letters -> when byte {
+                ^end_byte -> put(phase, at_first_digit)
+                _ -> add_letter(byte)
+            }
+            ^at_first_digit -> {
+                put(given_sum, value_of(byte) *% 16)
+                put(phase, now +% 1)
+            }
+            _ -> {
+                put(phase, outside)
+                is_right = get(given_sum) +% value_of(byte) == sum_of_request()
+
+                when is_right {
+                    true -> answer_request()
+                    false -> none
+                }
+            }
+        }
+
+        true
+    }
+
+    @doc """
+    The count of the timer in microseconds. A read of these two registers changes nothing.
+    """
+    clock_high: usize = Places::timer +% 0x24
+
+    clock_low: usize = Places::timer +% 0x28
+
+    @doc """
+    While this register holds 1, the timer stands, and with it time_now and every deadline.
+    """
+    timer_pause: usize = Places::timer +% 0x30
+
+    wait_for_go() = none {
+        for _ in 1..4_000_000_000 {
+            when get(stands) != 0 and USBSerial::is_open() {
+                true -> none
+                false -> ret put(stands, 0)
+            }
+
+            USBSerial::serve()
+
+            when Native::load_word(WatchdogTimer::control) & WatchdogTimer::enable {
+                0 -> none
+                _ -> WatchdogTimer::feed()
+            }
+        }
+    }
+
+    @function """
+    Runs at the end of each interrupt of the port. After a request to stand it holds the program and
+    its time until the host lets it go on. A line of the log that is being copied ends first, since
+    the answer waits behind it. The packet with that answer brings the next interrupt.
+    """
+    work() = none {
+        when get(stands) == 0 or USBOutput::is_copying() {
+            true -> ret
+            false -> none
+        }
+
+        held = Native::hold_interrupts()
+        Native::store_word(timer_pause, 1)
+        wait_for_go()
+        Native::store_word(timer_pause, 0)
+        _ = Native::let_interrupts(held)
+    }
+}

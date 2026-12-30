@@ -1,0 +1,402 @@
+module Machine::Vectors::LanePatterns {
+    use Base::Wide
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    type Mask: record {
+        node: u32
+        is_negated: bool
+    } $ {
+        public
+    }
+
+    type Hold: record {
+        value: u32
+        low: Wide::Wide
+        high: Wide::Wide
+        has_low: bool
+        has_high: bool
+    }
+
+    type Ends: record {
+        width: u8
+        is_signed: bool
+    }
+
+    mask_of(change work: Work::Tables, number: u32) = Mask {
+        value = VectorNodes::plain(work, number)
+        held = work.vectors.nodes[value]
+
+        when held.kind {
+            TruthLanes -> Mask { node = held.first, is_negated = held.is_negated }
+            _ -> {
+                nothing = VectorNodes::number(work, Wide::zero)
+                mask = compared(work, EqualLanes, value, nothing)
+                Mask { node = mask, is_negated = true }
+            }
+        }
+    } $ {
+        public
+    }
+
+    compared(
+        change work: Work::Tables,
+        kind: VectorSteps::StepKind,
+        first: u32,
+        second: u32,
+    ) = u32 {
+        minus_one = Wide::negate(Wide::one)
+
+        var node: VectorNodes::Node = VectorNodes::ranged(
+            kind,
+            first,
+            second,
+            minus_one,
+            Wide::zero,
+        )
+
+        node.is_mask = true
+
+        VectorNodes::add(work, node)
+    } $ {
+        public
+    }
+
+    truth(change work: Work::Tables, mask: Mask) = u32 {
+        var node: VectorNodes::Node = VectorNodes::ranged(
+            TruthLanes,
+            mask.node,
+            0,
+            Wide::zero,
+            Wide::one,
+        )
+
+        node.is_negated = mask.is_negated
+
+        VectorNodes::add(work, node)
+    } $ {
+        public
+    }
+
+    top_bit(change work: Work::Tables, number: u32) = u32 {
+        held = work.vectors.nodes[VectorNodes::plain(work, number)]
+
+        when held.kind {
+            TruthLanes -> when held.is_negated {
+                true -> ret 0
+                false -> ret held.first
+            }
+            ShiftRightLanes -> none
+            _ -> ret 0
+        }
+
+        value = work.vectors.nodes[held.first]
+        width = VectorNodes::width_of(value.low, value.high)
+        count: u64 = (width * 8) -| 1
+
+        is_top = (VectorNodes::is_number(work, held.second) and not value.low.negative and
+            work.vectors.nodes[held.second].low.low == count)
+
+        when is_top {
+            true -> none
+            false -> ret 0
+        }
+
+        var signed: VectorNodes::Node = VectorNodes::ranged(
+            SignLanes,
+            held.first,
+            0,
+            VectorNodes::signed_start(width),
+            VectorNodes::signed_end(width),
+        )
+
+        signed.size = width
+        view = VectorNodes::add(work, signed)
+        nothing = VectorNodes::number(work, Wide::zero)
+
+        compared(work, GreaterLanes, nothing, view)
+    } $ {
+        public
+    }
+
+    settled_mask(change work: Work::Tables, mask: Mask) = u32 {
+        when mask.is_negated {
+            true -> {
+                ones = VectorNodes::number(work, Wide::negate(Wide::one))
+                compared(work, XorLanes, mask.node, ones)
+            }
+            false -> mask.node
+        }
+    } $ {
+        public
+    }
+
+    is_truth(work: Work::Tables, number: u32) = bool {
+        work.vectors.nodes[VectorNodes::plain(work, number)].kind == TruthLanes
+    } $ {
+        public
+    }
+
+    combined_truths(
+        change work: Work::Tables,
+        kind: VectorSteps::StepKind,
+        first: u32,
+        second: u32,
+    ) = u32 {
+        one = mask_of(work, first)
+        two = mask_of(work, second)
+        left = settled_mask(work, one)
+        right = settled_mask(work, two)
+        mask = compared(work, kind, left, right)
+
+        truth(work, Mask { node = mask, is_negated = false })
+    } $ {
+        public
+    }
+
+    select(
+        change work: Work::Tables,
+        condition: u32,
+        first: u32,
+        second: u32,
+        low: Wide::Wide,
+        high: Wide::Wide,
+    ) = u32 {
+        mask = mask_of(work, condition)
+
+        (chosen, other) = when mask.is_negated {
+            true -> (second, first)
+            false -> (first, second)
+        }
+
+        test = work.vectors.nodes[mask.node]
+
+        takes_larger = (test.kind == GreaterLanes and
+            VectorNodes::is_same(work, test.first, chosen) and
+            VectorNodes::is_same(work, test.second, other))
+
+        takes_smaller = (test.kind == GreaterLanes and
+            VectorNodes::is_same(work, test.first, other) and
+            VectorNodes::is_same(work, test.second, chosen))
+
+        when takes_larger or takes_smaller {
+            true -> {
+                kind: VectorSteps::StepKind = when takes_larger {
+                    true -> MostLanes
+                    false -> LeastLanes
+                }
+
+                ret extreme(work, kind, test.first, test.second, low, high)
+            }
+            false -> none
+        }
+
+        var node: VectorNodes::Node = VectorNodes::ranged(SelectLanes, mask.node, chosen, low, high)
+        node.third = other
+
+        VectorNodes::add(work, node)
+    } $ {
+        public
+    }
+
+    extreme(
+        change work: Work::Tables,
+        kind: VectorSteps::StepKind,
+        first: u32,
+        second: u32,
+        low: Wide::Wide,
+        high: Wide::Wide,
+    ) = u32 {
+        (left, right) = when VectorNodes::is_fixed(work, first) {
+            true -> (second, first)
+            false -> (first, second)
+        }
+
+        one = work.vectors.nodes[left]
+        two = work.vectors.nodes[right]
+
+        (least, most) = when kind {
+            MostLanes -> (Wide::larger(one.low, two.low), Wide::larger(one.high, two.high))
+            _ -> (Wide::smaller(one.low, two.low), Wide::smaller(one.high, two.high))
+        }
+
+        declared = VectorNodes::ranged(kind, left, right, low, high)
+        node = VectorNodes::within(declared, least, most)
+        number = VectorNodes::add(work, node)
+        held = held_value(work, number)
+
+        when held {
+            0 -> number
+            _ -> held
+        }
+    }
+
+    hold_of(work: Work::Tables, number: u32) = Hold {
+        outer = work.vectors.nodes[number]
+
+        var hold: Hold = Hold {
+            value = VectorNodes::plain(work, number),
+            low = Wide::zero,
+            high = Wide::zero,
+            has_low = false,
+            has_high = false,
+        }
+
+        when VectorNodes::is_number(work, outer.second) {
+            true -> add_end(work, hold, outer)
+            false -> ret hold
+        }
+
+        inner = work.vectors.nodes[hold.value]
+
+        is_other_end = ((inner.kind == LeastLanes and not hold.has_high) or
+            (inner.kind == MostLanes and not hold.has_low))
+
+        when is_other_end and VectorNodes::is_number(work, inner.second) {
+            true -> add_end(work, hold, inner)
+            false -> none
+        }
+
+        hold
+    }
+
+    add_end(work: Work::Tables, change hold: Hold, node: VectorNodes::Node) = none {
+        end = work.vectors.nodes[node.second].low
+
+        when node.kind {
+            LeastLanes -> {
+                hold.high = end
+                hold.has_high = true
+            }
+            _ -> {
+                hold.low = end
+                hold.has_low = true
+            }
+        }
+
+        hold.value = VectorNodes::plain(work, node.first)
+    }
+
+    matches(hold: Hold, value: VectorNodes::Node, ends: Ends) = bool {
+        (low, high) = ends_of(ends)
+
+        low_good = when hold.has_low {
+            true -> Wide::is_equal(hold.low, low)
+            false -> Wide::is_at_most(low, value.low)
+        }
+
+        high_good = when hold.has_high {
+            true -> Wide::is_equal(hold.high, high)
+            false -> Wide::is_at_most(value.high, high)
+        }
+
+        low_good and high_good
+    }
+
+    ends_of(ends: Ends) = (Wide::Wide, Wide::Wide) {
+        when ends.is_signed {
+            true -> (VectorNodes::signed_start(ends.width), VectorNodes::signed_end(ends.width))
+            false -> (Wide::zero, VectorNodes::unsigned_end(ends.width))
+        }
+    }
+
+    fits(node: VectorNodes::Node, ends: Ends) = bool {
+        when ends.is_signed {
+            true -> VectorNodes::fits_signed(node, ends.width)
+            false -> VectorNodes::fits_unsigned(node, ends.width)
+        }
+    }
+
+    held_value(change work: Work::Tables, number: u32) = u32 {
+        hold = hold_of(work, number)
+        value = work.vectors.nodes[hold.value]
+
+        choices: [Ends; 8] = [
+            Ends { width = 1, is_signed = false },
+            Ends { width = 1, is_signed = true },
+            Ends { width = 2, is_signed = false },
+            Ends { width = 2, is_signed = true },
+            Ends { width = 4, is_signed = false },
+            Ends { width = 4, is_signed = true },
+            Ends { width = 8, is_signed = false },
+            Ends { width = 8, is_signed = true },
+        ]
+
+        when hold.has_low or hold.has_high {
+            true -> none
+            false -> ret 0
+        }
+
+        for ends in choices {
+            when matches(hold, value, ends) {
+                true -> ret make_held(work, number, hold.value, ends)
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    make_held(change work: Work::Tables, number: u32, value: u32, ends: Ends) = u32 {
+        outer = work.vectors.nodes[number]
+        inner = work.vectors.nodes[value]
+        is_sum = inner.kind == AddLanes or inner.kind == SubtractLanes
+
+        both_fit = (is_sum and inner.constant == 0 and
+            fits(work.vectors.nodes[inner.first], ends) and
+            fits(work.vectors.nodes[inner.second], ends))
+
+        var node: VectorNodes::Node = VectorNodes::ranged(
+            HoldLanes,
+            value,
+            0,
+            outer.low,
+            outer.high,
+        )
+
+        node.is_signed = ends.is_signed
+        node.size = ends.width
+
+        when both_fit {
+            true -> {
+                node.kind = when inner.kind {
+                    AddLanes -> AddHeldLanes
+                    _ -> SubtractHeldLanes
+                }
+
+                node.first = inner.first
+                node.second = inner.second
+            }
+            false -> {
+                width = VectorNodes::width_of(inner.low, inner.high)
+
+                is_packed = (width <= 4 and VectorNodes::fits_signed(inner, width) and
+                    width > ends.width)
+
+                when is_packed {
+                    true -> none
+                    false -> ret 0
+                }
+            }
+        }
+
+        node.low = Wide::larger(outer.low, first_of(ends))
+        node.high = Wide::smaller(outer.high, last_of(ends))
+
+        VectorNodes::add(work, node)
+    }
+
+    first_of(ends: Ends) = Wide::Wide {
+        (low, _) = ends_of(ends)
+
+        low
+    }
+
+    last_of(ends: Ends) = Wide::Wide {
+        (_, high) = ends_of(ends)
+
+        high
+    }
+}

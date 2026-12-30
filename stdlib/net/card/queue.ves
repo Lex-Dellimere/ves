@@ -1,0 +1,373 @@
+@module """
+The card's side of a queue that a computer shares with it and may fill with lies (Virtio 1.2, 2.7).
+"""
+module Net::Card::Queue {
+    @type """
+    Where the computer has put the three parts of a queue, as it says.
+    """
+    type Shape: record {
+        table: u64
+        given: u64
+        returned: u64
+        places: u32
+    } $ {
+        public
+    }
+
+    @type """
+    How many frames can wait in a queue.
+    """
+    type Places: u16 ? 1..1024 $ {
+        public
+    }
+
+    @type """
+    taken counts the buffers that the card has taken, and back those that it has given back. Only
+    open makes one, after a look at each number.
+    """
+    type Queue: record {
+        table: usize
+        given: usize
+        returned: usize
+        places: Places
+        taken: u16
+        back: u16
+    } $ {
+        public
+        sealed
+    }
+
+    @type """
+    A part of a buffer in the memory that both share.
+    """
+    type Piece: record {
+        first: usize
+        size: usize
+    } $ {
+        public
+    }
+
+    @type """
+    A buffer that the computer has lent: full pieces for the card, and empty ones that it may fill.
+    The build refuses a program that loses a buffer, or gives one back twice.
+    """
+    type Buffer: record {
+        head: u16
+        full: Bounded<Piece, 8>
+        empty: Bounded<Piece, 8>
+    } $ {
+        public
+        linear
+    }
+
+    @type """
+    Broken means that the computer has broken the rules of the queue. Stop the card then, and tell
+    the computer to start it again.
+    """
+    type News: choice -> u8 {
+        NoBuffer
+        Lent: Buffer
+        Broken
+    } $ {
+        public
+    }
+
+    type Entry: record {
+        address: u64
+        size: u32
+        flags: u16
+        next: u16
+    }
+
+    type Returned: record {
+        place: u32
+        size: u32
+    }
+
+    @doc """
+    The flags of an entry: another one follows, the card fills it, and it names a list of entries.
+    The card never offers such lists.
+    """
+    has_next: u16 = 1
+
+    is_empty: u16 = 2
+
+    is_list: u16 = 4
+
+    @doc """
+    The flag by which the computer says that it wants no interrupt.
+    """
+    wants_quiet: u16 = 1
+
+    @function """
+    Gives Nothing when a part lies outside the shared memory or at a wrong address, or when the
+    count of places is no power of two up to 1024.
+    """
+    open(memory: Region, shape: Shape) = Maybe<Queue> {
+        places = when shape.places {
+            1..1024 -> wrap(shape.places, u16)
+            _ -> ret Nothing
+        }
+
+        is_power = (places & (places -% 1)) == 0
+        table = find_place(shape.table)
+        given = find_place(shape.given)
+        returned = find_place(shape.returned)
+        has_table = Memory::holds(memory, bits(table, addr), (places as usize) *% 16, 16)
+        has_given = Memory::holds(memory, bits(given, addr), (places as usize) *% 2 +% 6, 2)
+        has_returned = Memory::holds(memory, bits(returned, addr), (places as usize) *% 8 +% 6, 4)
+
+        when is_power and has_table and has_given and has_returned {
+            true -> Some(Queue {
+                table = table,
+                given = given,
+                returned = returned,
+                places = places,
+                taken = 0,
+                back = 0,
+            })
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    An address of the computer as one of the card, or 0 when the card has none that high.
+    """
+    find_place(address: u64) = usize {
+        place = wrap(address, usize)
+
+        when (place as u64) == address {
+            true -> place
+            false -> 0
+        }
+    }
+
+    @function """
+    Takes the next buffer that the computer has lent.
+    """
+    take_buffer(change queue: Queue, change memory: Region) = News {
+        count: untrusted u16 = Memory::read(memory, bits(queue.given +% 2, addr))
+
+        waiting = validate(count) -% queue.taken
+
+        when waiting {
+            0 -> ret NoBuffer
+            _ -> none
+        }
+
+        when waiting <= queue.places {
+            true -> none
+            false -> ret Broken
+        }
+
+        Memory::fence(memory)
+        slot: usize = queue.taken & (queue.places - 1)
+        head: untrusted u16 = Memory::read(memory, bits(queue.given +% 4 +% slot *% 2, addr))
+        news = gather(queue, memory, validate(head))
+        queue.taken = queue.taken +% 1
+
+        news
+    } $ {
+        public
+    }
+
+    @function """
+    Follows the entries of a buffer, of which eight are the most. The full ones stand first.
+    """
+    gather(queue: Queue, change memory: Region, head: u16) = News {
+        var full: Bounded<Piece, 8> = Bounded()
+        var empty: Bounded<Piece, 8> = Bounded()
+        var place: u16 = head
+
+        for _ in 1..8 {
+            when place < queue.places {
+                true -> none
+                false -> ret Broken
+            }
+
+            at = bits(queue.table +% (place as usize) *% 16, addr)
+            read: untrusted Entry = Memory::read(memory, at)
+            entry = validate(read)
+
+            piece = when find_piece(memory, entry) {
+                Some(piece) -> piece
+                Nothing -> ret Broken
+            }
+
+            when keep_piece(full, empty, piece, entry.flags) {
+                true -> none
+                false -> ret Broken
+            }
+
+            when entry.flags & has_next {
+                0 -> ret Lent(Buffer { head = head, full = full, empty = empty })
+                _ -> place = entry.next
+            }
+        }
+
+        Broken
+    }
+
+    @function """
+    Gives Nothing for a piece that leaves the shared memory, and for a list of entries.
+    """
+    find_piece(memory: Region, entry: Entry) = Maybe<Piece> {
+        first = find_place(entry.address)
+        size = entry.size as usize
+        is_inside = Memory::holds(memory, bits(first, addr), size, 1)
+
+        when is_inside and (entry.flags & is_list) == 0 {
+            true -> Some(Piece { first = first, size = size })
+            false -> Nothing
+        }
+    }
+
+    @function """
+    Gives false for a full piece behind an empty one.
+    """
+    keep_piece(
+        change full: Bounded<Piece, 8>,
+        change empty: Bounded<Piece, 8>,
+        piece: Piece,
+        flags: u16,
+    ) = bool {
+        when flags & is_empty {
+            0 -> length(empty) == 0 and add_piece(full, piece)
+            _ -> add_piece(empty, piece)
+        }
+    }
+
+    add_piece(change pieces: Bounded<Piece, 8>, piece: Piece) = bool {
+        when length(pieces) < 8 {
+            true -> {
+                Bounded::append(pieces, piece)
+
+                true
+            }
+            false -> false
+        }
+    }
+
+    @function """
+    Adds up the bytes of the pieces of a frame.
+    """
+    count_bytes(pieces: Bounded<Piece, 8>) = usize {
+        reduce(pieces, 0, (total, piece) -> total +| piece.size)
+    } $ {
+        public
+    }
+
+    @function """
+    Copies what the computer has filled, from its byte number start on, behind the bytes that are
+    there. Gives false when they have no room for all of it.
+    """
+    read(
+        buffer: Buffer,
+        change memory: Region,
+        start: usize,
+        change bytes: Bounded<u8, room>,
+    ) = bool {
+        when length(bytes) +| (count_bytes(buffer.full) -| start) <= room {
+            true -> none
+            false -> ret false
+        }
+
+        var skipped: usize = start
+
+        for piece in buffer.full {
+            left: usize = min([skipped, piece.size])
+            skipped = skipped - left
+            count: usize = piece.size - left
+
+            when count {
+                1..65_536 -> copy_out(memory, piece.first +% left, count, bytes)
+                _ -> none
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    type Count: usize ? 1..65_536
+
+    copy_out(
+        change memory: Region,
+        first: usize,
+        count: Count,
+        change bytes: Bounded<u8, room>,
+    ) = none {
+        Memory::view(memory, bits(first, addr), count, (piece) -> add_bytes(bytes, piece))
+    }
+
+    add_bytes(change bytes: Bounded<u8, room>, piece: untrusted [u8; ..65_536]) = none {
+        when length(bytes) + length(piece) <= room {
+            true -> Bounded::append_all(bytes, validate(piece))
+            false -> none
+        }
+    }
+
+    @function """
+    Writes bytes into the empty pieces, from their byte number start on. Gives false, and writes
+    nothing, when they have no room for all.
+    """
+    write(buffer: Buffer, change memory: Region, start: usize, bytes: [u8; ..1518]) = bool {
+        when start +| length(bytes) <= count_bytes(buffer.empty) {
+            true -> none
+            false -> ret false
+        }
+
+        var skipped: usize = start
+        var done: usize = 0
+
+        for piece in buffer.empty {
+            left: usize = min([skipped, piece.size])
+            skipped = skipped - left
+            rest: usize = length(bytes) -| done
+            count: usize = min([piece.size - left, rest])
+
+            end: usize = done +| count
+
+            when done < end and end <= length(bytes) {
+                true -> {
+                    at = bits(piece.first +% left, addr)
+                    Memory::write_all(memory, at, bytes[done..(end - 1)])
+                    done = end
+                }
+                false -> none
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a buffer back, with the count of bytes that the card has written. Gives true when the
+    computer wants an interrupt for it.
+    """
+    give_back(
+        change queue: Queue,
+        change memory: Region,
+        take buffer: Buffer,
+        written: usize,
+    ) = bool {
+        Buffer { head } = buffer
+        slot: usize = queue.back & (queue.places - 1)
+        entry = Returned { place = head, size = clamp(written, u32) }
+        Memory::write(memory, bits(queue.returned +% 4 +% slot *% 8, addr), entry)
+        queue.back = queue.back +% 1
+        Memory::fence(memory)
+        Memory::write(memory, bits(queue.returned +% 2, addr), queue.back)
+        Memory::fence(memory)
+        flags: untrusted u16 = Memory::read(memory, bits(queue.given, addr))
+
+        (validate(flags) & wants_quiet) == 0
+    } $ {
+        public
+    }
+}

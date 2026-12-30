@@ -1,0 +1,189 @@
+@module """
+The sector encryption XTS-AES of IEEE 1619 and NIST SP 800-38E, for whole blocks of 16 bytes. It
+hides a sector and adds no bytes, and it does not notice a changed one.
+"""
+module Crypto::XTS {
+    use Crypto::Parts::AES
+    use Crypto::Parts::AESInverse
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    @type """
+    A pair of keys for sectors and no other use. The build erases it where its owner's path ends.
+    """
+    type Key<key_size: usize>: record {
+        data: secret [u32; key_size + 28]
+        place: secret [u32; key_size + 28]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    A sector, with the 2^20 blocks that both standards allow at most.
+    """
+    type Sector: [u8; ..16_777_216] $ {
+        public
+    }
+
+    @function """
+    Makes a key from two secrets of 16 or 32 bytes. Gives Nothing when both are the same, because
+    then one chosen block opens a way to change sectors.
+    """
+    make_key(
+        data: secret [u8; key_size],
+        place: secret [u8; key_size],
+    ) = Maybe<Key<key_size>> ? length(data) == 16 or length(data) == 32 {
+        when Secrets::is_equal(data, place) {
+            true -> ret Nothing
+            false -> none
+        }
+
+        var made: Key<key_size> = Key {
+            data = map(0..(key_size + 27), (_) -> 0),
+            place = map(0..(key_size + 27), (_) -> 0),
+        }
+
+        AES::expand(made.data, data)
+        AES::expand(made.place, place)
+
+        Some(made)
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: Key<key_size>) = none {
+        key.data = map(0..(key_size + 27), (_) -> 0)
+        key.place = map(0..(key_size + 27), (_) -> 0)
+    } $ {
+        public
+    }
+
+    swap_bytes(word: secret u32) = secret u32 {
+        turned = Words::turn_left(word, 16)
+
+        ((turned & 0x00FF_00FF) << 8) | ((turned >> 8) & 0x00FF_00FF)
+    }
+
+    make_first_mask(key: Key<key_size>, number: u64) = Secrets::Held<u32, 4> {
+        var mask: Secrets::Held<u32, 4> = Secrets::Held {
+            items = [swap_bytes(wrap(number, u32)), swap_bytes(wrap(number >> 32, u32)), 0, 0],
+        }
+
+        AES::encrypt_one(key.place, mask.items)
+
+        Secrets::Held { items = map(mask.items, swap_bytes) }
+    }
+
+    double_mask(change mask: secret [u32; 4]) = none {
+        carried = (0 -% (mask[3] >> 31)) & 0x87
+        mask[3] = (mask[3] << 1) | (mask[2] >> 31)
+        mask[2] = (mask[2] << 1) | (mask[1] >> 31)
+        mask[1] = (mask[1] << 1) | (mask[0] >> 31)
+        mask[0] = (mask[0] << 1) ^ carried
+    }
+
+    fill_masks(change masks: secret [u32; 8], change next: secret [u32; 4]) = none {
+        for half in 0..1 {
+            for index in 0..3 {
+                masks[(half * 4) + index] = swap_bytes(next[index])
+            }
+
+            double_mask(next)
+        }
+    }
+
+    change_blocks(
+        change part: secret [u8; ..32],
+        masks: secret [u32; 8],
+        turn: (secret [u32; 8]) -> Secrets::Held<u32, 8>,
+    ) = none ? length(part) == 16 or length(part) == 32 {
+        words: usize = length(part) / 4
+
+        blocks: Secrets::Held<u32, 8> = Secrets::Held {
+            items = for (index, mask) in enumerate(masks), collect {
+                when index < words {
+                    true -> Words::read_big_word(part, index * 4) ^ mask
+                    false -> 0
+                }
+            },
+        }
+
+        turned = turn(blocks.items)
+
+        for index in 0..(words - 1) {
+            Words::put_big_word(part, index * 4, turned.items[index] ^ masks[index])
+        }
+    }
+
+    change_sector(
+        key: Key<key_size>,
+        number: u64,
+        change sector: secret [u8; ..16_777_216],
+        turn: (secret [u32; 8]) -> Secrets::Held<u32, 8>,
+    ) = none ? length(sector) % 16 == 0 and length(sector) >= 16 {
+        var next = make_first_mask(key, number)
+        var masks: Secrets::Held<u32, 8> = Secrets::Held { items = map(0..7, (_) -> 0) }
+        pairs: usize = length(sector) / 32
+
+        for pair in 0..(pairs - 1) {
+            fill_masks(masks.items, next.items)
+            change_blocks(sector[(pair * 32)..((pair * 32) + 31)], masks.items, turn)
+        }
+
+        when length(sector) % 32 {
+            16 -> {
+                last: usize = length(sector) - 16
+                fill_masks(masks.items, next.items)
+                change_blocks(sector[last..(last + 15)], masks.items, turn)
+            }
+            _ -> none
+        }
+    }
+
+    @function """
+    Encrypts a sector in place. number is its place on the storage, and one key takes sectors of one
+    size only.
+    """
+    encrypt(
+        key: Key<key_size>,
+        number: u64,
+        change sector: secret [u8; ..16_777_216],
+    ) = none ? length(sector) % 16 == 0 and length(sector) >= 16 {
+        change_sector(key, number, sector, (blocks) -> encrypt_blocks(key, blocks))
+    } $ {
+        public
+    }
+
+    encrypt_blocks(key: Key<key_size>, blocks: secret [u32; 8]) = Secrets::Held<u32, 8> {
+        var held: Secrets::Held<u32, 8> = Secrets::Held { items = blocks }
+        AES::encrypt_two(key.data, held.items)
+
+        held
+    }
+
+    decrypt_blocks(key: Key<key_size>, blocks: secret [u32; 8]) = Secrets::Held<u32, 8> {
+        var held: Secrets::Held<u32, 8> = Secrets::Held { items = blocks }
+        AESInverse::decrypt_two(key.data, held.items)
+
+        held
+    }
+
+    @function """
+    Decrypts a sector in place. A changed block comes out as noise, and nothing says so.
+    """
+    decrypt(
+        key: Key<key_size>,
+        number: u64,
+        change sector: secret [u8; ..16_777_216],
+    ) = none ? length(sector) % 16 == 0 and length(sector) >= 16 {
+        change_sector(key, number, sector, (blocks) -> decrypt_blocks(key, blocks))
+    } $ {
+        public
+    }
+}

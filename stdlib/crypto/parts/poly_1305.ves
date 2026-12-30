@@ -1,0 +1,220 @@
+@module """
+The one time message code Poly1305 of RFC 8439.
+"""
+module Crypto::Parts::Poly1305 {
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    @type """
+    A word of the key, with the bits cleared that RFC 8439 clears.
+    """
+    type KeyWord: u32 ? 0..0x0FFF_FFFF
+
+    @type """
+    A quarter more than a word of the key. A product that passes 2^130 comes back times 5, and the
+    two low bits of these words are zero, so 5 times a quarter is exact.
+    """
+    type FoldedWord: u32 ? 0..0x13FF_FFFF
+
+    @type """
+    What stands above the four words. The end of the range is the largest value take_block leaves.
+    """
+    type Top: u32 ? 0..4
+
+    type Place: usize ? 0..15
+
+    type Sum: record {
+        words: secret [u32; 4]
+        top: secret Top
+    }
+
+    @type """
+    A code that is still taking bytes. finish ends it, and any other path erases it.
+    """
+    type MAC: record {
+        sum: Sum
+        factor: secret [KeyWord; 4]
+        mask: secret [u32; 4]
+        block: secret [u8; 16]
+        held: Place
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @function """
+    Erases a code that is not wanted any more.
+    """
+    forget(take mac: MAC) = none {
+        mac.sum = Sum { words = map(0..3, (_) -> 0), top = 0 }
+        mac.factor = map(0..3, (_) -> 0)
+        mac.mask = map(0..3, (_) -> 0)
+        mac.block = map(0..15, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Starts a code under a key that is used for one message only.
+    """
+    start(key: secret [u8; ..64]) = MAC ? length(key) == 32 {
+        MAC {
+            sum = Sum { words = map(0..3, (_) -> 0), top = 0 },
+            factor = [
+                Words::read_little_word(key, 0) & 0x0FFF_FFFF,
+                Words::read_little_word(key, 4) & 0x0FFF_FFFC,
+                Words::read_little_word(key, 8) & 0x0FFF_FFFC,
+                Words::read_little_word(key, 12) & 0x0FFF_FFFC,
+            ],
+            mask = map(0..3, (index) -> Words::read_little_word(key, 16 + (index * 4))),
+            block = map(0..15, (_) -> 0),
+            held = 0,
+        }
+    } $ {
+        public
+    }
+
+    take_low_word(sum: secret u64) = secret u32 -> wrap(sum, u32)
+
+    take_block(
+        change sum: Sum,
+        factor: secret [KeyWord; 4],
+        block: secret [u8; 16],
+        end: u32,
+    ) = none ? end <= 1 {
+        [factor_0, factor_1, factor_2, factor_3] = factor
+        folded_1: secret FoldedWord = factor_1 + (factor_1 >> 2)
+        folded_2: secret FoldedWord = factor_2 + (factor_2 >> 2)
+        folded_3: secret FoldedWord = factor_3 + (factor_3 >> 2)
+        added_0: secret u64 = sum.words[0] + Words::read_little_word(block, 0)
+        added_1: secret u64 = sum.words[1] + Words::read_little_word(block, 4) + (added_0 >> 32)
+        added_2: secret u64 = sum.words[2] + Words::read_little_word(block, 8) + (added_1 >> 32)
+        added_3: secret u64 = sum.words[3] + Words::read_little_word(block, 12) + (added_2 >> 32)
+        total_4: secret u32 = sum.top + end + (added_3 >> 32)
+        total_0 = take_low_word(added_0)
+        total_1 = take_low_word(added_1)
+        total_2 = take_low_word(added_2)
+        total_3 = take_low_word(added_3)
+
+        product_0: secret u64 = ((total_0 * factor_0) + (total_1 * folded_3) +
+            (total_2 * folded_2) + (total_3 * folded_1))
+
+        product_1: secret u64 = ((total_0 * factor_1) + (total_1 * factor_0) +
+            (total_2 * folded_3) + (total_3 * folded_2) + (total_4 * folded_1) + (product_0 >> 32))
+
+        product_2: secret u64 = ((total_0 * factor_2) + (total_1 * factor_1) +
+            (total_2 * factor_0) + (total_3 * folded_3) + (total_4 * folded_2) + (product_1 >> 32))
+
+        product_3: secret u64 = ((total_0 * factor_3) + (total_1 * factor_2) +
+            (total_2 * factor_1) + (total_3 * factor_0) + (total_4 * folded_3) + (product_2 >> 32))
+
+        product_4: secret u64 = (total_4 * factor_0) + (product_3 >> 32)
+        over: secret u64 = (product_4 >> 2) * 5
+        settled_0: secret u64 = take_low_word(product_0) + over
+        settled_1: secret u64 = take_low_word(product_1) + (settled_0 >> 32)
+        settled_2: secret u64 = take_low_word(product_2) + (settled_1 >> 32)
+        settled_3: secret u64 = take_low_word(product_3) + (settled_2 >> 32)
+        sum.words[0] = take_low_word(settled_0)
+        sum.words[1] = take_low_word(settled_1)
+        sum.words[2] = take_low_word(settled_2)
+        sum.words[3] = take_low_word(settled_3)
+        sum.top = wrap((product_4 & 3) + (settled_3 >> 32), u32)
+    }
+
+    take_byte(change mac: MAC, byte: secret u8) = none {
+        mac.block[mac.held] = byte
+
+        mac.held = when mac.held {
+            15 -> {
+                take_block(mac.sum, mac.factor, mac.block, 1)
+                0
+            }
+            held -> held + 1
+        }
+    }
+
+    @function """
+    Adds bytes to a code.
+    """
+    add(change mac: MAC, message: secret [u8; ..1_073_741_824]) = none {
+        first: usize = min([length(message), (16 - mac.held) & 15])
+        each(message[0..(first - 1)], (byte) -> take_byte(mac, byte))
+        blocks: usize = (length(message) - first) / 16
+
+        for number in 0..(blocks - 1) {
+            start: usize = first + (number * 16)
+            take_block(mac.sum, mac.factor, message[start..(start + 15)], 1)
+        }
+
+        for byte in message[(first + (blocks * 16))..(length(message) - 1)] {
+            take_byte(mac, byte)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Fills the block that is not full with zeros, as ChaCha20-Poly1305 does between its parts.
+    """
+    fill(change mac: MAC) = none {
+        for _ in 1..15 {
+            when mac.held {
+                0 -> none
+                _ -> take_byte(mac, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    take_last_block(change mac: MAC) = none {
+        mac.block[mac.held] = 1
+
+        for index in (mac.held + 1)..15 {
+            mac.block[index] = 0
+        }
+
+        take_block(mac.sum, mac.factor, mac.block, 0)
+    }
+
+    @function """
+    Ends a code and gives its 16 bytes.
+    """
+    finish(take mac: MAC) = secret [u8; 16] {
+        when mac.held {
+            0 -> none
+            _ -> take_last_block(mac)
+        }
+
+        raised_0: secret u64 = mac.sum.words[0] + 5
+        raised_1: secret u64 = mac.sum.words[1] + (raised_0 >> 32)
+        raised_2: secret u64 = mac.sum.words[2] + (raised_1 >> 32)
+        raised_3: secret u64 = mac.sum.words[3] + (raised_2 >> 32)
+        passed = Secrets::make_mask(mac.sum.top + (raised_3 >> 32) >= 4)
+        kept = passed ^ 0xFFFF_FFFF
+
+        masked_0: secret u64 = (((mac.sum.words[0] & kept) | (take_low_word(raised_0) & passed)) +
+            mac.mask[0])
+
+        masked_1: secret u64 = (((mac.sum.words[1] & kept) | (take_low_word(raised_1) & passed)) +
+            mac.mask[1] + (masked_0 >> 32))
+
+        masked_2: secret u64 = (((mac.sum.words[2] & kept) | (take_low_word(raised_2) & passed)) +
+            mac.mask[2] + (masked_1 >> 32))
+
+        masked_3: secret u64 = (((mac.sum.words[3] & kept) | (take_low_word(raised_3) & passed)) +
+            mac.mask[3] + (masked_2 >> 32))
+
+        var code: secret [u8; 16] = map(0..15, (_) -> 0)
+        Words::put_little_word(code, 0, take_low_word(masked_0))
+        Words::put_little_word(code, 4, take_low_word(masked_1))
+        Words::put_little_word(code, 8, take_low_word(masked_2))
+        Words::put_little_word(code, 12, take_low_word(masked_3))
+
+        code
+    } $ {
+        public
+    }
+}

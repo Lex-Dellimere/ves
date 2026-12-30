@@ -1,0 +1,219 @@
+@module """
+Serial ports, one byte at a time. A byte has 8 bits, and with start no parity and one stop bit. Each
+direction has a buffer of 32 bytes in the port.
+
+    owns port: UART = Board::console
+    owns clock: Clock = serial_clock
+
+    on start {
+        port = UART::start(port, clock, 115_200)
+        _ = UART::send_text(port, "ready\r\n")
+    }
+"""
+module UART {
+    @type """
+    The bit behind the 8 bits of a byte that makes the count of ones even or odd.
+    """
+    type Parity: choice -> u8 {
+        NoParity
+        Even
+        Odd
+    } $ {
+        public
+    }
+
+    @type """
+    How a byte stands on the line, such as Form { parity = Even, stop_bits = 1 } for Modbus.
+    """
+    type Form: record {
+        parity: Parity
+        stop_bits: u8 ? 1..2
+    } $ {
+        public
+    }
+
+    @doc """
+    No parity and one stop bit.
+    """
+    usual: Form = Form { parity = NoParity, stop_bits = 1 } $ {
+        public
+    }
+
+    @function """
+    Turns a port on in both directions, with the usual form of a byte. The divider counts in 64ths
+    and is rounded to the nearest one, so at 150 MHz the speed is right within 0.02 percent up to
+    921,600 baud.
+    """
+    start(take port: UART in Off, clock: Clock, baud: u32) = UART in On ? baud > 0 {
+        start_with(port, clock, baud, usual)
+    } $ {
+        public
+    }
+
+    @function """
+    Does what start does, with another form of a byte.
+    """
+    start_with(
+        take port: UART in Off,
+        clock: Clock,
+        baud: u32,
+        form: Form,
+    ) = UART in On ? baud > 0 {
+        quadruple: u64 = Clock::hertz(clock) * 4
+        steps: u64 = (quadruple + baud / 2) / baud
+        port.divider = clamp(steps / 64, u16)
+        port.divider_part = wrap(steps, u8) & 63
+
+        port.form = UARTForm {
+            send_break = false,
+            parity = form.parity != NoParity,
+            even_parity = form.parity == Even,
+            two_stop_bits = form.stop_bits == 2,
+            buffers = true,
+            width = 3,
+        }
+
+        port.levels.receive = 0
+        port.control.transmit = true
+        port.control.receive = true
+        port.control.enable = true
+
+        port
+    } $ {
+        public
+    }
+
+    @function """
+    Sends a byte. It gives false when the port does not transmit, or the buffer of 32 bytes stayed
+    full for 1,500,000 cycles, 10 ms at 150 MHz, which is longer than a byte takes at 1200 bits per
+    second.
+    """
+    send(change port: UART in On, byte: u8) = bool {
+        when port.control.transmit {
+            true -> none
+            false -> ret false
+        }
+
+        when wait not port.status.send_full within 1_500_000 cycles {
+            Done(_) -> {
+                port.outgoing = byte
+                true
+            }
+            Late -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends bytes in order. It stops and gives false at the first one that can't go out.
+    """
+    send_text(change port: UART in On, message: [u8; ..256]) = bool {
+        for byte in message {
+            when send(port, byte) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Waits up to 1,500,000 cycles for a byte.
+    """
+    receive(change port: UART in On) = Waited<untrusted u8> {
+        when wait not port.status.receive_empty within 1_500_000 cycles {
+            Done(_) -> Done(port.data)
+            Late -> Late
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether send has room for a byte now, so it won't wait.
+    """
+    has_room(port: UART in On) = bool {
+        not port.status.send_full
+    } $ {
+        public
+    }
+
+    @function """
+    Lets the port ask for an interrupt when 4 bytes have come in, and when fewer wait and the line
+    has been quiet for the time of 32 bits. The reactor then takes the bytes in its reaction on the
+    interrupt line of the port, all of them or one at a time.
+    """
+    listen(change port: UART in On) = none {
+        port.interrupts.receive = true
+        port.interrupts.quiet = true
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the next byte that has come in, or gives Nothing at once when there is none. A damaged
+    byte comes like any other.
+    """
+    take_byte(change port: UART in On) = Maybe<untrusted u8> {
+        when port.status.receive_empty {
+            true -> Nothing
+            false -> Some(port.data)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a byte is still on its way out, its last stop bit included. A driver of a line
+    with two wires, such as RS-485, lets the line go when it gives false.
+    """
+    is_sending(port: UART in On) = bool {
+        port.status.busy
+    } $ {
+        public
+    }
+
+    @type """
+    What went wrong on the line. lost means that bytes came while 32 others waited for the program.
+    damaged means a byte without its stop bit or with the wrong parity, from noise, another speed or
+    a line that was cut.
+    """
+    type Trouble: record {
+        lost: bool
+        damaged: bool
+    } $ {
+        public
+    }
+
+    @function """
+    Tells what went wrong since the last call. For a program that runs on other boards too, ask
+    before take_byte.
+    """
+    trouble(change port: UART in On) = Trouble {
+        lost = port.events.overrun
+        is_broken = port.events.framing_error or port.events.line_break
+        damaged = is_broken or port.events.parity_error
+
+        when lost {
+            true -> port.forget.overrun = true
+            false -> none
+        }
+
+        when damaged {
+            true -> {
+                port.forget.framing_error = true
+                port.forget.parity_error = true
+                port.forget.line_break = true
+            }
+            false -> none
+        }
+
+        Trouble { lost = lost, damaged = damaged }
+    } $ {
+        public
+    }
+}

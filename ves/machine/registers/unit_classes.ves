@@ -1,0 +1,258 @@
+module Machine::Registers::UnitClasses {
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Liveness
+    use Machine::Secrecy::SecretCalls
+    use Machine::Registers::Shape
+    use Work
+
+    most_rounds: usize = 8
+
+    address_weight: i32 = 1_000_000
+
+    find(change work: Work::Tables) = bool {
+        when not has_floats(work) or SecretCalls::holds(work, work.shape.function) {
+            true -> ret false
+            false -> none
+        }
+
+        for index in 1..length(work.shape.values) {
+            place: u32 = wrap(index -% 1, u32)
+            is_float = is_sum(operation_of(work, place).kind)
+            work.shape.values[place].in_unit = is_float and is_free(work, place)
+        }
+
+        _ = for _ in 1..most_rounds, reduce has_changed: bool = true {
+            when has_changed {
+                true -> vote(work)
+                false -> ret forget_far_numbers(work)
+            }
+        }
+
+        forget_far_numbers(work)
+    } $ {
+        public
+    }
+
+    forget_far_numbers(change work: Work::Tables) = bool {
+        for index in 1..length(work.shape.values) {
+            place = index -% 1
+            value = work.shape.values[place]
+            is_number = operation_of(work, wrap(place, u32)).kind == Constant
+            is_far = value.role == Plain and value.crosses_call and is_number
+
+            when is_far and work.shape.votes[place] > 0 {
+                true -> {
+                    work.shape.values[place].role = Fixed
+                    work.shape.values[place].uses = 0
+                }
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    operation_of(work: Work::Tables, index: u32) = Program::Operation {
+        work.program.operations[work.shape.first +% index]
+    }
+
+    is_sum(kind: Program::OperationKind) = bool {
+        when kind {
+            FloatAdd -> true
+            FloatSubtract -> true
+            FloatMultiply -> true
+            FloatDivide -> true
+            FloatRoot -> true
+            FloatFromInteger -> true
+            _ -> false
+        }
+    }
+
+    has_floats(work: Work::Tables) = bool {
+        for index in 1..length(work.shape.values) {
+            place: u32 = wrap(index -% 1, u32)
+            kind = operation_of(work, place).kind
+            is_float = is_sum(kind) or kind == FloatCompare or kind == FloatToInteger
+
+            when is_float and work.shape.values[place].role != Dropped {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    may_move(work: Work::Tables, held: Program::Operation) = bool {
+        when held.kind {
+            Merge -> true
+            Select -> true
+            Constant -> true
+            Parameter -> true
+            Load -> held.second == 4 and not held.device
+            XorBits -> turns_sign(work, held)
+            _ -> false
+        }
+    }
+
+    turns_sign(work: Work::Tables, held: Program::Operation) = bool {
+        mask = work.program.operations[Shape::source(work, held.second)]
+
+        mask.kind == Constant and mask.constant == 0x8000_0000 and held.width == 4
+    } $ {
+        public
+    }
+
+    is_free(work: Work::Tables, index: u32) = bool {
+        value = work.shape.values[index]
+
+        value.role == Plain and not value.crosses_call
+    }
+
+    is_open(work: Work::Tables, index: u32) = bool {
+        is_free(work, index) and may_move(work, operation_of(work, index))
+    }
+
+    vote(change work: Work::Tables) = bool {
+        Bounded::clear(work.shape.votes)
+        each(work.shape.values, (_) -> Bounded::append(work.shape.votes, 0))
+
+        for index in 1..length(work.shape.values) {
+            when work.shape.values[index -% 1].role {
+                Plain -> read(work, wrap(index -% 1, u32))
+                Joined -> read(work, wrap(index -% 1, u32))
+                _ -> none
+            }
+        }
+
+        count_votes(work)
+    }
+
+    count_votes(change work: Work::Tables) = bool {
+        for index in 1..length(work.shape.values), reduce has_changed: bool = false {
+            place: u32 = wrap(index -% 1, u32)
+            is_chosen = work.shape.values[place].in_unit or work.shape.votes[place] <= 0
+
+            when not is_chosen and is_open(work, place) {
+                true -> {
+                    work.shape.values[place].in_unit = true
+
+                    true
+                }
+                false -> has_changed
+            }
+        }
+    }
+
+    weight_at(work: Work::Tables, block: u32) = i32 {
+        depth = work.shape.places[Shape::block_index(work, block)].depth
+
+        wrap(Liveness::weight_of(depth), i32)
+    }
+
+    add(change work: Work::Tables, operand: u32, weight: i32) = none {
+        when operand {
+            0 -> ret
+            _ -> none
+        }
+
+        index = Shape::index_of(work, Shape::source(work, operand))
+        work.shape.votes[index] = work.shape.votes[index] +| weight
+    }
+
+    pull_of(work: Work::Tables, index: u32, weight: i32) = i32 {
+        when (work.shape.values[index].in_unit, is_open(work, index)) {
+            (true, _) -> weight
+            (false, true) -> 0
+            (false, false) -> 0 -% weight
+        }
+    }
+
+    join(change work: Work::Tables, index: u32, operand: u32, weight: i32) = none {
+        value = Shape::index_of(work, Shape::source(work, operand))
+        add(work, operand, pull_of(work, index, weight))
+
+        when operation_of(work, value).kind == Constant {
+            true -> ret
+            false -> none
+        }
+
+        work.shape.votes[index] = work.shape.votes[index] +| pull_of(work, value, weight)
+    }
+
+    read(change work: Work::Tables, index: u32) = none {
+        held = operation_of(work, index)
+        weight = weight_at(work, work.shape.values[index].home)
+
+        when held.kind {
+            FloatAdd -> read_both(work, held, weight)
+            FloatSubtract -> read_both(work, held, weight)
+            FloatMultiply -> read_both(work, held, weight)
+            FloatDivide -> read_both(work, held, weight)
+            FloatCompare -> read_both(work, held, weight)
+            FloatToInteger -> add(work, held.first, weight)
+            FloatRoot -> add(work, held.first, weight)
+            FloatFromInteger -> none
+            Merge -> read_ways(work, index, held)
+            Select -> {
+                join(work, index, held.second, weight)
+
+                join(work, index, held.third, weight)
+            }
+            Load -> add(work, held.first, 0 -% address_weight)
+            Store -> add(work, held.first, 0 -% address_weight)
+            XorBits -> when turns_sign(work, held) {
+                true -> join(work, index, held.first, weight)
+                false -> read_plain(work, held, weight)
+            }
+            Parameter -> add(work, work.shape.first +% index, 0 -% weight)
+            Constant -> none
+            StaticAddress -> none
+            FrameAddress -> none
+            Jump -> none
+            Unreachable -> none
+            Call -> read_list(work, held, weight)
+            Native -> read_list(work, held, weight)
+            Instruction -> read_list(work, held, weight)
+            VectorLoop -> read_list(work, held, weight)
+            _ -> read_plain(work, held, weight)
+        }
+    }
+
+    read_both(change work: Work::Tables, held: Program::Operation, weight: i32) = none {
+        add(work, held.first, weight)
+        add(work, held.second, weight)
+    }
+
+    read_plain(change work: Work::Tables, held: Program::Operation, weight: i32) = none {
+        add(work, held.first, 0 -% weight)
+
+        when Reading::reads(held.kind).second {
+            true -> add(work, held.second, 0 -% weight)
+            false -> none
+        }
+    }
+
+    read_list(change work: Work::Tables, held: Program::Operation, weight: i32) = none {
+        for index in 1..held.second {
+            add(work, work.program.operands[(held.first +% index) -% 1], 0 -% weight)
+        }
+    }
+
+    read_ways(change work: Work::Tables, index: u32, held: Program::Operation) = none {
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+
+            when block != 0 and work.shape.places[Shape::block_index(work, block)].reached {
+                true -> {
+                    weight = weight_at(work, block)
+
+                    join(work, index, work.program.operands[place +% 1], weight)
+                }
+                false -> none
+            }
+        }
+    }
+}

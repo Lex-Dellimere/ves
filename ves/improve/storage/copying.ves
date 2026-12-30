@@ -1,0 +1,515 @@
+module Improve::Storage::Copying {
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::HotBlocks
+    use Improve::Flow::Inlining
+    use Improve::Flow::Joins
+    use Improve::Flow::State
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Kept::Origins
+    use Work
+
+    write(change work: Work::Tables, function: u32) = none {
+        held = work.program.functions[function]
+        work.improve.function = function
+        work.improve.first_block = held.block_start
+        work.improve.block_count = held.block_count
+        Graph::read(work)
+        HotBlocks::find(work)
+        work.improve.first_operation = length(work.program.operations)
+        first_block: u32 = length(work.program.blocks)
+        first_slot: u32 = length(work.program.slots)
+        Bounded::clear(work.improve.values)
+        Bounded::clear(work.improve.starts)
+        Bounded::clear(work.improve.stops)
+        Bounded::clear(work.improve.merges)
+        Bounded::clear(work.improve.results)
+        work.building = Builder::nowhere
+        work.improve.nothing = Folding::number(work, 0, false)
+        body = open_body(work, held, 0, 0)
+        copy_parameters(work, body)
+        each(work.improve.order, (block) -> copy_block(work, body, block))
+        fill_merges(work)
+        start = start_of(work, body, held.first_block)
+        work.program.functions[function].first_block = start
+        work.program.functions[function].first_operation = work.improve.first_operation
+        work.program.functions[function].block_start = first_block
+        work.program.functions[function].first_slot = first_slot
+        slots: u32 = wrap(length(work.program.slots) -| first_slot, u32)
+        work.program.functions[function].slot_count = slots
+        close(work)
+    } $ {
+        public
+    }
+
+    close(change work: Work::Tables) = none {
+        function = work.improve.function
+        held = work.program.functions[function]
+        operations = length(work.program.operations) -| held.first_operation
+        blocks = length(work.program.blocks) -| held.block_start
+        work.program.functions[function].operation_count = wrap(operations, u32)
+        work.program.functions[function].block_count = wrap(blocks, u32)
+    } $ {
+        public
+    }
+
+    copy_parameters(change work: Work::Tables, body: State::Body) = none {
+        work.building.block = start_of(work, body, body.source.first_block)
+
+        for index in 1..body.source.operation_count {
+            at = body.source.first_operation +% index -% 1
+            held = work.program.operations[at]
+
+            when held.kind {
+                Parameter -> {
+                    work.building.node = held.node
+                    work.building.word = held.word
+                    to = Builder::emit(work, held)
+                    keep(work, body, at, to)
+                }
+                _ -> none
+            }
+        }
+    }
+
+    open_body(
+        change work: Work::Tables,
+        source: Program::Function,
+        after: u32,
+        call: u32,
+    ) = State::Body {
+        body = State::Body {
+            source = source,
+            values = length(work.improve.values),
+            blocks = length(work.improve.starts),
+            slots = length(work.program.slots),
+            after = after,
+            call = call,
+        }
+
+        each(1..source.operation_count, (_) -> Bounded::append(work.improve.values, 0))
+
+        for _ in 1..source.block_count {
+            Bounded::append(work.improve.starts, 0)
+            Bounded::append(work.improve.stops, 0)
+        }
+
+        for index in 1..source.slot_count {
+            slot = work.program.slots[source.first_slot +% index -% 1]
+            Bounded::append(work.program.slots, slot)
+        }
+
+        body
+    }
+
+    start_of(change work: Work::Tables, body: State::Body, block: u32) = u32 {
+        index = (block -% body.source.block_start) +% body.blocks
+
+        when work.improve.starts[index] {
+            0 -> {
+                made = Builder::new_block(work)
+                work.improve.starts[index] = made
+                made
+            }
+            held -> held
+        }
+    }
+
+    copy_block(change work: Work::Tables, body: State::Body, block: u32) = none {
+        made = start_of(work, body, block)
+        work.building.block = made
+        work.program.blocks[made].keeps_limits = work.program.blocks[block].keeps_limits
+        first = work.program.blocks[block].first
+
+        when body.after {
+            0 -> HotBlocks::enter(work, block)
+            _ -> none
+        }
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> {
+                    index = (block -% body.source.block_start) +% body.blocks
+                    work.improve.stops[index] = work.building.block
+
+                    ret
+                }
+                _ -> none
+            }
+
+            var held: Program::Operation = work.program.operations[at]
+            source = held
+            held.node = Origins::paste(work, body.call, source)
+            work.building.node = held.node
+            work.building.word = held.word
+            copy_operation(work, body, at, held)
+            held.next
+        }
+    }
+
+    keep(change work: Work::Tables, body: State::Body, from: u32, to: u32) = none {
+        work.improve.values[(from -% body.source.first_operation) +% body.values] = to
+    }
+
+    copied(change work: Work::Tables, body: State::Body, value: u32) = u32 {
+        index = (value -% body.source.first_operation) +% body.values
+
+        when work.improve.values[index] {
+            0 -> none
+            held -> ret held
+        }
+
+        held = work.program.operations[value]
+
+        made = when held.kind {
+            Constant -> Folding::number(work, held.constant, held.negative)
+            FrameAddress -> {
+                var moved: Program::Operation = held
+                distance = held.constant -% body.source.first_slot
+                moved.constant = distance +% body.slots
+                Folding::float(work, moved)
+            }
+            _ -> Folding::float(work, held)
+        }
+
+        work.improve.values[index] = made
+
+        made
+    }
+
+    copy_operation(
+        change work: Work::Tables,
+        body: State::Body,
+        number: u32,
+        held: Program::Operation,
+    ) = none {
+        var made: Program::Operation = held
+
+        when held.kind {
+            Constant -> ret
+            StaticAddress -> ret
+            FrameAddress -> ret
+            Parameter -> ret
+            Merge -> {
+                made.first = open_ways(work, held.second)
+                to = Builder::emit(work, made)
+                keep(work, body, number, to)
+
+                Bounded::append(
+                    work.improve.merges,
+                    State::Copied { from = number, to = to, body = body },
+                )
+
+                ret
+            }
+            Jump -> made.first = start_of(work, body, held.first)
+            Branch -> {
+                made.first = copied(work, body, held.first)
+
+                when Folding::is_number(work, made.first) {
+                    true -> {
+                        jump_known(work, body, held, made.first)
+
+                        ret
+                    }
+                    false -> none
+                }
+
+                made.second = start_of(work, body, held.second)
+                made.third = start_of(work, body, held.third)
+            }
+            Known -> {
+                made.first = copied(work, body, held.first)
+                made.second = 0
+            }
+            Return -> when body.after {
+                0 -> copy_operands(work, body, made)
+                _ -> {
+                    give_result(work, body, held)
+
+                    ret
+                }
+            }
+            Call -> when Inlining::fits(work, held) {
+                true -> {
+                    copy_callee(work, body, number, held)
+
+                    ret
+                }
+                false -> copy_operands(work, body, made)
+            }
+            _ -> copy_operands(work, body, made)
+        }
+
+        Folding::put_number_last(work, made)
+        simpler = Folding::simpler(work, made)
+
+        keep(
+            work,
+            body,
+            number,
+            when simpler {
+                0 -> Builder::emit(work, made)
+                _ -> simpler
+            },
+        )
+    }
+
+    give_result(change work: Work::Tables, body: State::Body, held: Program::Operation) = none {
+        value = copied_given(work, body, held.first)
+
+        Bounded::append(
+            work.improve.results,
+            State::Result { block = work.building.block, value = value },
+        )
+
+        jump_to(work, body.after)
+    }
+
+    jump_to(change work: Work::Tables, block: u32) = none {
+        var made: Program::Operation = Program::empty
+        made.kind = Jump
+        made.first = block
+        _ = Builder::emit(work, made)
+    }
+
+    copy_callee(
+        change work: Work::Tables,
+        body: State::Body,
+        number: u32,
+        held: Program::Operation,
+    ) = none {
+        callee = work.program.functions[held.constant]
+        Joins::note(work, wrap(held.constant, u32))
+        after = Builder::new_block(work)
+        inner = open_body(work, callee, after, held.node)
+        give_arguments(work, body, inner, held)
+        start = start_of(work, inner, callee.first_block)
+        jump_to(work, start)
+        results: u32 = length(work.improve.results)
+
+        _ = for _ in 1..10_000_000, reduce block: u32 = callee.first_block {
+            when block {
+                0 -> {
+                    work.building.block = after
+                    work.building.node = held.node
+                    work.building.word = held.word
+                    take_results(work, body, number, held, results)
+
+                    ret
+                }
+                _ -> none
+            }
+
+            copy_block(work, inner, block)
+            work.program.blocks[block].next
+        }
+    } $ {
+        depth 32
+    }
+
+    give_arguments(
+        change work: Work::Tables,
+        body: State::Body,
+        inner: State::Body,
+        call: Program::Operation,
+    ) = none {
+        first = work.program.blocks[inner.source.first_block].first
+
+        _ = for _ in 1..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+
+            when held.kind {
+                Parameter -> {
+                    place = call.first +% wrap(held.constant, u32)
+                    given = copied(work, body, work.program.operands[place])
+
+                    kept = when held.is_secret {
+                        true -> closed(work, given)
+                        false -> given
+                    }
+
+                    keep(work, inner, at, kept)
+                }
+                _ -> none
+            }
+
+            held.next
+        }
+    }
+
+    closed(change work: Work::Tables, given: u32) = u32 {
+        value = Builder::closed(work, given)
+
+        when value {
+            ^given -> none
+            _ -> work.program.operations[value].second = 0
+        }
+
+        value
+    }
+
+    take_results(
+        change work: Work::Tables,
+        body: State::Body,
+        number: u32,
+        held: Program::Operation,
+        first: u32,
+    ) = none {
+        count: u32 = wrap(length(work.improve.results) -| first, u32)
+
+        value = when count {
+            0 -> work.improve.nothing
+            1 -> work.improve.results[first].value
+            _ -> when work.improve.results[first].value {
+                0 -> 0
+                _ -> merge_results(work, held, first, count)
+            }
+        }
+
+        Bounded::shorten(work.improve.results, first)
+        keep(work, body, number, value)
+    }
+
+    merge_results(
+        change work: Work::Tables,
+        held: Program::Operation,
+        first: u32,
+        count: u32,
+    ) = u32 {
+        ways = open_ways(work, count)
+
+        for index in 1..count {
+            result = work.improve.results[first +% index -% 1]
+            place = ways +% ((index -% 1) *% 2)
+            work.program.operands[place] = result.block
+            work.program.operands[place +% 1] = result.value
+        }
+
+        var made: Program::Operation = held
+        made.kind = Merge
+        made.first = ways
+        made.second = count
+        made.third = 0
+        made.constant = 0
+
+        Builder::emit(work, made)
+    }
+
+    jump_known(
+        change work: Work::Tables,
+        body: State::Body,
+        held: Program::Operation,
+        condition: u32,
+    ) = none {
+        target = when Folding::bits_of(work, condition) {
+            0 -> held.third
+            _ -> held.second
+        }
+
+        var made: Program::Operation = Program::empty
+        made.kind = Jump
+        made.first = start_of(work, body, target)
+        _ = Builder::emit(work, made)
+    }
+
+    copied_given(change work: Work::Tables, body: State::Body, value: u32) = u32 {
+        when value {
+            0 -> 0
+            _ -> copied(work, body, value)
+        }
+    }
+
+    copy_operands(
+        change work: Work::Tables,
+        body: State::Body,
+        change made: Program::Operation,
+    ) = none {
+        reads = Reading::reads(made.kind)
+
+        when reads.many {
+            true -> {
+                first: u32 = length(work.program.operands)
+
+                for index in 1..made.second {
+                    value = work.program.operands[made.first +% index -% 1]
+                    given = copied(work, body, value)
+                    Bounded::append(work.program.operands, given)
+                }
+
+                made.first = first
+
+                ret
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> made.first = copied_given(work, body, made.first)
+            false -> none
+        }
+
+        when reads.second {
+            true -> made.second = copied_given(work, body, made.second)
+            false -> none
+        }
+
+        when reads.third {
+            true -> made.third = copied_given(work, body, made.third)
+            false -> none
+        }
+    }
+
+    open_ways(change work: Work::Tables, count: u32) = u32 {
+        first: u32 = length(work.program.operands)
+
+        for _ in 1..count {
+            Bounded::append(work.program.operands, 0)
+            Bounded::append(work.program.operands, 0)
+        }
+
+        first
+    } $ {
+        public
+    }
+
+    fill_merges(change work: Work::Tables) = none {
+        for index in 0..(length(work.improve.merges) - 1) {
+            merged = work.improve.merges[index]
+            held = work.program.operations[merged.from]
+            first = work.program.operations[merged.to].first
+
+            for way in 1..held.second {
+                distance = (way -% 1) *% 2
+                fill_way(work, merged.body, held.first +% distance, first +% distance)
+            }
+        }
+    }
+
+    fill_way(change work: Work::Tables, body: State::Body, from: u32, to: u32) = none {
+        block = work.program.operands[from]
+
+        when block {
+            0 -> ret
+            _ -> none
+        }
+
+        stop = work.improve.stops[(block -% body.source.block_start) +% body.blocks]
+
+        when stop {
+            0 -> ret
+            _ -> none
+        }
+
+        value = copied(work, body, work.program.operands[from +% 1])
+        work.program.operands[to] = stop
+        work.program.operands[to +% 1] = value
+    }
+}

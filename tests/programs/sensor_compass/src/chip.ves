@@ -1,0 +1,239 @@
+@module """
+A QMC5883L, a QMC5883P, and a chip that has the address of the first and is no compass.
+"""
+module Chip {
+    use Sensor::Field
+    use Sensor::Order
+    use Time
+
+    type Kind: choice -> u8 {
+        L
+        P
+        Strange
+    } $ {
+        public
+    }
+
+    @type """
+    field is what lies along X, Y and Z of the chip. writes counts the orders that change it.
+    """
+    type Chip: record {
+        kind: Kind
+        is_there: bool
+        mode: u8
+        range: u8
+        signs: u8
+        since: Time::Moment
+        has_value: bool
+        field: Field::Field
+        writes: u32
+    } $ {
+        public
+    }
+
+    make_chip(kind: Kind) = Chip {
+        Chip {
+            kind = kind,
+            is_there = true,
+            mode = 0,
+            range = 0,
+            signs = 0,
+            since = 0,
+            has_value = false,
+            field = [20.0, -5.0, 45.0],
+            writes = 0,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    What a loss of power and a restart leave.
+    """
+    forget_all(change chip: Chip) = none {
+        chip.mode = 0
+        chip.range = 0
+        chip.signs = 0
+        chip.has_value = false
+    } $ {
+        public
+    }
+
+    find_address(kind: Kind) = u8 {
+        when kind {
+            P -> 0x2C
+            _ -> 0x0D
+        }
+    }
+
+    @function """
+    Does what an order asks, as the chip and its bus do.
+    """
+    obey(change chip: Chip, address: u8, order: Order::Order, now: Time::Moment) = Order::Answer {
+        measure(chip, now)
+
+        is_reached = chip.is_there and address == find_address(chip.kind)
+
+        when order {
+            Wait -> Unasked
+            _ -> when is_reached {
+                true -> carry_out(chip, order, now)
+                false -> Silent
+            }
+        }
+    } $ {
+        public
+    }
+
+    carry_out(change chip: Chip, order: Order::Order, now: Time::Moment) = Order::Answer {
+        when order {
+            Write([place, value]) -> {
+                write_register(chip, place, value, now)
+
+                Taken
+            }
+            Read(place) -> Heard(read_registers(chip, place.first))
+            _ -> Silent
+        }
+    }
+
+    is_measuring(chip: Chip) = bool -> (chip.mode & 0x03) == 0x01
+
+    find_pause(chip: Chip) = Time::Span {
+        when (chip.mode >> 2) & 0x03 {
+            0 -> 100
+            1 -> 20
+            2 -> 10
+            _ -> 5
+        }
+    }
+
+    measure(change chip: Chip, now: Time::Moment) = none {
+        when is_measuring(chip) and Time::is_over(chip.since, now, find_pause(chip)) {
+            true -> {
+                chip.since = chip.since +% find_pause(chip)
+                chip.has_value = true
+            }
+            false -> none
+        }
+    }
+
+    write_register(change chip: Chip, place: u8, value: u8, now: Time::Moment) = none {
+        chip.writes = chip.writes +% 1
+
+        when (chip.kind, place, value) {
+            (L, 0x0A, 0x80) -> forget_all(chip)
+            (L, 0x09, _) -> {
+                chip.range = (value >> 4) & 0x03
+                start(chip, value, now)
+            }
+            (P, 0x0B, 0x80) -> forget_all(chip)
+            (P, 0x0B, _) if value != 0x80 -> chip.range = (value >> 2) & 0x03
+            (P, 0x0A, _) -> start(chip, value, now)
+            (P, 0x29, _) -> chip.signs = value
+            _ -> none
+        }
+    }
+
+    start(change chip: Chip, mode: u8, now: Time::Moment) = none {
+        chip.mode = mode
+        chip.since = now
+    }
+
+    read_registers(change chip: Chip, first: u8) = Order::Bytes {
+        when (chip.kind, first) {
+            (Strange, _) -> fill(0x42)
+            (L, 0x0D) -> fill(0xFF)
+            (L, 0x06) -> fill(find_state(chip))
+            (L, 0x00) -> {
+                chip.has_value = false
+
+                find_measurement(chip)
+            }
+            (P, 0x00) -> fill(0x80)
+            (P, 0x09) -> {
+                state = find_state(chip)
+                chip.has_value = false
+
+                fill(state)
+            }
+            (P, 0x01) -> find_measurement(chip)
+            _ -> fill(0xEE)
+        }
+    }
+
+    fill(value: u8) = Order::Bytes -> map(0..23, (_) -> value)
+
+    type Steps: f32 ? 1.0..200.0
+
+    @function """
+    How many steps the chip counts for each microtesla.
+    """
+    find_steps(chip: Chip) = Steps {
+        when (chip.kind, chip.range) {
+            (P, 0) -> 10.0
+            (P, 1) -> 25.0
+            (P, 2) -> 37.5
+            (P, 3) -> 150.0
+            (L, 1) -> 30.0
+            _ -> 120.0
+        }
+    }
+
+    type Counts: f32 ? -300_000.0..300_000.0
+
+    find_state(chip: Chip) = u8 {
+        steps = find_steps(chip)
+
+        most: Counts = when chip.kind {
+            P -> 30_000.0
+            _ -> 32_767.0
+        }
+
+        is_beyond = any(chip.field, (part) -> part * steps > most or part * steps < 0.0 - most)
+
+        when (chip.has_value, is_beyond) {
+            (true, true) -> 0x03
+            (true, false) -> 0x01
+            (false, true) -> 0x02
+            (false, false) -> 0x00
+        }
+    }
+
+    @function """
+    The low byte of each axis comes first. Without its order for the signs, Y and Z of a QMC5883P
+    have the other one.
+    """
+    find_measurement(chip: Chip) = Order::Bytes {
+        steps = find_steps(chip)
+
+        map(
+            0..23,
+            (index) -> when index < 6 {
+                true -> find_byte(
+                    chip.field[min([index / 2, 2])] * steps * find_sign(chip, index),
+                    index,
+                )
+                false -> 0
+            },
+        )
+    }
+
+    type Sign: f32 ? -1.0..1.0
+
+    find_sign(chip: Chip, index: usize) = Sign {
+        when (chip.kind, chip.signs, index) {
+            (P, 0x00, 2..5) -> -1.0
+            _ -> 1.0
+        }
+    }
+
+    find_byte(counts: Counts, index: usize) = u8 {
+        word = clamp(counts, i16)
+
+        when index % 2 {
+            0 -> wrap(word, u8)
+            _ -> wrap(word >> 8, u8)
+        }
+    }
+}

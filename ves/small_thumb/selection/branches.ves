@@ -1,0 +1,205 @@
+module SmallThumb::Selection::Branches {
+    use IR::Program
+    use Machine::Registers::Shape
+    use SmallThumb::Selection::Islands
+    use SmallThumb::Selection::Spares
+    use SmallThumb::Selection::State
+    use SmallThumb::Selection::Flags
+    use Thumb::Encoding::Encoder
+    use Thumb::Selection::Jumps
+    use Thumb::Calls::Sites
+    use Thumb::Calls::Threads
+    use Work
+
+    form_of(change work: Work::Tables, number: usize) = State::Form {
+        when number < length(work.small_thumb.forms) {
+            true -> none
+            false -> Bounded::append(work.small_thumb.forms, NearJump)
+        }
+
+        work.small_thumb.forms[number]
+    }
+
+    call_shape(change work: Work::Tables) = none {
+        work.thumb.uses_link = true
+        Encoder::pair(work, 0xF000, 0xD000)
+    }
+
+    write_plain(change work: Work::Tables, form: State::Form) = none {
+        when form {
+            FarJump -> call_shape(work)
+            _ -> Encoder::half(work, 0xE000)
+        }
+
+        Islands::note_barrier(work)
+    }
+
+    write_condition(change work: Work::Tables, form: State::Form, code: u8) = none {
+        turned: u32 = ((code ^ 1) as u32) *% 256
+
+        when form {
+            NearJump -> Encoder::half(work, 0xD000 | ((code as u32) *% 256))
+            MiddleJump -> {
+                Encoder::half(work, 0xD000 | turned)
+                Encoder::half(work, 0xE000)
+            }
+            FarJump -> {
+                Encoder::half(work, 0xD001 | turned)
+                call_shape(work)
+            }
+        }
+    }
+
+    jump(change work: Work::Tables, target: u32, code: u8) = none {
+        Spares::give_back(work)
+        form = form_of(work, length(work.small_thumb.jumps))
+
+        Bounded::append(
+            work.small_thumb.jumps,
+            State::Jump {
+                at = length(work.image.code),
+                block = work.thumb.through[Shape::block_index(work, target)],
+                code = code,
+            },
+        )
+
+        when code {
+            ^Encoder::always -> write_plain(work, form)
+            _ -> write_condition(work, form, code)
+        }
+    } $ {
+        public
+    }
+
+    settle_jumps(change work: Work::Tables) = bool {
+        for (number, held) in enumerate(work.small_thumb.jumps), reduce all_fit: bool = true {
+            fits = settle_jump(work, number, held)
+
+            fits and all_fit
+        }
+    } $ {
+        public
+    }
+
+    settle_jump(change work: Work::Tables, number: usize, held: State::Jump) = bool {
+        form = work.small_thumb.forms[number]
+        target = work.thumb.blocks[held.block]
+        is_plain = held.code == Encoder::always
+
+        skipped: u32 = when is_plain or form == NearJump {
+            true -> 0
+            false -> 2
+        }
+
+        at = held.at +% skipped
+        distance = (target -% at) -% 4
+
+        fits = when form {
+            FarJump -> true
+            MiddleJump -> Sites::is_within(distance, 2048, 2046)
+            NearJump -> when is_plain {
+                true -> Sites::is_within(distance, 2048, 2046)
+                false -> Sites::is_within(distance, 256, 254)
+            }
+        }
+
+        when (fits, form == FarJump, is_plain or form == MiddleJump) {
+            (false, _, _) -> {
+                work.small_thumb.forms[number] = wider(form, is_plain)
+
+                ret false
+            }
+            (true, true, _) -> settle_far(work, at, distance)
+            (true, false, true) -> Sites::add_bits(work, at, (distance >> 1) & 0x7FF)
+            (true, false, false) -> Sites::add_bits(work, at, (distance >> 1) & 0xFF)
+        }
+
+        true
+    }
+
+    wider(form: State::Form, is_plain: bool) = State::Form {
+        when form == NearJump and not is_plain {
+            true -> MiddleJump
+            false -> FarJump
+        }
+    }
+
+    settle_far(change work: Work::Tables, at: u32, distance: u32) = none {
+        sign: u32 = (distance >> 24) & 1
+        first: u32 = ((distance >> 23) & 1) ^ sign ^ 1
+        second: u32 = ((distance >> 22) & 1) ^ sign ^ 1
+        lower: u32 = (distance >> 1) & 0x7FF
+        Sites::add_bits(work, at, (sign *% 0x400) | ((distance >> 12) & 0x3FF))
+        Sites::write_half(work, at +% 2, 0xD000)
+        Sites::add_bits(work, at +% 2, (first *% 0x2000) | (second *% 0x800) | lower)
+    }
+
+    go_back(change work: Work::Tables, target: u32) = none {
+        here: u32 = length(work.image.code)
+        distance = (target -% here) -% 4
+        Encoder::half(work, 0xE000 | ((distance >> 1) & 0x7FF))
+        Islands::note_barrier(work)
+    } $ {
+        public
+    }
+
+    jump_on(change work: Work::Tables, target: u32, next: u32) = none {
+        when Threads::is_next(work, target, next) {
+            true -> none
+            false -> jump(work, target, Encoder::always)
+        }
+    } $ {
+        public
+    }
+
+    is_same_way(work: Work::Tables, held: Program::Operation) = bool {
+        one = work.thumb.through[Shape::block_index(work, held.second)]
+
+        one == work.thumb.through[Shape::block_index(work, held.third)]
+    }
+
+    branch(change work: Work::Tables, held: Program::Operation, next: u32) = none {
+        when is_same_way(work, held) {
+            true -> {
+                jump_on(work, held.second, next)
+
+                ret
+            }
+            false -> none
+        }
+
+        code = Flags::test(work, held.first)
+
+        when Threads::is_next(work, held.second, next) {
+            true -> jump(work, held.third, code ^ 1)
+            false -> {
+                jump(work, held.second, code)
+                jump_on(work, held.third, next)
+            }
+        }
+    } $ {
+        public
+    }
+
+    fault_when(change work: Work::Tables, held: Program::Operation) = none {
+        code = Flags::test(work, held.first)
+        fault_code: u32 = wrap(held.constant, u32)
+        Spares::give_back(work)
+
+        when work.small_thumb.has_far_faults {
+            true -> {
+                Encoder::half(work, 0xD001 | (((code ^ 1) as u32) *% 256))
+                Islands::call_fault(work, fault_code, held.node)
+            }
+            false -> Islands::add_stub(work, code, fault_code, held.node)
+        }
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, function: u32) = none {
+        Jumps::call(work, function)
+    } $ {
+        public
+    }
+}

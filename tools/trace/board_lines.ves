@@ -1,0 +1,320 @@
+module Trace::BoardLines {
+    use Live::Session
+    use Trace::BoardTexts
+    use Trace::Traces
+
+    type Kind: choice -> u8 {
+        NoEvent
+        Input
+        Output
+        Register
+        End
+        Unknown
+    } $ {
+        public
+    }
+
+    type Line: record {
+        text: Bounded<u8, 4096>
+        is_cut: bool
+        time: u64
+        start: usize
+        kind: Kind
+        channel: u8
+    } $ {
+        public
+    }
+
+    no_line: Line = Line {
+        text = Bounded(),
+        is_cut = false,
+        time = 0,
+        start = 0,
+        kind = NoEvent,
+        channel = 0,
+    } $ {
+        public
+    }
+
+    channel_count: usize = 128 $ {
+        public
+    }
+
+    first_pulse: u8 = 32
+
+    first_port: u8 = 64
+
+    restarts: u8 = 80
+
+    is_digit(letter: u8) = bool {
+        when letter {
+            0x30..0x39 -> true
+            _ -> false
+        }
+    }
+
+    count_digits(text: Bounded<u8, 4096>, start: usize) = usize {
+        for at in start..(length(text) - 1) {
+            when is_digit(text[at]) {
+                true -> none
+                false -> ret at -| start
+            }
+        }
+
+        length(text) -| start
+    }
+
+    read_whole(text: Bounded<u8, 4096>, start: usize, count: usize) = u64 {
+        for number in 1..count, reduce total: u64 = 0 {
+            at = start +| (number -| 1)
+
+            when at < length(text) and is_digit(text[at]) {
+                true -> (total *| 10) +| (text[at] -| 0x30)
+                false -> total
+            }
+        }
+    }
+
+    read_part(text: Bounded<u8, 4096>, start: usize) = u64 {
+        for (number, unit) in enumerate(Traces::units), reduce rest: u64 = 0 {
+            at = start +| number
+
+            when at < length(text) and is_digit(text[at]) {
+                true -> rest +| (unit *| (text[at] -| 0x30))
+                false -> ret rest
+            }
+        }
+    }
+
+    take_time(change line: Line) = bool {
+        whole = count_digits(line.text, 0)
+        line.time = read_whole(line.text, 0, whole) *| 1_000_000_000
+        line.start = whole
+
+        when whole > 0 and whole < length(line.text) and line.text[whole] == 0x2E {
+            true -> {
+                line.time = line.time +| read_part(line.text, whole + 1)
+                line.start = whole +| 1 +| count_digits(line.text, whole + 1)
+            }
+            false -> none
+        }
+
+        when whole > 0 and line.start < length(line.text) and line.text[line.start] == 0x20 {
+            true -> {
+                line.start = line.start + 1
+                true
+            }
+            false -> false
+        }
+    }
+
+    find_word(line: Line, wanted: u32) = Bounded<u8, 64> {
+        var word: Bounded<u8, 64> = Bounded()
+        var number: u32 = 0
+
+        for at in line.start..(length(line.text) - 1) {
+            when line.text[at] {
+                0x20 -> number = number +| 1
+                letter -> when number == wanted and length(word) < 64 {
+                    true -> Bounded::append(word, letter)
+                    false -> none
+                }
+            }
+        }
+
+        word
+    } $ {
+        public
+    }
+
+    find_pin(line: Line) = u8 {
+        word = find_word(line, 1)
+
+        pin = for letter in word, reduce total: u8 = 0 {
+            when is_digit(letter) {
+                true -> (total *| 10) +| (letter -| 0x30)
+                false -> total
+            }
+        }
+
+        min([pin, 31])
+    }
+
+    find_port(name: Bounded<u8, 64>) = Maybe<u8> {
+        when Session::is_same(name, "USB") {
+            true -> ret Some(first_port)
+            false -> none
+        }
+
+        size = length(name)
+
+        number: u8 = when size {
+            0 -> ret Nothing
+            _ -> when is_digit(name[size - 1]) {
+                true -> (name[size - 1] -| 0x30) & 1
+                false -> 0
+            }
+        }
+
+        when Session::is_same(name, "UART0") or Session::is_same(name, "UART1") {
+            true -> ret Some(first_port +| 1 +| number)
+            false -> none
+        }
+
+        find_bus(name)
+    }
+
+    find_bus(name: Bounded<u8, 64>) = Maybe<u8> {
+        when Session::is_same(name, "SPI0.SSPDR") {
+            true -> ret Some(first_port +| 3)
+            false -> none
+        }
+
+        when Session::is_same(name, "SPI1.SSPDR") {
+            true -> ret Some(first_port +| 4)
+            false -> none
+        }
+
+        when Session::is_same(name, "I2C0.IC_DATA_CMD") {
+            true -> ret Some(first_port +| 5)
+            false -> none
+        }
+
+        when Session::is_same(name, "I2C1.IC_DATA_CMD") {
+            true -> Some(first_port +| 6)
+            false -> Nothing
+        }
+    }
+
+    is_port(channel: u8) = bool {
+        channel >= first_port and channel <= first_port + 2
+    } $ {
+        public
+    }
+
+    is_input(name: Bounded<u8, 64>) = bool {
+        is_level = Session::is_same(name, "drive") or Session::is_same(name, "voltage")
+        is_port = Session::is_same(name, "speed") or Session::is_same(name, "receive")
+
+        is_level or is_port
+    }
+
+    is_access(name: Bounded<u8, 64>) = bool {
+        is_whole = Session::is_same(name, "set") or Session::is_same(name, "read")
+        is_change = Session::is_same(name, "raise") or Session::is_same(name, "clear")
+
+        is_whole or is_change or Session::is_same(name, "flip")
+    }
+
+    find_kind(line: Line) = (Kind, u8) {
+        name = find_word(line, 0)
+
+        when is_input(name) {
+            true -> ret (Input, 0)
+            false -> none
+        }
+
+        when Session::is_same(name, "pin") {
+            true -> ret (Output, find_pin(line))
+            false -> none
+        }
+
+        when Session::is_same(name, "pulse") {
+            true -> ret (Output, first_pulse +| find_pin(line))
+            false -> none
+        }
+
+        when Session::is_same(name, "restart") {
+            true -> ret (Output, restarts)
+            false -> none
+        }
+
+        when Session::is_same(name, "end") {
+            true -> ret (End, 0)
+            false -> none
+        }
+
+        port = find_port(find_word(line, 1))
+
+        when Session::is_same(name, "send") {
+            true -> when port {
+                Some(channel) -> when BoardTexts::is_quoted(line.text, line.start) {
+                    true -> ret (Output, channel)
+                    false -> ret (Unknown, 0)
+                }
+                Nothing -> ret (Unknown, 0)
+            }
+            false -> none
+        }
+
+        when is_access(name) {
+            true -> none
+            false -> ret (Unknown, 0)
+        }
+
+        when (port, Session::is_same(name, "set")) {
+            (Some(channel), true) -> (Output, channel)
+            _ -> (Register, 0)
+        }
+    }
+
+    drop_last_spaces(change line: Line) = none {
+        size = for at in 0..(length(line.text) - 1), reduce size: usize = 0 {
+            when line.text[at] {
+                0x20 -> size
+                _ -> at + 1
+            }
+        }
+
+        Bounded::shorten(line.text, size)
+    }
+
+    settle(change line: Line) = none {
+        drop_last_spaces(line)
+
+        first: u8 = when length(line.text) {
+            0 -> 0x23
+            _ -> line.text[0]
+        }
+
+        when first {
+            0x23 -> {
+                line.kind = NoEvent
+
+                ret
+            }
+            _ -> none
+        }
+
+        (kind, channel) = when take_time(line) and not line.is_cut {
+            true -> find_kind(line)
+            false -> (Unknown, 0)
+        }
+
+        line.kind = kind
+        line.channel = channel
+    } $ {
+        public
+    }
+
+    clear(change line: Line) = none {
+        Bounded::clear(line.text)
+        line.is_cut = false
+    } $ {
+        public
+    }
+
+    add_letter(change line: Line, letter: u8) = none {
+        when letter {
+            0x0D -> ret
+            _ -> none
+        }
+
+        when length(line.text) < 4096 {
+            true -> Bounded::append(line.text, letter)
+            false -> line.is_cut = true
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,259 @@
+module Arm64::Plans::SecondOperands {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Immediates
+    use Arm64::Selection::Operands
+    use Arm64::Plans::Uses
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    type Second: record {
+        value: u32
+        bits: u32
+        extra: u32
+        is_extended: bool
+    } $ {
+        public
+    }
+
+    type Moved: record {
+        shift: Encoder::Shift
+        by: u32
+        value: u32
+        bits: u32
+    }
+
+    in_order(work: Work::Tables, operation: Program::Operation) = (u32, u32) {
+        when Operands::is_number(work, operation.first) {
+            true -> (operation.second, operation.first)
+            false -> (operation.first, operation.second)
+        }
+    } $ {
+        public
+    }
+
+    left_step(work: Work::Tables, held: Program::Operation) = u32 {
+        by = when Operands::number_of(work, held.second) {
+            Some(number) -> number
+            Nothing -> ret 0
+        }
+
+        when held.kind {
+            ShiftLeft -> when by {
+                1..63 -> by as u32
+                _ -> 0
+            }
+            Multiply -> when Immediates::power_of(by) {
+                64 -> 0
+                power -> power
+            }
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    bits_shifted(work: Work::Tables, operation: Program::Operation, bits: u32) = u32 {
+        held = work.program.operations[operation.first]
+
+        most = when Operands::number_of(work, operation.second) {
+            Some(by) -> {
+                when by +| bits <= 32 {
+                    true -> ret wrap(by, u32) +% bits
+                    false -> by
+                }
+            }
+            Nothing -> work.program.operations[operation.second].high
+        }
+
+        fits = when operation.kind {
+            ShiftRightSigned -> bits <= 32 and Uses::fits_low_signed(held)
+            _ -> Uses::fits_low(held)
+        }
+
+        when fits and most <= 31 {
+            true -> 32
+            false -> 64
+        }
+    } $ {
+        public
+    }
+
+    right_step(work: Work::Tables, operand: u32, user: u32) = u32 {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        is_right = held.kind == ShiftRight or held.kind == ShiftRightSigned
+
+        when is_right and Uses::may_absorb(work, value, user) {
+            true -> none
+            false -> ret 0
+        }
+
+        when Operands::number_of(work, held.second) {
+            Some(by) -> when by {
+                1..63 -> by as u32
+                _ -> 0
+            }
+            Nothing -> 0
+        }
+    } $ {
+        public
+    }
+
+    moved(work: Work::Tables, value: u32, inner: u32) = Maybe<Moved> {
+        held = work.program.operations[value]
+
+        most: u32 = when inner <= 32 {
+            true -> 31
+            false -> 63
+        }
+
+        step = left_step(work, held)
+
+        when step {
+            0 -> none
+            _ -> {
+                fits = step <= most and Uses::exact_bits(work, held) >= inner
+
+                ret when fits {
+                    true -> Some(Moved {
+                        shift = LeftShift,
+                        by = step,
+                        value = held.first,
+                        bits = max([inner -| step, 1]),
+                    })
+                    false -> Nothing
+                }
+            }
+        }
+
+        is_signed = held.kind == ShiftRightSigned
+
+        when held.kind == ShiftRight or is_signed {
+            true -> none
+            false -> ret Nothing
+        }
+
+        by = when Operands::number_of(work, held.second) {
+            Some(number) -> number
+            Nothing -> ret Nothing
+        }
+
+        source = work.program.operations[held.first]
+
+        fits_word = when is_signed {
+            true -> Uses::fits_low_signed(source)
+            false -> Uses::fits_low(source)
+        }
+
+        shift: Encoder::Shift = when is_signed {
+            true -> SignedShift
+            false -> RightShift
+        }
+
+        when by >= 1 and by <= most and (inner > 32 or fits_word) {
+            true -> Some(Moved {
+                shift = shift,
+                by = wrap(by, u32),
+                value = held.first,
+                bits = Encoder::width_of(inner > 32),
+            })
+            false -> Nothing
+        }
+    }
+
+    type Reached: record {
+        extend: Encoder::Extend
+        bits: u32
+    }
+
+    reached(work: Work::Tables, held: Program::Operation) = Maybe<Reached> {
+        when held.kind {
+            ExtendSign -> when held.constant {
+                8 -> Some(Reached { extend = SignedByteExtend, bits = 8 })
+                16 -> Some(Reached { extend = SignedHalfExtend, bits = 16 })
+                32 -> Some(Reached { extend = SignedWordExtend, bits = 32 })
+                _ -> Nothing
+            }
+            AndBits -> when Operands::number_of(work, held.second) {
+                Some(mask) -> when mask {
+                    0xFF -> Some(Reached { extend = ByteExtend, bits = 8 })
+                    0xFFFF -> Some(Reached { extend = HalfExtend, bits = 16 })
+                    0xFFFF_FFFF -> Some(Reached { extend = WordExtend, bits = 32 })
+                    _ -> Nothing
+                }
+                Nothing -> Nothing
+            }
+            _ -> Nothing
+        }
+    }
+
+    shifted(work: Work::Tables, operand: u32, user: u32, inner: u32) = Maybe<Second> {
+        value = Shape::source(work, operand)
+
+        when Uses::may_absorb(work, value, user) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when moved(work, value, inner) {
+            Some(found) if Uses::reads(work, found.value, found.bits) -> Some(Second {
+                value = found.value,
+                bits = found.bits,
+                extra = Encoder::shifted(found.shift, found.by),
+                is_extended = false,
+            })
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    extended(work: Work::Tables, operand: u32, user: u32, inner: u32) = Maybe<Second> {
+        value = Shape::source(work, operand)
+
+        when Uses::may_absorb(work, value, user) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        held = work.program.operations[value]
+        step = left_step(work, held)
+        inside = Shape::source(work, held.first)
+
+        is_scaled = (step >= 1 and step <= 4 and Uses::may_absorb(work, inside, user) and
+            Uses::exact_bits(work, held) >= inner)
+
+        found = when is_scaled {
+            true -> work.program.operations[inside]
+            false -> held
+        }
+
+        when reached(work, found) {
+            Some(reach) if Uses::reads(work, found.first, reach.bits) -> Some(Second {
+                value = found.first,
+                bits = reach.bits,
+                extra = Encoder::extended(
+                    reach.extend,
+                    when is_scaled {
+                        true -> step
+                        false -> 0
+                    },
+                ),
+                is_extended = true,
+            })
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    fold(change work: Work::Tables, operand: u32, found: Second) = u32 {
+        value = Uses::need_inside(work, found.value, found.bits)
+        Uses::absorb(work, operand)
+
+        value
+    } $ {
+        public
+    }
+}

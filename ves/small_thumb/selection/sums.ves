@@ -1,0 +1,245 @@
+module SmallThumb::Selection::Sums {
+    use IR::Program
+    use SmallThumb::Selection::Codes
+    use SmallThumb::Selection::Constants
+    use SmallThumb::Calls::Finishing
+    use SmallThumb::Selection::Fits
+    use SmallThumb::Selection::Values
+    use SmallThumb::Selection::OperandOrder
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Work
+
+    add(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        (first, second) = OperandOrder::ordered(work, held)
+        is_low_half = Patterns::is_low_half(work, number)
+
+        when (Values::number_of(work, second), is_low_half) {
+            (Some(value), true) -> add_flagged(work, number, (first, second), value)
+            (Some(value), false) -> add_number(work, number, held, (first, second), value)
+            (Nothing, _) -> add_registers(work, number, held, (first, second))
+        }
+    } $ {
+        public
+    }
+
+    add_registers(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        operands: (u32, u32),
+    ) = none {
+        (first, second) = operands
+        one = Values::any_register(work, first)
+        two = Values::any_register(work, second)
+        needs_carry = Patterns::is_low_half(work, number)
+        are_low = Encoder::is_low(one) and Encoder::is_low(two)
+        to = Values::target(work, number)
+
+        when (are_low, needs_carry) {
+            (true, _) -> Codes::add(work, to, one, two)
+            (false, true) -> {
+                left = Values::copied_low(work, one)
+                right = Values::copied_low(work, two)
+                Codes::add(work, to, left, right)
+            }
+            (false, false) -> when to == two {
+                true -> Codes::add_any(work, to, one)
+                false -> {
+                    Codes::move(work, to, one)
+                    Codes::add_any(work, to, two)
+                }
+            }
+        }
+
+        Finishing::finish(work, number, held, to)
+    }
+
+    add_flagged(change work: Work::Tables, number: u32, operands: (u32, u32), value: u32) = none {
+        (first, second) = operands
+        from = Values::low(work, first)
+        to = Values::target(work, number)
+
+        when (value < 8, Fits::is_byte(value) and from == to) {
+            (true, _) -> Codes::add_few(work, to, from, value)
+            (false, true) -> Codes::raise(work, to, value)
+            (false, false) -> {
+                more = Values::low(work, second)
+                Codes::add(work, to, from, more)
+            }
+        }
+
+        Values::keep(work, number, to)
+    }
+
+    add_number(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        operands: (u32, u32),
+        value: u32,
+    ) = none {
+        (first, second) = operands
+        _ = not add_to_place(work, number, held, first, value) or ret
+        less = 0 -% value
+
+        is_few = value < 8
+
+        when (Fits::is_step(value), is_few or less < 8) {
+            (false, _) -> add_far(work, number, held, (first, second), value)
+            (true, false) -> {
+                to = Values::target(work, number)
+                Values::into(work, first, to)
+                step(work, to, value)
+                Finishing::finish(work, number, held, to)
+            }
+            (true, true) -> {
+                from = Values::low(work, first)
+                to = Values::target(work, number)
+
+                when is_few {
+                    true -> Codes::add_few(work, to, from, value)
+                    false -> Codes::subtract_few(work, to, from, less)
+                }
+
+                Finishing::finish(work, number, held, to)
+            }
+        }
+    }
+
+    step(change work: Work::Tables, to: u8, value: u32) = none {
+        when Fits::is_byte(value) {
+            true -> Codes::raise(work, to, value)
+            false -> Codes::lower(work, to, 0 -% value)
+        }
+    }
+
+    add_far(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        operands: (u32, u32),
+        value: u32,
+    ) = none {
+        (first, second) = operands
+        from = Values::low(work, first)
+        to = Values::target(work, number)
+
+        more = when Values::is_loose(work, second) and to != from {
+            true -> {
+                Constants::load(work, to, value)
+                to
+            }
+            false -> Values::low(work, second)
+        }
+
+        Codes::add(work, to, from, more)
+        Finishing::finish(work, number, held, to)
+    }
+
+    add_to_place(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        first: u32,
+        value: u32,
+    ) = bool {
+        inner = Operands::inner(work, first)
+        _ = (inner.kind == FrameAddress and Values::is_loose(work, first)) or ret false
+        to = Values::target(work, number)
+        distance = Frame::slot_distance(work, inner.constant) +% value
+        Values::stack_address(work, to, distance)
+        Finishing::finish(work, number, held, to)
+
+        true
+    }
+
+    subtract(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when Patterns::is_low_half(work, number) {
+            true -> {
+                subtract_registers(work, number, held)
+
+                ret
+            }
+            false -> none
+        }
+
+        when Values::number_of(work, held.second) {
+            Some(value) if Fits::is_step(value) -> {
+                operands = (held.first, held.second)
+                add_number(work, number, held, operands, 0 -% value)
+            }
+            _ -> subtract_registers(work, number, held)
+        }
+    } $ {
+        public
+    }
+
+    subtract_registers(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from_nothing = when Values::number_of(work, held.first) {
+            Some(value) -> value == 0
+            Nothing -> false
+        }
+
+        few = when Values::number_of(work, held.second) {
+            Some(value) -> value
+            Nothing -> 0xFFFF_FFFF
+        }
+
+        when (from_nothing, few < 8) {
+            (true, _) -> {
+                two = Values::low(work, held.second)
+                to = Values::target(work, number)
+                Codes::logic(work, Codes::negate_logic, to, two)
+                Finishing::finish(work, number, held, to)
+            }
+            (false, true) -> {
+                one = Values::low(work, held.first)
+                to = Values::target(work, number)
+                Codes::subtract_few(work, to, one, few)
+                Finishing::finish(work, number, held, to)
+            }
+            (false, false) -> {
+                one = Values::low(work, held.first)
+                two = Values::low(work, held.second)
+                to = Values::target(work, number)
+                Codes::subtract(work, to, one, two)
+                Finishing::finish(work, number, held, to)
+            }
+        }
+    }
+
+    is_zero(work: Work::Tables, operand: u32) = bool {
+        when Values::number_of(work, operand) {
+            Some(value) -> value == 0
+            Nothing -> false
+        }
+    }
+
+    with_carry(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        is_sum = held.kind == AddCarry
+        (first, second) = OperandOrder::ordered(work, held)
+        work.small_thumb.care = KeepsCarry
+
+        when is_sum and is_zero(work, first) and is_zero(work, second) {
+            true -> {
+                to = Values::target(work, number)
+                Codes::set(work, to, 0)
+                Codes::logic(work, Codes::add_carry, to, to)
+                Values::keep(work, number, to)
+            }
+            false -> {
+                logic_code = when is_sum {
+                    true -> Codes::add_carry
+                    false -> Codes::subtract_carry
+                }
+
+                Finishing::write_pair(work, number, (first, second), logic_code, is_sum)
+            }
+        }
+    } $ {
+        public
+    }
+}

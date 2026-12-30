@@ -1,0 +1,311 @@
+@module """
+Reads the lines of a reply, before its body and behind the last piece of one.
+"""
+module HTTP::ReplyFront {
+    use HTTP::Client
+    use HTTP::Lines
+    use HTTP::Reader
+    use HTTP::ReplyBody
+    use Text::NumberText
+
+    @type """
+    word holds the letters of the present word, small ones only. has_gap says that a space stands
+    behind it. has_size and has_pieces name lines that have come, and count counts the bytes.
+    """
+    type Front: record {
+        word: Bounded<u8, 20>
+        is_long_word: bool
+        has_gap: bool
+        name: Name
+        has_size: bool
+        has_pieces: bool
+        has_return: bool
+        count: u32
+    } $ {
+        public
+    }
+
+    type Name: choice -> u8 {
+        Unread
+        Size
+        Encoding
+    } $ {
+        public
+    }
+
+    @doc """
+    How many bytes may stand before the body, and between two pieces of it.
+    """
+    most_bytes: u32 = 16_384
+
+    @doc """
+    The front of an answer before its first byte.
+    """
+    nothing_yet: Front = Front {
+        word = Bounded(),
+        is_long_word = false,
+        has_gap = false,
+        name = Unread,
+        has_size = false,
+        has_pieces = false,
+        has_return = false,
+        count = 0,
+    } $ {
+        public
+    }
+
+    @function """
+    A line ends with a return and a line feed, or with the line feed alone.
+    """
+    take_letter(change reply: Client::Reply<room>, letter: u8) = Client::News {
+        reply.front.count = reply.front.count +| 1
+        is_loose_return = reply.front.has_return and letter != Reader::line_end
+
+        when is_loose_return or reply.front.count > most_bytes {
+            true -> ret Broken
+            false -> reply.front.has_return = letter == Reader::carriage
+        }
+
+        when reply.front.has_return {
+            true -> ret NoNews
+            false -> none
+        }
+
+        when reply.stage {
+            InVersion -> take_version(reply, letter)
+            InStatus -> take_status(reply, letter)
+            InReason -> pass_reason(reply, letter)
+            InName -> take_name(reply, letter)
+            InValue -> take_value(reply, letter)
+            InPieceSize -> ReplyBody::take_piece_size(reply, letter)
+            InPieceNote -> ReplyBody::pass_note(reply, letter)
+            BehindPiece -> ReplyBody::end_piece(reply, letter)
+            InTrailer -> take_trailer(reply, letter)
+            _ -> NoNews
+        }
+    } $ {
+        public
+    }
+
+    begin_word(change front: Front) = none {
+        Bounded::clear(front.word)
+        front.is_long_word = false
+        front.has_gap = false
+    }
+
+    @function """
+    Adds a letter to the word, in small letters.
+    """
+    add_letter(change front: Front, letter: u8) = none {
+        small: u8 = when letter {
+            0x41..0x5A -> letter + 0x20
+            _ -> letter
+        }
+
+        when length(front.word) < 20 {
+            true -> Bounded::append(front.word, small)
+            false -> front.is_long_word = true
+        }
+    }
+
+    take_version(change reply: Client::Reply<room>, letter: u8) = Client::News {
+        when letter {
+            0x20 -> none
+            0x21..0x7E -> {
+                add_letter(reply.front, letter)
+
+                ret NoNews
+            }
+            _ -> ret Broken
+        }
+
+        is_http = when reply.front.word {
+            [0x68, 0x74, 0x74, 0x70, 0x2F, 0x31, 0x2E, 0x30..0x39] -> true
+            _ -> false
+        }
+
+        begin_word(reply.front)
+        reply.stage = InStatus
+
+        when is_http {
+            true -> NoNews
+            false -> Broken
+        }
+    }
+
+    take_status(change reply: Client::Reply<room>, letter: u8) = Client::News {
+        count = length(reply.front.word)
+
+        when (letter, count) {
+            (0x30..0x39, 0..2) -> {
+                add_letter(reply.front, letter)
+                reply.status = reply.status *% 10 +% (letter -% 0x30)
+                NoNews
+            }
+            (0x20, 3) -> {
+                reply.stage = InReason
+                check_status(reply.status)
+            }
+            (^Reader::line_end, 3) -> {
+                begin_lines(reply)
+                check_status(reply.status)
+            }
+            _ -> Broken
+        }
+    }
+
+    check_status(status: u16) = Client::News {
+        when status {
+            100..599 -> NoNews
+            _ -> Broken
+        }
+    }
+
+    pass_reason(change reply: Client::Reply<room>, letter: u8) = Client::News {
+        when letter {
+            ^Reader::line_end -> begin_lines(reply)
+            _ -> none
+        }
+
+        NoNews
+    }
+
+    begin_lines(change reply: Client::Reply<room>) = none {
+        begin_word(reply.front)
+        reply.stage = InName
+    }
+
+    @function """
+    Reads the name of a line, or the empty line that ends the front.
+    """
+    take_name(change reply: Client::Reply<room>, letter: u8) = Client::News {
+        when (letter, length(reply.front.word) == 0) {
+            (^Reader::line_end, true) -> ReplyBody::begin(reply)
+            (0x3A, false) -> end_name(reply)
+            (0x20, true) -> fold_line(reply)
+            (0x09, true) -> fold_line(reply)
+            _ -> when Lines::may_stand_in_name(letter) {
+                true -> {
+                    add_letter(reply.front, letter)
+                    NoNews
+                }
+                false -> Broken
+            }
+        }
+    }
+
+    @function """
+    A line that begins with a space goes on with the last one (RFC 9112, 5.2). Nobody can tell what
+    that makes of a size or an encoding.
+    """
+    fold_line(change reply: Client::Reply<room>) = Client::News {
+        when reply.front.name {
+            Unread -> {
+                reply.stage = InValue
+                NoNews
+            }
+            _ -> Broken
+        }
+    }
+
+    end_name(change reply: Client::Reply<room>) = Client::News {
+        is_whole = not reply.front.is_long_word
+        is_size = is_whole and reply.front.word == "content-length"
+        is_encoding = is_whole and reply.front.word == "transfer-encoding"
+        begin_word(reply.front)
+        reply.stage = InValue
+
+        reply.front.name = when (is_size, is_encoding) {
+            (true, _) -> Size
+            (false, true) -> Encoding
+            (false, false) -> Unread
+        }
+
+        NoNews
+    }
+
+    @function """
+    Keeps the letters of the two values that matter, without the spaces around them. One with a
+    space inside is none of those that are known.
+    """
+    take_value(change reply: Client::Reply<room>, letter: u8) = Client::News {
+        when letter {
+            ^Reader::line_end -> ret end_value(reply)
+            0x09 -> ret pass_space(reply.front)
+            0x20 -> ret pass_space(reply.front)
+            0x21..0x7E -> none
+            0x80..0xFF -> none
+            _ -> ret Broken
+        }
+
+        when reply.front.name {
+            Unread -> none
+            _ -> {
+                add_letter(reply.front, letter)
+                reply.front.is_long_word = reply.front.is_long_word or reply.front.has_gap
+            }
+        }
+
+        NoNews
+    }
+
+    pass_space(change front: Front) = Client::News {
+        front.has_gap = length(front.word) > 0
+
+        NoNews
+    }
+
+    @function """
+    Only pieces are known as an encoding. Two sizes have to be the same one (RFC 9112, 6.3).
+    """
+    end_value(change reply: Client::Reply<room>) = Client::News {
+        name = reply.front.name
+        word = reply.front.word
+        is_short = not reply.front.is_long_word
+        begin_lines(reply)
+
+        when name {
+            Unread -> ret NoNews
+            Encoding -> {
+                reply.front.has_pieces = true
+
+                ret when is_short and word == "chunked" {
+                    true -> NoNews
+                    false -> Broken
+                }
+            }
+            Size -> none
+        }
+
+        size: u32 = when NumberText::to_u64(word) {
+            Some(size) if is_short and size <= 0xFFFF_FFFF -> clamp(size, u32)
+            _ -> ret Broken
+        }
+
+        is_other = reply.front.has_size and size != reply.left
+        reply.front.has_size = true
+        reply.left = size
+
+        when is_other {
+            true -> Broken
+            false -> NoNews
+        }
+    }
+
+    @function """
+    Passes over the lines behind the last piece, up to the empty one.
+    """
+    take_trailer(change reply: Client::Reply<room>, letter: u8) = Client::News {
+        when (letter, length(reply.front.word) == 0) {
+            (^Reader::line_end, true) -> Whole
+            (^Reader::line_end, false) -> {
+                begin_word(reply.front)
+                NoNews
+            }
+            _ -> {
+                add_letter(reply.front, letter)
+                NoNews
+            }
+        }
+    }
+}

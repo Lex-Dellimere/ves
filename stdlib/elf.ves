@@ -1,0 +1,162 @@
+@module """
+Programs in the ELF format, as ves build makes them for LinuxX86_64: where a program begins, and
+which parts of the file go to which addresses. For a kernel or a boot loader that reads a program
+from a disk.
+
+The file may come from anywhere. read_head refuses all but a program for x86-64 with fixed
+addresses, and read_part gives a part only when it lies inside the file.
+"""
+module ELF {
+    @type """
+    Where the first instruction of a program is, and how many parts its file tells of.
+    """
+    type Head: record {
+        entry: u64
+        table: u64
+        part_count: u32
+    } $ {
+        public
+    }
+
+    @type """
+    A part of a program. The bytes of the file from first on, as many as filled says, go to
+    address, and the rest up to size is 0. A program that runs without a system copies its own
+    values at its start, so a loader puts its bytes at load_address and leaves the rest.
+    """
+    type Part: record {
+        address: u64
+        load_address: u64
+        size: u64
+        first: u64
+        filled: u64
+        is_code: bool
+        is_written: bool
+    } $ {
+        public
+    }
+
+    @type """
+    What an entry in the table of a file is. Damaged is one to load whose bytes do not all lie in
+    the file, or that has more bytes than room.
+    """
+    type Entry: choice -> u8 {
+        Loaded: Part
+        NotLoaded
+        Damaged
+    } $ {
+        public
+    }
+
+    size_of_entry: u64 = 56
+
+    @function """
+    Reads a number of 1 to 8 bytes, the lowest byte first. A place outside the file gives 0.
+    """
+    read_number(file: [u8; ..count], place: u64, size: u64) = u64 {
+        for index in 1..size, reduce number: u64 = 0 {
+            at = place +| (size -| index)
+
+            byte: u64 = when at < length(file) {
+                true -> file[at]
+                false -> 0
+            }
+
+            (number << 8) | byte
+        }
+    }
+
+    @function """
+    Reads the head of a file. It gives Nothing when the file is no program for x86-64 with fixed
+    addresses.
+    """
+    read_head(file: [u8; ..count]) = Maybe<Head> {
+        is_elf = read_number(file, 0, 4) == 0x464C_457F
+        has_64_bits = read_number(file, 4, 2) == 0x0102
+        is_program = read_number(file, 16, 2) == 2
+        is_for_pc = read_number(file, 18, 2) == 62
+        has_entries = read_number(file, 54, 2) == size_of_entry
+
+        _ = (is_elf and has_64_bits and is_program and is_for_pc and has_entries) or ret Nothing
+
+        Some(Head {
+            entry = read_number(file, 24, 8),
+            table = read_number(file, 32, 8),
+            part_count = wrap(read_number(file, 56, 2), u32),
+        })
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the entry with a number, from 0 up to part_count, which is left out.
+    """
+    read_part(file: [u8; ..count], head: Head, number: u32) = Entry {
+        entry = head.table +| (number as u64) * size_of_entry
+        _ = read_number(file, entry, 4) == 1 or ret NotLoaded
+        rights = read_number(file, entry +| 4, 4)
+        first = read_number(file, entry +| 8, 8)
+        filled = read_number(file, entry +| 32, 8)
+        size = read_number(file, entry +| 40, 8)
+        is_inside = first <= length(file) and filled <= length(file) -| first
+
+        _ = (number < head.part_count and is_inside and filled <= size) or ret Damaged
+
+        Loaded(Part {
+            address = read_number(file, entry +| 16, 8),
+            load_address = read_number(file, entry +| 24, 8),
+            size = size,
+            first = first,
+            filled = filled,
+            is_code = (rights & 1) != 0,
+            is_written = (rights & 2) != 0,
+        })
+    } $ {
+        public
+    }
+
+    copy_part(change room: Region, file: [u8; ..count], part: Part) = bool {
+        place = wrap(part.load_address, usize)
+        size = wrap(part.filled, usize)
+        _ = part.load_address +| part.filled <= usize::high or ret false
+        _ = Memory::may_change(room, bits(place, addr), size, 1) or ret false
+
+        for index in 1..size {
+            at = part.first +% (index -% 1)
+
+            when at < length(file) {
+                true -> Native::store_byte(place +% (index -% 1), file[at])
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    @function """
+    Puts a program that runs without a system into a region, where its own build.ves places it, and
+    gives the address where it begins. It gives Nothing when the file is no such program, is cut
+    off, or has a part outside the region. Boot::entry tests the address.
+    """
+    copy_into(change room: Region, file: [u8; ..count]) = Maybe<addr> {
+        head = when read_head(file) {
+            Some(found) -> found
+            Nothing -> ret Nothing
+        }
+
+        for number in 0..0xFFFF {
+            _ = number < head.part_count or ret Some(bits(wrap(head.entry, usize), addr))
+
+            when read_part(file, head, number) {
+                Loaded(part) -> {
+                    _ = part.filled == 0 or copy_part(room, file, part) or ret Nothing
+                }
+                NotLoaded -> none
+                Damaged -> ret Nothing
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+}

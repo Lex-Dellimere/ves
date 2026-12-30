@@ -1,0 +1,550 @@
+module Thumb::Calls::Functions {
+    use ConstantTime::Spans
+    use ConstantTime::Walk
+    use Figures::Counting::VectorRounds
+    use Image::Image
+    use Image::Vectors
+    use IR::Program
+    use Kept::Marks
+    use Machine::Registers::Addresses
+    use Machine::Registers::Allocation
+    use Machine::Halves::Halves
+    use Machine::Registers::Liveness
+    use Machine::Registers::Needs
+    use Machine::Secrecy::SecretMarks
+    use Machine::Registers::Shape
+    use Machine::Registers::Unwritten
+    use Machine::Registers::Sinking
+    use Machine::Registers::UnitClasses
+    use Thumb::Selection::Calculations
+    use Thumb::Calls::Calls
+    use Thumb::Selection::Choices
+    use Thumb::Selection::Compares
+    use Thumb::Selection::Counters
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Encoding::Hints
+    use Thumb::Encoding::Instructions
+    use Thumb::Selection::Jumps
+    use Thumb::Selection::MemoryAccess
+    use Thumb::Selection::MemoryBlocks
+    use Thumb::Selection::Moves
+    use Thumb::Selection::Narrowing
+    use Thumb::Selection::Numbers
+    use Thumb::Selection::Operands
+    use Thumb::Encoding::Registers
+    use Thumb::Selection::Selection
+    use Thumb::Calls::State
+    use Thumb::Calls::Threads
+    use Thumb::Encoding::UnitCodes
+    use Thumb::Selection::Units
+    use Thumb::Lanes::VectorLoops
+    use Work
+
+    reach: Addresses::Reach = Addresses::Reach {
+        forward = 4096,
+        backward = 256,
+        word = 4,
+        leaves_bases = true,
+    }
+
+    compile(change work: Work::Tables, function: u32) = none {
+        Halves::open(work, function)
+        Shape::read(work, function)
+        Needs::find(work)
+
+        when Narrowing::drop_wraps(work) {
+            true -> {
+                Shape::read(work, function)
+                Needs::find(work)
+            }
+            false -> none
+        }
+
+        _ = Counters::find(work)
+        Narrowing::find(work)
+        Shape::read(work, function)
+        Needs::find(work)
+        Addresses::find(work, reach)
+        Shape::read(work, function)
+        Needs::find(work)
+        SecretMarks::find(work)
+
+        Selection::find(work)
+        Liveness::find(work)
+
+        is_short = Sinking::lacks_registers(work, Selection::kept, Selection::changed)
+
+        when is_short and Sinking::run(work) {
+            true -> {
+                Shape::read(work, function)
+                Needs::find(work)
+                SecretMarks::find(work)
+                Selection::find(work)
+                Liveness::find(work)
+            }
+            false -> none
+        }
+
+        forget_far_numbers(work)
+
+        work.registers.units = when UnitClasses::find(work) {
+            true -> UnitCodes::values
+            false -> 0
+        }
+
+        Hints::find(work)
+        work.thumb.is_interrupt = Vectors::ends(work, function)
+        start: u32 = length(work.image.code)
+        work.thumb.start = start
+        write_with_registers(work, start)
+
+        work.image.functions[function] = Image::Placed {
+            start = start,
+            size = (length(work.image.code) - start) as u32,
+        }
+
+        stack = work.thumb.size +% work.thumb.saved_size +% work.thumb.most_pushed
+        work.image.stacks[function] = stack
+        size = work.thumb.size +% work.thumb.saved_size
+        each(work.thumb.slot_places, (place) -> Marks::note_place(work, place))
+        Marks::note_frame(work, function, size, length(work.thumb.slot_places) as u32)
+
+        when work.thumb.failed {
+            true -> Unwritten::refuse(work, function, start)
+            false -> none
+        }
+
+        Walk::inspect(work, function)
+        Halves::close(work)
+    } $ {
+        public
+    }
+
+    fewer_registers: [u32; 5] = [Selection::changed, 7, 3, 1, 0]
+
+    write_with_registers(change work: Work::Tables, start: u32) = none {
+        fixups: u32 = length(work.image.fixups)
+        faults: u32 = length(work.image.faults)
+
+        for changed in fewer_registers {
+            Bounded::shorten(work.image.code, start)
+            Bounded::shorten(work.image.fixups, fixups)
+            Bounded::shorten(work.image.faults, faults)
+            Allocation::forget(work)
+            Allocation::find(work, Selection::kept, changed)
+            Frame::lay_out(work)
+            Threads::find(work)
+            Bounded::clear(work.thumb.decisions)
+            each(1..work.shape.block_count, (_) -> Bounded::append(work.thumb.decisions, 0))
+            work.thumb.uses_link = false
+            work.thumb.is_crowded = changed != Selection::changed
+            write_until_settled(work, start)
+
+            when work.thumb.failed and not Unwritten::is_too_long(work, start) {
+                true -> none
+                false -> ret
+            }
+        }
+    }
+
+    forget_far_numbers(change work: Work::Tables) = none {
+        for index in 1..length(work.shape.values) {
+            place = index -% 1
+            value = work.shape.values[place]
+            held = work.program.operations[work.shape.first +% place]
+            is_near = Operands::is_fixed(held) and held.second != 1
+            is_far = value.role == Plain and value.crosses_call and is_near
+
+            when is_far {
+                true -> {
+                    work.shape.values[place].role = Fixed
+                    work.shape.values[place].uses = 0
+                }
+                false -> none
+            }
+        }
+    }
+
+    write_until_settled(change work: Work::Tables, start: u32) = none {
+        fixups: u32 = length(work.image.fixups)
+        faults: u32 = length(work.image.faults)
+        work.thumb.pass = 0
+
+        for _ in 1..10 {
+            Bounded::shorten(work.image.code, start)
+            Bounded::shorten(work.image.fixups, fixups)
+            Bounded::shorten(work.image.faults, faults)
+            had_link = work.thumb.uses_link
+            before = work.thumb.pass
+            old_end = work.thumb.old_end
+            write(work)
+            end: u32 = length(work.image.code)
+            work.thumb.old_end = end
+
+            when (had_link == work.thumb.uses_link, before > 0 and end == old_end) {
+                (true, true) -> ret
+                (true, false) -> {
+                    keep_places(work)
+                    work.thumb.pass = before +% 1
+                }
+                (false, _) -> work.thumb.pass = 0
+            }
+        }
+    }
+
+    copy_places(change work: Work::Tables) = none {
+        Bounded::clear(work.thumb.old_sites)
+
+        for index in 1..length(work.thumb.sites) {
+            place = work.thumb.sites[index -% 1]
+            Bounded::append(work.thumb.old_sites, place)
+        }
+
+        Bounded::clear(work.thumb.old_blocks)
+
+        for index in 1..length(work.thumb.blocks) {
+            place = work.thumb.blocks[index -% 1]
+            Bounded::append(work.thumb.old_blocks, place)
+        }
+    }
+
+    keep_places(change work: Work::Tables) = none {
+        copy_places(work)
+        Bounded::clear(work.thumb.old_stub_places)
+
+        for index in 1..length(work.thumb.stub_places) {
+            place = work.thumb.stub_places[index -% 1]
+            Bounded::append(work.thumb.old_stub_places, place)
+        }
+
+        Bounded::clear(work.thumb.old_literals)
+
+        for index in 1..length(work.thumb.literals) {
+            held = work.thumb.literals[index -% 1]
+            Bounded::append(work.thumb.old_literals, held)
+        }
+    }
+
+    clear_places(change work: Work::Tables) = none {
+        Bounded::clear(work.thumb.sites)
+        Bounded::clear(work.thumb.jumps)
+        Bounded::clear(work.thumb.stubs)
+        Bounded::clear(work.thumb.stub_places)
+        Bounded::clear(work.thumb.literals)
+        Bounded::clear(work.thumb.literal_uses)
+        Bounded::clear(work.thumb.moves)
+        Bounded::clear(work.thumb.blocks)
+        each(1..work.shape.block_count, (_) -> Bounded::append(work.thumb.blocks, 0))
+        VectorRounds::forget(work, work.thumb.start)
+        work.thumb.failed = false
+        work.thumb.keeps_flags = false
+        work.thumb.in_choice = false
+        work.thumb.flags_value = 0
+        work.thumb.written_high = 0
+        work.thumb.leave_place = 0
+        work.thumb.most_pushed = 0
+        work.thumb.flags_place = 0
+        work.thumb.tested = false
+        UnitCodes::forget_spares(work)
+        Bounded::clear(work.thumb.folded)
+        each(1..work.shape.block_count, (_) -> Bounded::append(work.thumb.folded, false))
+    }
+
+    write(change work: Work::Tables) = none {
+        clear_places(work)
+        Frame::lay_out(work)
+        Registers::start(work)
+        Spans::clear(work)
+        Frame::open(work)
+        Calls::take_parameters(work)
+
+        for index in 1..length(work.threads.order) {
+            block = work.threads.order[index -% 1]
+            number = Shape::block_index(work, block)
+            work.thumb.order_place = index as u32
+
+            when work.thumb.folded[number] {
+                true -> none
+                false -> {
+                    work.thumb.blocks[number] = length(work.image.code)
+                    work.thumb.flags_place = 0
+                    Registers::enter(work, block)
+                    write_block(work, block, next_block(work))
+                }
+            }
+        }
+
+        Spans::begin(work, 0)
+        Jumps::write_stubs(work)
+        Jumps::settle_jumps(work)
+        Spans::begin(work, Spans::no_code)
+        Numbers::write_pool(work)
+    }
+
+    next_block(work: Work::Tables) = u32 {
+        for index in (work.thumb.order_place +% 1)..length(work.threads.order) {
+            block = work.threads.order[index -% 1]
+
+            when work.thumb.folded[Shape::block_index(work, block)] {
+                true -> none
+                false -> ret block
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    jump_on(change work: Work::Tables, target: u32, next: u32) = none {
+        when Threads::is_next(work, target, next) {
+            true -> none
+            false -> Jumps::jump(work, target, Encoder::always)
+        }
+    } $ {
+        public
+    }
+
+    write_arm(change work: Work::Tables, block: u32, target: u32) = none {
+        first = work.program.blocks[block].first
+        UnitCodes::forget_spares(work)
+
+        _ = for _ in 0..1_000_000, reduce at: u32 = first {
+            held = work.program.operations[at]
+            is_end = at == 0 or held.kind == Jump
+
+            when is_end {
+                true -> {
+                    Registers::reach(work, work.shape.values[Shape::index_of(work, at)].place)
+                    Spans::begin(work, at)
+                    fill_merges(work, block, target)
+                    Registers::give_back(work)
+
+                    ret
+                }
+                false -> none
+            }
+
+            when Shape::role_of(work, at) {
+                Plain -> write_one(work, at, held, 0)
+                _ -> none
+            }
+
+            held.next
+        }
+    } $ {
+        public
+        depth 32
+    }
+
+    write_one(change work: Work::Tables, number: u32, held: Program::Operation, next: u32) = none {
+        work.thumb.current = number
+        Registers::reach(work, work.shape.values[Shape::index_of(work, number)].place)
+
+        when held.kind {
+            Select -> none
+            _ -> work.thumb.flags_value = 0
+        }
+
+        Spans::begin(work, number)
+        Marks::note(work, number)
+        write_operation(work, number, held, next)
+
+        when loses_spares(held.kind) {
+            true -> UnitCodes::forget_spares(work)
+            false -> none
+        }
+
+        Registers::give_back(work)
+    } $ {
+        depth 32
+    }
+
+    loses_spares(kind: Program::OperationKind) = bool {
+        when kind {
+            Call -> true
+            Native -> true
+            Instruction -> true
+            VectorLoop -> true
+            CopyMemory -> true
+            ClearMemory -> true
+            _ -> false
+        }
+    }
+
+    write_block(change work: Work::Tables, block: u32, next: u32) = none {
+        first = work.program.blocks[block].first
+        UnitCodes::forget_spares(work)
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+
+            when Shape::role_of(work, at) {
+                Plain -> write_one(work, at, held, next)
+                _ -> none
+            }
+
+            held.next
+        }
+    }
+
+    write_operation(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        next: u32,
+    ) = none {
+        when held.kind {
+            Parameter -> none
+            Merge -> none
+            HighResult -> none
+            VectorTotal -> none
+            VectorLoop -> VectorLoops::write(work, number, held)
+            Constant -> make_fixed(work, number)
+            StaticAddress -> make_fixed(work, number)
+            FrameAddress -> make_fixed(work, number)
+            Compare -> Compares::write(work, number, held)
+            CompareWide -> Compares::write(work, number, held)
+            Select -> Compares::select(work, number, held)
+            Load -> MemoryAccess::load(work, number, held)
+            Store -> MemoryAccess::store(work, held)
+            CopyMemory -> MemoryBlocks::write(work, held)
+            ClearMemory -> MemoryBlocks::write(work, held)
+            Call -> Calls::call(work, number, held)
+            Native -> Calls::native(work, number, held)
+            Instruction -> Instructions::write(work, number, held)
+            AtomicAdd -> Instructions::change_shared(work, number, held)
+            AtomicSwap -> Instructions::change_shared(work, number, held)
+            FaultWhen -> Jumps::fault_when(work, held)
+            Jump -> {
+                home = work.shape.values[Shape::index_of(work, number)].home
+                fill_merges(work, home, held.first)
+                jump_on(work, held.first, next)
+            }
+            Branch -> when Choices::try_arms(work, number, held) {
+                true -> none
+                false -> Jumps::branch(work, held, next)
+            }
+            Return -> give_result(work, held)
+            Unreachable -> Encoder::half(work, 0xDE00)
+            FloatAdd -> Units::calculate(work, number, held)
+            FloatSubtract -> Units::calculate(work, number, held)
+            FloatMultiply -> Units::calculate(work, number, held)
+            FloatDivide -> Units::calculate(work, number, held)
+            FloatCompare -> Compares::write(work, number, held)
+            FloatFromInteger -> Units::from_integer(work, number, held)
+            FloatToInteger -> Units::to_integer(work, number, held)
+            FloatRoot -> Units::square_root(work, number, held)
+            XorBits -> Units::turn_or_calculate(work, number, held)
+            _ -> Calculations::write(work, number, held)
+        }
+    }
+
+    make_fixed(change work: Work::Tables, number: u32) = none {
+        spot = Frame::spot(work, number)
+
+        when spot.is_memory {
+            true -> none
+            false -> Operands::make(work, number, spot.register)
+        }
+    }
+
+    give_result(change work: Work::Tables, held: Program::Operation) = none {
+        when held.first {
+            0 -> none
+            _ -> Moves::add(work, held.first, State::in_register(0))
+        }
+
+        when held.second {
+            0 -> none
+            _ -> Moves::add(work, held.second, State::in_register(1))
+        }
+
+        Moves::run(work)
+        here: u32 = length(work.image.code)
+        distance = here -% work.thumb.leave_place
+        has_place = work.thumb.leave_place != 0
+
+        when has_place and work.thumb.leave_size > 2 and distance < 2040 {
+            true -> {
+                back = (0 -% distance) -% 4
+                Encoder::half(work, 0xE000 | ((back >> 1) & 0x7FF))
+
+                ret
+            }
+            false -> none
+        }
+
+        when work.thumb.is_interrupt {
+            true -> finish_interrupt(work)
+            false -> none
+        }
+
+        Frame::close(work)
+        work.thumb.leave_place = here
+        work.thumb.leave_size = wrap(length(work.image.code) -% here, u32)
+    }
+
+    finish_interrupt(change work: Work::Tables) = none {
+        size = length(work.image.code) -% work.thumb.start
+
+        when size {
+            0..5 -> each(1..((6 -% size) / 2), (_) -> Encoder::half(work, 0xBF00))
+            _ -> none
+        }
+
+        Encoder::finish_stores(work)
+    }
+
+    fill_merges(change work: Work::Tables, from: u32, target: u32) = none {
+        first = work.program.blocks[target].first
+
+        _ = for _ in 0..1_000_000, reduce at: u32 = first {
+            held = work.program.operations[at]
+            is_early = held.kind == Merge or held.kind == Known
+
+            when at != 0 and is_early {
+                true -> none
+                false -> {
+                    Moves::run(work)
+
+                    ret
+                }
+            }
+
+            when held.kind == Merge and Shape::role_of(work, at) == Plain {
+                true -> fill_merge(work, from, at, held)
+                false -> none
+            }
+
+            held.next
+        }
+    }
+
+    fill_merge(
+        change work: Work::Tables,
+        from: u32,
+        merge_number: u32,
+        held: Program::Operation,
+    ) = none {
+        for index in 1..held.second {
+            place = held.first +% ((index -% 1) *% 2)
+
+            when work.program.operands[place] == from {
+                true -> {
+                    value = work.program.operands[place +% 1]
+                    Moves::add(work, value, Frame::spot(work, merge_number))
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+}

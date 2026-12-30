@@ -1,0 +1,246 @@
+module Improve::Rounds::Splitting {
+    use Improve::Storage::CellPieces
+    use Improve::Arithmetic::Folding
+    use Improve::Rounds::Settling
+    use Improve::Storage::Slots
+    use Improve::Storage::Spots
+    use Improve::Flow::State
+    use Improve::Arithmetic::Values
+    use IR::Program
+    use Work
+
+    run(change work: Work::Tables) = none {
+        work.improve.undefined = 0
+
+        when Slots::find(work) {
+            true -> none
+            false -> ret
+        }
+
+        Values::prepare(work)
+        each(work.improve.order, (block) -> split_block(work, block))
+        Values::fill_merges(work)
+    } $ {
+        public
+    }
+
+    split_block(change work: Work::Tables, block: u32) = none {
+        first = work.program.blocks[block].first
+        work.program.blocks[block].first = 0
+        work.program.blocks[block].last = 0
+        work.building.block = block
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            work.building.node = held.node
+            split_operation(work, at, held)
+            held.next
+        }
+    }
+
+    split_operation(change work: Work::Tables, at: u32, held: Program::Operation) = none {
+        block = work.building.block
+
+        when held.kind {
+            Load -> {
+                spot = Spots::find(work, held.first, held.constant)
+
+                when Spots::is_whole(work, spot) {
+                    true -> {
+                        cell = cell_of(work, spot, held.second)
+                        value = Values::read(work, block, cell)
+                        var shape: Program::Operation = held
+                        shape.width = clamp(held.second, u8)
+                        given = Values::as_shape(work, value, bare(shape))
+                        turn_known(work, at, given)
+                    }
+                    false -> none
+                }
+            }
+            Store -> {
+                spot = Spots::find(work, held.first, held.constant)
+
+                when Spots::is_whole(work, spot) {
+                    true -> {
+                        keep(work, cell_of(work, spot, held.width), held.second)
+
+                        ret
+                    }
+                    false -> none
+                }
+            }
+            CopyMemory -> when split_copy(work, held) {
+                true -> ret
+                false -> none
+            }
+            ClearMemory -> when split_clear(work, held) {
+                true -> ret
+                false -> none
+            }
+            _ -> none
+        }
+
+        Settling::link(work, block, at)
+    }
+
+    bare(held: Program::Operation) = Program::Operation {
+        var shape: Program::Operation = Program::empty
+        shape.width = held.width
+        shape.negative = held.negative
+        shape.low = held.low
+        shape.high = held.high
+
+        shape
+    }
+
+    turn_known(change work: Work::Tables, at: u32, value: u32) = none {
+        work.program.operations[at].kind = Known
+        work.program.operations[at].first = value
+        work.program.operations[at].second = 0
+        work.program.operations[at].constant = 0
+    }
+
+    cell_of(work: Work::Tables, spot: State::Spot, size: u64) = State::Cell {
+        work.improve.cells[Spots::cell_at(work, spot, size)]
+    }
+
+    keep(change work: Work::Tables, cell: State::Cell, value: u32) = none {
+        given = Values::as_shape(work, value, Values::shape_of(cell))
+        Values::define(work, work.building.block, cell.number, given)
+    }
+
+    split_clear(change work: Work::Tables, held: Program::Operation) = bool {
+        spot = Spots::find(work, held.first, 0)
+
+        when Spots::is_whole(work, spot) {
+            true -> none
+            false -> ret false
+        }
+
+        nothing = Folding::number(work, 0, false)
+
+        _ = for _ in 1..64, reduce at: u32 = work.improve.slots[spot.slot - 1].cells {
+            when at {
+                0 -> ret true
+                _ -> none
+            }
+
+            cell = work.improve.cells[at]
+
+            when is_inside(cell, spot, held.constant) {
+                true -> Values::define(work, work.building.block, cell.number, nothing)
+                false -> none
+            }
+
+            cell.next
+        }
+
+        true
+    }
+
+    is_inside(cell: State::Cell, spot: State::Spot, size: u64) = bool {
+        cell.offset >= spot.offset and cell.offset < spot.offset +% size
+    }
+
+    split_copy(change work: Work::Tables, held: Program::Operation) = bool {
+        to = Spots::find(work, held.first, 0)
+        from = Spots::find(work, held.second, 0)
+
+        when (Spots::is_whole(work, to), Spots::is_whole(work, from)) {
+            (true, true) -> move_cells(work, to, from, held)
+            (true, false) -> load_cells(work, to, held)
+            (false, true) -> store_cells(work, from, held)
+            (false, false) -> ret false
+        }
+
+        true
+    }
+
+    move_cells(
+        change work: Work::Tables,
+        to: State::Spot,
+        from: State::Spot,
+        held: Program::Operation,
+    ) = none {
+        _ = for _ in 1..64, reduce at: u32 = work.improve.slots[to.slot - 1].cells {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            cell = work.improve.cells[at]
+
+            when is_inside(cell, to, held.constant) {
+                true -> {
+                    offset = (cell.offset -% to.offset) +% from.offset
+                    place = State::Spot { slot = from.slot, offset = offset }
+                    value = Values::read(work, work.building.block, cell_of(work, place, cell.size))
+                    keep(work, cell, value)
+                }
+                false -> none
+            }
+
+            cell.next
+        }
+    }
+
+    load_cells(change work: Work::Tables, to: State::Spot, held: Program::Operation) = none {
+        _ = for _ in 1..64, reduce at: u32 = work.improve.slots[to.slot - 1].cells {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            cell = work.improve.cells[at]
+
+            when is_inside(cell, to, held.constant) {
+                true -> {
+                    number = CellPieces::load(work, held, cell, cell.offset -% to.offset)
+                    Values::define(work, work.building.block, cell.number, number)
+                }
+                false -> none
+            }
+
+            cell.next
+        }
+    }
+
+    store_cells(change work: Work::Tables, from: State::Spot, held: Program::Operation) = none {
+        _ = for _ in 1..64, reduce at: u32 = work.improve.slots[from.slot - 1].cells {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            cell = work.improve.cells[at]
+
+            when is_inside(cell, from, held.constant) {
+                true -> store_cell(work, from, held, cell)
+                false -> none
+            }
+
+            cell.next
+        }
+    }
+
+    store_cell(
+        change work: Work::Tables,
+        from: State::Spot,
+        held: Program::Operation,
+        cell: State::Cell,
+    ) = none {
+        value = Values::read(work, work.building.block, cell)
+
+        when value == work.improve.undefined {
+            true -> ret
+            false -> none
+        }
+
+        CellPieces::store(work, held, cell, cell.offset -% from.offset, value)
+    }
+}

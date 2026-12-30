@@ -1,0 +1,331 @@
+module Thumb::Selection::Units {
+    use ConstantTime::Cores
+    use IR::Floats
+    use IR::Program
+    use Machine::Registers::Shape
+    use Machine::Registers::UnitClasses
+    use Thumb::Selection::Calculations
+    use Thumb::Selection::Compares
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Selection::Operands
+    use Thumb::Encoding::UnitCodes
+    use Work
+
+    add: u32 = 0xEE30_0A00
+    subtract: u32 = 0xEE30_0A40
+    multiply: u32 = 0xEE20_0A00
+    divide: u32 = 0xEE80_0A00
+    turn_sign: u32 = 0xEEB1_0A40
+    root: u32 = 0xEEB1_0AC0
+    compare_two: u32 = 0xEEB4_0A40
+    compare_nothing: u32 = 0xEEB5_0A40
+    smaller: u32 = 0xFE80_0A40
+    larger: u32 = 0xFE80_0A00
+    from_signed: u32 = 0xEEB8_0AC0
+    from_unsigned: u32 = 0xEEB8_0A40
+    to_signed: u32 = 0xEEBD_0A40
+    to_unsigned: u32 = 0xEEBC_0A40
+
+    is_in_unit(work: Work::Tables, number: u32) = bool {
+        spot = Frame::spot(work, number)
+
+        not spot.is_memory and UnitCodes::is_unit(spot.register)
+    } $ {
+        public
+    }
+
+    read(change work: Work::Tables, operand: u32, spare: u8) = u8 {
+        when work.registers.units {
+            0 -> {
+                UnitCodes::move(work, spare, Operands::in_register(work, operand))
+
+                ret spare
+            }
+            _ -> none
+        }
+
+        held = Operands::held_register(work, operand)
+
+        when UnitCodes::is_unit(held) {
+            true -> ret held
+            false -> none
+        }
+
+        known = when Operands::number_of(work, operand) {
+            Some(value) -> UnitCodes::spare_holding(work, value)
+            Nothing -> Nothing
+        }
+
+        when known {
+            Some(register) -> ret register
+            Nothing -> none
+        }
+
+        when held {
+            ^Operands::nowhere -> load(work, operand, spare)
+            _ -> UnitCodes::move(work, spare, held)
+        }
+
+        spare
+    } $ {
+        public
+    }
+
+    read_two(change work: Work::Tables, one: u32, two: u32) = (u8, u8) {
+        left = read(work, one, UnitCodes::first)
+
+        right = read(
+            work,
+            two,
+            when left == UnitCodes::second {
+                true -> UnitCodes::first
+                false -> UnitCodes::second
+            },
+        )
+
+        (left, right)
+    }
+
+    load(change work: Work::Tables, operand: u32, to: u8) = none {
+        value = Shape::source(work, operand)
+
+        is_spilled = (Shape::role_of(work, value) == Plain and
+            not Operands::is_fixed(work.program.operations[value]))
+
+        when is_spilled {
+            true -> Operands::load_unit(work, to, Frame::spot(work, value).distance)
+            false -> Operands::make(work, value, to)
+        }
+    }
+
+    target(work: Work::Tables, number: u32) = u8 {
+        when is_in_unit(work, number) {
+            true -> Frame::spot(work, number).register
+            false -> UnitCodes::first
+        }
+    }
+
+    keep(change work: Work::Tables, number: u32, from: u8) = none {
+        spot = Frame::spot(work, number)
+
+        when spot.is_memory {
+            true -> Operands::store_unit(work, from, spot.distance)
+            false -> UnitCodes::move(work, spot.register, from)
+        }
+    } $ {
+        public
+    }
+
+    calculate(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        (one, two) = read_two(work, held.first, held.second)
+
+        code: u32 = when held.kind {
+            FloatAdd -> add
+            FloatSubtract -> subtract
+            FloatMultiply -> multiply
+            _ -> divide
+        }
+
+        to = target(work, number)
+        UnitCodes::between(work, code, to, one, two)
+        keep(work, number, to)
+    } $ {
+        public
+    }
+
+    turn_or_calculate(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when is_in_unit(work, number) and UnitClasses::turns_sign(work, held) {
+            true -> {
+                from = read(work, held.first, UnitCodes::first)
+
+                UnitCodes::along(work, turn_sign, target(work, number), from)
+            }
+            false -> Calculations::write(work, number, held)
+        }
+    } $ {
+        public
+    }
+
+    is_nothing(work: Work::Tables, operand: u32) = bool {
+        when Operands::number_of(work, operand) {
+            Some(value) -> value == 0
+            Nothing -> false
+        }
+    }
+
+    compare(change work: Work::Tables, held: Program::Operation) = u8 {
+        is_turned = is_nothing(work, held.first)
+
+        (left, right) = when is_turned {
+            true -> (held.second, held.first)
+            false -> (held.first, held.second)
+        }
+
+        when is_turned or is_nothing(work, right) {
+            true -> {
+                only = read(work, left, UnitCodes::first)
+
+                UnitCodes::compare(work, compare_nothing, only, UnitCodes::first)
+            }
+            false -> {
+                (one, two) = read_two(work, left, right)
+
+                UnitCodes::compare(work, compare_two, one, two)
+            }
+        }
+
+        Encoder::pair(work, 0xEEF1, 0xFA10)
+
+        Compares::code_of(
+            when (held.condition, is_turned) {
+                (Less, false) -> Below
+                (LessOrEqual, false) -> BelowOrEqual
+                (Less, true) -> Greater
+                (LessOrEqual, true) -> GreaterOrEqual
+                _ -> Equal
+            },
+        )
+    } $ {
+        public
+    }
+
+    has_limits(work: Work::Tables) = bool {
+        when Cores::core_of(work) {
+            CortexM7 -> true
+            CortexM33 -> true
+            _ -> false
+        }
+    }
+
+    is_apart(work: Work::Tables, operand: u32) = bool {
+        when Operands::number_of(work, operand) {
+            Some(value) -> (value & 0x7FFF_FFFF) != 0
+            Nothing -> false
+        }
+    }
+
+    limit(change work: Work::Tables, number: u32, held: Program::Operation) = bool {
+        test = work.program.operations[Shape::source(work, held.first)]
+
+        when has_limits(work) and test.kind == FloatCompare and test.condition != Equal {
+            true -> none
+            false -> ret false
+        }
+
+        left = Shape::source(work, test.first)
+        right = Shape::source(work, test.second)
+        one = Shape::source(work, held.second)
+        two = Shape::source(work, held.third)
+
+        code: u32 = when (one == left and two == right, one == right and two == left) {
+            (true, _) -> smaller
+            (false, true) -> larger
+            (false, false) -> ret false
+        }
+
+        when is_apart(work, left) or is_apart(work, right) {
+            true -> none
+            false -> ret false
+        }
+
+        (first, second) = read_two(work, left, right)
+        UnitCodes::between(work, code, Frame::spot(work, number).register, first, second)
+        work.thumb.keeps_flags = false
+        work.thumb.flags_value = 0
+
+        true
+    }
+
+    select(change work: Work::Tables, number: u32, held: Program::Operation) = bool {
+        when is_in_unit(work, number) {
+            true -> none
+            false -> ret false
+        }
+
+        when limit(work, number, held) {
+            true -> ret true
+            false -> none
+        }
+
+        test_value = Shape::source(work, held.first)
+        has_flags = work.thumb.flags_value == test_value
+        code = Compares::test(work, held.first)
+        work.thumb.keeps_flags = true
+        work.thumb.taken = 0
+        (one, two) = read_two(work, held.second, held.third)
+        to = Frame::spot(work, number).register
+
+        when (to == one, to == two) {
+            (true, true) -> none
+            (true, false) -> {
+                Encoder::choose(work, code ^ 1, false)
+
+                UnitCodes::move(work, to, two)
+            }
+            (false, true) -> {
+                Encoder::choose(work, code, false)
+
+                UnitCodes::move(work, to, one)
+            }
+            (false, false) -> {
+                Encoder::choose(work, code, true)
+                UnitCodes::move(work, to, one)
+
+                UnitCodes::move(work, to, two)
+            }
+        }
+
+        work.thumb.keeps_flags = false
+        is_joined = Operands::is_joined(work, held.first)
+
+        work.thumb.flags_value = when is_joined and not has_flags {
+            true -> test_value
+            false -> 0
+        }
+
+        work.thumb.flags_code = code
+
+        true
+    } $ {
+        public
+    }
+
+    square_root(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from = read(work, held.first, UnitCodes::first)
+        to = target(work, number)
+        UnitCodes::along(work, root, to, from)
+        keep(work, number, to)
+    } $ {
+        public
+    }
+
+    from_integer(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from = read(work, held.first, UnitCodes::first)
+        to = target(work, number)
+
+        code: u32 = when Floats::reads_sign(held) {
+            true -> from_signed
+            false -> from_unsigned
+        }
+
+        UnitCodes::along(work, code, to, from)
+        keep(work, number, to)
+    } $ {
+        public
+    }
+
+    to_integer(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from = read(work, held.first, UnitCodes::first)
+
+        code: u32 = when held.negative {
+            true -> to_signed
+            false -> to_unsigned
+        }
+
+        UnitCodes::along(work, code, UnitCodes::first, from)
+        keep(work, number, UnitCodes::first)
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,568 @@
+module Check::Reactions::Alarms {
+    use Check::Evaluation::Constants
+    use Check::Reactions::Interrupts
+    use Check::Calling::LibraryCalls
+    use Check::Calling::NativeCalls
+    use Check::Reactions::Overruns
+    use Check::Looping::Places
+    use Check::Reactions::Ports
+    use Check::Reactions::Reactors
+    use Check::Reactions::Schedule
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Reactions::Watchdogs
+    use Image::ChipFacts
+    use Image::Vectors
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Alarm: record {
+        level: u32
+        line: u32
+        is_exact: bool
+    } $ {
+        public
+    }
+
+    type Table: record {
+        list: Bounded<Alarm, 4>
+        steps: u32
+    } $ {
+        public
+    }
+
+    no_line: u64 = 0xFFFF
+
+    line_for(change work: Work::Tables, level: u32) = u32 {
+        for alarm in work.alarms.list {
+            when alarm.level == level {
+                true -> ret alarm.line
+                false -> none
+            }
+        }
+
+        line = when length(work.alarms.list) {
+            0 -> ChipFacts::of_module(work, "SpareLines", "first", no_line)
+            1 -> ChipFacts::of_module(work, "SpareLines", "second", no_line)
+            2 -> ChipFacts::of_module(work, "SpareLines", "third", no_line)
+            3 -> ChipFacts::of_module(work, "SpareLines", "fourth", no_line)
+            _ -> no_line
+        }
+
+        when line == no_line {
+            true -> none
+            false -> Bounded::append(
+                work.alarms.list,
+                Alarm { level = level, line = clamp(line, u32), is_exact = false },
+            )
+        }
+
+        clamp(line, u32)
+    }
+
+    raise(change work: Work::Tables, index: usize, priority: u32) = bool {
+        line = line_for(work, priority +% 1)
+
+        when line == no_line {
+            true -> ret false
+            false -> none
+        }
+
+        work.reactions[index].level = priority +% 1
+        work.reactions[index].line = line
+        work.reactions[index].is_raised = true
+
+        true
+    } $ {
+        public
+    }
+
+    is_line_taken(work: Work::Tables, line: u32) = bool {
+        by_alarm = any(work.alarms.list, (alarm) -> alarm.line == line)
+
+        by_reaction = any(
+            work.reactions,
+            (reaction) -> reaction.is_wired and not reaction.is_raised and reaction.line == line,
+        )
+
+        by_vector = any(
+            work.image.vectors,
+            (vector) -> vector.number == line +% Vectors::first_line,
+        )
+
+        by_alarm or by_reaction or by_vector
+    }
+
+    free_alarm(change work: Work::Tables) = u64 {
+        lines: [u64; 3] = [
+            ChipFacts::of_module(work, "LevelAlarms", "first", no_line),
+            ChipFacts::of_module(work, "LevelAlarms", "second", no_line),
+            ChipFacts::of_module(work, "LevelAlarms", "third", no_line),
+        ]
+
+        for line in lines {
+            when line == no_line or is_line_taken(work, clamp(line, u32)) {
+                true -> none
+                false -> ret line
+            }
+        }
+
+        no_line
+    }
+
+    has_timer(work: Work::Tables, level: u32) = bool {
+        any(work.reactions, (reaction) -> is_alarm(reaction) and reaction.level == level)
+    }
+
+    take_alarms(change work: Work::Tables) = none {
+        for number in 0..(length(work.alarms.list) - 1) {
+            level = work.alarms.list[number].level
+
+            line = when has_timer(work, level) {
+                true -> free_alarm(work)
+                false -> no_line
+            }
+
+            when line == no_line {
+                true -> none
+                false -> move_level(work, number, clamp(line, u32))
+            }
+        }
+    } $ {
+        public
+    }
+
+    move_level(change work: Work::Tables, number: usize, line: u32) = none {
+        level = work.alarms.list[number].level
+        work.alarms.list[number].line = line
+        work.alarms.list[number].is_exact = true
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            when reaction.is_raised and reaction.level == level {
+                true -> work.reactions[index].line = line
+                false -> none
+            }
+        }
+    }
+
+    is_asked(work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        (is_alarm(reaction) and
+            not any(work.alarms.list, (alarm) -> alarm.is_exact and alarm.level == reaction.level))
+    }
+
+    has_level(work: Work::Tables, priority: u32) = bool {
+        any(work.alarms.list, (alarm) -> alarm.level == priority +% 1)
+    } $ {
+        public
+    }
+
+    has_lines(work: Work::Tables) = bool {
+        length(work.alarms.list) != 0
+    } $ {
+        public
+    }
+
+    is_alarm(reaction: Reactors::Reaction) = bool {
+        reaction.is_raised and reaction.trigger == Tree::on_every
+    } $ {
+        public
+    }
+
+    period_of(work: Work::Tables, reaction: Reactors::Reaction) = u64 {
+        max([Constants::quantity(work.tree.nodes[reaction.detail]), 1])
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, name: [u8; ..16], mark: u32) = Terms::Term {
+        call_in(work, "Alarms", name, mark)
+    }
+
+    call_in(
+        change work: Work::Tables,
+        module_name: [u8; ..16],
+        name: [u8; ..16],
+        mark: u32,
+    ) = Terms::Term {
+        home = Words::add_text(work.words, module_name)
+        word = Words::add_text(work.words, name)
+        term = LibraryCalls::call_library(work, 0, home, word, mark)
+        Bounded::shorten(work.terms, mark)
+
+        term
+    }
+
+    start(change work: Work::Tables) = none {
+        when any(work.reactions, (reaction) -> is_alarm(reaction)) {
+            true -> none
+            false -> ret
+        }
+
+        now = Schedule::time_now(work)
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            when is_alarm(reaction) {
+                true -> {
+                    place = Schedule::due_place(work, reaction.due)
+                    due = Schedule::later(work, now, period_of(work, reaction))
+                    Places::store(work, place, due)
+                }
+                false -> none
+            }
+        }
+
+        open_levels(work)
+
+        when any(work.reactions, (reaction) -> is_asked(work, reaction)) {
+            true -> keep_table(work)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    open_levels(change work: Work::Tables) = none {
+        for number in 0..(length(work.alarms.list) - 1) {
+            alarm = work.alarms.list[number]
+
+            when alarm.is_exact {
+                true -> {
+                    mark = add_line(work, alarm.line)
+                    _ = call_in(work, "LevelAlarms", "open", mark)
+                }
+                false -> none
+            }
+        }
+    }
+
+    add_line(change work: Work::Tables, line: u32) = u32 {
+        mark: u32 = length(work.terms)
+        value = Builder::number(work, line)
+        Bounded::append(work.terms, Terms::value_of(Types::size_type, value))
+
+        mark
+    }
+
+    keep_table(change work: Work::Tables) = none {
+        write_table(work)
+        mark: u32 = length(work.terms)
+        address = Builder::static_address(work, work.alarms.steps)
+        Bounded::append(work.terms, Terms::value_of(Types::size_type, address))
+        _ = call(work, "keep", mark)
+        _ = call(work, "look", length(work.terms))
+    }
+
+    add_number(change work: Work::Tables, number: u32) = none {
+        for index in 0..3 {
+            shift: Place = index * 8
+            Bounded::append(work.program.data, wrap(number >> shift, u8))
+        }
+    }
+
+    type Place: u32 ? 0..31
+
+    write_table(change work: Work::Tables) = none {
+        for _ in 1..4 {
+            when length(work.program.data) % 4 {
+                0 -> none
+                _ -> Bounded::append(work.program.data, 0)
+            }
+        }
+
+        start: u32 = length(work.program.data)
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            when is_asked(work, reaction) {
+                true -> {
+                    Bounded::append(
+                        work.program.relocations,
+                        Program::Relocation {
+                            at = length(work.program.data),
+                            target = reaction.due,
+                            offset = 0,
+                            is_function = false,
+                        },
+                    )
+
+                    add_number(work, 0)
+                    add_number(work, reaction.line)
+                }
+                false -> none
+            }
+        }
+
+        add_number(work, 0)
+        var held: Program::Static = Program::empty_static
+        held.data = start
+        held.size = length(work.program.data) -| start
+        held.align = 4
+        work.alarms.steps = length(work.program.statics)
+        Bounded::append(work.program.statics, held)
+    }
+
+    make_wrappers(change work: Work::Tables) = none {
+        for number in 0..(length(work.alarms.list) - 1) {
+            alarm = work.alarms.list[number]
+            make_wrapper(work, alarm)
+        }
+    } $ {
+        public
+    }
+
+    make_wrapper(change work: Work::Tables, alarm: Alarm) = none {
+        first = work.reactions[first_of(work, alarm.level)]
+        function = Interrupts::wrapper(work, first)
+
+        when alarm.is_exact {
+            true -> {
+                mark = add_line(work, alarm.line)
+                _ = call_in(work, "LevelAlarms", "hear", mark)
+            }
+            false -> none
+        }
+
+        round = Builder::new_block(work)
+        Builder::jump(work, round)
+        begin(work, round)
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+            is_here = reaction.is_raised and reaction.level == alarm.level
+
+            when (is_here, reaction.trigger == Tree::on_every) {
+                (true, true) -> run_due(work, reaction, alarm.is_exact, round)
+                (true, false) -> run_waiting(work, reaction, round)
+                (false, _) -> none
+            }
+        }
+
+        when alarm.is_exact {
+            true -> set_alarm(work, alarm, round)
+            false -> {
+                _ = call(work, "look", length(work.terms))
+            }
+        }
+
+        when tells_schedule(work, alarm.level) {
+            true -> Interrupts::close(work, function)
+            false -> Interrupts::close_quietly(work, function)
+        }
+
+        Interrupts::add_vector(work, alarm.line, function, alarm.level -% 1)
+    }
+
+    tells_schedule(work: Work::Tables, level: u32) = bool {
+        any(
+            work.reactions,
+            (reaction) -> (reaction.is_raised and reaction.level == level and
+                sends_to_schedule(work, reaction)),
+        )
+    }
+
+    sends_to_schedule(work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        any(
+            work.connections,
+            (connection) -> (work.ports[connection.from].owner == reaction.owner and
+                not is_read_above(work, connection.to)),
+        )
+    }
+
+    is_read_above(work: Work::Tables, port: u32) = bool {
+        any(
+            work.reactions,
+            (reaction) -> reaction.is_raised and reaction.node == work.ports[port].reaction,
+        )
+    }
+
+    stands_alone(work: Work::Tables, level: u32) = bool {
+        here = count(work.reactions, (reaction) -> reaction.is_raised and reaction.level == level)
+
+        here == 1
+    }
+
+    next_due(change work: Work::Tables, level: u32) = u32 {
+        for index in 0..(length(work.reactions) - 1), reduce least: u32 = 0 {
+            reaction = work.reactions[index]
+            is_here = is_alarm(reaction) and reaction.level == level
+
+            when is_here {
+                true -> sooner_of(work, least, reaction)
+                false -> least
+            }
+        }
+    }
+
+    sooner_of(change work: Work::Tables, least: u32, reaction: Reactors::Reaction) = u32 {
+        due = Places::load(work, Schedule::due_place(work, reaction.due))
+
+        when least {
+            0 -> due
+            _ -> {
+                is_sooner = Builder::compare(work, Below, due, least)
+                Builder::select(work, is_sooner, due, least)
+            }
+        }
+    }
+
+    set_alarm(change work: Work::Tables, alarm: Alarm, round: u32) = none {
+        due = next_due(work, alarm.level)
+        mark = add_line(work, alarm.line)
+        Bounded::append(work.terms, Terms::value_of(Types::unsigned_64, due))
+        is_over = call_in(work, "LevelAlarms", "is_over", mark)
+        next = Schedule::open_run(work, is_over.value)
+        Builder::jump(work, round)
+        begin(work, next)
+    }
+
+    begin(change work: Work::Tables, block: u32) = none {
+        Places::forget_all(work)
+        Bounded::clear(work.known)
+        Builder::start_block(work, block)
+    }
+
+    run_waiting(change work: Work::Tables, reaction: Reactors::Reaction, round: u32) = none {
+        when reaction.port {
+            0 -> ret
+            _ -> none
+        }
+
+        port = reaction.port -% 1
+        read = Places::load(work, Ports::counter(work, port, Ports::read_place))
+        written = Places::load(work, Ports::counter(work, port, Ports::written_place))
+        waits = Builder::compare(work, NotEqual, read, written)
+        next = Schedule::open_run(work, waits)
+        Schedule::open_input(work, reaction, port, written)
+        Interrupts::run_reaction(work, reaction)
+        Builder::jump(work, round)
+        begin(work, next)
+    }
+
+    ask_readers(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        when raises_several(work, reaction) {
+            true -> {
+                held = NativeCalls::hold_all(work)
+                ask_each_reader(work, reaction)
+                NativeCalls::let_go(work, held)
+            }
+            false -> ask_each_reader(work, reaction)
+        }
+    } $ {
+        public
+    }
+
+    raises_several(work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        raised = count(
+            work.connections,
+            (connection) -> (work.ports[connection.from].owner == reaction.owner and
+                is_read_above(work, connection.to) and may_send(work, reaction, connection.from)),
+        )
+
+        raised > 1
+    }
+
+    ask_each_reader(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        for index in 0..(length(work.connections) - 1) {
+            connection = work.connections[index]
+
+            when work.ports[connection.from].owner == reaction.owner {
+                true -> when may_send(work, reaction, connection.from) {
+                    true -> ask_reader(work, connection.to)
+                    false -> none
+                }
+                false -> none
+            }
+        }
+    }
+
+    may_send(work: Work::Tables, reaction: Reactors::Reaction, port: u32) = bool {
+        any(
+            work.sendings,
+            (sending) -> (sending.port == port and
+                (sending.reaction == reaction.node or
+                    work.tree.nodes[sending.reaction].value == Tree::on_start)),
+        )
+    }
+
+    ask_reader(change work: Work::Tables, port: u32) = none {
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            when reaction.is_raised and reaction.node == work.ports[port].reaction {
+                true -> {
+                    Places::forget_all(work)
+                    read = Places::load(work, Ports::counter(work, port, Ports::read_place))
+                    written = Places::load(work, Ports::counter(work, port, Ports::written_place))
+                    waits = Builder::compare(work, NotEqual, read, written)
+                    next = Schedule::open_run(work, waits)
+                    Overruns::set_line(work, reaction.line)
+                    Builder::jump(work, next)
+                    begin(work, next)
+                }
+                false -> none
+            }
+        }
+    }
+
+    first_of(work: Work::Tables, level: u32) = usize {
+        for index in 0..(length(work.reactions) - 1) {
+            when work.reactions[index].is_raised and work.reactions[index].level == level {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    run_due(
+        change work: Work::Tables,
+        reaction: Reactors::Reaction,
+        is_exact: bool,
+        round: u32,
+    ) = none {
+        period = period_of(work, reaction)
+        due = Places::load(work, Schedule::due_place(work, reaction.due))
+        mark: u32 = length(work.terms)
+        Bounded::append(work.terms, Terms::value_of(Types::unsigned_64, due))
+
+        come = when is_exact {
+            true -> call_in(work, "LevelAlarms", "has_come", mark)
+            false -> call(work, "has_come", mark)
+        }
+
+        next = Schedule::open_run(work, come.value)
+        after = Schedule::later(work, due, period)
+        Places::store(work, Schedule::due_place(work, reaction.due), after)
+        Interrupts::run_reaction(work, reaction)
+        Places::forget_all(work)
+
+        when reaction.is_timed {
+            true -> none
+            false -> Overruns::stop_late(work, reaction)
+        }
+
+        overrun = Overruns::of_claims(work, work.tree.nodes[reaction.node].third)
+        Overruns::skip_late(work, Schedule::due_place(work, reaction.due), period, overrun)
+        Watchdogs::feed(work, reaction.watch)
+
+        when is_exact and stands_alone(work, reaction.level) {
+            true -> {
+                Builder::jump(work, next)
+                begin(work, next)
+            }
+            false -> {
+                Builder::jump(work, round)
+                begin(work, next)
+            }
+        }
+    }
+}

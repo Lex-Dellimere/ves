@@ -1,0 +1,230 @@
+module ConstantTime::Arm64Lanes {
+    use ConstantTime::Effects
+
+    last_apart: u32 = 30
+
+    vector(register: u32) = u64 {
+        Effects::bit(33 +% min([register, last_apart]))
+    } $ {
+        public
+    }
+
+    general(register: u32) = u64 {
+        when register {
+            31 -> 0
+            _ -> Effects::bit(register)
+        }
+    }
+
+    type Shape: record {
+        is_known: bool
+        has_second: bool
+        keeps_old: bool
+    }
+
+    unknown: Shape = Shape { is_known = false, has_second = false, keeps_old = false }
+
+    knows(code: u32) = bool {
+        is_fixed(code) or crosses(code) or shape_of(code).is_known
+    } $ {
+        public
+    }
+
+    read(code: u32) = Effects::Effect {
+        to = code & 31
+        from = (code >> 5) & 31
+
+        when crosses(code) {
+            true -> ret read_crossing(code, to, from)
+            false -> none
+        }
+
+        old = when to {
+            0..29 -> 0
+            _ -> vector(to)
+        }
+
+        when is_fixed(code) and old == 0 {
+            true -> ret Effects::gives_fixed(vector(to))
+            false -> none
+        }
+
+        when is_fixed(code) {
+            true -> ret Effects::moves(old, vector(to))
+            false -> none
+        }
+
+        shape = shape_of(code)
+
+        second = when shape.has_second {
+            true -> vector((code >> 16) & 31)
+            false -> 0
+        }
+
+        kept = when shape.keeps_old {
+            true -> vector(to)
+            false -> old
+        }
+
+        Effects::moves(vector(from) | second | kept, vector(to))
+    } $ {
+        public
+    }
+
+    is_fixed(code: u32) = bool {
+        mode = (code >> 12) & 15
+        is_whole = (mode & 1) == 0 or mode == 13
+
+        (code & 0x9FF8_0C00) == 0x0F00_0400 and is_whole
+    }
+
+    moves_whole(code: u32) = bool {
+        when code & 0xFFFF_FC00 {
+            0x1E26_0000 -> true
+            0x1E27_0000 -> true
+            0x9E66_0000 -> true
+            0x9E67_0000 -> true
+            _ -> false
+        }
+    }
+
+    copies_general(code: u32) = bool {
+        is_copy = (code & 0xBFE0_8400) == 0x0E00_0400
+
+        when (code >> 11) & 15 {
+            1 -> is_copy
+            3 -> is_copy
+            5 -> is_copy
+            7 -> is_copy
+            _ -> false
+        }
+    }
+
+    crosses(code: u32) = bool -> moves_whole(code) or copies_general(code)
+
+    read_crossing(code: u32, to: u32, from: u32) = Effects::Effect {
+        leaves = when moves_whole(code) {
+            true -> (code & 0x1_0000) == 0
+            false -> ((code >> 11) & 15) >= 5
+        }
+
+        inserts = copies_general(code) and ((code >> 11) & 15) == 3
+
+        when (leaves, inserts or to > 29) {
+            (true, _) -> Effects::moves(vector(from), general(to))
+            (false, true) -> Effects::moves(general(from) | vector(to), vector(to))
+            (false, false) -> Effects::moves(general(from), vector(to))
+        }
+    }
+
+    shape_of(code: u32) = Shape {
+        when code & 0x9F20_0400 {
+            0x0E20_0400 -> ret of_two(code)
+            _ -> none
+        }
+
+        when code & 0x9F3E_0C00 {
+            0x0E20_0800 -> ret of_one(code)
+            0x0E30_0800 -> ret of_all(code)
+            _ -> none
+        }
+
+        when code & 0x9F20_0C00 {
+            0x0E20_0000 -> ret of_wide(code)
+            _ -> none
+        }
+
+        is_shift = (code & 0x9F80_0400) == 0x0F00_0400 and (code & 0x0078_0000) != 0
+        is_order = (code & 0xBF20_8C00) == 0x0E00_0800
+        is_lane = (code & 0xFFE0_FC00) == 0x5E00_0400
+        is_pair = (code & 0xFFFF_FC00) == 0x5EF1_B800
+
+        when (is_shift, is_order, is_lane or is_pair) {
+            (true, _, _) -> of_shift(code)
+            (false, true, _) -> Shape { is_known = true, has_second = true, keeps_old = false }
+            (false, false, true) -> plain
+            (false, false, false) -> unknown
+        }
+    }
+
+    plain: Shape = Shape { is_known = true, has_second = false, keeps_old = false }
+
+    is_high(code: u32) = bool -> (code & 0x4000_0000) != 0
+
+    is_unsigned(code: u32) = bool -> (code & 0x2000_0000) != 0
+
+    of_two(code: u32) = Shape {
+        kind = (code >> 11) & 31
+        chooses = kind == 3 and is_unsigned(code) and (code & 0xC0_0000) != 0
+
+        saturates = when kind {
+            1 -> true
+            5 -> true
+            9 -> true
+            11 -> true
+            22..31 -> kind != 23
+            _ -> false
+        }
+
+        Shape { is_known = not saturates, has_second = true, keeps_old = chooses or kind == 18 }
+    }
+
+    of_one(code: u32) = Shape {
+        kind = (code >> 12) & 31
+        cuts = kind == 18 and not is_unsigned(code)
+        is_plain = kind < 12 and kind != 3 and kind != 7
+
+        Shape {
+            is_known = is_plain or cuts or kind == 19,
+            has_second = false,
+            keeps_old = kind == 6 or (cuts and is_high(code)),
+        }
+    }
+
+    of_all(code: u32) = Shape {
+        when (code >> 12) & 31 {
+            3 -> plain
+            10 -> plain
+            26 -> plain
+            27 -> plain
+            _ -> unknown
+        }
+    }
+
+    of_wide(code: u32) = Shape {
+        kind = (code >> 12) & 15
+        saturates = kind == 9 or kind == 11 or kind == 13 or kind == 15
+
+        keeps = when kind {
+            4 -> is_high(code)
+            6 -> is_high(code)
+            5 -> true
+            8 -> true
+            10 -> true
+            _ -> false
+        }
+
+        Shape { is_known = not saturates, has_second = true, keeps_old = keeps }
+    }
+
+    of_shift(code: u32) = Shape {
+        kind = (code >> 11) & 31
+        inserts = (kind == 8 or kind == 10) and is_unsigned(code)
+
+        when (kind, is_unsigned(code)) {
+            (0..8, _) -> Shape {
+                is_known = true,
+                has_second = false,
+                keeps_old = kind == 2 or kind == 6 or inserts,
+            }
+            (10, _) -> Shape { is_known = true, has_second = false, keeps_old = inserts }
+            (16..17, false) -> Shape {
+                is_known = true,
+                has_second = false,
+                keeps_old = is_high(code),
+            }
+            (20, _) -> plain
+            _ -> unknown
+        }
+    }
+}

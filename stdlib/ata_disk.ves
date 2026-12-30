@@ -1,0 +1,398 @@
+@module """
+An ATA disk behind the ports of a PC, as a kernel finds it in QEMU and in older computers. The
+module says which port comes next, and the program reads or writes it. So the module runs anywhere,
+and a kernel can do something else between two ports.
+
+The processor moves every word, one block for each command, so it suits a first kernel. The disk
+raises no interrupt. It has to know addresses of 48 bits and blocks of 512 bytes.
+
+QEMU has such a disk with: -M pc -drive if=ide,format=raw,file=disk.img
+ATADisk::Files keeps files on it, and examples/kernel_disk is a kernel that does so.
+"""
+module ATADisk {
+    @doc """
+    The first port of the two channels of a PC.
+    """
+    first_channel: u16 = 0x1F0 $ {
+        public
+    }
+
+    @doc """
+    The first port of the second pair of disks in a PC.
+    """
+    second_channel: u16 = 0x170 $ {
+        public
+    }
+
+    @type """
+    How a job ended. Broken means that the disk reported an error, and Unready that the job does not
+    fit what went before it, or that the disk has no such block.
+    """
+    type Answer: choice -> u8 {
+        Finished
+        NoDisk
+        Unfit
+        TooSlow
+        Broken
+        Unready
+    } $ {
+        public
+    }
+
+    @type """
+    What the program does next: read a port and give its value to the next call, write a value to a
+    port, or take the answer.
+    """
+    type Step: choice -> u8 {
+        ReadByte: u16
+        ReadWord: u16
+        WriteByte: (u16, u8)
+        WriteWord: (u16, u16)
+        Over: Answer
+    } $ {
+        public
+    }
+
+    @type """
+    What a disk is asked to do.
+    """
+    type Job: choice -> u8 {
+        Identify
+        ReadBlock
+        WriteBlock
+        Flush
+    } $ {
+        public
+    }
+
+    @type """
+    How far the disk has come with its job.
+    """
+    type Stage: choice -> u8 {
+        Resting
+        Quieting
+        Selecting
+        Pausing
+        WaitingForIdle
+        Commanding
+        WaitingForData
+        Moving
+        WaitingForEnd
+    } $ {
+        public
+    }
+
+    @type """
+    A disk. blocks is its size once start has finished. Zeroed memory is a disk not started yet.
+    """
+    type Disk: record {
+        blocks: u64
+        number: u64
+        channel: u16
+        is_second: bool
+        job: Job
+        stage: Stage
+        next: Stage
+        place: u16
+        waits: u32
+        answer: Answer
+    } $ {
+        public
+    }
+
+    is_busy: u16 = 0x80
+
+    has_data: u16 = 0x08
+
+    has_failed: u16 = 0x21
+
+    @doc """
+    How often a stage reads the state before it gives up: about 30 seconds on a PC.
+    """
+    most_waits: u32 = 30_000_000
+
+    @function """
+    Begins to look for a disk on a channel, as the first or the second one there, and asks its size.
+    """
+    start(change disk: Disk, channel: u16, is_second: bool) = none {
+        disk.blocks = 0
+        disk.channel = channel
+        disk.is_second = is_second
+        begin(disk, Identify, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins to read a block into the block that take_step gets.
+    """
+    read(change disk: Disk, number: u64) = none {
+        begin_move(disk, ReadBlock, number)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins to write the block that take_step gets. A loss of power may lose it until flush is over.
+    """
+    write(change disk: Disk, number: u64) = none {
+        begin_move(disk, WriteBlock, number)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins to make the disk keep all that it was given.
+    """
+    flush(change disk: Disk) = none {
+        begin_move(disk, Flush, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the disk has no job, so that a new one can begin.
+    """
+    is_resting(disk: Disk) = bool {
+        disk.stage == Resting
+    } $ {
+        public
+    }
+
+    begin(change disk: Disk, job: Job, number: u64) = none {
+        disk.job = job
+        disk.number = number
+        disk.stage = Quieting
+        disk.answer = Unready
+    }
+
+    begin_move(change disk: Disk, job: Job, number: u64) = none {
+        when number < disk.blocks {
+            true -> begin(disk, job, number)
+            false -> {
+                disk.stage = Resting
+                disk.answer = Unready
+            }
+        }
+    }
+
+    @function """
+    Gives the next step of the job. heard is what the port gave when the last step read one.
+    """
+    take_step(change disk: Disk, change block: [u8; 512], heard: u16) = Step {
+        when disk.stage {
+            Resting -> Over(disk.answer)
+            Quieting -> {
+                disk.stage = Selecting
+                WriteByte((disk.channel +% 0x206, 2))
+            }
+            Selecting -> {
+                pause(disk, WaitingForIdle)
+                WriteByte((disk.channel +% 6, choose_drive(disk)))
+            }
+            Pausing -> go_on_pausing(disk)
+            WaitingForIdle -> wait_for_idle(disk, heard)
+            Commanding -> give_command(disk)
+            WaitingForData -> wait_for_data(disk, block, heard)
+            Moving -> move_word(disk, block, heard)
+            WaitingForEnd -> wait_for_end(disk, heard)
+        }
+    } $ {
+        public
+    }
+
+    choose_drive(disk: Disk) = u8 {
+        when disk.is_second {
+            true -> 0xF0
+            false -> 0xE0
+        }
+    }
+
+    end_job(change disk: Disk, answer: Answer) = Step {
+        disk.stage = Resting
+        disk.answer = answer
+
+        Over(answer)
+    }
+
+    @function """
+    The state of a disk is right 400 ns after a command, and four reads of the other port take that
+    long.
+    """
+    pause(change disk: Disk, next: Stage) = none {
+        disk.stage = Pausing
+        disk.next = next
+        disk.place = 0
+        disk.waits = 0
+    }
+
+    go_on_pausing(change disk: Disk) = Step {
+        when disk.place < 4 {
+            true -> {
+                disk.place = disk.place +% 1
+                ReadByte(disk.channel +% 0x206)
+            }
+            false -> {
+                disk.stage = disk.next
+                ReadByte(disk.channel +% 7)
+            }
+        }
+    }
+
+    ask_again(change disk: Disk) = Step {
+        disk.waits = disk.waits +| 1
+
+        when disk.waits < most_waits {
+            true -> ReadByte(disk.channel +% 7)
+            false -> end_job(disk, TooSlow)
+        }
+    }
+
+    has(state: u16, bits: u16) = bool -> (state & bits) != 0
+
+    @function """
+    A channel without a disk reads as 0xFF.
+    """
+    wait_for_idle(change disk: Disk, state: u16) = Step {
+        _ = state != 0xFF or ret end_job(disk, NoDisk)
+        _ = not has(state, is_busy | has_data) or ret ask_again(disk)
+
+        disk.stage = Commanding
+        disk.place = 0
+
+        give_command(disk)
+    }
+
+    @function """
+    Writes the upper half of the count and the address, the lower half, and the command.
+    """
+    give_command(change disk: Disk) = Step {
+        place = disk.place
+        disk.place = place +% 1
+
+        (offset, value) = when place {
+            0 -> (2 as u16, 0 as u8)
+            1 -> (3, wrap(disk.number >> 24, u8))
+            2 -> (4, wrap(disk.number >> 32, u8))
+            3 -> (5, wrap(disk.number >> 40, u8))
+            4 -> (2, 1)
+            5 -> (3, wrap(disk.number, u8))
+            6 -> (4, wrap(disk.number >> 8, u8))
+            7 -> (5, wrap(disk.number >> 16, u8))
+            _ -> (7, find_command(disk.job))
+        }
+
+        when offset {
+            7 -> pause(
+                disk,
+                when disk.job {
+                    Flush -> WaitingForEnd
+                    _ -> WaitingForData
+                },
+            )
+            _ -> none
+        }
+
+        WriteByte((disk.channel +% offset, value))
+    }
+
+    find_command(job: Job) = u8 {
+        when job {
+            Identify -> 0xEC
+            ReadBlock -> 0x24
+            WriteBlock -> 0x34
+            Flush -> 0xEA
+        }
+    }
+
+    @function """
+    A drive for CDs refuses to be asked as a disk, and a missing second disk answers 0.
+    """
+    wait_for_data(change disk: Disk, change block: [u8; 512], state: u16) = Step {
+        _ = disk.job != Identify or state != 0 or ret end_job(disk, NoDisk)
+        _ = not has(state, is_busy) or ret ask_again(disk)
+
+        _ = (not has(state, has_failed) or
+            ret end_job(
+                disk,
+                when disk.job {
+                    Identify -> NoDisk
+                    _ -> Broken
+                },
+            ))
+
+        _ = has(state, has_data) or ret ask_again(disk)
+
+        disk.stage = Moving
+        disk.place = 0
+
+        when disk.job {
+            WriteBlock -> move_word(disk, block, 0)
+            _ -> ReadWord(disk.channel)
+        }
+    }
+
+    move_word(change disk: Disk, change block: [u8; 512], heard: u16) = Step {
+        place: u16 = min([disk.place, 255])
+        disk.place = disk.place +% 1
+
+        when disk.job {
+            WriteBlock -> {
+                when place {
+                    255 -> pause(disk, WaitingForEnd)
+                    _ -> none
+                }
+
+                low: u16 = block[place * 2]
+                high: u16 = block[place * 2 + 1]
+
+                WriteWord((disk.channel, low | (high << 8)))
+            }
+            _ -> {
+                block[place * 2] = wrap(heard, u8)
+                block[place * 2 + 1] = wrap(heard >> 8, u8)
+
+                when place {
+                    255 -> end_reading(disk, block)
+                    _ -> ReadWord(disk.channel)
+                }
+            }
+        }
+    }
+
+    end_reading(change disk: Disk, block: [u8; 512]) = Step {
+        when disk.job {
+            Identify -> end_job(disk, learn_size(disk, block))
+            _ -> end_job(disk, Finished)
+        }
+    }
+
+    wait_for_end(change disk: Disk, state: u16) = Step {
+        _ = not has(state, is_busy) or ret ask_again(disk)
+
+        when has(state, has_failed) {
+            true -> end_job(disk, Broken)
+            false -> end_job(disk, Finished)
+        }
+    }
+
+    @function """
+    Word 83 tells whether the disk knows 48 bits, word 106 whether its blocks are longer than 512
+    bytes, and the words from 100 on how many there are.
+    """
+    learn_size(change disk: Disk, block: [u8; 512]) = Answer {
+        knows_48_bits = (block[167] & 0x04) != 0
+        has_long_blocks = (block[213] & 0xD0) == 0x50
+        _ = knows_48_bits or ret Unfit
+        _ = not has_long_blocks or ret Unfit
+
+        disk.blocks = for place in 0..7, reduce total: u64 = 0 {
+            total | ((block[200 + place] as u64) << (place * 8))
+        }
+
+        when disk.blocks {
+            0 -> Unfit
+            _ -> Finished
+        }
+    }
+}

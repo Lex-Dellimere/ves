@@ -1,0 +1,243 @@
+module Check::Ownership::LostEntries {
+    use Check::Ownership::EndingsInFaults
+    use Check::Calling::Functions
+    use Check::Ownership::LastingEnds
+    use Check::Ownership::LostSends
+    use Check::Reactions::Overruns
+    use Check::Calling::PassedCalls
+    use Check::Reactions::Reactors
+    use Check::Evaluation::Terms
+    use Source::Tree
+    use Work
+
+    type Entry: record {
+        function: u32
+        holder: u32
+        node: u32
+        word: u32
+        block: u32
+        operation: u32
+        kind: u32
+        called: u32
+        parameter: u32
+    } $ {
+        public
+    }
+
+    note_call(
+        change work: Work::Tables,
+        node: u32,
+        index: u32,
+        item: Tree::Node,
+        mark: u32,
+    ) = none {
+        held = work.signatures.list[index]
+        block = work.building.block
+
+        when block == 0 or held.count == 0 {
+            true -> ret
+            false -> none
+        }
+
+        taken = taken_kind(work, index, item)
+
+        for number in 0..(held.count - 1) {
+            place = Functions::parameter_node(work, item, number)
+            given: Terms::Term = work.terms[mark + number]
+            is_changed = work.tree.nodes[place].value == Tree::mode_change
+
+            when is_changed and EndingsInFaults::holds_changes(work, given) {
+                true -> Bounded::append(
+                    work.lost_entries,
+                    Entry {
+                        function = work.building.function,
+                        holder = work.locals[given.local].node,
+                        node = node,
+                        word = work.locals[given.local].word,
+                        block = block,
+                        operation = work.program.blocks[block].last,
+                        kind = taken,
+                        called = held.function,
+                        parameter = place,
+                    },
+                )
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_value(change work: Work::Tables, node: u32, holder: Terms::Term, kind: u32) = none {
+        block = work.building.block
+        is_put = block != 0 and EndingsInFaults::holds_changes(work, holder)
+
+        when is_put and work.types.list[kind].linear {
+            true -> none
+            false -> ret
+        }
+
+        Bounded::append(
+            work.lost_entries,
+            Entry {
+                function = work.building.function,
+                holder = work.locals[holder.local].node,
+                node = node,
+                word = work.locals[holder.local].word,
+                block = block,
+                operation = work.program.blocks[block].last,
+                kind = kind,
+                called = 0,
+                parameter = 0,
+            },
+        )
+    } $ {
+        public
+    }
+
+    taken_kind(work: Work::Tables, index: u32, item: Tree::Node) = u32 {
+        for number in 0..(work.signatures.list[index].count - 1) {
+            place = Functions::parameter_node(work, item, number)
+            kind = Functions::parameter_kind(work, index, number)
+            is_taken = work.tree.nodes[place].value == Tree::mode_take
+            is_lost = work.types.list[kind].linear and not LastingEnds::is_given_back(work, kind)
+
+            when is_taken and is_lost {
+                true -> ret kind
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    type Loss: record {
+        entry: u32
+        fault: u32
+        kind: u32
+    }
+
+    no_loss: Loss = Loss { entry = 0, fault = 0, kind = 0 }
+
+    kind_added(change work: Work::Tables, entry: Entry, mark: u32) = u32 {
+        when PassedCalls::was_here(work, mark, entry.called, entry.parameter) {
+            true -> ret 0
+            false -> none
+        }
+
+        when LastingEnds::find(work, entry.kind) {
+            0 -> none
+            kind -> ret kind
+        }
+
+        for index in 0..(length(work.lost_entries) - 1) {
+            inner = work.lost_entries[index]
+
+            when inner.function == entry.called and inner.holder == entry.parameter {
+                true -> when kind_added(work, inner, mark) {
+                    0 -> none
+                    kind -> ret kind
+                }
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        depth 4000
+    }
+
+    added_by(change work: Work::Tables, entry: Entry) = u32 {
+        mark: u32 = length(work.nests.passed)
+        kind = kind_added(work, entry, mark)
+        PassedCalls::leave(work, mark)
+
+        kind
+    }
+
+    find_loss(
+        change work: Work::Tables,
+        function: u32,
+        holder: u32,
+        is_late: bool,
+        mark: u32,
+    ) = Loss {
+        when PassedCalls::was_here(work, mark, function, holder) {
+            true -> ret no_loss
+            false -> none
+        }
+
+        for index in 0..(length(work.lost_entries) - 1) {
+            entry = work.lost_entries[index]
+            is_here = entry.function == function and entry.holder == holder
+
+            kind = when is_here {
+                true -> added_by(work, entry)
+                false -> 0
+            }
+
+            when kind {
+                0 -> none
+                _ -> {
+                    fault = LostSends::first_fault(
+                        work,
+                        function,
+                        entry.block,
+                        entry.operation,
+                        kind,
+                    )
+
+                    when fault {
+                        0 -> none
+                        _ -> ret Loss { entry = (index + 1) as u32, fault = fault, kind = kind }
+                    }
+
+                    when is_late {
+                        true -> ret Loss { entry = (index + 1) as u32, fault = 0, kind = kind }
+                        false -> none
+                    }
+
+                    inner = find_loss(work, entry.called, entry.parameter, false, mark)
+
+                    when inner.entry {
+                        0 -> none
+                        _ -> ret inner
+                    }
+                }
+            }
+        }
+
+        no_loss
+    } $ {
+        depth 4000
+    }
+
+    inspect(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        is_late = Overruns::may_end_late(work, reaction.node)
+
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+
+            when member.owner == reaction.owner and member.declaration != 0 {
+                true -> {
+                    mark: u32 = length(work.nests.passed)
+                    loss = find_loss(work, reaction.function, member.node, is_late, mark)
+                    PassedCalls::leave(work, mark)
+
+                    when loss.entry {
+                        0 -> none
+                        found -> {
+                            entry = work.lost_entries[found -% 1]
+                            EndingsInFaults::refuse_entry(work, entry, loss.fault, loss.kind)
+
+                            ret
+                        }
+                    }
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

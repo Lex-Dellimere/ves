@@ -1,0 +1,239 @@
+@module """
+The blocks of frames that a USB network card carries, by the class CDC-NCM 1.0.
+"""
+module Net::Card::NCM {
+    use Net::Ethernet
+
+    @doc """
+    The largest block in both directions, which is the smallest that the class allows for it.
+    """
+    most: usize = 2048 $ {
+        public
+    }
+
+    @doc """
+    The letters NCMH, which begin a block.
+    """
+    block_mark: u32 = 0x484D_434E
+
+    @doc """
+    The letters NCM0, which begin a table of frames without sums.
+    """
+    table_mark: u32 = 0x304D_434E
+
+    block_front: usize = 12
+
+    table_front: usize = 8
+
+    @doc """
+    The bytes of the smallest table, with one frame and the empty entry that ends it.
+    """
+    least_table: usize = 16
+
+    @doc """
+    Where the frame begins in a block that the card sends, so the packet in it begins at a word.
+    """
+    first_frame: usize = 30
+
+    @type """
+    table is the place of the current table, and 0 at the end. item counts the frames in it, and
+    left the steps that the reader may still make, so tables in a ring end.
+    """
+    type Reader: record {
+        table: usize
+        item: usize
+        left: usize
+    } $ {
+        public
+    }
+
+    read_byte(block: [u8; ..2048], place: usize) = u8 {
+        when place < length(block) {
+            true -> block[place]
+            false -> 0
+        }
+    }
+
+    @function """
+    Two bytes of a block as a number, the lower one first.
+    """
+    read_pair(block: [u8; ..2048], place: usize) = u16 {
+        (read_byte(block, place) as u16) | ((read_byte(block, place +| 1) as u16) << 8)
+    }
+
+    read_word(block: [u8; ..2048], place: usize) = u32 {
+        read_pair(block, place) | ((read_pair(block, place +| 2) as u32) << 16)
+    }
+
+    @function """
+    Begins to read a block that has come. One that is damaged holds no frames.
+    """
+    open(block: [u8; ..2048]) = Reader {
+        size: usize = read_pair(block, 8)
+        is_marked = read_word(block, 0) == block_mark and read_pair(block, 4) == block_front
+
+        table = when is_marked and size <= length(block) {
+            true -> find_table(block, read_pair(block, 10))
+            false -> 0
+        }
+
+        Reader { table = table, item = 0, left = most_steps }
+    } $ {
+        public
+    }
+
+    most_steps: usize = most / 4
+
+    @function """
+    The place of a table when there is one at it, and 0 otherwise.
+    """
+    find_table(block: [u8; ..2048], place: usize) = usize {
+        size: usize = read_pair(block, place +| 4)
+        is_inside = place >= block_front and (place & 3) == 0 and place +| size <= length(block)
+
+        when is_inside and size >= least_table and read_word(block, place) == table_mark {
+            true -> place
+            false -> 0
+        }
+    }
+
+    @function """
+    Takes the next frame: its front, and what it carries into packet. Gives false when there is none
+    left. A frame that is too short, too long or outside of the block leaves packet empty.
+    """
+    receive(
+        change reader: Reader,
+        block: [u8; ..2048],
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        Bounded::clear(packet)
+
+        for _ in 1..most_steps {
+            when reader.table == 0 or reader.left == 0 {
+                true -> ret false
+                false -> none
+            }
+
+            reader.left = reader.left -| 1
+
+            when read_frame(reader, block) {
+                Some(frame) -> {
+                    reader.item = reader.item +| 1
+                    copy_frame(block, frame, front, packet)
+
+                    ret true
+                }
+                Nothing -> {
+                    reader.table = find_table(block, read_pair(block, reader.table +| 6))
+                    reader.item = 0
+                }
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    type Frame: record {
+        first: usize
+        count: usize
+    }
+
+    @function """
+    Where the next frame of the current table stands, or Nothing behind the last one.
+    """
+    read_frame(reader: Reader, block: [u8; ..2048]) = Maybe<Frame> {
+        end = reader.table +| read_pair(block, reader.table +| 4)
+        place = reader.table +| table_front +| (reader.item *| 4)
+        first: usize = read_pair(block, place)
+        count: usize = read_pair(block, place +| 2)
+
+        when place +| 4 <= end and first != 0 and count != 0 {
+            true -> Some(Frame { first = first, count = count })
+            false -> Nothing
+        }
+    }
+
+    copy_frame(
+        block: [u8; ..2048],
+        frame: Frame,
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, room>,
+    ) = none {
+        from = frame.first +| Ethernet::front_size
+        last = frame.first +| frame.count -| 1
+
+        when last < length(block) and from <= last {
+            true -> none
+            false -> ret
+        }
+
+        _ = length(packet) + length(block[from..last]) <= room or ret
+        Bounded::append_all(packet, block[from..last])
+        front = map(0..13, (index) -> read_byte(block, frame.first +| index))
+    }
+
+    @function """
+    Fills a block with one frame. number is another one for each block. Gives false when the block
+    has no room for it.
+    """
+    write(
+        change block: Bounded<u8, room>,
+        number: u16,
+        front: Ethernet::Front,
+        packet: [u8; ..1500],
+    ) = bool {
+        count: u16 = Ethernet::front_size + length(packet)
+        size: u16 = first_frame + count
+
+        when size <= room {
+            true -> none
+            false -> ret false
+        }
+
+        Bounded::clear(block)
+        put_word(block, block_mark)
+        put_pair(block, block_front)
+        put_pair(block, number)
+        put_pair(block, size)
+        put_pair(block, block_front)
+        put_word(block, table_mark)
+        put_pair(block, least_table)
+        put_pair(block, 0)
+        put_pair(block, first_frame)
+        put_pair(block, count)
+        put_word(block, 0)
+        put_pair(block, 0)
+        each(front, (byte) -> put(block, byte))
+
+        when length(block) + length(packet) <= room {
+            true -> Bounded::append_all(block, packet)
+            false -> ret false
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    put(change block: Bounded<u8, room>, byte: u8) = none {
+        when length(block) < room {
+            true -> Bounded::append(block, byte)
+            false -> none
+        }
+    }
+
+    put_pair(change block: Bounded<u8, room>, number: u16) = none {
+        put(block, wrap(number, u8))
+
+        put(block, wrap(number >> 8, u8))
+    }
+
+    put_word(change block: Bounded<u8, room>, word: u32) = none {
+        put_pair(block, wrap(word, u16))
+
+        put_pair(block, wrap(word >> 16, u16))
+    }
+}

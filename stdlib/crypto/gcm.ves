@@ -1,0 +1,187 @@
+@module """
+The sealed message AES-GCM of NIST SP 800-38D, with a nonce of 12 bytes and tags of 12 or 16 bytes.
+"""
+module Crypto::GCM {
+    use Crypto::Nonces
+    use Crypto::Parts::AES
+    use Crypto::Parts::AESCounter
+    use Crypto::Parts::Blocks
+    use Crypto::Parts::GHASH
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    @type """
+    A key of 16 or 32 bytes for this cipher and no other, with the size of the tags that open takes
+    under it. The build erases it where its owner's path ends.
+    """
+    type Key<key_size: usize>: record {
+        tag_size: usize
+        schedule: secret [u32; key_size + 28]
+        hash_key: secret [u32; 4]
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    What travels beside a sealed message, with a tag of 12 or 16 bytes.
+    """
+    type Seal<tag_size: usize>: record {
+        nonce: [u8; 12]
+        tag: [u8; tag_size]
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a key from 16 or 32 secret bytes. SP 800-38D allows one tag size for each key, 12 or 16.
+    """
+    make_key(
+        bytes: secret [u8; key_size],
+        tag_size: usize,
+    ) = Key<key_size> ? ((length(bytes) == 16 or length(bytes) == 32) and
+        (tag_size == 12 or tag_size == 16)) {
+        var made: Key<key_size> = Key {
+            tag_size = tag_size,
+            schedule = map(0..(key_size + 27), (_) -> 0),
+            hash_key = map(0..3, (_) -> 0),
+        }
+
+        AES::expand(made.schedule, bytes)
+        AES::encrypt_one(made.schedule, made.hash_key)
+
+        Key { tag_size = tag_size, schedule = made.schedule, hash_key = made.hash_key }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: Key<key_size>) = none {
+        key.schedule = map(0..(key_size + 27), (_) -> 0)
+        key.hash_key = map(0..3, (_) -> 0)
+    } $ {
+        public
+    }
+
+    type Size: usize ? 0..1_073_741_824
+
+    make_first_block(nonce: [u8; 12]) = secret [u32; 4] {
+        [
+            Words::read_big_word(nonce, 0),
+            Words::read_big_word(nonce, 4),
+            Words::read_big_word(nonce, 8),
+            0,
+        ]
+    }
+
+    add_size(change total: secret [u32; 4], place: usize, size: Size) = none ? place <= 2 {
+        bits_counted: u64 = size * 8
+        total[place] = total[place] ^ wrap(bits_counted >> 32, u32)
+        total[place + 1] = total[place + 1] ^ wrap(bits_counted, u32)
+    }
+
+    make_tag(
+        key: Key<key_size>,
+        mask: secret [u32; 4],
+        extra: [u8; ..1_073_741_824],
+        sealed: secret [u8; ..1_073_741_824],
+    ) = secret [u8; 16] {
+        var total: Secrets::Held<u32, 4> = Secrets::Held { items = map(0..3, (_) -> 0) }
+        GHASH::add(total.items, key.hash_key, extra)
+        GHASH::add(total.items, key.hash_key, sealed)
+        add_size(total.items, 0, length(extra))
+        add_size(total.items, 2, length(sealed))
+        GHASH::multiply(total.items, key.hash_key)
+        Blocks::add_block(total.items, mask)
+
+        map(0..15, (place) -> Blocks::read_byte(total.items, place))
+    }
+
+    seal_whole(
+        key: Key<key_size>,
+        nonce: [u8; 12],
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = secret [u8; 16] {
+        first = make_first_block(nonce)
+        var stream: Secrets::Held<u32, 8> = Secrets::Held { items = map(0..7, (_) -> 0) }
+        AESCounter::fill_two(stream.items, key.schedule, first, 1)
+        mask: Secrets::Held<u32, 4> = Secrets::Held { items = stream.items[0..3] }
+        AESCounter::apply(key.schedule, first, stream.items, BlockTwo, message)
+
+        make_tag(key, mask.items, extra, message)
+    }
+
+    @function """
+    Seals a message in place with a tag of 16 bytes. The seal also covers extra, which stays
+    readable. The key has to be one for tags of 16 bytes, or open refuses the message.
+    """
+    seal(
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<12>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Seal<16> {
+        number = Nonces::spend(nonce)
+
+        Seal { nonce = number, tag = declassify(seal_whole(key, number, extra, message)) }
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a message in place with a tag of 12 bytes, for links that have no room for 16. The key has
+    to be one for tags of 12 bytes, or open refuses the message.
+    """
+    seal_with_12_byte_tag(
+        key: Key<key_size>,
+        take nonce: Nonces::Nonce<12>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = Seal<12> {
+        number = Nonces::spend(nonce)
+        tag = declassify(seal_whole(key, number, extra, message))
+
+        Seal { nonce = number, tag = tag[0..11] }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a sealed message in place. Gives false when the seal is wrong or its tag does not have the
+    size of the key, and then changes nothing.
+    """
+    open(
+        key: Key<key_size>,
+        seal: Seal<tag_size>,
+        extra: [u8; ..1_073_741_824],
+        change message: secret [u8; ..1_073_741_824],
+    ) = bool ? length(seal.tag) == 12 or length(seal.tag) == 16 {
+        when length(seal.tag) == key.tag_size {
+            true -> none
+            false -> ret false
+        }
+
+        first = make_first_block(seal.nonce)
+        var stream: Secrets::Held<u32, 8> = Secrets::Held { items = map(0..7, (_) -> 0) }
+        AESCounter::fill_two(stream.items, key.schedule, first, 1)
+
+        tag: Secrets::Held<u8, 16> = Secrets::Held {
+            items = make_tag(key, stream.items[0..3], extra, message),
+        }
+
+        when Secrets::is_equal(tag.items[0..(length(seal.tag) - 1)], seal.tag) {
+            true -> {
+                AESCounter::apply(key.schedule, first, stream.items, BlockTwo, message)
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

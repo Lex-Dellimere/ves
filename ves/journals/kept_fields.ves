@@ -1,0 +1,377 @@
+module Journals::KeptFields {
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use Journals::Shapes
+    use Journals::Table
+    use Project::Loading
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    file_name: text = "journals.txt" $ {
+        public
+    }
+
+    load(change work: Work::Tables, disk: Files) = none {
+        size: u32 = length(work.path)
+        start: u32 = length(work.files.bytes)
+        Loading::add_path(work, file_name)
+
+        when Linux::read_file(disk, work.path, work.files.bytes) {
+            true -> read_lines(work, start)
+            false -> none
+        }
+
+        Bounded::shorten(work.path, size)
+    } $ {
+        public
+    }
+
+    read_lines(change work: Work::Tables, start: u32) = none {
+        end: u32 = length(work.files.bytes)
+        work.journals.kept_text = Words::Span { start = start, count = end -| start }
+
+        _ = for at in start..(end - 1), reduce first: u32 = start {
+            when work.files.bytes[at] == 0x0A {
+                true -> {
+                    read_line(work, first, at)
+                    at + 1
+                }
+                false -> first
+            }
+        }
+    }
+
+    find(work: Work::Tables, first: u32, end: u32, letter: u8) = u32 {
+        for at in first..(end - 1) {
+            _ = work.files.bytes[at] != letter or ret at
+        }
+
+        end
+    }
+
+    read_line(change work: Work::Tables, first: u32, end: u32) = none {
+        name_end = find(work, first, end, 0x20)
+        number_end = find(work, name_end +| 1, end, 0x20)
+        field_end = find(work, number_end +| 1, end, 0x3A)
+        type_end = find_shape(work, field_end +| 2, end)
+
+        when type_end +| 3 < end and length(work.journals.kept) < 65_536 {
+            true -> none
+            false -> ret
+        }
+
+        line = Table::KeptField {
+            journal_word = word_at(work, first, name_end),
+            number = number_at(work, name_end +| 1, number_end),
+            word = word_at(work, number_end +| 1, field_end),
+            source = Words::Span { start = field_end +| 2, count = type_end -| (field_end +| 2) },
+            shape = Words::Span { start = type_end +| 3, count = end -| (type_end +| 3) },
+        }
+
+        Bounded::append(work.journals.kept, line)
+    }
+
+    find_shape(work: Work::Tables, first: u32, end: u32) = u32 {
+        for at in first..(end - 1) {
+            is_mark = (at +| 2 < end and work.files.bytes[at] == 0x20 and
+                work.files.bytes[at +| 1] == 0x3D and work.files.bytes[at +| 2] == 0x20)
+
+            _ = not is_mark or ret at
+        }
+
+        end
+    }
+
+    word_at(change work: Work::Tables, first: u32, end: u32) = u32 {
+        Words::add(work.words, work.files.bytes, first, end -| first)
+    }
+
+    number_at(work: Work::Tables, first: u32, end: u32) = u64 {
+        for at in first..(end - 1), reduce number: u64 = 0 {
+            digit = work.files.bytes[at]
+
+            when digit {
+                0x30..0x39 -> (number *% 10) +% (digit - 0x30)
+                _ -> number
+            }
+        }
+    }
+
+    holds(work: Work::Tables, journal_word: u32, number: u64) = bool {
+        any(
+            work.journals.kept,
+            (line) -> line.journal_word == journal_word and line.number == number,
+        )
+    } $ {
+        public
+    }
+
+    compare(change work: Work::Tables, made: Table::Journal, version: Table::Version) = none {
+        journal_word = work.names.list[made.declaration].word
+        is_current = version.node == made.node
+
+        when (holds(work, journal_word, version.number), is_current) {
+            (true, _) -> none
+            (false, true) -> ret
+            (false, false) -> ret warn(work, journal_word, version)
+        }
+
+        for index in 0..(length(work.journals.kept) - 1) {
+            line = work.journals.kept[index]
+
+            when line.journal_word == journal_word and line.number == version.number {
+                true -> judge_line(work, line, version, is_current)
+                false -> none
+            }
+        }
+
+        for index in 0..(version.field_count - 1) {
+            field = work.journals.fields[version.first_field + index]
+
+            when is_kept(work, journal_word, version.number, field.word) {
+                true -> none
+                false -> refuse_later(
+                    work,
+                    (journal_word, version.number),
+                    version,
+                    field,
+                    is_current,
+                )
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_kept(work: Work::Tables, journal_word: u32, number: u64, word: u32) = bool {
+        any(
+            work.journals.kept,
+            (line) -> (line.journal_word == journal_word and line.number == number and
+                line.word == word),
+        )
+    }
+
+    judge_line(
+        change work: Work::Tables,
+        line: Table::KeptField,
+        version: Table::Version,
+        is_current: bool,
+    ) = none {
+        for index in 0..(version.field_count - 1) {
+            field = work.journals.fields[version.first_field + index]
+
+            when field.word == line.word {
+                true -> {
+                    Shapes::write_field(work, field)
+
+                    when has_shape(work, line) {
+                        true -> none
+                        false -> refuse_other_form(work, line, version, is_current)
+                    }
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        refuse_gone(work, line, version, is_current)
+    }
+
+    has_shape(work: Work::Tables, line: Table::KeptField) = bool {
+        size = length(work.journals.shape_text)
+
+        (size == line.shape.count and
+            all(
+                0..(size - 1),
+                (at) -> work.journals.shape_text[at] == work.files.bytes[line.shape.start + at],
+            ))
+    }
+
+    add_span(change work: Work::Tables, span: Words::Span) = none {
+        for at in 0..(span.count - 1) {
+            letter = work.files.bytes[span.start +% at]
+            Report::byte(work, letter)
+        }
+    }
+
+    add_version(change work: Work::Tables, journal_word: u32, number: u64) = none {
+        Report::add(work, " version ")
+        Report::number(work, number)
+        Report::add(work, " of ")
+        Report::word(work, journal_word)
+    }
+
+    refuse_gone(
+        change work: Work::Tables,
+        line: Table::KeptField,
+        version: Table::Version,
+        is_current: bool,
+    ) = none {
+        Report::start(work, 1806, version.node)
+        Report::word(work, line.word)
+        Report::add(work, " is a field of")
+        add_version(work, line.journal_word, line.number)
+        Report::add(work, " in journals.txt, and ")
+
+        when is_current {
+            true -> {
+                Report::add(work, "is not here")
+                help_current(work, line.journal_word, line.number)
+            }
+            false -> {
+                Report::add(work, "no line here names it")
+                Report::end_title(work)
+                Report::add(work, "help: ")
+                Report::word(work, line.word)
+                Report::add(work, " is gone, and its value goes with it")
+                add_old_line(work, line)
+                Helps::next_line(work, 0)
+                Report::add(work, "_ = old.")
+                Report::word(work, line.word)
+                Helps::close(work)
+            }
+        }
+
+        Report::finish(work)
+    }
+
+    add_old_line(change work: Work::Tables, line: Table::KeptField) = none {
+        Helps::next_line(work, 0)
+        Report::add(work, "old ")
+        Report::word(work, line.word)
+        Report::add(work, ": ")
+        add_span(work, line.source)
+    }
+
+    refuse_other_form(
+        change work: Work::Tables,
+        line: Table::KeptField,
+        version: Table::Version,
+        is_current: bool,
+    ) = none {
+        Report::start(work, 1806, version.node)
+        Report::word(work, line.word)
+        Report::add(work, " was ")
+        add_span(work, line.source)
+        Report::add(work, " in")
+        add_version(work, line.journal_word, line.number)
+        Report::add(work, ", and has another type here")
+
+        when is_current {
+            true -> help_current(work, line.journal_word, line.number)
+            false -> {
+                Report::end_title(work)
+                Report::add(work, "help: ")
+                Report::word(work, line.word)
+                Report::add(work, " had this type then")
+                add_old_line(work, line)
+                Helps::close(work)
+            }
+        }
+
+        Report::finish(work)
+    }
+
+    refuse_later(
+        change work: Work::Tables,
+        kept: (u32, u64),
+        version: Table::Version,
+        field: Table::Field,
+        is_current: bool,
+    ) = none {
+        (journal_word, number) = kept
+        Report::start(work, 1806, version.node)
+        Report::word(work, field.word)
+        Report::add(work, " is no field of")
+        add_version(work, journal_word, number)
+        Report::add(work, " in journals.txt")
+
+        when is_current {
+            true -> help_current(work, journal_word, number)
+            false -> {
+                Report::end_title(work)
+                Report::add(work, "help: ")
+                Report::word(work, field.word)
+                Report::add(work, " is new, and starts with this value")
+                Helps::next_line(work, 0)
+                Report::word(work, field.word)
+                Report::add(work, " = ")
+                add_first_value(work, field)
+                Helps::close(work)
+            }
+        }
+
+        Report::finish(work)
+    }
+
+    add_first_value(change work: Work::Tables, field: Table::Field) = none {
+        node = work.tree.nodes[field.node]
+
+        when node.kind == JournalField and node.second != 0 {
+            true -> Report::source(work, node.second)
+            false -> Report::add(work, "0")
+        }
+    }
+
+    help_current(change work: Work::Tables, journal_word: u32, number: u64) = none {
+        Report::end_title(work)
+        Report::add(work, "help: a device may hold a record of version ")
+        Report::number(work, number)
+        Report::add(work, ", and version ")
+        Report::number(work, number +% 1)
+        Report::add(work, " says with migrate from ")
+        Report::number(work, number)
+        Report::add(work, " how to read it\n")
+        Report::add(work, "help: no device holds one, and ves journals writes the lines of ")
+        Report::word(work, journal_word)
+        Report::add(work, " ")
+        Report::number(work, number)
+        Report::add(work, " again once they are gone from journals.txt\n")
+    }
+
+    warn(change work: Work::Tables, journal_word: u32, version: Table::Version) = none {
+        Report::start(work, 229, version.node)
+        Report::add(work, "journals.txt has no fields of")
+        add_version(work, journal_word, version.number)
+        Report::add(work, ", so a field that is gone would go unseen")
+        Report::end_title(work)
+
+        Report::add(
+            work,
+            "help: ves journals writes them, in the folder of the program of version ",
+        )
+
+        Report::number(work, version.number)
+        Report::add(work, "\nhelp: a line for each field of that version does it too, such as")
+
+        when version.field_count {
+            0 -> none
+            _ -> {
+                field = work.journals.fields[version.first_field]
+                Helps::next_line(work, 0)
+                Report::word(work, journal_word)
+                Report::add(work, " ")
+                Report::number(work, version.number)
+                Report::add(work, " ")
+                Report::word(work, field.word)
+                Report::add(work, ": ")
+                Report::source(work, field.type_node)
+                Report::add(work, " = ")
+                Shapes::write_field(work, field)
+                add_shape(work)
+            }
+        }
+
+        Helps::close(work)
+        Report::finish_warning(work)
+    }
+
+    add_shape(change work: Work::Tables) = none {
+        for index in 0..(length(work.journals.shape_text) - 1) {
+            letter = work.journals.shape_text[index]
+            Report::byte(work, letter)
+        }
+    }
+}

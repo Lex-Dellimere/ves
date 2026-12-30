@@ -1,0 +1,261 @@
+@module """
+The AES block encryption of FIPS 197, fixsliced as Adomnicai and Peyrin describe.
+"""
+module Crypto::Parts::AES {
+    use Crypto::Parts::AESBox
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+
+    type Column: usize ? 0..7
+
+    type Round: usize ? 0..14
+
+    round_constants: [u32; 10] = [
+        0x0100_0000, 0x0200_0000, 0x0400_0000, 0x0800_0000,
+        0x1000_0000, 0x2000_0000, 0x4000_0000, 0x8000_0000,
+        0x1B00_0000, 0x3600_0000,
+    ]
+
+    @function """
+    Turns two blocks into bit planes, and bit planes back into two blocks.
+    """
+    slice(change planes: secret [u32; 8]) = none {
+        for index in 0..3 {
+            even: usize = index * 2
+            moved = ((planes[even] >> 1) ^ planes[even + 1]) & 0x5555_5555
+            planes[even] = planes[even] ^ (moved << 1)
+            planes[even + 1] = planes[even + 1] ^ moved
+        }
+
+        for index in 0..3 {
+            low: usize = index + (index & 2)
+            moved = ((planes[low] >> 2) ^ planes[low + 2]) & 0x3333_3333
+            planes[low] = planes[low] ^ (moved << 2)
+            planes[low + 2] = planes[low + 2] ^ moved
+        }
+
+        for index in 0..3 {
+            moved = ((planes[index] >> 4) ^ planes[index + 4]) & 0x0F0F_0F0F
+            planes[index] = planes[index] ^ (moved << 4)
+            planes[index + 4] = planes[index + 4] ^ moved
+        }
+    } $ {
+        public
+    }
+
+    substitute_word(word: secret u32) = secret u32 {
+        var planes: Secrets::Held<u32, 8> = Secrets::Held {
+            items = map(0..7, (index) -> (word >> index) & 0x0101_0101),
+        }
+
+        AESBox::substitute(planes.items)
+
+        joined = for (index, plane) in enumerate(planes.items), reduce whole: secret u32 = 0 {
+            whole | ((plane & 0x0101_0101) << index)
+        }
+
+        joined ^ AESBox::constant
+    }
+
+    fill_words(change schedule: secret [u32; key_size + 28], key: secret [u8; key_size]) = none {
+        size: usize = key_size / 4
+
+        for index in 0..(size - 1) {
+            schedule[index] = Words::read_big_word(key, index * 4)
+        }
+
+        for index in size..(key_size + 27) {
+            before = schedule[index - 1]
+
+            changed = when index % size {
+                0 -> {
+                    turned = substitute_word(Words::turn_left(before, 8))
+                    turned ^ round_constants[(index / size) - 1]
+                }
+                4 -> substitute_word(before)
+                _ -> before
+            }
+
+            schedule[index] = schedule[index - size] ^ changed
+        }
+    }
+
+    shift_rows_back(words: secret [u32; 4], column: Column, turn: Round) = secret u32 {
+        first = words[column & 3] & 0xFF00_0000
+        second = words[(column + (turn * 3)) & 3] & 0x00FF_0000
+        third = words[(column + (turn * 2)) & 3] & 0x0000_FF00
+        fourth = words[(column + turn) & 3] & 0x0000_00FF
+
+        first | second | third | fourth
+    }
+
+    slice_round_key(
+        change schedule: secret [u32; ..60],
+        round: Round,
+    ) = none ? (round * 4) + 3 < length(schedule) {
+        words: Secrets::Held<u32, 4> = Secrets::Held {
+            items = map(0..3, (index) -> schedule[(round * 4) + index]),
+        }
+
+        constant: u32 = when round {
+            0 -> 0
+            _ -> AESBox::constant
+        }
+
+        var planes: Secrets::Held<u32, 8> = Secrets::Held { items = map(0..7, (_) -> 0) }
+
+        for index in 0..3 {
+            word = shift_rows_back(words.items, index, round & 1) ^ constant
+            planes.items[index] = word
+            planes.items[index + 4] = word
+        }
+
+        slice(planes.items)
+
+        for index in 0..3 {
+            even = planes.items[index * 2] & 0x0F0F_0F0F
+            odd = planes.items[(index * 2) + 1] & 0xF0F0_F0F0
+            schedule[(round * 4) + index] = even | odd
+        }
+    }
+
+    @function """
+    Makes the round keys of a key of 16 or 32 bytes. They take 28 words more than the key has bytes.
+    """
+    expand(
+        change schedule: secret [u32; key_size + 28],
+        key: secret [u8; key_size],
+    ) = none ? length(key) == 16 or length(key) == 32 {
+        fill_words(schedule, key)
+
+        each(0..((key_size / 4) + 6), (round) -> slice_round_key(schedule, round))
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a round key to the bit planes.
+    """
+    add_round_key(change planes: secret [u32; 8], round_key: secret [u32; 4]) = none {
+        for index in 0..3 {
+            even = round_key[index] & 0x0F0F_0F0F
+            odd = round_key[index] & 0xF0F0_F0F0
+            planes[index * 2] = planes[index * 2] ^ even ^ (even << 4)
+            planes[(index * 2) + 1] = planes[(index * 2) + 1] ^ odd ^ (odd >> 4)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Turns the second and the fourth row of a bit plane by two columns. Doing it twice undoes it.
+    """
+    turn_two_rows(word: secret u32) = secret u32 {
+        (word & 0xFF00_FF00) | ((word >> 2) & 0x0033_0033) | ((word << 2) & 0x00CC_00CC)
+    } $ {
+        public
+    }
+
+    end_round(
+        change planes: secret [u32; 8],
+        round_key: secret [u32; 4],
+        settle: (secret u32) -> secret u32,
+        near: (secret u32) -> secret u32,
+        far: (secret u32) -> secret u32,
+    ) = none {
+        var before: secret u32 = 0
+
+        for index in 0..3 {
+            place: usize = index * 2
+            keys = round_key[index]
+            first_key = keys & 0x0F0F_0F0F
+            first = settle(planes[place])
+            first_next = near((first << 8) | (first >> 24))
+            first_sum = first ^ first_next
+            first_rest = far((first_sum << 16) | (first_sum >> 16))
+            planes[place] = before ^ first_next ^ first_rest ^ first_key ^ (first_key << 4)
+            second_key = keys & 0xF0F0_F0F0
+            second = settle(planes[place + 1])
+            second_next = near((second << 8) | (second >> 24))
+            second_sum = second ^ second_next
+            second_rest = far((second_sum << 16) | (second_sum >> 16))
+            second_mix = first_sum ^ second_next ^ second_rest
+            planes[place + 1] = second_mix ^ second_key ^ (second_key >> 4)
+            before = second_sum
+        }
+
+        planes[0] = planes[0] ^ before
+        planes[1] = planes[1] ^ before
+        planes[3] = planes[3] ^ before
+        planes[4] = planes[4] ^ before
+    }
+
+    end_odd_round(change planes: secret [u32; 8], round_key: secret [u32; 4]) = none {
+        end_round(
+            planes,
+            round_key,
+            (word) -> word,
+            (word) -> ((word >> 1) & 0x7777_7777) | ((word & 0x1111_1111) << 3),
+            (word) -> ((word >> 2) & 0x3333_3333) | ((word & 0x3333_3333) << 2),
+        )
+    }
+
+    end_even_round(change planes: secret [u32; 8], round_key: secret [u32; 4]) = none {
+        end_round(planes, round_key, turn_two_rows, (word) -> word, (word) -> word)
+    }
+
+    @function """
+    Encrypts two blocks, one after the other, in place under round keys that expand made. Each word
+    holds its first byte highest. It seals nothing: equal blocks give equal results.
+    """
+    encrypt_two(
+        schedule: secret [u32; ..60],
+        change blocks: secret [u32; 8],
+    ) = none ? length(schedule) >= 44 {
+        last: usize = (length(schedule) / 4) -| 1
+        slice(blocks)
+        add_round_key(blocks, schedule[0..3])
+
+        for round in 1..(last - 1) {
+            start: usize = round * 4
+            AESBox::substitute(blocks)
+
+            when round & 1 {
+                0 -> end_even_round(blocks, schedule[start..(start + 3)])
+                _ -> end_odd_round(blocks, schedule[start..(start + 3)])
+            }
+        }
+
+        AESBox::substitute(blocks)
+
+        for index in 0..7 {
+            blocks[index] = turn_two_rows(blocks[index])
+        }
+
+        add_round_key(blocks, schedule[(last * 4)..((last * 4) + 3)])
+
+        slice(blocks)
+    } $ {
+        public
+    }
+
+    @function """
+    Encrypts one block in place, in the time that two blocks take. It seals nothing.
+    """
+    encrypt_one(
+        schedule: secret [u32; ..60],
+        change block: secret [u32; 4],
+    ) = none ? length(schedule) >= 44 {
+        var blocks: Secrets::Held<u32, 8> = Secrets::Held {
+            items = map(0..7, (index) -> block[index & 3]),
+        }
+
+        encrypt_two(schedule, blocks.items)
+
+        for index in 0..3 {
+            block[index] = blocks.items[index]
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,142 @@
+use Crypto::DICE
+use Crypto::Ed25519
+use Crypto::HKDF
+use Crypto::Secrets
+use Questions
+
+read_part(field: Bounded<u8, 65536>, place: usize) = u8 {
+    when place < length(field) {
+        true -> field[place]
+        false -> 0
+    }
+}
+
+read_digest(field: Bounded<u8, 65536>, first: usize) = [u8; 64] {
+    map(0..63, (at) -> read_part(field, first +% at))
+}
+
+read_stage(question: Questions::Question) = DICE::Stage {
+    bytes: Secrets::Held<u8, 64> = Secrets::Held {
+        items = map(0..63, (at) -> read_part(question.first, at)),
+    }
+
+    DICE::take_over(bytes.items)
+}
+
+read_measured(field: Bounded<u8, 65536>) = DICE::Measured {
+    DICE::Measured {
+        code = read_digest(field, 0),
+        settings = read_digest(field, 64),
+        authority = read_digest(field, 128),
+        mode = when read_part(field, 192) {
+            0 -> NotConfigured
+            1 -> Normal
+            2 -> Debug
+            _ -> Recovery
+        },
+    }
+}
+
+add_all(change question: Questions::Question, bytes: [u8; ..441]) = none {
+    each(bytes, (byte) -> Bounded::append(question.sixth, byte))
+}
+
+add_stage(change question: Questions::Question, take stage: DICE::Stage) = none {
+    bytes = DICE::hand_over(stage)
+
+    add_all(question, declassify(bytes.items))
+}
+
+enter(change question: Questions::Question) = none {
+    stage = read_stage(question)
+    measured = read_measured(question.second)
+    hidden = read_digest(question.third, 0)
+
+    add_stage(question, DICE::enter(stage, measured, hidden))
+}
+
+enter_with_certificate(change question: Questions::Question) = none {
+    stage = read_stage(question)
+    measured = read_measured(question.second)
+    hidden = read_digest(question.third, 0)
+    var certificate: DICE::Certificate = map(0..(DICE::certificate_size - 1), (_) -> 0)
+
+    when DICE::enter_with_certificate(stage, measured, hidden, certificate) {
+        Some(next) -> {
+            add_stage(question, next)
+            add_all(question, certificate)
+        }
+        Nothing -> add_all(question, "a fault struck")
+    }
+}
+
+make_stored_key(change question: Questions::Question) = none {
+    stage = read_stage(question)
+    root = DICE::make_storage_root(stage)
+    var key: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+    HKDF::expand(root, "settings", key.items)
+
+    add_all(question, declassify(key.items))
+}
+
+answer_server(change question: Questions::Question) = none {
+    stage = read_stage(question)
+    key = DICE::make_key(stage)
+    public_key = Ed25519::derive_public_key(key)
+    add_all(question, public_key)
+    add_all(question, DICE::make_name(public_key))
+
+    when Ed25519::sign_without_random(key, question.second) {
+        Some(signature) -> add_all(question, signature)
+        Nothing -> add_all(question, "a fault struck")
+    }
+}
+
+start(change question: Questions::Question) = none {
+    secret_bytes: Secrets::Held<u8, 32> = Secrets::Held {
+        items = map(0..31, (at) -> read_part(question.first, at)),
+    }
+
+    add_stage(question, DICE::start(secret_bytes.items))
+}
+
+solve(change question: Questions::Question, change out: Stdout) = none {
+    when question.work {
+        1 -> start(question)
+        2 -> enter(question)
+        3 -> enter_with_certificate(question)
+        4 -> make_stored_key(question)
+        5 -> answer_server(question)
+        _ -> Linux::exit(2)
+    }
+
+    Questions::answer(out, question.sixth)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> solve(question, out)
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

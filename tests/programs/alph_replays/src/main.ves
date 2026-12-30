@@ -1,0 +1,469 @@
+use Alph::Command
+use Alph::Command::Kept
+use Alph::Once
+use Crypto::HKDF
+use Crypto::Random
+use Dice
+use Link
+use Link::Seal
+use Marks
+
+type Slot: record {
+    is_used: bool
+    due: u32
+    bytes: Bounded<u8, 96>
+}
+
+@type """
+A rover, side 0, gives commands to an arm, side 1. ran counts for each command how often the arm did
+it. held is the memory of the arm that a reset leaves alone.
+"""
+type World: record {
+    ends: [Link::End<96, 4>; 2]
+    asker: Command::Asker<32>
+    ledger: Once::Ledger<Bounded<u8, 4>, 4>
+    held: Kept::Ledger<4, 4>
+    has_task: bool
+    task_run: u16
+    task_place: u16
+    task_mark: u32
+    task_number: u16
+    task_ends: u32
+    number: u16
+    ran: [u8; 6000]
+    answered: [bool; 6000]
+    slots: [[Slot; 32]; 2]
+    recorded: [Slot; 1024]
+    record_place: u32
+    runs: [u16; 2]
+    now: u32
+    lose: u32
+    damage: u32
+    repeat: u32
+    replay: u32
+    restart: u32
+    delay: u32
+    is_calm: bool
+    restarts: u32
+    replies: u32
+    doubts: u32
+    refusals: u32
+    lies: u32
+}
+
+type Talks: record {
+    rover: Seal::Session
+    arm: Seal::Session
+} $ {
+    linear
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+pace: Link::Pace = Link::Pace { patience = 30, longest = 200, idle = 300 }
+
+happens(world: World, change dice: Dice::Source, chance: u32) = bool {
+    Dice::take_below(dice, 10_000) < chance and not world.is_calm
+}
+
+begin_session(board: u8, change source: Random::Source, now: u32) = Seal::Session {
+    root = HKDF::extract("rover 5 and its arm", "a secret")
+    other: u8 = 3 -| board
+
+    when Seal::begin(root, board, other, Marks::draw(source), now) {
+        Some(session) -> session
+        Nothing -> Linux::exit(1)
+    }
+}
+
+put_session(change held: Seal::Session, take session: Seal::Session) = none {
+    Seal::close(held)
+    held = session
+}
+
+@function """
+Starts one side. The arm finds its ledger again, and the rover has forgotten all.
+"""
+start(
+    change world: World,
+    change talks: Talks,
+    change source: Random::Source,
+    side: usize,
+) = none ? side <= 1 {
+    now = world.now
+    world.runs[side] = world.runs[side] +% 1
+    run: Link::Run = max([world.runs[side], 1])
+    Link::open(world.ends[side], (side as u8) + 1, run, pace, now)
+
+    when side {
+        0 -> {
+            put_session(talks.rover, begin_session(1, source, now))
+            Command::open(world.asker, run, 1000)
+        }
+        1 -> {
+            put_session(talks.arm, begin_session(2, source, now))
+            world.has_task = false
+
+            when Kept::load(world.held, world.ledger) {
+                true -> none
+                false -> {
+                    Once::clear(world.ledger, 77)
+                    _ = Kept::save(world.held, world.ledger)
+                }
+            }
+        }
+    }
+}
+
+post(change slots: [Slot; 32], due: u32, line: Bounded<u8, 96>) = none {
+    for place in 0..31 {
+        when slots[place].is_used {
+            true -> none
+            false -> {
+                slots[place] = Slot { is_used = true, due = due, bytes = line }
+
+                ret
+            }
+        }
+    }
+}
+
+transmit(change world: World, change dice: Dice::Source, side: usize) = none ? side <= 1 {
+    var line: Bounded<u8, 96> = Bounded()
+    now = world.now
+
+    when Link::transmit(world.ends[side], now, line) {
+        true -> none
+        false -> ret
+    }
+
+    place: usize = world.record_place & 1023
+    world.recorded[place] = Slot { is_used = true, due = side as u32, bytes = line }
+    world.record_place = world.record_place +% 1
+
+    when happens(world, dice, world.damage) {
+        true -> {
+            at: usize = Dice::take_below(dice, 96) % 96
+
+            when at < length(line) {
+                true -> line[at] = line[at] ^ (wrap(Dice::take_next(dice), u8) | 1)
+                false -> none
+            }
+        }
+        false -> none
+    }
+
+    due = now +% world.delay
+
+    when happens(world, dice, world.lose) {
+        true -> none
+        false -> post(world.slots[side], due, line)
+    }
+
+    when happens(world, dice, world.repeat) {
+        true -> post(world.slots[side], due, line)
+        false -> none
+    }
+}
+
+@function """
+Seals a message and gives it to the link. What does not go now comes again after patience.
+"""
+send(change end: Link::End<96, 4>, change talk: Seal::Session, message: Bounded<u8, 80>) = none {
+    var sealed_one: Bounded<u8, 80> = message
+
+    when Link::has_room(end) and Seal::is_met(talk) {
+        true -> when Seal::seal(talk, sealed_one) {
+            Sealed -> {
+                _ = Link::send(end, sealed_one)
+            }
+            _ -> none
+        }
+        false -> none
+    }
+}
+
+greet(change end: Link::End<96, 4>, change talk: Seal::Session, now: u32) = none {
+    when Link::is_open(end) and Link::has_room(end) and Seal::needs_greeting(talk, now) {
+        true -> {
+            var message: Bounded<u8, 80> = Bounded()
+            _ = Seal::greet(talk, now, message)
+            _ = Link::send(end, message)
+        }
+        false -> none
+    }
+}
+
+run_rover(change world: World, change talks: Talks) = none {
+    now = world.now
+    greet(world.ends[0], talks.rover, now)
+    is_new = world.asker.stage == Idle and world.number < 5999
+
+    when is_new {
+        true -> {
+            world.number = world.number +% 1
+            command: [u8; 3] = [wrap(world.number, u8), wrap(world.number >> 8, u8), 9]
+            _ = Command::ask(world.asker, command)
+        }
+        false -> none
+    }
+
+    var message: Bounded<u8, 80> = Bounded()
+    can_go = Link::has_room(world.ends[0]) and Seal::is_met(talks.rover)
+
+    when can_go and Command::transmit(world.asker, message, now) {
+        true -> send(world.ends[0], talks.rover, message)
+        false -> none
+    }
+}
+
+run_arm(change world: World, change talks: Talks) = none {
+    now = world.now
+    greet(world.ends[1], talks.arm, now)
+
+    when world.has_task and now -% world.task_ends < 0x8000_0000 {
+        true -> world.has_task = false
+        false -> ret
+    }
+
+    ticket: Once::Ticket = Once::Ticket {
+        run = max([world.task_run, 1]),
+        number = max([world.task_place, 1]),
+        mark = world.task_mark,
+    }
+
+    answer: Bounded<u8, 4> = map(0..1, (index) -> wrap(world.task_number >> (index * 8), u8))
+    var reply: Bounded<u8, 80> = Bounded()
+    _ = Command::finish(world.ledger, ticket, answer, reply)
+    _ = Kept::save(world.held, world.ledger)
+
+    send(world.ends[1], talks.arm, reply)
+}
+
+hear_at_rover(change world: World, change message: Bounded<u8, 80>) = none {
+    number: usize = world.number
+
+    when Command::hear(world.asker, message) {
+        Answered -> {
+            world.replies = world.replies +% 1
+
+            is_true = when message {
+                [low, high] -> low == wrap(world.number, u8) and high == wrap(world.number >> 8, u8)
+                _ -> false
+            }
+
+            has_run = number < 6000 and world.ran[number] == 1
+
+            when is_true and has_run {
+                true -> none
+                false -> world.lies = world.lies +% 1
+            }
+        }
+        InDoubt -> world.doubts = world.doubts +% 1
+        Refused -> {
+            world.refusals = world.refusals +% 1
+
+            when number < 6000 and world.ran[number] > 0 {
+                true -> world.lies = world.lies +% 1
+                false -> none
+            }
+        }
+        _ -> none
+    }
+}
+
+hear_at_arm(
+    change world: World,
+    change talks: Talks,
+    change dice: Dice::Source,
+    change message: Bounded<u8, 80>,
+) = none {
+    var held: Kept::Ledger<4, 4> = world.held
+    task = Command::serve(world.ledger, message, (whole) -> Kept::save(held, whole))
+    world.held = held
+
+    when task {
+        Act(ticket) -> {
+            number: u16 = when message {
+                [low, high, 9] -> low | ((high as u16) << 8)
+                _ -> 0
+            }
+
+            world.has_task = true
+            world.task_run = ticket.run
+            world.task_place = ticket.number
+            world.task_mark = ticket.mark
+            world.task_number = number
+            world.task_ends = world.now +% Dice::take_below(dice, 20)
+
+            when number < 6000 {
+                true -> world.ran[number] = world.ran[number] +| 1
+                false -> none
+            }
+        }
+        Answer -> send(world.ends[1], talks.arm, message)
+        NoTask -> none
+    }
+}
+
+listen(
+    change world: World,
+    change talks: Talks,
+    change dice: Dice::Source,
+    side: usize,
+    line: Bounded<u8, 96>,
+) = none ? side <= 1 {
+    now = world.now
+
+    for byte in line {
+        when Link::receive(world.ends[side], byte, now) {
+            Message -> {
+                var message: Bounded<u8, 80> = Bounded()
+                each(world.ends[side].arrived.message, (letter) -> put(message, letter))
+
+                content = when side {
+                    0 -> Seal::open(talks.rover, message)
+                    1 -> Seal::open(talks.arm, message)
+                }
+
+                when (content, side) {
+                    (Message, 0) -> hear_at_rover(world, message)
+                    (Message, 1) -> hear_at_arm(world, talks, dice, message)
+                    _ -> none
+                }
+            }
+            Opened(_) -> when side {
+                0 -> {
+                    Seal::renew(talks.rover)
+                    Command::renew(world.asker)
+                }
+                1 -> Seal::renew(talks.arm)
+            }
+            _ -> none
+        }
+    }
+}
+
+put(change list: Bounded<u8, 80>, letter: u8) = none {
+    when length(list) < 80 {
+        true -> Bounded::append(list, letter)
+        false -> none
+    }
+}
+
+@function """
+Gives a side the frames of the other one that have come to it by this time.
+"""
+hand_over(
+    change world: World,
+    change talks: Talks,
+    change dice: Dice::Source,
+    side: usize,
+) = none ? side <= 1 {
+    for place in 0..31 {
+        slot = world.slots[1 - side][place]
+
+        when slot.is_used and world.now -% slot.due < 0x8000_0000 {
+            true -> {
+                world.slots[1 - side][place].is_used = false
+                listen(world, talks, dice, side, slot.bytes)
+            }
+            false -> none
+        }
+    }
+}
+
+play_old(change world: World, change talks: Talks, change dice: Dice::Source) = none {
+    old = world.recorded[Dice::take_next(dice) & 1023]
+
+    when old.is_used and old.due <= 1 {
+        true -> listen(world, talks, dice, 1 - (old.due % 2), old.bytes)
+        false -> none
+    }
+}
+
+step(
+    change world: World,
+    change talks: Talks,
+    change source: Random::Source,
+    change dice: Dice::Source,
+) = none {
+    world.now = world.now +% 1
+
+    for side in 0..1 {
+        when happens(world, dice, world.restart) {
+            true -> {
+                world.restarts = world.restarts +% 1
+                start(world, talks, source, side)
+            }
+            false -> none
+        }
+    }
+
+    run_rover(world, talks)
+    run_arm(world, talks)
+    transmit(world, dice, 0)
+    transmit(world, dice, 1)
+    each(0..1, (side) -> hand_over(world, talks, dice, side))
+
+    when happens(world, dice, world.replay) {
+        true -> play_old(world, talks, dice)
+        false -> none
+    }
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 4 }
+        var first_source = Marks::open_source(3)
+
+        var talks: Talks = Talks {
+            rover = begin_session(1, first_source, 0),
+            arm = begin_session(2, first_source, 0),
+        }
+
+        world.now = 0xFFFF_0000
+        each(0..1, (side) -> start(world, talks, first_source, side))
+        var answers: [u32; 2] = [0, 0]
+
+        for kind in 0..1 {
+            for round in 1..12 {
+                var source = Marks::open_source((round as u32) *% 1000)
+                world.lose = 100
+                world.damage = 0
+                world.repeat = 0
+
+                world.replay = when kind {
+                    0 -> 0
+                    1 -> 500
+                }
+
+                world.restart = 5
+                world.delay = 5
+                before = world.replies
+                each(1..2000, (_) -> step(world, talks, source, dice))
+                answers[kind] = answers[kind] +% (world.replies -% before)
+            }
+        }
+
+        twice = count(world.ran, (times) -> times > 1)
+        say(out, "no command runs twice ", twice == 0)
+        say(out, "every answer is true ", world.lies == 0)
+        say(out, "50 old frames a second leave half of the work ", answers[1] *% 2 > answers[0])
+        say(out, "all tried ", answers[0] > 800 and world.restarts > 20 and world.number < 5999)
+
+        Linux::exit(0)
+    }
+}

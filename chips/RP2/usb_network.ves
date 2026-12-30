@@ -1,0 +1,479 @@
+@module """
+The blocks of a USB network card of the class CDC-NCM 1.0, beside the serial port of the log.
+"""
+module USBNetwork {
+    most: usize = 2048
+
+    packet_size: usize = 64
+
+    arriving: [u32; 512] $ {
+        zeroed
+    }
+
+    leaving: [u32; 512] $ {
+        zeroed
+    }
+
+    text_size: usize = 26
+
+    @doc """
+    The name of the card as the host asks for it: the size of the text, its kind, and twelve letters
+    of two bytes each.
+    """
+    text: [u8; text_size] $ {
+        zeroed
+    }
+
+    state: [u32; 13] $ {
+        zeroed
+    }
+
+    @doc """
+    The numbers of the words in state.
+    """
+    is_on: usize = 0
+
+    arrived_count: usize = 1
+    arrived_stage: usize = 2
+    receives_odd: usize = 3
+    leaving_first: usize = 4
+    leaving_count: usize = 5
+    leaving_stage: usize = 6
+    needs_empty: usize = 7
+    sends_odd: usize = 8
+    notices_left: usize = 9
+    notices_odd: usize = 10
+    moved_at: usize = 11
+
+    @doc """
+    The size of the packet that the controller has to send, plus 1, or 0 when it has none. The block
+    goes on behind it once the host has it.
+    """
+    in_flight: usize = 12
+
+    @doc """
+    What happens to a block. The interrupt of the port moves it, the program has it, whole or being
+    filled, or nobody has it.
+    """
+    is_free: usize = 0
+
+    is_held: usize = 1
+    is_moving: usize = 2
+
+    @doc """
+    TIMER0 counts microseconds here.
+    """
+    timer: usize = Places::timer +% 0x28
+
+    @doc """
+    How long a block may wait for the host, in microseconds. After that nobody seems to be there.
+    """
+    patience: usize = 100_000
+
+    @doc """
+    What the host asks for before it sends: the length of this list, the short form of the tables,
+    2048 bytes each way, and packets that begin at a whole word.
+    """
+    limits: [u8; 28] = [
+        28, 0, 1, 0, 0, 8, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0,
+        0, 8, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0,
+    ]
+
+    @doc """
+    The size of a block to the host, which the host may ask for and set.
+    """
+    block_size: [u8; 8] = [0, 8, 0, 0, 0, 0, 0, 0]
+
+    @doc """
+    The notices for the control interface 2: a speed of 12 Mbit/s each way, and that the cable is
+    in. They stand in words, with the first byte lowest, since they go to the controller in words.
+    """
+    speed_notice: [u32; 4] = [0x2AA1, 0x0008_0002, 0x00B7_1B00, 0x00B7_1B00]
+
+    cable_notice: [u32; 2] = [0x0001_00A1, 2]
+
+    get(slot: usize) = usize -> Native::load_word(bits(ref state, usize) +% (slot *% 4))
+
+    put(slot: usize, value: usize) = none {
+        Native::store_word(bits(ref state, usize) +% (slot *% 4), value)
+    }
+
+    flip(slot: usize) = bool {
+        old = get(slot)
+        put(slot, old ^ 1)
+
+        old != 0
+    }
+
+    copy_words(from: usize, to: usize, count: usize) = none {
+        for index in 1..count {
+            place = (index -% 1) *% 4
+            Native::store_word(to +% place, Native::load_word(from +% place))
+        }
+    }
+
+    now() = usize -> Native::load_word(timer)
+
+    @function """
+    Shows the host a card with the name of the host's end of the cable. Call it in on start: a host
+    that has asked before sees no card until the cable is put in again.
+    """
+    start(card: [u8; 6]) = none {
+        digits = "0123456789ABCDEF"
+        place = bits(ref text, usize)
+        Native::store_byte(place +% 1, 3)
+
+        for index in 0..11 {
+            byte = card[index / 2]
+
+            digit = when index & 1 {
+                0 -> byte >> 4
+                _ -> byte & 15
+            }
+
+            Native::store_byte(place +% 2 +% (index *% 2), digits[digit])
+        }
+
+        Native::store_byte(place, text_size)
+        USBSerial::start()
+    } $ {
+        public
+    }
+
+    @function """
+    The name of the card, as an address and a size. The size is 0 until start has run, so the host
+    leaves the card alone and uses the serial port.
+    """
+    name() = (usize, usize) {
+        place = bits(ref text, usize)
+
+        (place, Native::load_byte(place))
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a block has waited too long. An interrupt may come between two lines and note a
+    later moment, so the clock is read last. In the other order the time would wrap.
+    """
+    is_stuck() = bool {
+        is_waiting = get(leaving_stage) == is_moving
+        since = get(moved_at)
+
+        is_waiting and now() -% since > patience
+    }
+
+    @function """
+    Says whether the host uses the card and takes what is sent.
+    """
+    is_connected() = bool {
+        get(is_on) != 0 and not is_stuck()
+    } $ {
+        public
+    }
+
+    @function """
+    Puts the next block that has come into block. Gives false when there is none, or when the host
+    went away in the middle.
+    """
+    receive(change block: Bounded<u8, 2048>) = bool {
+        when get(arrived_stage) {
+            ^is_held -> none
+            _ -> ret false
+        }
+
+        Bounded::clear(block)
+
+        for index in 1..get(arrived_count) {
+            when length(block) < most {
+                true -> {
+                    place = bits(ref arriving, usize) +% index -% 1
+                    Bounded::append(block, Native::load_byte(place))
+                }
+                false -> none
+            }
+        }
+
+        held = Native::hold_interrupts()
+        is_whole = get(arrived_stage) == is_held
+
+        when is_whole {
+            true -> put(arrived_stage, is_free)
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+
+        when is_whole {
+            true -> USBSerial::ask()
+            false -> Bounded::clear(block)
+        }
+
+        is_whole
+    } $ {
+        public
+    }
+
+    @function """
+    Gives false while the block before is still leaving. A block is lost, and the result is true,
+    when no host uses the card or nobody has taken a packet for a tenth of a second.
+    """
+    send(block: [u8; ..2048]) = bool {
+        when get(is_on) == 0 or length(block) == 0 or is_stuck() {
+            true -> ret true
+            false -> none
+        }
+
+        when get(leaving_stage) {
+            ^is_free -> put(leaving_stage, is_held)
+            _ -> ret false
+        }
+
+        for (index, byte) in enumerate(block) {
+            Native::store_byte(bits(ref leaving, usize) +% index, byte)
+        }
+
+        held = Native::hold_interrupts()
+
+        when get(leaving_stage) == is_held and get(is_on) != 0 {
+            true -> {
+                count = length(block)
+                put(leaving_first, 0)
+                put(leaving_count, count)
+
+                put(
+                    needs_empty,
+                    when count % packet_size == 0 and count < most {
+                        true -> 1
+                        false -> 0
+                    },
+                )
+
+                put(moved_at, now())
+                put(leaving_stage, is_moving)
+            }
+            false -> put(leaving_stage, is_free)
+        }
+
+        _ = Native::let_interrupts(held)
+        USBSerial::ask()
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Sends the next packet of the block that leaves.
+    """
+    send_part() = none {
+        size = min([get(leaving_count), packet_size])
+
+        when (size, get(needs_empty)) {
+            (0, 0) -> ret put(leaving_stage, is_free)
+            _ -> none
+        }
+
+        from = bits(ref leaving, usize) +% get(leaving_first)
+        copy_words(from, USBBus::network_sending, (size +% 3) / 4)
+        USBBus::prepare_packet(USBBus::network_in, size, get(sends_odd) != 0)
+        _ = FrameEnds::has_time() or ret
+        release_part(size)
+    }
+
+    release_part(size: usize) = none {
+        held = Native::hold_interrupts()
+
+        when FrameEnds::is_in_time() {
+            true -> {
+                put(in_flight, size +% 1)
+                put(sends_odd, get(sends_odd) ^ 1)
+                USBBus::release(USBBus::network_in)
+                FrameEnds::note_sent()
+            }
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+    }
+
+    @function """
+    Goes on behind the packet that the host has taken.
+    """
+    end_part() = none {
+        size = get(in_flight) -| 1
+        put(in_flight, 0)
+        put(moved_at, now())
+
+        when size {
+            0 -> put(needs_empty, 0)
+            _ -> {
+                put(leaving_first, get(leaving_first) +% size)
+                put(leaving_count, get(leaving_count) -% size)
+            }
+        }
+    }
+
+    @function """
+    Goes on with the blocks in both directions, as far as the program and the host allow.
+    """
+    go_on() = none {
+        when get(is_on) {
+            0 -> ret
+            _ -> none
+        }
+
+        when get(leaving_stage) == is_moving and get(in_flight) == 0 {
+            true -> send_part()
+            false -> none
+        }
+
+        when get(arrived_stage) {
+            ^is_free -> ask_for_block()
+            _ -> none
+        }
+    }
+
+    @function """
+    Lets the host send the next block.
+    """
+    ask_for_block() = none {
+        put(arrived_count, 0)
+        put(arrived_stage, is_moving)
+
+        USBBus::receive(USBBus::network_out, flip(receives_odd))
+    }
+
+    @function """
+    Takes a packet. One that is shorter than 64 bytes ends the block, and so does the end of the
+    room.
+    """
+    take_part() = none {
+        size = min([USBBus::size_of(USBBus::network_out), packet_size])
+        count = get(arrived_count)
+        to = bits(ref arriving, usize) +% count
+        copy_words(USBBus::network_receiving, to, (size +% 3) / 4)
+        put(arrived_count, count +% size)
+        is_last = size < packet_size or count +% size >= most
+
+        when is_last and count +% size != 0 {
+            true -> note_block()
+            false -> USBBus::receive(USBBus::network_out, flip(receives_odd))
+        }
+    }
+
+    @function """
+    A whole block has come. The host waits until receive has taken it.
+    """
+    note_block() = none -> put(arrived_stage, is_held)
+
+    send_notice() = none {
+        when get(notices_left) {
+            2 -> {
+                copy_words(bits(ref speed_notice, usize), USBBus::notice_sending, 4)
+                USBBus::send(USBBus::notice_in, 16, flip(notices_odd))
+                put(notices_left, 1)
+            }
+            1 -> {
+                copy_words(bits(ref cable_notice, usize), USBBus::notice_sending, 2)
+                USBBus::send(USBBus::notice_in, 8, flip(notices_odd))
+                put(notices_left, 0)
+            }
+            _ -> none
+        }
+    }
+
+    @function """
+    Goes on after the packets of the card's endpoints that are done: bit 6 for a notice, bit 8 for
+    a packet to the host and bit 9 for one from it.
+    """
+    take_done(done: usize) = none {
+        when get(is_on) {
+            0 -> ret
+            _ -> none
+        }
+
+        when done & 0x40 {
+            0 -> none
+            _ -> send_notice()
+        }
+
+        when done & 0x100 {
+            0 -> none
+            _ -> end_part()
+        }
+
+        when done & 0x200 {
+            0 -> none
+            _ -> take_part()
+        }
+    }
+
+    @function """
+    Forgets everything about the host, after a reset of the bus or a new configuration.
+    """
+    forget_host() = none {
+        each(0..12, (slot) -> put(slot, 0))
+
+        USBBus::stop_network()
+    }
+
+    @function """
+    Switches the data interface on or off, as the host asks.
+    """
+    switch(wanted: usize) = none {
+        forget_host()
+
+        when wanted {
+            0 -> none
+            _ -> {
+                put(is_on, 1)
+                put(notices_left, 2)
+                send_notice()
+            }
+        }
+    }
+
+    @function """
+    Finds the answer to a question about the card, as an address and a size. The size is 0 when
+    there is none.
+    """
+    find(request: usize) = (usize, usize) {
+        when request {
+            0x80A1 -> (bits(ref limits, usize), length(limits))
+            0x85A1 -> (bits(ref block_size, usize), 4)
+            0x0A81 -> (bits(ref state, usize), 1)
+            _ -> (0, 0)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Starts the count of even and odd packets of one endpoint again, as the host asks after an error.
+    A packet that it has not taken leaves once more.
+    """
+    begin_again(endpoint: usize) = none {
+        when get(is_on) {
+            0 -> ret
+            _ -> none
+        }
+
+        when endpoint {
+            0x83 -> put(notices_odd, 0)
+            0x84 -> {
+                put(sends_odd, 0)
+                put(in_flight, 0)
+            }
+            0x04 -> {
+                put(receives_odd, 0)
+
+                when get(arrived_stage) {
+                    ^is_moving -> USBBus::receive(USBBus::network_out, flip(receives_odd))
+                    _ -> none
+                }
+            }
+            _ -> none
+        }
+    }
+}

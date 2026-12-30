@@ -1,0 +1,144 @@
+use ATADisk
+use BlockCache
+use BlockCache::Files
+use FAT
+use Ports
+use Text
+
+type Kernel: record {
+    disk: ATADisk::Disk
+    cache: BlockCache::Cache<16>
+    volume: FAT::Volume
+}
+
+var kernel_memory: Kernel $ {
+    zeroed
+}
+
+@doc """
+Mounts the volume on the first disk of a PC, counts the bytes of a file, writes 40 lines behind it
+and makes the disk keep them. Lines with # are for a person, and all others go to the ports.
+"""
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    owns kernel: Kernel = kernel_memory
+
+    on start {
+        ATADisk::start(kernel.disk, ATADisk::first_channel, true)
+        missing = finish_disk(out, source, kernel)
+        tell(out, "second disk ", name_disk(missing), kernel.disk.blocks)
+
+        ATADisk::start(kernel.disk, ATADisk::first_channel, false)
+        found = finish_disk(out, source, kernel)
+        tell(out, "first disk ", name_disk(found), kernel.disk.blocks)
+
+        ATADisk::read(kernel.disk, kernel.disk.blocks -| 1)
+        last = finish_disk(out, source, kernel)
+        tell(out, "last block ", name_disk(last), read_mark(kernel))
+
+        FAT::mount(kernel.volume, clamp(kernel.disk.blocks, u32))
+        tell(out, "mount ", name_volume(finish_files(out, source, kernel)), 0)
+
+        FAT::open(kernel.volume, "logs of the kernel.txt", ToAppend)
+        tell(out, "open ", name_volume(finish_files(out, source, kernel)), kernel.volume.file.size)
+
+        for _ in 1..40 {
+            FAT::append(kernel.volume, "a line from the kernel\n")
+            _ = finish_files(out, source, kernel) == Finished or Linux::exit(1)
+        }
+
+        FAT::close(kernel.volume)
+        tell(out, "close ", name_volume(finish_files(out, source, kernel)), 0)
+
+        BlockCache::flush(kernel.cache)
+        is_kept = finish_cache(out, source, kernel)
+        tell(out, "kept ", name_truth(is_kept), BlockCache::count_waiting(kernel.cache))
+
+        ATADisk::read(kernel.disk, kernel.disk.blocks)
+        tell(out, "behind the end ", name_disk(finish_disk(out, source, kernel)), 0)
+        Linux::exit(0)
+    }
+}
+
+tell(change out: Stdout, words: [u8; ..32], answer: Bounded<u8, 16>, number: u64) = none {
+    var line: Bounded<u8, 100> = Bounded("# ")
+    Text::add(line, words)
+    Text::add(line, answer)
+    Text::add(line, " ")
+    Text::add_u64(line, number)
+    Text::add(line, "\n")
+    Linux::write_bytes(out, line)
+}
+
+@function """
+Gives the first two bytes of the block that was read.
+"""
+read_mark(kernel: Kernel) = u64 {
+    block = kernel.cache.blocks[kernel.cache.place]
+
+    (block[0] as u64) | ((block[1] as u64) << 8)
+}
+
+name_disk(answer: ATADisk::Answer) = Bounded<u8, 16> {
+    when answer {
+        Finished -> Bounded("Finished")
+        NoDisk -> Bounded("NoDisk")
+        Unready -> Bounded("Unready")
+        _ -> Bounded("another")
+    }
+}
+
+name_volume(answer: FAT::Answer) = Bounded<u8, 16> -> name_truth(answer == Finished)
+
+name_truth(is_good: bool) = Bounded<u8, 16> {
+    when is_good {
+        true -> Bounded("Finished")
+        false -> Bounded("another")
+    }
+}
+
+finish_disk(change out: Stdout, change source: Stdin, change kernel: Kernel) = ATADisk::Answer {
+    Ports::finish(out, source, kernel.disk, kernel.cache.blocks[kernel.cache.place])
+}
+
+@function """
+Moves a block between the drive and its place in the cache, or settles the drive.
+"""
+use_disk(change out: Stdout, change source: Stdin, change kernel: Kernel) = bool {
+    finish_disk(out, source, kernel) == Finished
+}
+
+finish_files(change out: Stdout, change source: Stdin, change kernel: Kernel) = FAT::Answer {
+    var is_done: bool = true
+
+    for _ in 1..100_000 {
+        when Files::take_step(kernel.cache, kernel.volume, is_done) {
+            Load(number) -> ATADisk::read(kernel.disk, number)
+            Store(number) -> ATADisk::write(kernel.disk, number)
+            Settle -> ATADisk::flush(kernel.disk)
+            Over(answer) -> ret answer
+        }
+
+        is_done = use_disk(out, source, kernel)
+    }
+
+    Failed
+}
+
+finish_cache(change out: Stdout, change source: Stdin, change kernel: Kernel) = bool {
+    var is_done: bool = true
+
+    for _ in 1..1000 {
+        when BlockCache::take_step(kernel.cache, is_done) {
+            Load(number) -> ATADisk::read(kernel.disk, number)
+            Store(number) -> ATADisk::write(kernel.disk, number)
+            Settle -> ATADisk::flush(kernel.disk)
+            Over(answer) -> ret answer == Finished
+        }
+
+        is_done = use_disk(out, source, kernel)
+    }
+
+    false
+}

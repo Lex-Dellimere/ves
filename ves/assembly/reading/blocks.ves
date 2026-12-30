@@ -1,0 +1,291 @@
+module Assembly::Reading::Blocks {
+    use Assembly::Processors::ARM64Table
+    use Assembly::Reading::Classes
+    use Assembly::Reading::Lines
+    use Assembly::Reading::Orders
+    use Assembly::Reading::Output
+    use Assembly::Processors::RISCVTable
+    use Assembly::Reading::State
+    use Assembly::Processors::ThumbTable
+    use Assembly::Reading::Touches
+    use Assembly::Processors::X86Table
+    use Check::Naming::Lookup
+    use Check::Naming::Names
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    load(change work: Work::Tables) = none {
+        when work.assembly.is_loaded {
+            true -> ret
+            false -> none
+        }
+
+        work.assembly.is_loaded = true
+        Orders::load(work)
+        Classes::load(work)
+        Touches::load(work)
+
+        when work.settings.machine {
+            ThumbMachine -> ThumbTable::load(work)
+            RISCVMachine -> RISCVTable::load(work)
+            Arm64Machine -> ARM64Table::load(work)
+            X86Machine -> X86Table::load(work)
+            _ -> none
+        }
+    }
+
+    open(change work: Work::Tables, home: u32) = none {
+        load(work)
+        Bounded::clear(work.assembly.lines)
+        Bounded::clear(work.assembly.labels)
+        Bounded::clear(work.assembly.literals)
+        Bounded::clear(work.assembly.named_functions)
+        Bounded::clear(work.assembly.named_statics)
+        work.assembly.home = home
+        list_aliases(work, home)
+        work.assembly.align = 4
+        work.assembly.failed = false
+        work.assembly.start = length(work.assembly.bytes)
+        work.assembly.start_fixup = length(work.assembly.fixups)
+    } $ {
+        public
+    }
+
+    list_aliases(change work: Work::Tables, home: u32) = none {
+        Bounded::clear(work.assembly.aliases)
+
+        for (number, held) in enumerate(work.names.list) {
+            is_here = held.kind == RegisterName and Lookup::find(work, home, held.word) == number
+
+            when is_here {
+                true -> Bounded::append(
+                    work.assembly.aliases,
+                    State::Alias {
+                        word = held.word,
+                        register_word = work.tree.nodes[held.node].word,
+                    },
+                )
+                false -> none
+            }
+        }
+    }
+
+    add_block(change work: Work::Tables, node: u32) = none {
+        block = work.tree.nodes[node]
+        list_lines(work, node, block.first, end_of(work, block))
+    } $ {
+        public
+    }
+
+    close(change work: Work::Tables, function: u32) = none {
+        settle(work)
+
+        when work.assembly.failed {
+            true -> {
+                Bounded::shorten(work.assembly.bytes, work.assembly.start)
+                Bounded::shorten(work.assembly.fixups, work.assembly.start_fixup)
+
+                ret
+            }
+            false -> none
+        }
+
+        count: u32 = wrap(length(work.assembly.bytes), u32) -% work.assembly.start
+        fixups: u32 = wrap(length(work.assembly.fixups), u32) -% work.assembly.start_fixup
+
+        Bounded::append(
+            work.assembly.codes,
+            State::Code {
+                function = function,
+                first = work.assembly.start,
+                count = count,
+                first_fixup = work.assembly.start_fixup,
+                fixup_count = fixups,
+                align = work.assembly.align,
+            },
+        )
+    } $ {
+        public
+    }
+
+    settle(change work: Work::Tables) = none {
+        when work.assembly.failed {
+            true -> ret
+            false -> none
+        }
+
+        work.assembly.writes_out = false
+
+        for _ in 1..12 {
+            work.assembly.has_moved = false
+            pass(work)
+            Orders::place_pool(work)
+
+            when (work.assembly.failed, work.assembly.has_moved) {
+                (true, _) -> ret
+                (false, true) -> none
+                (false, false) -> {
+                    work.assembly.writes_out = true
+                    pass(work)
+                    check_end(work)
+                    Orders::write_pool(work)
+
+                    ret
+                }
+            }
+        }
+
+        Output::fail(work, 1203, work.assembly.last_line, "the jumps of this function never settle")
+    }
+
+    pass(change work: Work::Tables) = none {
+        work.assembly.place = 0
+        work.assembly.node = 0
+        work.assembly.then_count = 0
+        work.assembly.runs_on = false
+        work.assembly.last_line = 0
+        work.assembly.farthest_jump = 0
+        work.assembly.jump_line = 0
+
+        for index in 1..length(work.assembly.lines) {
+            line = work.assembly.lines[index -% 1]
+
+            when line.first == line.last {
+                true -> settle_label(work, work.tokens.list[line.first].word)
+                false -> Lines::read(work, index -% 1, line)
+            }
+
+            when work.assembly.failed {
+                true -> ret
+                false -> none
+            }
+        }
+    }
+
+    check_end(change work: Work::Tables) = none {
+        when work.assembly.runs_on {
+            true -> Output::fail(
+                work,
+                1202,
+                work.assembly.last_line,
+                "the processor runs on from this instruction past the end of the function",
+            )
+            false -> none
+        }
+
+        when work.assembly.jump_line != 0 and work.assembly.farthest_jump >= work.assembly.place {
+            true -> Output::fail(
+                work,
+                1202,
+                work.assembly.jump_line,
+                "this jump leads past the end of the function",
+            )
+            false -> none
+        }
+    }
+
+    end_of(work: Work::Tables, block: Tree::Node) = u32 {
+        for back in 0..4, reduce at: u32 = block.last {
+            token = work.tokens.list[at]
+            _ = back
+
+            when token.kind == Mark and token.word == Words::mark_close_brace {
+                true -> ret at
+                false -> at -% 1
+            }
+        }
+    }
+
+    list_lines(change work: Work::Tables, node: u32, first: u32, last: u32) = none {
+        var start: u32 = first
+
+        for at in first..last {
+            token = work.tokens.list[at]
+            ends = at == last or token.kind == EndOfLine
+
+            when ends {
+                true -> {
+                    when at > start {
+                        true -> add_line(work, node, start, at)
+                        false -> none
+                    }
+
+                    start = at +% 1
+                }
+                false -> none
+            }
+        }
+    }
+
+    add_line(change work: Work::Tables, node: u32, first: u32, last: u32) = none {
+        token = work.tokens.list[first]
+        next = work.tokens.list[first +% 1]
+
+        is_label = (last > first +% 1 and token.kind == Word and next.kind == Mark and
+            next.word == Words::mark_colon)
+
+        when is_label {
+            true -> {
+                add_label(work, first)
+
+                Bounded::append(
+                    work.assembly.lines,
+                    State::Line { first = first, last = first, least = 0, node = node },
+                )
+
+                when last > first +% 2 {
+                    true -> add_line(work, node, first +% 2, last)
+                    false -> none
+                }
+            }
+            false -> Bounded::append(
+                work.assembly.lines,
+                State::Line { first = first, last = last, least = 0, node = node },
+            )
+        }
+    } $ {
+        depth 16
+    }
+
+    add_label(change work: Work::Tables, token: u32) = none {
+        word = work.tokens.list[token].word
+
+        when any(work.assembly.labels, (label) -> label.word == word) {
+            true -> Output::fail_at(work, 202, token, " is already a label of this function")
+            false -> Bounded::append(
+                work.assembly.labels,
+                State::Label {
+                    word = word,
+                    token = token,
+                    place = 0,
+                    is_settled = false,
+                    is_code = false,
+                    waits = false,
+                },
+            )
+        }
+    }
+
+    settle_label(change work: Work::Tables, word: u32) = none {
+        place = work.assembly.place
+
+        for index in 1..length(work.assembly.labels) {
+            label = work.assembly.labels[index -% 1]
+
+            when label.word == word {
+                true -> {
+                    when label.is_settled and label.place == place {
+                        true -> none
+                        false -> work.assembly.has_moved = true
+                    }
+
+                    work.assembly.labels[index -% 1].place = place
+                    work.assembly.labels[index -% 1].is_settled = true
+                    work.assembly.labels[index -% 1].waits = true
+                }
+                false -> none
+            }
+        }
+    }
+}

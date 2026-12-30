@@ -1,0 +1,358 @@
+module X86::Lanes::LaneTotals {
+    use Machine::Vectors::VectorSteps
+    use Work
+    use X86::Lanes::LaneConversions
+    use X86::Lanes::LaneOperations
+    use X86::Lanes::VectorState
+
+    register_of(work: Work::Tables, total: u64, index: u32) = u8 {
+        work.vector_frame.totals[total & 7].registers[index & 7]
+    } $ {
+        public
+    }
+
+    parts_for(work: Work::Tables, step: VectorSteps::Step) = u32 {
+        VectorState::parts_of(work, step.from)
+    } $ {
+        public
+    }
+
+    adds_unread_items(work: Work::Tables, step: VectorSteps::Step) = bool {
+        is_sum = when step.kind {
+            TotalAdd -> true
+            TotalSubtract -> true
+            TotalProducts -> true
+            _ -> false
+        }
+
+        is_part = step.from < step.width and VectorState::bytes_of(work, step.from) < 16
+
+        is_sum and is_part and VectorState::step_of(work, step.first).kind != LoadLanes
+    }
+
+    only_items(change work: Work::Tables, step: VectorSteps::Step, source: u8) = u8 {
+        kept = VectorState::new_register(work)
+        bytes = VectorState::bytes_of(work, step.from)
+
+        when bytes {
+            8 -> LaneOperations::two(work, 0x1_217E, 16, kept, source)
+            _ -> {
+                rest: u8 = (16 -| bytes) as u8
+                LaneOperations::by_number(work, 0x1173, 7, 16, kept, source, rest)
+                LaneOperations::by_number(work, 0x1173, 3, 16, kept, kept, rest)
+            }
+        }
+
+        kept
+    }
+
+    add_step(change work: Work::Tables, step: VectorSteps::Step) = none {
+        for part in 1..parts_for(work, step) {
+            held = VectorState::part(work, step.first, part - 1)
+            is_masked = adds_unread_items(work, step)
+
+            source = when is_masked {
+                true -> only_items(work, step, held)
+                false -> held
+            }
+
+            total = register_of(work, step.constant, part - 1)
+
+            when step.kind {
+                TotalAdd -> add_part(work, step, total, source, true)
+                TotalSubtract -> add_part(work, step, total, source, false)
+                TotalProducts -> {
+                    second = VectorState::part(work, step.second, part - 1)
+                    add_products(work, step, total, source, second)
+                }
+                _ -> {
+                    size = VectorState::size_of(work, step.from)
+                    combine(work, step, size, total, source)
+                }
+            }
+
+            when is_masked {
+                true -> VectorState::free(work, source)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    combine(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        size: u32,
+        total: u8,
+        source: u8,
+    ) = none {
+        and_code = LaneOperations::and_code
+        or_code = LaneOperations::or_code
+        xor_code = LaneOperations::xor_code
+
+        when step.kind {
+            TotalAnd -> LaneOperations::three(work, and_code, size, total, total, source, true)
+            TotalOr -> LaneOperations::three(work, or_code, size, total, total, source, true)
+            TotalXor -> LaneOperations::three(work, xor_code, size, total, total, source, true)
+            TotalLeast -> extreme(work, step, false, size, total, source)
+            TotalMost -> extreme(work, step, true, size, total, source)
+            _ -> sum(work, step.width, size, total, source, true)
+        }
+    }
+
+    extreme(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        takes_most: bool,
+        size: u32,
+        total: u8,
+        source: u8,
+    ) = none {
+        LaneOperations::extreme(
+            work,
+            takes_most,
+            step.width,
+            step.is_signed,
+            size,
+            total,
+            total,
+            source,
+        )
+    }
+
+    sum(change work: Work::Tables, width: u8, size: u32, total: u8, source: u8, adds: bool) = none {
+        when adds {
+            true -> {
+                code = LaneOperations::code_for(width, LaneOperations::sum_codes)
+                LaneOperations::three(work, code, size, total, total, source, true)
+            }
+            false -> {
+                code = LaneOperations::code_for(width, LaneOperations::difference_codes)
+                LaneOperations::three(work, code, size, total, total, source, false)
+            }
+        }
+    }
+
+    add_part(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: u8,
+        source: u8,
+        adds: bool,
+    ) = none {
+        size = VectorState::size_of(work, step.from)
+
+        when (step.from == step.width, step.from) {
+            (true, _) -> sum(work, step.width, size, total, source, adds)
+            (false, 1) -> add_bytes(work, step, total, source, adds)
+            (false, 2) -> add_shorts(work, step, total, source, adds)
+            _ -> {
+                bias: u64 = when step.is_signed {
+                    true -> 0x8000_0000
+                    false -> 0
+                }
+
+                add_words(work, step, total, source, bias, adds)
+            }
+        }
+    }
+
+    add_whole(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        width: u8,
+        total: u8,
+        source: u8,
+        adds: bool,
+    ) = none {
+        sum(work, width, VectorState::size_of(work, step.width), total, source, adds)
+    }
+
+    add_bytes(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: u8,
+        source: u8,
+        adds: bool,
+    ) = none {
+        size = VectorState::size_of(work, step.from)
+        nothing = LaneOperations::number(work, 0)
+        spare = VectorState::new_register(work)
+
+        when step.is_signed {
+            true -> {
+                sign = LaneOperations::splat(work, 0x80, 1)
+                xor_code = LaneOperations::xor_code
+                LaneOperations::three(work, xor_code, size, spare, source, sign, true)
+                LaneOperations::three(work, 0x11F6, size, spare, spare, nothing, true)
+                sum(work, step.width, size, spare, LaneOperations::number(work, 0x400), false)
+            }
+            false -> LaneOperations::three(work, 0x11F6, size, spare, source, nothing, true)
+        }
+
+        add_whole(work, step, step.width, total, spare, adds)
+        VectorState::free(work, spare)
+    }
+
+    add_shorts(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: u8,
+        source: u8,
+        adds: bool,
+    ) = none {
+        size = VectorState::size_of(work, step.from)
+        spare = VectorState::new_register(work)
+
+        when step.is_signed {
+            true -> {
+                ones = LaneOperations::splat(work, 1, 2)
+                LaneOperations::three(work, 0x11F5, size, spare, source, ones, true)
+
+                when step.width {
+                    4 -> add_whole(work, step, 4, total, spare, adds)
+                    _ -> add_words(work, step, total, spare, 0x8000_0000, adds)
+                }
+            }
+            false -> {
+                mask = LaneOperations::splat(work, 0xFFFF, 4)
+                and_code = LaneOperations::and_code
+                other = VectorState::new_register(work)
+                LaneOperations::three(work, and_code, size, spare, source, mask, true)
+                LaneOperations::shift(work, ShiftsRight, 4, size, other, source, 16)
+                sum(work, 4, size, spare, other, true)
+                VectorState::free(work, other)
+
+                when step.width {
+                    4 -> add_whole(work, step, 4, total, spare, adds)
+                    _ -> add_words(work, step, total, spare, 0, adds)
+                }
+            }
+        }
+
+        VectorState::free(work, spare)
+    }
+
+    add_words(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: u8,
+        source: u8,
+        bias: u64,
+        adds: bool,
+    ) = none {
+        size = VectorState::size_of(work, step.from)
+        spare = VectorState::new_register(work)
+
+        held = when bias {
+            0 -> source
+            _ -> {
+                shift = LaneOperations::splat(work, bias, 4)
+                biased = VectorState::new_register(work)
+                LaneOperations::three(work, 0x11FE, size, biased, source, shift, true)
+                biased
+            }
+        }
+
+        mask = LaneOperations::splat(work, 0xFFFF_FFFF, 8)
+        and_code = LaneOperations::and_code
+        LaneOperations::three(work, and_code, size, spare, held, mask, true)
+        add_whole(work, step, 8, total, spare, adds)
+        LaneOperations::shift(work, ShiftsRight, 8, size, spare, held, 32)
+
+        when bias {
+            0 -> none
+            _ -> {
+                VectorState::free(work, held)
+                extra = LaneOperations::splat(work, bias *% 2, 8)
+                sum(work, 8, size, spare, extra, false)
+            }
+        }
+
+        add_whole(work, step, 8, total, spare, adds)
+        VectorState::free(work, spare)
+    }
+
+    add_products(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        total: u8,
+        first: u8,
+        second: u8,
+    ) = none {
+        size = VectorState::size_of(work, step.from)
+        ended = ended_side(work, step, first, second)
+
+        product = when ended {
+            ^VectorState::gone -> VectorState::new_register(work)
+            _ -> ended
+        }
+
+        LaneOperations::three(work, 0x11F5, size, product, first, second, true)
+
+        when step.width {
+            4 -> add_whole(work, step, 4, total, product, true)
+            _ -> add_words(work, step, total, product, 0x7FFF_0000, true)
+        }
+
+        when ended {
+            ^VectorState::gone -> VectorState::free(work, product)
+            _ -> none
+        }
+    }
+
+    ended_side(work: Work::Tables, step: VectorSteps::Step, first: u8, second: u8) = u8 {
+        _ = not VectorState::ends_here(work, step.first) or ret first
+
+        when VectorState::ends_here(work, step.second) {
+            true -> second
+            false -> VectorState::gone
+        }
+    }
+
+    fold(change work: Work::Tables, step: VectorSteps::Step, parts: u32, bytes: u32) = none {
+        first = register_of(work, step.constant, 0)
+        size = max([bytes, 16])
+
+        for part in 2..parts {
+            combine(work, step, size, first, register_of(work, step.constant, part - 1))
+        }
+
+        spare = VectorState::new_register(work)
+
+        for power in 0..5 {
+            half: u32 = (32 as u32) >> power
+
+            when half < bytes and half >= step.width {
+                true -> fold_half(work, step, first, spare, half)
+                false -> none
+            }
+        }
+
+        VectorState::free(work, spare)
+    } $ {
+        public
+    }
+
+    fold_half(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        first: u8,
+        spare: u8,
+        half: u32,
+    ) = none {
+        size = max([half, 16])
+
+        when half {
+            32 -> LaneConversions::take_out(work, 0x1_133B, 64, spare, first, 1)
+            16 -> LaneConversions::take_out(work, 0x1339, 32, spare, first, 1)
+            8 -> LaneOperations::two_with(work, 0x1170, 16, spare, first, 0x4E)
+            4 -> LaneOperations::two_with(work, 0x1170, 16, spare, first, 0xB1)
+            2 -> LaneOperations::shift(work, ShiftsRight, 4, 16, spare, first, 16)
+            _ -> LaneOperations::shift(work, ShiftsRight, 2, 16, spare, first, 8)
+        }
+
+        combine(work, step, size, first, spare)
+    }
+}

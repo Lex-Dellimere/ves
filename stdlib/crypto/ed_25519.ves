@@ -1,0 +1,372 @@
+@module """
+The signature Ed25519 of RFC 8032.
+"""
+module Crypto::Ed25519 {
+    use Crypto::Parts::Edwards25519
+    use Crypto::Parts::Field25519
+    use Crypto::Parts::Scalars25519
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+    use Crypto::SHA512
+
+    @type """
+    R and then S, 32 bytes each.
+    """
+    type Signature: [u8; 64] $ {
+        public
+    }
+
+    @type """
+    A private key for signatures and nothing else. The build erases it where its owner's path ends.
+    """
+    type SigningKey: record {
+        scalar: secret [u32; 8]
+        prefix: secret [u8; 32]
+        verifier: [u8; 32]
+    } $ {
+        public
+        linear
+        sealed
+        release forget
+    }
+
+    @type """
+    Secret random bytes for one signature.
+    """
+    type RandomBytes: record {
+        bytes: secret [u8; 32]
+    } $ {
+        public
+        linear
+        sealed
+        release forget_random
+    }
+
+    @type """
+    A signature under test whose message is still arriving. finish_check ends it.
+    """
+    type Check: record {
+        hasher: SHA512::Hasher
+        verifier: [u8; 32]
+        signature: Signature
+        whole: bool
+    } $ {
+        public
+        linear
+        sealed
+        release drop_check
+    }
+
+    @function """
+    Erases a signing key that is not wanted any more.
+    """
+    forget(take key: SigningKey) = none {
+        key.scalar = map(0..7, (_) -> 0)
+        key.prefix = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the random bytes for one signature from 32 bytes that a random source gave.
+    """
+    make_random_bytes(bytes: secret [u8; 32]) = RandomBytes {
+        RandomBytes { bytes = bytes }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases random bytes that are not wanted any more.
+    """
+    forget_random(take random: RandomBytes) = none {
+        random.bytes = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a test that is not wanted any more.
+    """
+    drop_check(take pending: Check) = none {
+        SHA512::forget(pending.hasher)
+    } $ {
+        public
+    }
+
+    hash_pair(one: secret [u8; 32], two: secret [u8; ..1_073_741_824]) = Secrets::Held<u8, 64> {
+        var hasher = SHA512::start()
+        SHA512::add(hasher, one)
+        SHA512::add(hasher, two)
+
+        Secrets::Held { items = SHA512::finish(hasher) }
+    }
+
+    make_scalar(digest: Secrets::Held<u8, 64>) = Secrets::Held<u32, 8> {
+        var room: Secrets::Held<u32, 24> = Secrets::Held { items = map(0..23, (_) -> 0) }
+
+        for index in 0..15 {
+            room.items[index] = Words::read_little_word(digest.items, index * 4)
+        }
+
+        Scalars25519::reduce_product(room.items, 16)
+
+        Secrets::Held { items = map(0..7, (index) -> room.items[16 + index]) }
+    }
+
+    encode_multiple(scalar: secret [u32; 8]) = [u8; 32] {
+        var room: Secrets::Held<u32, 96> = Secrets::Held { items = map(0..95, (_) -> 0) }
+
+        for (index, word) in enumerate(scalar) {
+            room.items[Edwards25519::first_scalar + index] = word
+        }
+
+        Edwards25519::multiply_base(room.items)
+        Edwards25519::encode(room.items)
+
+        for index in 0..31, collect {
+            declassify(Field25519::read_byte(room.items, Edwards25519::sum_y, index))
+        }
+    }
+
+    @function """
+    Makes a signing key from a seed of 32 secret bytes that a random source gave.
+    """
+    make_key(seed: secret [u8; 32]) = SigningKey {
+        digest = hash_pair(seed, [])
+
+        var scalar: Secrets::Held<u32, 8> = Secrets::Held {
+            items = map(0..7, (index) -> Words::read_little_word(digest.items, index * 4)),
+        }
+
+        scalar.items[0] = scalar.items[0] & 0xFFFF_FFF8
+        scalar.items[7] = (scalar.items[7] & 0x3FFF_FFFF) | 0x4000_0000
+
+        SigningKey {
+            scalar = scalar.items,
+            prefix = map(0..31, (index) -> digest.items[32 + index]),
+            verifier = encode_multiple(scalar.items),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the public key that belongs to a signing key.
+    """
+    derive_public_key(key: SigningKey) = [u8; 32] {
+        key.verifier
+    } $ {
+        public
+    }
+
+    make_nonce(
+        prefix: secret [u8; 32],
+        message: secret [u8; ..1_073_741_824],
+    ) = Secrets::Held<u32, 8> {
+        digest = hash_pair(prefix, message)
+
+        make_scalar(digest)
+    }
+
+    make_question(
+        commitment: [u8; ..1_073_741_824],
+        verifier: [u8; 32],
+        message: secret [u8; ..1_073_741_824],
+    ) = Secrets::Held<u32, 8> {
+        var hasher = SHA512::start()
+        SHA512::add(hasher, commitment)
+        SHA512::add(hasher, verifier)
+        SHA512::add(hasher, message)
+        digest: Secrets::Held<u8, 64> = Secrets::Held { items = SHA512::finish(hasher) }
+
+        make_scalar(digest)
+    }
+
+    answer(nonce: secret [u32; 8], question: secret [u32; 8], scalar: secret [u32; 8]) = [u8; 32] {
+        var room: Secrets::Held<u32, 40> = Secrets::Held { items = map(0..39, (_) -> 0) }
+
+        for index in 0..7 {
+            room.items[index] = nonce[index]
+            room.items[16 + index] = question[index]
+            room.items[24 + index] = scalar[index]
+        }
+
+        Field25519::add_product(room.items, 16, 24)
+        Scalars25519::reduce_product(room.items, 32)
+
+        map(0..31, (index) -> declassify(Field25519::read_byte(room.items, 32, index)))
+    }
+
+    write_signature(
+        key: SigningKey,
+        prefix: secret [u8; 32],
+        message: secret [u8; ..1_073_741_824],
+    ) = Signature {
+        nonce = make_nonce(prefix, message)
+        commitment = encode_multiple(nonce.items)
+        question = make_question(commitment, key.verifier, message)
+        rest = answer(nonce.items, question.items, key.scalar)
+
+        map(
+            0..63,
+            (index) -> when index {
+                0..31 -> commitment[index]
+                _ -> rest[index - 32]
+            },
+        )
+    }
+
+    sign_under(
+        key: SigningKey,
+        prefix: secret [u8; 32],
+        message: secret [u8; ..1_073_741_824],
+    ) = Maybe<Signature> {
+        signature = write_signature(key, prefix, message)
+
+        when verify(key.verifier, message, signature) {
+            true -> Some(signature)
+            false -> Nothing
+        }
+    }
+
+    mix_prefix(key: SigningKey, random: RandomBytes) = Secrets::Held<u8, 32> {
+        digest = hash_pair(key.prefix, random.bytes)
+
+        Secrets::Held { items = map(0..31, (index) -> digest.items[index]) }
+    }
+
+    @function """
+    Signs a message. Gives Nothing when the new signature fails its test, which means that a fault
+    struck the device.
+    """
+    sign(
+        key: SigningKey,
+        message: secret [u8; ..1_073_741_824],
+        take random: RandomBytes,
+    ) = Maybe<Signature> {
+        prefix = mix_prefix(key, random)
+
+        sign_under(key, prefix.items, message)
+    } $ {
+        public
+    }
+
+    @function """
+    Signs without random bytes, as RFC 8032 is written. It is for tests and for devices that have no
+    random source. A message always gets the same signature, which makes faults easier to use.
+    """
+    sign_without_random(key: SigningKey, message: secret [u8; ..1_073_741_824]) = Maybe<Signature> {
+        sign_under(key, key.prefix, message)
+    } $ {
+        public
+    }
+
+    @function """
+    Starts to test a signature whose message arrives in pieces.
+    """
+    start_check(verifier: [u8; 32], signature: [u8; ..1_073_741_824]) = Check {
+        whole = length(signature) == 64
+
+        var pending = Check {
+            hasher = SHA512::start(),
+            verifier = verifier,
+            signature = map(
+                0..63,
+                (index) -> when index < length(signature) {
+                    true -> signature[index]
+                    false -> 0
+                },
+            ),
+            whole = whole,
+        }
+
+        SHA512::add(pending.hasher, pending.signature[0..31])
+        SHA512::add(pending.hasher, verifier)
+
+        pending
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the next piece of the message.
+    """
+    add(change pending: Check, piece: secret [u8; ..1_073_741_824]) = none {
+        SHA512::add(pending.hasher, piece)
+    } $ {
+        public
+    }
+
+    make_mask_of_low_scalar(change room: secret [u32; 232]) = secret u32 {
+        for index in 0..7 {
+            room[index] = room[Edwards25519::first_scalar + index]
+        }
+
+        Scalars25519::reduce_product(room, Edwards25519::other_x)
+
+        Field25519::make_mask_of_same(room, Edwards25519::other_x, Edwards25519::first_scalar)
+    }
+
+    finish_question(change pending: Check) = Secrets::Held<u32, 8> {
+        digest: Secrets::Held<u8, 64> = Secrets::Held { items = SHA512::renew(pending.hasher) }
+
+        make_scalar(digest)
+    }
+
+    judge(
+        verifier: [u8; 32],
+        signature: [u8; ..1_073_741_824],
+        question: Secrets::Held<u32, 8>,
+    ) = bool ? length(signature) == 64 {
+        var room: Secrets::Held<u32, 232> = Secrets::Held { items = map(0..231, (_) -> 0) }
+
+        for (index, word) in enumerate(question.items) {
+            room.items[Edwards25519::second_scalar + index] = word
+        }
+
+        Field25519::read(room.items, Edwards25519::first_scalar, signature[32..63])
+        low = make_mask_of_low_scalar(room.items)
+        decoded = Edwards25519::decode(room.items, verifier)
+        Edwards25519::multiply_both(room.items)
+        Edwards25519::encode(room.items)
+        Field25519::read(room.items, Edwards25519::other_x, signature[0..31])
+        same = Field25519::make_mask_of_same(room.items, Edwards25519::other_x, Edwards25519::sum_y)
+
+        weak = (Edwards25519::make_mask_of_no_x(room.items) |
+            Edwards25519::make_mask_of_small_order(room.items))
+
+        declassify((low & decoded & same & (weak ^ 0xFFFF_FFFF)) != 0)
+    }
+
+    @function """
+    Ends a test. Gives true when the signature is right for the whole message.
+    """
+    finish_check(take pending: Check) = bool {
+        question = finish_question(pending)
+
+        pending.whole and judge(pending.verifier, pending.signature, question)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a signature is right for a message and a public key.
+    """
+    verify(
+        verifier: [u8; 32],
+        message: secret [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+    ) = bool {
+        when length(signature) {
+            64 -> none
+            _ -> ret false
+        }
+
+        question = make_question(signature[0..31], verifier, message)
+
+        judge(verifier, signature, question)
+    } $ {
+        public
+    }
+}

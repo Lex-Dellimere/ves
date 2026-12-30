@@ -1,0 +1,246 @@
+module SmallThumb::Selection::Values {
+    use IR::Program
+    use Machine::Registers::Shape
+    use SmallThumb::Selection::Codes
+    use SmallThumb::Selection::Constants
+    use SmallThumb::Selection::Spares
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Selection::Operands
+    use Thumb::Encoding::Registers
+    use Work
+
+    nowhere: u8 = Operands::nowhere $ {
+        public
+    }
+
+    reaches_stack(place: u32) = bool -> place % 4 == 0 and place <= 1020
+
+    load_stack(change work: Work::Tables, to: u8, distance: u32) = none {
+        place = distance +% work.thumb.pushed
+
+        when reaches_stack(place) {
+            true -> Codes::load_from_stack(work, to, place)
+            false -> {
+                Constants::load(work, to, place)
+                Codes::add_any(work, to, Encoder::stack)
+                Codes::load_word(work, to, to, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    store_stack(change work: Work::Tables, from: u8, distance: u32) = none {
+        when reaches_stack(distance +% work.thumb.pushed) {
+            true -> {
+                Codes::store_to_stack(work, from, distance +% work.thumb.pushed)
+
+                ret
+            }
+            false -> none
+        }
+
+        before = work.thumb.taken
+        Registers::hold(work, from)
+
+        when Spares::has_one(work) {
+            true -> {
+                held = Spares::next(work)
+                store_far(work, from, distance, held)
+                Spares::release(work, before)
+            }
+            false -> {
+                store_by_loan(work, from, distance)
+                work.thumb.taken = before
+            }
+        }
+    } $ {
+        public
+    }
+
+    store_by_loan(change work: Work::Tables, from: u8, distance: u32) = none {
+        lent: u8 = when from {
+            0 -> 1
+            _ -> 0
+        }
+
+        Spares::put_away(work, lent)
+        store_far(work, from, distance, lent)
+        Spares::give_last(work)
+    }
+
+    store_far(change work: Work::Tables, from: u8, distance: u32, through: u8) = none {
+        Constants::load(work, through, distance +% work.thumb.pushed)
+        Codes::add_any(work, through, Encoder::stack)
+        Codes::store_word(work, from, through, 0)
+    }
+
+    stack_address(change work: Work::Tables, to: u8, distance: u32) = none {
+        place = distance +% work.thumb.pushed
+        rest = place & 3
+        is_free = rest == 0 or work.small_thumb.care == KeepsNoFlag
+
+        when place <= 1020 and is_free {
+            true -> {
+                Codes::add_to_stack(work, to, place & 0xFFFF_FFFC)
+
+                when rest {
+                    0 -> none
+                    _ -> Codes::raise(work, to, rest)
+                }
+            }
+            false -> {
+                Constants::load(work, to, place)
+                Codes::add_any(work, to, Encoder::stack)
+            }
+        }
+    } $ {
+        public
+    }
+
+    make(change work: Work::Tables, value: u32, to: u8) = none {
+        when Encoder::is_low(to) {
+            true -> make_low(work, value, to)
+            false -> {
+                spare = Spares::next(work)
+                make_low(work, value, spare)
+                Codes::move(work, to, spare)
+            }
+        }
+    } $ {
+        public
+    }
+
+    make_low(change work: Work::Tables, value: u32, to: u8) = none {
+        held = work.program.operations[value]
+        number = wrap(held.constant, u32)
+
+        when held.kind {
+            Constant -> Constants::load(work, to, number)
+            StaticAddress -> Constants::load_static(work, to, number, 0)
+            FrameAddress -> stack_address(work, to, Frame::slot_distance(work, held.constant))
+            _ -> work.thumb.failed = true
+        }
+    }
+
+    into(change work: Work::Tables, operand: u32, to: u8) = none {
+        value = Shape::source(work, operand)
+        held = Operands::held_register(work, value)
+
+        is_built = (Shape::role_of(work, value) != Plain or
+            Operands::is_fixed(work.program.operations[value]))
+
+        when (held, is_built, Encoder::is_low(to)) {
+            (^nowhere, true, _) -> make(work, value, to)
+            (^nowhere, false, true) -> load_stack(work, to, Frame::spot(work, value).distance)
+            (^nowhere, false, false) -> {
+                spare = Spares::next(work)
+                load_stack(work, spare, Frame::spot(work, value).distance)
+                Codes::move(work, to, spare)
+            }
+            _ -> Codes::move(work, to, held)
+        }
+    } $ {
+        public
+    }
+
+    held_low(work: Work::Tables, operand: u32) = u8 {
+        held = Operands::held_register(work, operand)
+
+        when Encoder::is_low(held) {
+            true -> held
+            false -> nowhere
+        }
+    } $ {
+        public
+    }
+
+    low(change work: Work::Tables, operand: u32) = u8 {
+        held = held_low(work, operand)
+
+        when held {
+            ^nowhere -> {
+                spare = Spares::next(work)
+                into(work, operand, spare)
+                spare
+            }
+            _ -> {
+                Registers::hold(work, held)
+                held
+            }
+        }
+    } $ {
+        public
+    }
+
+    copied_low(change work: Work::Tables, register: u8) = u8 {
+        _ = not Encoder::is_low(register) or ret register
+        spare = Spares::next(work)
+        Codes::move(work, spare, register)
+
+        spare
+    } $ {
+        public
+    }
+
+    any_register(change work: Work::Tables, operand: u32) = u8 {
+        held = Operands::held_register(work, operand)
+
+        when held {
+            0..12 -> {
+                Registers::hold(work, held)
+                held
+            }
+            _ -> low(work, operand)
+        }
+    } $ {
+        public
+    }
+
+    target(change work: Work::Tables, number: u32) = u8 {
+        spot = Frame::spot(work, number)
+
+        when spot.is_memory or not Encoder::is_low(spot.register) {
+            true -> Spares::next(work)
+            false -> {
+                Registers::hold(work, spot.register)
+                spot.register
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep(change work: Work::Tables, number: u32, from: u8) = none {
+        spot = Frame::spot(work, number)
+
+        when spot.is_memory {
+            true -> store_stack(work, from, spot.distance)
+            false -> Codes::move(work, spot.register, from)
+        }
+    } $ {
+        public
+    }
+
+    number_of(work: Work::Tables, operand: u32) = Maybe<u32> {
+        Operands::number_of(work, operand)
+    } $ {
+        public
+    }
+
+    is_loose(work: Work::Tables, operand: u32) = bool {
+        value = Shape::source(work, operand)
+
+        (Operands::is_fixed(work.program.operations[value]) and
+            Operands::held_register(work, value) == nowhere)
+    } $ {
+        public
+    }
+
+    inner(work: Work::Tables, operand: u32) = Program::Operation {
+        Operands::inner(work, operand)
+    } $ {
+        public
+    }
+}

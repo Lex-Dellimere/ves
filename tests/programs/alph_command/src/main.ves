@@ -1,0 +1,356 @@
+use Alph::Command
+use Alph::Once
+use Answers
+use Link
+use Random
+
+slots: usize = 65_536
+
+type Side: record {
+    end: Link::End<40, 4>
+    wire: Bounded<u8, 512>
+    run: u32
+}
+
+type World: record {
+    asks: Side
+    acts: Side
+    asker: Command::Asker<33>
+    ledger: Once::Ledger<Bounded<u8, 4>, 4>
+    saved: Once::Ledger<Bounded<u8, 4>, 4>
+    done: [u8; slots]
+    has_task: bool
+    task_run: u16
+    task_number: u16
+    task_mark: u32
+    marks: u32
+    lost_ledgers: u32
+    task_serial: u16
+    serial: u16
+    unanswered: u32
+    task_ends: u32
+    wanted: u32
+    now: u32
+    lose: u32
+    is_quiet: bool
+    twice: u32
+    wrong: u32
+    false_refusals: u32
+    replies: u32
+    doubts: u32
+    resets: u32
+    sent: u32
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+pace: Link::Pace = Link::Pace { patience = 30, longest = 240, idle = 200 }
+
+run_of(count: u32) = Link::Run -> clamp(count, Link::Run)
+
+@function """
+Starts the board that asks. At one start in three its count of starts was not kept.
+"""
+start_asker(change world: World, change source: Random::Source) = none {
+    when Random::take_below(source, 3) {
+        0 -> none
+        _ -> world.asks.run = world.asks.run +% 1
+    }
+
+    Link::open(world.asks.end, 1, run_of(world.asks.run), pace, world.now)
+
+    Command::open(world.asker, run_of(world.asks.run), 400)
+}
+
+@function """
+Starts the board that acts. At one start in three its ledger is lost.
+"""
+start_actor(change world: World, change source: Random::Source) = none {
+    world.acts.run = world.acts.run +% 1
+
+    when Random::take_below(source, 3) {
+        0 -> {
+            world.marks = world.marks +% 1
+            world.lost_ledgers = world.lost_ledgers +% 1
+            Once::clear(world.saved, max([world.marks, 1]))
+        }
+        _ -> none
+    }
+
+    Link::open(world.acts.end, 2, run_of(world.acts.run), pace, world.now)
+    world.ledger = world.saved
+    Once::recover(world.ledger)
+    world.has_task = false
+}
+
+find_value(serial: u16) = u32 -> serial * 1000
+
+keep(
+    change saved: Once::Ledger<Bounded<u8, 4>, 4>,
+    ledger: Once::Ledger<Bounded<u8, 4>, 4>,
+) = bool {
+    saved = ledger
+
+    true
+}
+
+read_serial(command: Bounded<u8, 40>) = u16 {
+    when command {
+        [1, low, high, 0xA1, 0xA2] -> {
+            wide: u16 = high
+            (wide << 8) | low
+        }
+        _ -> 0
+    }
+}
+
+say(change world: World, change source: Random::Source) = none {
+    is_free = not world.is_quiet and not Command::is_waiting(world.asker)
+
+    when is_free and Random::take_below(source, 20) == 0 {
+        true -> {
+            world.serial = world.serial +% 1
+            low = wrap(world.serial, u8)
+            command: [u8; 5] = [1, low, wrap(world.serial >> 8, u8), 0xA1, 0xA2]
+            is_given = Answers::is_taken(Command::ask(world.asker, command))
+
+            when is_given {
+                true -> world.sent = world.sent +% 1
+                false -> none
+            }
+        }
+        false -> none
+    }
+
+    var message: Bounded<u8, 33> = Bounded()
+
+    when Command::transmit(world.asker, message, world.now) {
+        true -> {
+            _ = Link::send(world.asks.end, message)
+        }
+        false -> none
+    }
+}
+
+judge(change world: World, reply: Command::Reply, number: u32) = none {
+    count = world.done[world.serial]
+
+    is_right = when reply {
+        NoReply -> ret
+        Answered -> count == 1 and number == find_value(world.serial)
+        InDoubt -> {
+            world.doubts = world.doubts +% 1
+            count <= 1
+        }
+        Refused -> {
+            world.false_refusals = world.false_refusals +% 1
+            count == 0
+        }
+    }
+
+    world.replies = world.replies +% 1
+
+    when is_right {
+        true -> none
+        false -> world.wrong = world.wrong +% 1
+    }
+}
+
+hear_asker(change world: World, byte: u8) = none {
+    when Link::receive(world.asks.end, byte, world.now) {
+        Message -> {
+            reply = Command::hear(world.asker, world.asks.end.arrived.message)
+            number = Answers::read_number(world.asks.end.arrived.message)
+            judge(world, reply, number)
+        }
+        Opened(_) -> Command::renew(world.asker)
+        _ -> none
+    }
+}
+
+start_task(change world: World, change source: Random::Source, ticket: Once::Ticket) = none {
+    serial = read_serial(world.acts.end.arrived.message)
+
+    when serial {
+        0 -> world.wrong = world.wrong +% 1
+        _ -> none
+    }
+
+    when Random::take_below(source, 40) {
+        0 -> {
+            world.resets = world.resets +% 1
+            start_actor(world, source)
+
+            ret
+        }
+        _ -> none
+    }
+
+    world.done[serial] = world.done[serial] +| 1
+
+    when world.done[serial] > 1 {
+        true -> world.twice = world.twice +% 1
+        false -> none
+    }
+
+    world.has_task = true
+    world.task_run = ticket.run
+    world.task_number = ticket.number
+    world.task_mark = ticket.mark
+    world.task_serial = serial
+    world.task_ends = world.now +% 1 +% Random::take_below(source, 300)
+}
+
+hear_actor(change world: World, change source: Random::Source, byte: u8) = none {
+    when Link::receive(world.acts.end, byte, world.now) {
+        Message -> none
+        _ -> ret
+    }
+
+    var saved = world.saved
+
+    task = Command::serve(
+        world.ledger,
+        world.acts.end.arrived.message,
+        (ledger) -> keep(saved, ledger),
+    )
+
+    world.saved = saved
+
+    when task {
+        Act(ticket) -> start_task(world, source, ticket)
+        NoTask -> none
+        Answer -> {
+            answer = world.acts.end.arrived.message
+            _ = Link::send(world.acts.end, answer)
+        }
+    }
+}
+
+work(change world: World) = none {
+    when world.has_task {
+        true -> none
+        false -> ret
+    }
+
+    ticket: Once::Ticket = Once::Ticket {
+        run = clamp(world.task_run, Link::Run),
+        number = max([world.task_number, 1]),
+        mark = world.task_mark,
+    }
+
+    when world.now == world.task_ends {
+        true -> {
+            world.has_task = false
+            var message: Bounded<u8, 33> = Bounded()
+            value = find_value(world.task_serial)
+            _ = Command::finish(world.ledger, ticket, Answers::make_answer(value), message)
+            _ = Link::send(world.acts.end, message)
+            world.saved = world.ledger
+        }
+        false -> none
+    }
+}
+
+put(
+    change wire: Bounded<u8, 512>,
+    line: Bounded<u8, 40>,
+    change source: Random::Source,
+    lose: u32,
+) = none {
+    for byte in line {
+        is_lost = Random::take_below(source, 1000) < lose
+
+        when length(wire) < 512 and not is_lost {
+            true -> Bounded::append(wire, byte)
+            false -> none
+        }
+    }
+}
+
+step(change world: World, change source: Random::Source, reset: u32) = none {
+    world.now = world.now +% 1
+    var line: Bounded<u8, 40> = Bounded()
+    say(world, source)
+    work(world)
+    _ = Link::transmit(world.asks.end, world.now, line)
+    put(world.asks.wire, line, source, world.lose)
+    Bounded::clear(line)
+    _ = Link::transmit(world.acts.end, world.now, line)
+    put(world.acts.wire, line, source, world.lose)
+    to_actor = world.asks.wire
+    to_asker = world.acts.wire
+    Bounded::clear(world.asks.wire)
+    Bounded::clear(world.acts.wire)
+    each(to_actor, (byte) -> hear_actor(world, source, byte))
+    each(to_asker, (byte) -> hear_asker(world, byte))
+
+    when Random::take_below(source, 100_000) < reset {
+        true -> {
+            world.resets = world.resets +% 1
+
+            when Random::take_below(source, 2) {
+                0 -> start_asker(world, source)
+                _ -> start_actor(world, source)
+            }
+        }
+        false -> none
+    }
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns given: Arguments = arguments
+    owns world: World = world_store
+
+    on start {
+        var source: Random::Source = Random::Source { state = 11 }
+        world.asks.run = 1
+        world.marks = 1
+        Once::clear(world.saved, 1)
+        start_asker(world, source)
+        start_actor(world, source)
+
+        for round in 0..2 {
+            world.lose = wrap(round, u32) * 8
+            each(1..60_000, (_) -> step(world, source, wrap(round, u32) * 60))
+            world.lose = 0
+            world.is_quiet = true
+            each(1..3000, (_) -> step(world, source, 0))
+            world.is_quiet = false
+
+            when Command::is_waiting(world.asker) {
+                true -> world.unanswered = world.unanswered +% 1
+                false -> none
+            }
+        }
+
+        Show::words(out, "done twice ")
+        Show::unsigned(out, world.twice)
+        Show::words(out, "wrong replies ")
+        Show::unsigned(out, world.wrong)
+        Show::words(out, "unanswered ")
+        Show::unsigned(out, world.unanswered)
+        Show::words(out, "all tried ")
+        has_replies = world.replies > 500 and world.doubts > 0
+        has_losses = world.lost_ledgers > 20 and world.resets > 50
+        Show::truth(out, has_replies and has_losses)
+        Show::line(out)
+
+        when Linux::argument_count(given) {
+            0..1 -> none
+            _ -> {
+                Show::unsigned(out, world.sent)
+                Show::unsigned(out, world.replies)
+                Show::unsigned(out, world.doubts)
+                Show::unsigned(out, world.false_refusals)
+                Show::unsigned(out, world.resets)
+                Show::line(out)
+            }
+        }
+
+        Linux::exit(0)
+    }
+}

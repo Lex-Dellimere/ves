@@ -1,0 +1,256 @@
+module Check::Reactions::Elapsed {
+    use Check::Memory::Ages
+    use Check::Calling::NativeCalls
+    use IR::Builder
+    use IR::Program
+    use Source::Words
+    use Work
+
+    type Wait: record {
+        at: u32
+        time: u64
+    }
+
+    type Use: record {
+        function: u32
+        from: u32
+        until: u32
+        spent: u64
+        age: u64
+        node: u32
+    }
+
+    type Total: record {
+        time: u64
+        is_open: bool
+        is_met_again: bool
+    }
+
+    type Table: record {
+        waits: Bounded<Wait, 65_536>
+        uses: Bounded<Use, 65_536>
+        totals: Bounded<Total, 262_144>
+    } $ {
+        public
+    }
+
+    nanoseconds: u64 = 1_000_000_000
+
+    note_wait(change work: Work::Tables, cycles: u64) = none {
+        speed = max([NativeCalls::speed_of(work), 1])
+        time: u64 = (cycles *| nanoseconds) / speed
+
+        Bounded::append(
+            work.elapsed.waits,
+            Wait {
+                at = length(work.program.operations),
+                time = (time +| 1) *| max([work.making.repeats, 1]),
+            },
+        )
+    } $ {
+        public
+    }
+
+    note_use(change work: Work::Tables, value: u32, spent: u64, age: u64, node: u32) = none {
+        from = start_of(work, value, 0)
+
+        when from == u32::high or work.making.is_value {
+            true -> ret
+            false -> none
+        }
+
+        Bounded::append(
+            work.elapsed.uses,
+            Use {
+                function = work.building.function,
+                from = from,
+                until = length(work.program.operations),
+                spent = spent,
+                age = age,
+                node = node,
+            },
+        )
+    } $ {
+        public
+    }
+
+    start_of(work: Work::Tables, value: u32, level: u32) = u32 {
+        first = work.program.functions[work.building.function].first_operation
+
+        when level > 16 {
+            true -> ret first
+            false -> none
+        }
+
+        held = work.program.operations[value]
+
+        when held.kind {
+            Constant -> u32::high
+            Known -> start_of(work, held.first, level +% 1)
+            ExtendSign -> start_of(work, held.first, level +% 1)
+            Load -> value
+            Call -> value
+            Add -> start_of_both(work, held, level)
+            Subtract -> start_of_both(work, held, level)
+            Multiply -> start_of_both(work, held, level)
+            DivideUnsigned -> start_of_both(work, held, level)
+            DivideSigned -> start_of_both(work, held, level)
+            AndBits -> start_of_both(work, held, level)
+            OrBits -> start_of_both(work, held, level)
+            ShiftLeft -> start_of_both(work, held, level)
+            ShiftRight -> start_of_both(work, held, level)
+            ShiftRightSigned -> start_of_both(work, held, level)
+            _ -> first
+        }
+    } $ {
+        depth 40
+    }
+
+    start_of_both(work: Work::Tables, held: Program::Operation, level: u32) = u32 {
+        one = start_of(work, held.first, level +% 1)
+
+        min([one, start_of(work, held.second, level +% 1)])
+    } $ {
+        depth 40
+    }
+
+    inspect(change work: Work::Tables) = none {
+        when length(work.elapsed.uses) {
+            0 -> ret
+            _ -> none
+        }
+
+        for _ in 1..length(work.program.functions) {
+            Bounded::append(
+                work.elapsed.totals,
+                Total { time = u64::high, is_open = false, is_met_again = false },
+            )
+        }
+
+        for index in 0..(length(work.elapsed.uses) - 1) {
+            held = work.elapsed.uses[index]
+            end = end_of_rounds(work, held)
+            passed = held.spent +| between(work, held.function, held.from, end)
+
+            when passed > held.age {
+                true -> Ages::refuse(work, held.node, held.age)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    end_of_rounds(work: Work::Tables, held: Use) = u32 {
+        function = work.program.functions[held.function]
+        end = function.first_operation +% function.operation_count
+
+        for at in held.until..(end - 1), reduce last: u32 = held.until {
+            when goes_back(work, at, held.from, last) {
+                true -> at
+                false -> last
+            }
+        }
+    }
+
+    goes_back(work: Work::Tables, at: u32, after: u32, until: u32) = bool {
+        operation = work.program.operations[at]
+
+        when operation.kind {
+            Jump -> begins_between(work, operation.first, after, until)
+            Branch -> (begins_between(work, operation.second, after, until) or
+                begins_between(work, operation.third, after, until))
+            _ -> false
+        }
+    }
+
+    begins_between(work: Work::Tables, block: u32, after: u32, until: u32) = bool {
+        first = work.program.blocks[block].first
+
+        block != 0 and first > after and first <= until
+    }
+
+    between(change work: Work::Tables, function: u32, from: u32, until: u32) = u64 {
+        waited = for held in work.elapsed.waits, reduce sum: u64 = 0 {
+            when held.at > from and held.at <= until {
+                true -> sum +| held.time
+                false -> sum
+            }
+        }
+
+        for at in from..(until - 1), reduce sum: u64 = waited {
+            operation = work.program.operations[at]
+
+            when operation.kind {
+                Call -> {
+                    time = total_of(work, wrap(operation.constant, u32))
+
+                    when time != 0 and is_in_a_round(work, function, at) {
+                        true -> u64::high
+                        false -> sum +| time
+                    }
+                }
+                _ -> sum
+            }
+        }
+    } $ {
+        depth 4000
+    }
+
+    is_in_a_round(work: Work::Tables, function: u32, at: u32) = bool {
+        held = work.program.functions[function]
+        end = held.first_operation +% held.operation_count
+
+        any(at..(end - 1), (later) -> goes_back(work, later, held.first_operation -| 1, at))
+    }
+
+    total_of(change work: Work::Tables, function: u32) = u64 {
+        when function >= length(work.elapsed.totals) {
+            true -> ret 0
+            false -> none
+        }
+
+        known = work.elapsed.totals[function]
+
+        when known.is_open {
+            true -> {
+                work.elapsed.totals[function].is_met_again = true
+
+                ret 0
+            }
+            false -> none
+        }
+
+        when known.time {
+            0xFFFF_FFFF_FFFF_FFFF -> none
+            _ -> ret known.time
+        }
+
+        held = work.program.functions[function]
+
+        when held.word == Words::word_wait_until {
+            true -> {
+                work.elapsed.totals[function].time = u64::high -% 1
+
+                ret u64::high -% 1
+            }
+            false -> none
+        }
+
+        work.elapsed.totals[function].is_open = true
+        first = held.first_operation
+        time = between(work, function, first, first +% held.operation_count)
+        work.elapsed.totals[function].is_open = false
+
+        whole = when work.elapsed.totals[function].is_met_again and time != 0 {
+            true -> u64::high -% 1
+            false -> min([time, u64::high -% 1])
+        }
+
+        work.elapsed.totals[function].time = whole
+
+        whole
+    } $ {
+        depth 4000
+    }
+}

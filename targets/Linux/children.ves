@@ -1,0 +1,594 @@
+@module """
+Starts other programs, follows them and stops them. A program started here never lives longer than
+the process that started it.
+"""
+module Linux::Children {
+    use Linux::Handles
+    use SystemCalls
+    use ToolCalls
+
+    word_size: usize = when usize::high > 0xFFFF_FFFF {
+        true -> 8
+        false -> 4
+    }
+
+    call_3(number: usize, first: usize, second: usize, third: usize) = i64 {
+        Native::system_call(number, first, second, third, 0, 0, 0)
+    }
+
+    @type """
+    The words of a command line. The first one is the path of the program.
+    """
+    type Command: record {
+        letters: Bounded<u8, 131_072>
+        starts: Bounded<u32, 512>
+        overfull: bool
+    } $ {
+        public
+    }
+
+    @function """
+    Starts a new word of a command line.
+    """
+    start_word(change command: Command) = none {
+        when length(command.starts) < 512 {
+            true -> Bounded::append(command.starts, length(command.letters))
+            false -> command.overfull = true
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a letter to the last word.
+    """
+    add_letter(change command: Command, letter: u8) = none {
+        when length(command.letters) < 131_000 {
+            true -> Bounded::append(command.letters, letter)
+            false -> command.overfull = true
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the last word.
+    """
+    end_word(change command: Command) = none {
+        when length(command.letters) < 131_072 {
+            true -> Bounded::append(command.letters, 0)
+            false -> command.overfull = true
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a whole word to a command line.
+    """
+    add_word(change command: Command, word: [u8; ..4096]) = none {
+        start_word(command)
+        each(word, (letter) -> add_letter(command, letter))
+        end_word(command)
+    } $ {
+        public
+    }
+
+    @type """
+    A program that was started. number is its process, watch is a handle that can be read once it
+    ended, and guard is a handle that keeps the program alive while this process has it.
+    """
+    type Child: record {
+        is_running: bool
+        number: usize
+        watch: usize
+        guard: usize
+        guard_number: usize
+    } $ {
+        public
+    }
+
+    @doc """
+    The place of a program that was not started.
+    """
+    none_running: Child = Child {
+        is_running = false,
+        number = 0,
+        watch = Handles::none_open,
+        guard = Handles::none_open,
+        guard_number = 0,
+    } $ {
+        public
+    }
+
+    @type """
+    How a program ended: with an exit code, or by a signal of the system.
+    """
+    type End: choice -> u8 {
+        Exited: u8
+        Stopped: u8
+        Unknown
+    } $ {
+        public
+    }
+
+    @type """
+    The handles a program gets as its input, output and errors, and up to 16 more that stay open.
+    is_apart puts it in a group of its own, away from the keys of the terminal.
+    """
+    type Plan: record {
+        reads_from: usize
+        writes_to: usize
+        reports_to: usize
+        more: Bounded<usize, 16>
+        is_apart: bool
+        is_traced: bool
+    } $ {
+        public
+    }
+
+    fork() = i64 -> Native::system_call(SystemCalls::copy_call, 17, 0, 0, 0, 0, 0)
+
+    @function """
+    Makes the system stop this process when the one that started it ends.
+    """
+    die_with(starter: usize) = none {
+        _ = Native::system_call(ToolCalls::control_call, 1, 9, 0, 0, 0, 0)
+
+        when parent_number() == starter {
+            true -> none
+            false -> Linux::exit(1)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the number of the process that started this one. It changes when that process ends.
+    """
+    parent_number() = usize {
+        wrap(call_3(ToolCalls::parent_call, 0, 0, 0), usize)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the number of this process.
+    """
+    own_number() = usize {
+        wrap(call_3(ToolCalls::own_call, 0, 0, 0), usize)
+    } $ {
+        public
+    }
+
+    place(handle: usize, wanted: usize) = none {
+        when handle == wanted {
+            true -> Handles::keep_open(handle)
+            false -> {
+                _ = call_3(ToolCalls::place_call, handle, wanted, 0)
+            }
+        }
+    }
+
+    free_signals() = none {
+        var nothing: [u64; 2] = [0, 0]
+        address = bits(ref nothing, usize)
+        _ = Native::system_call(ToolCalls::mask_call, 2, address, 0, 8, 0, 0)
+    }
+
+    become(command: Command, plan: Plan, starter: usize, report: usize) = never {
+        when plan.is_apart {
+            true -> {
+                _ = call_3(ToolCalls::group_call, 0, 0, 0)
+            }
+            false -> none
+        }
+
+        die_with(starter)
+        free_signals()
+        place(plan.reads_from, 0)
+        place(plan.writes_to, 1)
+        place(plan.reports_to, 2)
+        each(plan.more, (handle) -> Handles::keep_open(handle))
+
+        when plan.is_traced {
+            true -> {
+                _ = Native::system_call(ToolCalls::trace_call, 0, 0, 0, 0, 0, 0)
+            }
+            false -> none
+        }
+
+        count_of_words = length(command.starts)
+
+        places: [u32; 513] = for index in 0..512, collect {
+            when index < length(command.starts) {
+                true -> command.starts[index]
+                false -> 0
+            }
+        }
+
+        letters = bits(ref command.letters, usize) +% word_size
+
+        var words: [usize; 513] = for index in 0..512, collect {
+            when index < count_of_words {
+                true -> letters +% places[index]
+                false -> 0
+            }
+        }
+
+        stack = Native::process_stack()
+        count = Native::load_word(stack)
+        surroundings = stack +% ((count +% 2) *% word_size)
+        result = call_3(ToolCalls::run_call, words[0], bits(ref words, usize), surroundings)
+
+        var reason: [u8; 1] = [wrap(0 -% result, u8)]
+        _ = call_3(SystemCalls::write_call, report, bits(ref reason, usize), 1)
+        Linux::exit(127)
+    }
+
+    @function """
+    Puts the program at a path in the place of this one, with the same words, surroundings and
+    handles. Comes back only when the system refuses.
+    """
+    replace_with(copy path: Bounded<u8, 4096>) = none {
+        when length(path) < 4096 {
+            true -> Bounded::append(path, 0)
+            false -> ret
+        }
+
+        stack = Native::process_stack()
+        words = stack +% word_size
+        surroundings = words +% ((Native::load_word(stack) +% 1) *% word_size)
+        _ = call_3(ToolCalls::run_call, bits(ref path, usize) +% word_size, words, surroundings)
+    } $ {
+        public
+    }
+
+    @function """
+    Keeps signals away from this process: the one for writing to a program that is gone, and the
+    keys that end a program in a terminal when keys is true.
+    """
+    hold_signals(keys: bool) = none {
+        var held: [u64; 2] = [0x1000, 0]
+
+        when keys {
+            true -> held[0] = 0x1006
+            false -> none
+        }
+
+        _ = Native::system_call(ToolCalls::mask_call, 2, bits(ref held, usize), 0, 8, 0, 0)
+    } $ {
+        public
+    }
+
+    type Guard: record {
+        handle: usize
+        number: usize
+    }
+
+    no_guard: Guard = Guard { handle = Handles::none_open, number = 0 }
+
+    start_guard(target: usize) = Guard {
+        ends = Handles::make_pipe()
+
+        when ends.is_open {
+            true -> none
+            false -> ret no_guard
+        }
+
+        var reading: usize = ends.reading
+        var writing: usize = ends.writing
+        number = fork()
+
+        when number {
+            0 -> none
+            _ -> {
+                Handles::close(reading)
+
+                ret Guard { handle = writing, number = wrap(max([number, 0]), usize) }
+            }
+        }
+
+        _ = call_3(ToolCalls::group_call, 0, 0, 0)
+
+        for handle in 0..1023 {
+            when handle == reading {
+                true -> none
+                false -> {
+                    _ = call_3(SystemCalls::close_call, handle, 0, 0)
+                }
+            }
+        }
+
+        var letter: [u8; 1] = [0]
+
+        when call_3(SystemCalls::read_call, reading, bits(ref letter, usize), 1) {
+            1 -> none
+            _ -> {
+                _ = call_3(SystemCalls::stop_call, target, 9, 0)
+            }
+        }
+
+        Linux::exit(0)
+    }
+
+    @function """
+    Starts a program. Gives 0, or the number the system gives as the reason why it did not start.
+    """
+    start(change child: Child, command: Command, plan: Plan) = u8 {
+        child = none_running
+        report = Handles::make_pipe()
+
+        when report.is_open and not command.overfull {
+            true -> none
+            false -> ret 7
+        }
+
+        var reading: usize = report.reading
+        var writing: usize = report.writing
+        starter = own_number()
+        Process::keep_ends()
+        number = fork()
+
+        when number {
+            0 -> become(command, plan, starter, writing)
+            _ -> none
+        }
+
+        Handles::close(writing)
+
+        reason = when number < 0 {
+            true -> 11
+            false -> read_reason(reading)
+        }
+
+        Handles::close(reading)
+
+        when (number < 0, reason) {
+            (false, 0) -> none
+            (true, _) -> ret reason
+            (false, 1..255) -> {
+                _ = Process::wait_for(wrap(number, usize))
+
+                ret reason
+            }
+        }
+
+        child.is_running = true
+        child.number = wrap(number, usize)
+        watched = call_3(ToolCalls::watch_call, child.number, 0, 0)
+
+        child.watch = when watched < 0 {
+            true -> Handles::none_open
+            false -> wrap(watched, usize)
+        }
+
+        guard = when plan.is_apart {
+            true -> start_guard(0 -% child.number)
+            false -> no_guard
+        }
+
+        child.guard = guard.handle
+        child.guard_number = guard.number
+
+        0
+    } $ {
+        public
+    }
+
+    read_reason(handle: usize) = u8 {
+        var letter: [u8; 1] = [0]
+
+        for _ in 1..100 {
+            when call_3(SystemCalls::read_call, handle, bits(ref letter, usize), 1) {
+                1 -> ret letter[0]
+                -4 -> none
+                _ -> ret 0
+            }
+        }
+
+        0
+    }
+
+    @function """
+    Stops a program and every program it started in its group. finish still has to follow.
+    """
+    stop(child: Child) = none {
+        when child.is_running {
+            true -> none
+            false -> ret
+        }
+
+        _ = call_3(SystemCalls::stop_call, 0 -% child.number, 9, 0)
+        _ = call_3(SystemCalls::stop_call, child.number, 9, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Waits for a program to end and says how it did. Unknown: none was running, or the system doesn't
+    know.
+    """
+    finish(change child: Child) = End {
+        when child.is_running {
+            true -> none
+            false -> ret Unknown
+        }
+
+        end = Process::wait_for(child.number)
+        end_child(child)
+
+        when end {
+            Process::Exited(code) -> Exited(code)
+            Process::Stopped(signal) -> Stopped(signal)
+            Process::Unknown -> Unknown
+        }
+    } $ {
+        public
+    }
+
+    end_child(change child: Child) = none {
+        child.is_running = false
+        _ = call_3(SystemCalls::stop_call, 0 -% child.number, 9, 0)
+
+        when child.guard == Handles::none_open {
+            true -> none
+            false -> {
+                var letter: [u8; 1] = [1]
+                _ = call_3(SystemCalls::write_call, child.guard, bits(ref letter, usize), 1)
+            }
+        }
+
+        Handles::close(child.guard)
+        Handles::close(child.watch)
+
+        when child.guard_number {
+            0 -> none
+            _ -> {
+                _ = Process::wait_for(child.guard_number)
+            }
+        }
+    }
+
+    @function """
+    Adds the value of a word in the surroundings of this process, such as PATH, to a list. Gives
+    false when there is none.
+    """
+    surrounding(name: [u8; ..64], change list: Bounded<u8, n>) = bool {
+        stack = Native::process_stack()
+        count = Native::load_word(stack)
+        first = stack +% ((count +% 2) *% word_size)
+
+        for index in 0..100_000 {
+            address = Native::load_word(first +% (index *% word_size))
+
+            when address {
+                0 -> ret false
+                _ -> none
+            }
+
+            same = all(0..(length(name) -% 1), (at) -> Native::load_byte(address +% at) == name[at])
+
+            when same and Native::load_byte(address +% length(name)) == 0x3D {
+                true -> ret add_letters(address +% length(name) +% 1, list)
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    add_letters(address: usize, change list: Bounded<u8, n>) = bool {
+        for at in 0..1_000_000 {
+            letter = Native::load_byte(address +% at)
+
+            when letter {
+                0 -> ret true
+                _ -> when length(list) < n {
+                    true -> Bounded::append(list, letter)
+                    false -> ret false
+                }
+            }
+        }
+
+        true
+    }
+
+    @function """
+    Finds the program a name stands for in the folders of PATH and adds its path to a list. Gives
+    false when no folder has it.
+    """
+    find_program(name: [u8; ..64], change path: Bounded<u8, 4096>) = bool {
+        var folders: Bounded<u8, 65_536> = Bounded()
+
+        when surrounding("PATH", folders) {
+            true -> none
+            false -> ret false
+        }
+
+        Bounded::append(folders, 0x3A)
+
+        for letter in folders {
+            when letter {
+                0x3A -> when is_program(path, name) {
+                    true -> ret true
+                    false -> Bounded::clear(path)
+                }
+                _ -> when length(path) < 4000 {
+                    true -> Bounded::append(path, letter)
+                    false -> none
+                }
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether there is a file or a folder at a path.
+    """
+    is_there(copy path: Bounded<u8, 4096>) = bool {
+        when length(path) < 4096 {
+            true -> Bounded::append(path, 0)
+            false -> ret false
+        }
+
+        address = bits(ref path, usize) +% word_size
+        here: usize = 0xFFFF_FF9C
+
+        Native::system_call(ToolCalls::access_call, here, address, 0, 0, 0, 0) == 0
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a path leads to a file whose bytes lie on a disk. Opening a pipe or a terminal here
+    never waits for the other side.
+    """
+    is_plain_file(copy path: Bounded<u8, 4096>) = bool {
+        when length(path) < 4096 {
+            true -> Bounded::append(path, 0)
+            false -> ret false
+        }
+
+        address = bits(ref path, usize) +% word_size
+        here: usize = 0xFFFF_FF9C
+        never_waits: usize = 0x800
+        opened = Native::system_call(SystemCalls::open_call, here, address, never_waits, 0, 0, 0)
+
+        when opened < 0 {
+            true -> ret false
+            false -> none
+        }
+
+        handle = wrap(opened, usize)
+        from_the_end: usize = 2
+        size = call_3(ToolCalls::seek_call, handle, 0, from_the_end)
+        _ = call_3(SystemCalls::close_call, handle, 0, 0)
+
+        size >= 0
+    } $ {
+        public
+    }
+
+    is_program(change path: Bounded<u8, 4096>, name: [u8; ..64]) = bool {
+        when length(path) {
+            0 -> ret false
+            _ -> none
+        }
+
+        Bounded::append(path, 0x2F)
+        each(name, (letter) -> Bounded::append(path, letter))
+        Bounded::append(path, 0)
+        address = bits(ref path, usize) +% word_size
+        here: usize = 0xFFFF_FF9C
+        found = Native::system_call(ToolCalls::access_call, here, address, 1, 0, 0, 0)
+        Bounded::shorten(path, length(path) -| 1)
+
+        found == 0
+    }
+}

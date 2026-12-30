@@ -1,0 +1,318 @@
+@module """
+The clock behind time_now, made with the timer every Cortex-M core has.
+"""
+module Ticks {
+    @doc """
+    The place of the timer's interrupt in the vector table.
+    """
+    vector: u32 = 15 $ {
+        public
+    }
+
+    @doc """
+    The time at the start of the running period, in nanoseconds: its low and its high word. Then the
+    cycles behind it that make no whole microsecond, the length of the period in cycles, the length
+    of the one after it, and 1 when the count has left 0 since the last start.
+    """
+    clock_state: [u32; 6] $ {
+        zeroed
+    }
+
+    @doc """
+    The timer every Cortex-M core has: control at byte 0, the first count at 4, the count at 8.
+    """
+    tick_timer: usize = 0xE000_E010
+
+    @doc """
+    Bit 26 is set while a tick waits for its interrupt.
+    """
+    waiting_state: usize = 0xE000_ED04
+
+    tick_waits: usize = 0x0400_0000
+
+    @doc """
+    The control of the timer while it counts, and while it stands still.
+    """
+    counting: usize = 7
+
+    standing: usize = 6
+
+    cycles_in_a_microsecond() = usize -> Native::core_hertz() / 1_000_000
+
+    @function """
+    The longest period in cycles: a whole number of microseconds, at most a second, in 24 bits.
+    """
+    longest() = usize {
+        most: usize = 0xFF_FFFF / cycles_in_a_microsecond()
+
+        min([most, 1_000_000]) *% cycles_in_a_microsecond()
+    }
+
+    state_place(index: usize) = usize -> bits(ref clock_state, usize) +% (index *% 4)
+
+    @doc """
+    The numbers of the length of the period, of the length after it, and of the sign that the count
+    has left 0.
+    """
+    running: usize = 3
+
+    following: usize = 4
+
+    has_left: usize = 5
+
+    read_count() = usize -> Native::load_word(tick_timer +% 8)
+
+    @function """
+    Starts the clock.
+    """
+    start() = none {
+        Native::store_word(state_place(running), longest())
+        Native::store_word(state_place(following), longest())
+        Native::store_word(tick_timer +% 4, longest() -% 1)
+        Native::store_word(tick_timer +% 8, 0)
+        Native::store_word(tick_timer, counting)
+    }
+
+    @function """
+    Moves the start of the period on. Interrupts are held.
+    """
+    pass_cycles(cycles: usize) = none {
+        whole = cycles +% Native::load_word(state_place(2))
+        passed: usize = whole / cycles_in_a_microsecond()
+        Native::store_word(state_place(2), whole -% (passed *% cycles_in_a_microsecond()))
+        before = Native::load_word(state_place(0))
+        after = before +% (passed *% 1000)
+        Native::store_word(state_place(0), after)
+
+        when after < before {
+            true -> Native::store_word(state_place(1), Native::load_word(state_place(1)) +% 1)
+            false -> none
+        }
+    }
+
+    @function """
+    Runs on each interrupt of the tick timer, at the end of a period. A count larger than the next
+    period can hold says that this one is over too and the longest runs. Its own interrupt still
+    waits then, or came together with this one.
+    """
+    count() = none {
+        held = Native::hold_interrupts()
+        pass_cycles(Native::load_word(state_place(running)))
+        next = Native::load_word(state_place(following))
+        is_past = read_count() >= next
+
+        length = when is_past and not is_tick_waiting() {
+            true -> longest()
+            false -> next
+        }
+
+        when is_past {
+            true -> Native::store_word(state_place(following), longest())
+            false -> none
+        }
+
+        Native::store_word(state_place(running), length)
+        Native::store_word(state_place(has_left), 1)
+        lengthen()
+        _ = Native::let_interrupts(held)
+    }
+
+    is_tick_waiting() = bool -> (Native::load_word(waiting_state) & tick_waits) != 0
+
+    @function """
+    Lets the longest period follow the running one, so a short one never runs twice. The timer takes
+    a length when its count leaves 0, so nothing is written before that, and the next interrupt of
+    the timer tries again.
+    """
+    lengthen() = none {
+        short = Native::load_word(state_place(following))
+
+        when short == longest() or not let_longest_follow() {
+            true -> none
+            false -> note_longest(short)
+        }
+    }
+
+    let_longest_follow() = bool {
+        is_running = leaves_zero()
+
+        when is_running {
+            true -> Native::store_word(tick_timer +% 4, longest() -% 1)
+            false -> none
+        }
+
+        is_running
+    }
+
+    @function """
+    Notes that the longest period follows, unless the short one ended before the timer had the new
+    length. The short one runs a second time then.
+    """
+    note_longest(short: usize) = none {
+        Native::store_word(state_place(has_left), 1)
+
+        when is_tick_waiting() and read_count() < short {
+            true -> none
+            false -> Native::store_word(state_place(following), longest())
+        }
+    }
+
+    leaves_zero() = bool {
+        for _ in 1..8 {
+            when read_count() {
+                0 -> none
+                _ -> ret true
+            }
+        }
+
+        false
+    }
+
+    @function """
+    The cycles that a period has run when so many are left. A count of 0 is the end of the period,
+    unless the count still stands there since the start.
+    """
+    cycles_gone(left: usize) = usize {
+        when (left, Native::load_word(state_place(has_left))) {
+            (0, 0) -> 0
+            _ -> Native::load_word(state_place(running)) -| left
+        }
+    }
+
+    @function """
+    The cycles since the start of the period, also when it ended and its interrupt is still held.
+    """
+    cycles_since() = usize {
+        early = read_count()
+
+        when is_tick_waiting() {
+            true -> none
+            false -> ret cycles_gone(early)
+        }
+
+        first = Native::load_word(state_place(running))
+
+        when read_count() {
+            0 -> first
+            left -> first +% (Native::load_word(state_place(following)) -| left)
+        }
+    }
+
+    @function """
+    Gives the time since the start, in nanoseconds. It is right while interrupts are held, for up to
+    one period: a second at 16 MHz, a tenth of a second at 168 MHz.
+    """
+    now() = u64 {
+        held = Native::hold_interrupts()
+        cycles = cycles_since() +% Native::load_word(state_place(2))
+        low = Native::load_word(state_place(0))
+        high = Native::load_word(state_place(1))
+        _ = Native::let_interrupts(held)
+        passed: usize = cycles / cycles_in_a_microsecond()
+        rest = cycles -% (passed *% cycles_in_a_microsecond())
+        part: usize = (rest *% 1000) / cycles_in_a_microsecond()
+
+        ((wrap(high, u64) << 32) | low) +% ((passed *% 1000) as u64) +% part
+    } $ {
+        public
+    }
+
+    @doc """
+    The cycles for which the count stands still when a period starts early, added up from the
+    instructions in between on a Cortex-M4 whose memory has no wait states.
+    """
+    cycles_standing: usize = 25
+
+    @function """
+    Ends the running period and starts one of so many cycles. The count stands still in between, so
+    no period ends unseen. A period that has ended already stays, and its interrupt waits.
+    """
+    begin_period(cycles: usize) = none {
+        Native::store_word(tick_timer, standing)
+        left = read_count()
+        waits = Native::load_word(waiting_state) & tick_waits
+
+        when waits != 0 {
+            true -> {
+                Native::store_word(tick_timer, counting)
+                pass_cycles(cycles_standing)
+
+                ret
+            }
+            false -> none
+        }
+
+        Native::store_word(tick_timer +% 4, cycles -% 1)
+        Native::store_word(tick_timer +% 8, 0)
+        Native::store_word(tick_timer, counting)
+        is_followed = let_longest_follow()
+        gone = cycles_gone(left)
+        Native::store_word(state_place(running), cycles)
+        Native::store_word(state_place(following), cycles)
+        Native::store_word(state_place(has_left), 0)
+
+        when is_followed {
+            true -> note_longest(cycles)
+            false -> none
+        }
+
+        pass_cycles(gone +% cycles_standing)
+    }
+
+    @function """
+    Ends the running period early, so that its interrupt wakes the core at a time. Gives false when
+    the time is too near to sleep. Interrupts are held.
+    """
+    wake_at(time: u64) = bool {
+        microseconds = microseconds_until(time)
+
+        when microseconds {
+            0..7 -> false
+            _ -> {
+                wake_in(microseconds)
+                true
+            }
+        }
+    }
+
+    @doc """
+    The least time wake_by waits, in microseconds.
+    """
+    least_wait: u32 = 20
+
+    @function """
+    Ends the running period early, so that its interrupt comes at a time, or 20 microseconds from
+    now when the time is nearer than that. Interrupts are held.
+    """
+    wake_by(time: u64) = none -> wake_in(max([microseconds_until(time), least_wait]))
+
+    @function """
+    The whole microseconds until a time, rounded up, and 0 when it has passed.
+    """
+    microseconds_until(time: u64) = u32 {
+        left_over: u32 = clamp(time -| now(), u32)
+
+        (left_over +| 999) / 1000
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the running period early, so that its interrupt comes after so many microseconds, 8 or
+    more. Interrupts are held.
+    """
+    wake_in(microseconds: u32) = none {
+        when microseconds >= longest() / cycles_in_a_microsecond() {
+            true -> ret
+            false -> none
+        }
+
+        cycles: usize = microseconds *% cycles_in_a_microsecond()
+        rest = Native::load_word(state_place(running)) -% cycles_gone(read_count())
+
+        when is_tick_waiting() or cycles >= rest {
+            true -> none
+            false -> begin_period(cycles)
+        }
+    }
+}

@@ -1,0 +1,227 @@
+module Thumb::Selection::Clearing {
+    use Image::Image
+    use Image::Vectors
+    use Machine::Registers::Allocation
+    use Machine::Secrecy::SecretCalls
+    use Machine::Secrecy::SecretDepths
+    use Thumb::Encoding::Encoder
+    use Thumb::Selection::Jumps
+    use Thumb::Selection::MemoryAccess
+    use Thumb::Selection::Numbers
+    use Thumb::Encoding::Patching
+    use Thumb::Encoding::Registers
+    use Thumb::Selection::Selection
+    use Thumb::Selection::Sums
+    use Work
+
+    counter: u8 = 12
+    vector_table: u32 = 0xE000_ED08
+
+    after_call(change work: Work::Tables, callee: u32, has_low: bool, has_high: bool) = none {
+        when has_low {
+            true -> none
+            false -> Numbers::load(work, 0, 0)
+        }
+
+        when has_high {
+            true -> none
+            false -> Numbers::load(work, 1, 0)
+        }
+
+        load_depth(work, callee)
+        routine = SecretCalls::routine(work)
+        Jumps::call(work, routine)
+    } $ {
+        public
+    }
+
+    load_depth(change work: Work::Tables, function: u32) = none {
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = length(work.image.code),
+                target = function,
+                distance = 0,
+                kind = ClearFixup,
+                form = Patching::halves_form,
+            },
+        )
+
+        Encoder::word_number(work, 0xF240, counter, 0)
+        Encoder::word_number(work, 0xF2C0, counter, 0)
+    }
+
+    write_routine(change work: Work::Tables) = none {
+        work.thumb.keeps_flags = false
+        work.thumb.in_choice = false
+        each(2..3, (register) -> Numbers::load(work, register, 0))
+        Encoder::pair(work, 0xEBAD, 0x0C0C)
+        free = Selection::kept & (work.settings.reserved ^ 0xFFFF_FFFF)
+
+        when count(4..11, (register) -> Allocation::has(free, register)) {
+            8 -> clear_with(work, free)
+            4..7 -> clear_with(work, lowest_four(free))
+            _ -> clear_with_two(work)
+        }
+
+        Encoder::half(work, 0x4770)
+    } $ {
+        public
+    }
+
+    lowest_four(registers: u32) = u32 {
+        for register in 4..11, reduce chosen: u32 = 0 {
+            held = count(4..11, (one) -> Allocation::has(chosen, one))
+
+            when Allocation::has(registers, register) and held < 4 {
+                true -> chosen | Registers::bit(register)
+                false -> chosen
+            }
+        }
+    }
+
+    clear_with(change work: Work::Tables, registers: u32) = none {
+        Encoder::pair(work, 0xE92D, registers)
+        clear_registers(work, registers)
+        start: u32 = length(work.image.code)
+        Encoder::pair(work, 0xE8AC, registers)
+        go_back_below(work, start, Encoder::stack)
+        Encoder::pair(work, 0xE8BD, registers)
+    }
+
+    clear_with_two(change work: Work::Tables) = none {
+        start: u32 = length(work.image.code)
+        store_two_after: u32 = 0x2302
+        Encoder::pair(work, 0xE8EC, store_two_after)
+        go_back_below(work, start, Encoder::stack)
+    }
+
+    clear_registers(change work: Work::Tables, registers: u32) = none {
+        for register in 3..11 {
+            when Allocation::has(registers, register) {
+                true -> Numbers::load(work, register, 0)
+                false -> none
+            }
+        }
+    }
+
+    go_back_below(change work: Work::Tables, start: u32, end: u8) = none {
+        Encoder::half(work, 0x4584 | ((end as u32) *% 8))
+        distance: u32 = (start -% wrap(length(work.image.code), u32)) -% 4
+        Encoder::half(work, 0xD300 | ((distance >> 1) & 0xFF))
+    }
+
+    load_top(change work: Work::Tables, to: u8) = none {
+        access = MemoryAccess::Access { width = 4, is_signed = false, is_load = true }
+
+        when work.settings.ground {
+            LinuxGround -> Numbers::load_static(work, to, work.image.stack_static, 0)
+            BareGround -> {
+                Numbers::load(work, to, vector_table)
+                MemoryAccess::write(work, access, to, MemoryAccess::near(to, 0))
+            }
+        }
+
+        MemoryAccess::write(work, access, to, MemoryAccess::near(to, 0))
+    }
+
+    clear_up_to(change work: Work::Tables, top: u8, end: u8, empty: u8) = none {
+        load_top(work, top)
+        load_depth(work, SecretDepths::whole_program)
+        Encoder::pair(work, (top as u32) | 0xEBA0, 0x0C0C)
+        Numbers::load(work, empty, 0)
+        start: u32 = length(work.image.code)
+        Encoder::pair(work, 0xF84C, ((empty as u32) *% 4096) | 0x0B04)
+        go_back_below(work, start, end)
+    }
+
+    clear_fault_stack(change work: Work::Tables, end: u8, empty: u8) = none {
+        when work.settings.ground {
+            LinuxGround -> ret
+            BareGround -> none
+        }
+
+        Numbers::load_static(work, end, work.image.fault_stack_static, 0)
+        clear_below(work, end, empty, wrap(Vectors::fault_room(work), u32))
+    }
+
+    clear_below(change work: Work::Tables, end: u8, empty: u8, size: u32) = none {
+        Sums::add_number(work, counter, end, 0 -% size)
+        Numbers::load(work, empty, 0)
+        start: u32 = length(work.image.code)
+        Encoder::pair(work, 0xF84C, ((empty as u32) *% 4096) | 0x0B04)
+        go_back_below(work, start, end)
+    }
+
+    clear_carved(change work: Work::Tables, end: u8, empty: u8) = none {
+        for number in work.secrets.carved {
+            size = wrap(work.program.statics[number].size, u32)
+            Numbers::load_static(work, end, number, size)
+            clear_below(work, end, empty, size)
+        }
+    }
+
+    at_startup(change work: Work::Tables) = none {
+        when work.secrets.is_in_program {
+            true -> none
+            false -> ret
+        }
+
+        clear_fault_stack(work, 1, 2)
+        load_depth(work, SecretDepths::whole_program)
+        below_stack: u32 = 0xEBAD
+        Encoder::pair(work, below_stack, 0x0C0C)
+        start: u32 = length(work.image.code)
+        Encoder::pair(work, 0xF84C, 0x2B04)
+        go_back_below(work, start, Encoder::stack)
+        clear_kept(work)
+    } $ {
+        public
+    }
+
+    clear_kept(change work: Work::Tables) = none {
+        clear_registers(work, 0x0FF8 & (work.settings.reserved ^ 0xFFFF_FFFF))
+    }
+
+    before_fault_restart(change work: Work::Tables) = none {
+        when work.secrets.is_in_program {
+            true -> none
+            false -> ret
+        }
+
+        load_guard_stack: u32 = 0x6A01
+        Encoder::half(work, load_guard_stack)
+        clear_up_to(work, 2, 1, 2)
+        clear_fault_stack(work, 1, 2)
+        clear_carved(work, 1, 2)
+        Numbers::load(work, 3, 0)
+    } $ {
+        public
+    }
+
+    before_exit(change work: Work::Tables) = none {
+        when work.secrets.is_in_program {
+            true -> none
+            false -> ret
+        }
+
+        clear_up_to(work, 1, 1, 2)
+        clear_fault_stack(work, 1, 2)
+        clear_carved(work, 1, 2)
+        clear_kept(work)
+    } $ {
+        public
+    }
+
+    before_restart(change work: Work::Tables, spare: u8, end: u8) = none {
+        when work.secrets.is_in_program {
+            true -> none
+            false -> ret
+        }
+
+        clear_up_to(work, spare, end, spare)
+        clear_carved(work, 0, 1)
+    } $ {
+        public
+    }
+}

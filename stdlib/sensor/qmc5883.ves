@@ -1,0 +1,357 @@
+@module """
+The QMC5883L and the QMC5883P, compass chips on I2C. Shops sell boards with either one under the
+same name, GY-271, so the driver looks for both.
+"""
+module Sensor::QMC5883 {
+    use Sensor::Axes
+    use Sensor::Field
+    use Sensor::Order
+    use Sensor::Placing
+    use Time
+
+    @type """
+    The last letter of the name.
+    """
+    type Chip: choice -> u8 {
+        L
+        P
+    } $ {
+        public
+    }
+
+    @type """
+    The address of the sensor on its bus, from 0x0D to 0x2C.
+    """
+    type Address: u8 ? 0x0D..0x2C $ {
+        public
+    }
+
+    @type """
+    steps is how many of them the chip counts for each microtesla.
+    """
+    type Facts: record {
+        address: Address
+        identity: Order::Place
+        name: u8
+        restart: [u8; 2]
+        settings: [[u8; 2]; 3]
+        state: Order::Place
+        measurement: Order::Place
+        steps: Steps
+    }
+
+    type Steps: f32 ? 1.0..100.0
+
+    @doc """
+    100 measurements a second up to 800 microtesla, each the mean of 512, without the wire DRDY.
+    """
+    facts_of_l: Facts = Facts {
+        address = 0x0D,
+        identity = Order::Place { first = 0x0D, count = 1 },
+        name = 0xFF,
+        restart = [0x0A, 0x80],
+        settings = [[0x0B, 0x01], [0x0A, 0x01], [0x09, 0x19]],
+        state = Order::Place { first = 0x06, count = 1 },
+        measurement = Order::Place { first = 0x00, count = 6 },
+        steps = 30.0,
+    }
+
+    @doc """
+    100 measurements a second up to 800 microtesla, with the strongest filter. The data sheet wants
+    6 in register 0x29, or the axes don't fit those on the chip.
+    """
+    facts_of_p: Facts = Facts {
+        address = 0x2C,
+        identity = Order::Place { first = 0x00, count = 1 },
+        name = 0x80,
+        restart = [0x0B, 0x80],
+        settings = [[0x29, 0x06], [0x0B, 0x08], [0x0A, 0xC9]],
+        state = Order::Place { first = 0x09, count = 1 },
+        measurement = Order::Place { first = 0x01, count = 6 },
+        steps = 37.5,
+    }
+
+    @type """
+    NoAnswer stands for a wire or the supply. OtherChip holds what a chip says that has the address
+    of a compass and is none. TooStrong means that a magnet or the wire of a motor is so near that
+    the chip can't measure it.
+    """
+    type Trouble: choice -> u8 {
+        NoAnswer
+        OtherChip: u8
+        TooStrong
+    } $ {
+        public
+    }
+
+    type Stage: choice -> u8 {
+        Searching
+        Restarting
+        SettingUp
+        Waiting
+        Ready
+    }
+
+    type SettingNumber: usize ? 0..2
+
+    @type """
+    since is the moment in which the stage began, or in which the last measurement came. silences
+    counts the addresses in a row where nobody answered. trouble says why no measurement comes.
+    """
+    type Sensor: record {
+        placing: Placing::Placing
+        chip: Chip
+        stage: Stage
+        since: Time::Moment
+        setting: SettingNumber
+        silences: u8 ? 0..2
+        trouble: Maybe<Trouble>
+    } $ {
+        public
+    }
+
+    @doc """
+    How often the driver looks for a chip.
+    """
+    resting_time: Time::Span = 100
+
+    restart_time: Time::Span = 10
+
+    @doc """
+    A chip that has no measurement for so long has lost its settings, and is started again.
+    """
+    longest_silence: Time::Span = 100
+
+    @doc """
+    Set in the state when a measurement waits that nobody has read.
+    """
+    is_new: u8 = 0x01
+
+    is_beyond: u8 = 0x02
+
+    @function """
+    placing says how the chip sits in the machine, such as Placing::flat.
+    """
+    make_sensor(placing: Placing::Placing) = Sensor ? Placing::is_possible(placing) {
+        Sensor {
+            placing = placing,
+            chip = L,
+            stage = Searching,
+            since = 0,
+            setting = 0,
+            silences = 0,
+            trouble = Some(NoAnswer),
+        }
+    } $ {
+        public
+    }
+
+    find_facts(chip: Chip) = Facts {
+        when chip {
+            L -> facts_of_l
+            P -> facts_of_p
+        }
+    }
+
+    @function """
+    The address for the next order. It changes while the driver looks for the chip.
+    """
+    find_address(sensor: Sensor) = Address {
+        find_facts(sensor.chip).address
+    } $ {
+        public
+    }
+
+    @function """
+    Says what to do on the bus. Give the answer to hear.
+    """
+    find_order(sensor: Sensor, now: Time::Moment) = Order::Order {
+        facts = find_facts(sensor.chip)
+
+        when sensor.stage {
+            Searching -> order_after(sensor, now, resting_time, Read(facts.identity))
+            Restarting -> Write(facts.restart)
+            SettingUp -> order_after(
+                sensor,
+                now,
+                restart_time,
+                Write(facts.settings[sensor.setting]),
+            )
+            Waiting -> Read(facts.state)
+            Ready -> Read(facts.measurement)
+        }
+    } $ {
+        public
+    }
+
+    order_after(
+        sensor: Sensor,
+        now: Time::Moment,
+        span: Time::Span,
+        order: Order::Order,
+    ) = Order::Order {
+        when Time::is_over(sensor.since, now, span) {
+            true -> order
+            false -> Wait
+        }
+    }
+
+    @function """
+    Takes the answer to the last order, and gives each measurement once. Call both every 5
+    milliseconds or more often.
+    """
+    hear(change sensor: Sensor, answer: Order::Answer, now: Time::Moment) = Maybe<Field::Field> {
+        when answer {
+            Unasked -> Nothing
+            Silent -> {
+                bear_silence(sensor, now)
+
+                Nothing
+            }
+            Taken -> {
+                go_on(sensor, now)
+
+                Nothing
+            }
+            Heard(bytes) -> {
+                sensor.silences = 0
+
+                take_bytes(sensor, bytes, now)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Another chip keeps its name in trouble until nobody has answered at both addresses.
+    """
+    bear_silence(change sensor: Sensor, now: Time::Moment) = none {
+        sensor.silences = min([sensor.silences, 1]) + 1
+
+        when (sensor.stage, sensor.trouble) {
+            (Searching, Some(OtherChip(_))) if sensor.silences < 2 -> none
+            _ -> sensor.trouble = Some(NoAnswer)
+        }
+
+        when sensor.stage {
+            Searching -> sensor.chip = find_other(sensor.chip)
+            _ -> none
+        }
+
+        go_to(sensor, Searching, now)
+    }
+
+    find_other(chip: Chip) = Chip {
+        when chip {
+            L -> P
+            P -> L
+        }
+    }
+
+    go_to(change sensor: Sensor, stage: Stage, now: Time::Moment) = none {
+        sensor.stage = stage
+        sensor.since = now
+    }
+
+    go_on(change sensor: Sensor, now: Time::Moment) = none {
+        when sensor.stage {
+            Restarting -> {
+                sensor.setting = 0
+                go_to(sensor, SettingUp, now)
+            }
+            SettingUp -> when sensor.setting < 2 {
+                true -> sensor.setting = min([sensor.setting, 1]) + 1
+                false -> go_to(sensor, Waiting, now)
+            }
+            _ -> none
+        }
+    }
+
+    take_bytes(
+        change sensor: Sensor,
+        bytes: Order::Bytes,
+        now: Time::Moment,
+    ) = Maybe<Field::Field> {
+        when sensor.stage {
+            Searching -> {
+                meet(sensor, bytes[0], now)
+
+                Nothing
+            }
+            Waiting -> {
+                check_state(sensor, bytes[0], now)
+
+                Nothing
+            }
+            Ready -> take_field(sensor, bytes, now)
+            _ -> Nothing
+        }
+    }
+
+    meet(change sensor: Sensor, name: u8, now: Time::Moment) = none {
+        when name == find_facts(sensor.chip).name {
+            true -> go_to(sensor, Restarting, now)
+            false -> {
+                sensor.trouble = Some(OtherChip(name))
+                sensor.chip = find_other(sensor.chip)
+                go_to(sensor, Searching, now)
+            }
+        }
+    }
+
+    check_state(change sensor: Sensor, state: u8, now: Time::Moment) = none {
+        when ((state & is_new) != 0 and state != 0xFF, (state & is_beyond) != 0) {
+            (true, false) -> sensor.stage = Ready
+            (true, true) -> {
+                sensor.trouble = Some(TooStrong)
+                sensor.since = now
+            }
+            (false, _) -> when Time::is_over(sensor.since, now, longest_silence) {
+                true -> start_again(sensor, now)
+                false -> none
+            }
+        }
+    }
+
+    start_again(change sensor: Sensor, now: Time::Moment) = none {
+        sensor.trouble = Some(NoAnswer)
+        go_to(sensor, Searching, now)
+    }
+
+    take_field(
+        change sensor: Sensor,
+        bytes: Order::Bytes,
+        now: Time::Moment,
+    ) = Maybe<Field::Field> {
+        when Axes::is_stuck(bytes[0..5]) {
+            true -> {
+                start_again(sensor, now)
+
+                ret Nothing
+            }
+            false -> none
+        }
+
+        go_to(sensor, Waiting, now)
+        sensor.trouble = Nothing
+
+        Some(turn_to_machine(sensor, bytes))
+    }
+
+    turn_to_machine(sensor: Sensor, bytes: Order::Bytes) = Field::Field {
+        steps = find_facts(sensor.chip).steps
+        words: Axes::Words = map(0..2, (axis) -> read_word(bytes, axis))
+
+        map(
+            Placing::find_directions(sensor.placing),
+            (way) -> clamp((Axes::look_along(way, words) as f32) / steps, Field::Strength),
+        )
+    }
+
+    type AxisNumber: usize ? 0..2
+
+    read_word(bytes: Order::Bytes, axis: AxisNumber) = Axes::Word {
+        Axes::make_word(bytes[axis * 2 + 1], bytes[axis * 2])
+    }
+}

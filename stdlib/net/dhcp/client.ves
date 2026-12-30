@@ -1,0 +1,343 @@
+@module """
+Gets an address for this board and keeps it as long as the network allows (RFC 2131, 4.4).
+"""
+module Net::DHCP::Client {
+    use Net::DHCP
+    use Net::Ethernet
+    use Net::IP
+    use Net::UDP
+    use Time
+
+    @type """
+    Looking: it asks everybody for an address. Asking: it has an offer and accepts it. Bound: it has
+    an address.
+    """
+    type Stage: choice -> u8 {
+        Looking
+        Asking
+        Bound
+    } $ {
+        public
+    }
+
+    @type """
+    network is what the client was told, with its address in given. It holds for span from begun_at
+    on. asked_at, pause, tries and is_waiting, for an answer, belong to the last question.
+    """
+    type Client: record {
+        stage: Stage
+        card: Ethernet::Card
+        number: u32
+        network: DHCP::Message
+        begun_at: Time::Moment
+        span: Time::Span
+        asked_at: Time::Moment
+        pause: Time::Span
+        tries: u8
+        is_waiting: bool
+    } $ {
+        public
+    }
+
+    @doc """
+    The first pause between two questions, and the longest one.
+    """
+    first_pause: Time::Span = 4_000
+
+    last_pause: Time::Span = 64_000
+
+    @doc """
+    How often a client accepts an offer before it looks for another one.
+    """
+    most_tries: u8 = 4
+
+    @doc """
+    The most seconds that the client counts on an address. It asks again earlier when the network
+    gives it for longer.
+    """
+    longest: u32 = 2_000_000
+
+    @function """
+    Begins to look for an address. seed should be another number after each start, so that two
+    boards that start together don't ask in step.
+    """
+    clear(change client: Client, change host: IP::Host, card: Ethernet::Card, seed: u32) = none {
+        client.card = card
+        client.number = seed ^ ((card[4] as u32) << 8) ^ card[5]
+
+        begin_again(client, host)
+    } $ {
+        public
+    }
+
+    begin_again(change client: Client, change host: IP::Host) = none {
+        host.address = DHCP::nobody
+        client.stage = Looking
+        client.number = make_next_number(client.number)
+        client.network = DHCP::begin(0, false, client.number, client.card)
+
+        let_ask(client)
+    }
+
+    let_ask(change client: Client) = none {
+        client.pause = 0
+        client.tries = 0
+        client.is_waiting = false
+    }
+
+    @function """
+    Questions about different things have different numbers, so a late answer answers nothing.
+    """
+    make_next_number(number: u32) = u32 -> number *% 0x0019_660D +% 0x3C6E_F35F
+
+    @function """
+    Says whether an address was given to this computer and its time has not run out.
+    """
+    has_address(client: Client, now: Time::Moment) = bool {
+        client.stage == Bound and not Time::is_over(client.begun_at, now, client.span)
+    } $ {
+        public
+    }
+
+    @function """
+    The computer that a packet to an address goes to first. It is the router for one outside of this
+    network, and for all when the server didn't say how large the network is.
+    """
+    find_next_computer(client: Client, address: IP::Address) = IP::Address {
+        network = client.network
+
+        when address == IP::everybody or network.way_out == DHCP::nobody {
+            true -> ret address
+            false -> none
+        }
+
+        has_mask = network.mask != DHCP::nobody
+        is_near = IP::is_same_network(address, network.given, IP::count_bits(network.mask))
+
+        when has_mask and is_near {
+            true -> address
+            false -> network.way_out
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a packet with room for DHCP::packet_size bytes with the next question, when one is due.
+    Call it often. When the time of the address is over, it takes the address from the host.
+    """
+    transmit(
+        change client: Client,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        when client.stage {
+            Bound -> renew(client, host, now, packet)
+            _ -> look(client, host, now, packet)
+        }
+    } $ {
+        public
+    }
+
+    look(
+        change client: Client,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        when Time::is_over(client.asked_at, now, client.pause) {
+            true -> none
+            false -> ret false
+        }
+
+        when client.stage == Asking and client.tries >= most_tries {
+            true -> begin_again(client, host)
+            false -> none
+        }
+
+        is_sent = DHCP::write(host, packet, IP::everybody, make_question(client))
+
+        when is_sent {
+            true -> note_question(client, now)
+            false -> none
+        }
+
+        is_sent
+    }
+
+    make_question(client: Client) = DHCP::Message {
+        when client.stage {
+            Looking -> DHCP::begin(DHCP::discover, true, client.number, client.card)
+            _ -> {
+                var question: DHCP::Message = DHCP::begin(
+                    DHCP::request,
+                    true,
+                    client.number,
+                    client.card,
+                )
+
+                question.wanted = client.network.given
+                question.server = client.network.server
+
+                question
+            }
+        }
+    }
+
+    @function """
+    The pause doubles and changes by up to a second, so that boards don't ask in step. An address
+    counts from the first question for it (RFC 2131, 4.1 and 4.4.1).
+    """
+    note_question(change client: Client, now: Time::Moment) = none {
+        when client.tries {
+            0 -> client.begun_at = now
+            _ -> none
+        }
+
+        shift: u8 = min([client.tries, 4])
+        spread: u32 = (client.number >> (shift + 8)) % 2000
+        client.asked_at = now
+        client.pause = min([first_pause << shift, last_pause]) -| 1000 +| spread
+        client.tries = client.tries +| 1
+        client.is_waiting = true
+    }
+
+    @function """
+    From half of the time on it asks the server that gave the address, and everybody when an eighth
+    is left. Each pause is half of what is left (RFC 2131, 4.4.5).
+    """
+    renew(
+        change client: Client,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        left = Time::count_left(client.begun_at, now, client.span)
+
+        when left {
+            0 -> {
+                begin_again(client, host)
+
+                ret false
+            }
+            _ -> none
+        }
+
+        is_early = left > client.span / 2
+
+        when is_early or not Time::is_over(client.asked_at, now, client.pause) {
+            true -> ret false
+            false -> none
+        }
+
+        to = when left > client.span / 8 {
+            true -> client.network.server
+            false -> IP::everybody
+        }
+
+        number = make_next_number(client.number)
+        var question: DHCP::Message = DHCP::begin(DHCP::request, true, number, client.card)
+        question.current = client.network.given
+        is_sent = DHCP::write(host, packet, to, question)
+
+        when is_sent {
+            true -> note_renewal(client, number, left, now)
+            false -> none
+        }
+
+        is_sent
+    }
+
+    @function """
+    A minute passes at least before the next question, or a sixteenth of the whole time when that is
+    shorter.
+    """
+    note_renewal(change client: Client, number: u32, left: Time::Span, now: Time::Moment) = none {
+        client.number = number
+        client.asked_at = now
+        client.pause = max([left / 2, min([last_pause, client.span / 16])])
+        client.is_waiting = true
+    }
+
+    @function """
+    Reads a message that has come. Gives true when the address of the host has changed, so every
+    stream that is open has lost its end here.
+    """
+    receive(
+        change client: Client,
+        change host: IP::Host,
+        packet: [u8; ..1500],
+        message: UDP::Message,
+        now: Time::Moment,
+    ) = bool {
+        when message.to_port == DHCP::client_port {
+            true -> none
+            false -> ret false
+        }
+
+        answer = when DHCP::read(packet, message) {
+            Some(answer) -> answer
+            Nothing -> ret false
+        }
+
+        when is_for(client, answer) {
+            true -> none
+            false -> ret false
+        }
+
+        when (client.stage, answer.kind, is_whole(answer)) {
+            (Looking, ^DHCP::offer, true) -> {
+                client.stage = Asking
+                client.network = answer
+                let_ask(client)
+
+                false
+            }
+            (Asking, ^DHCP::agree, true) -> settle(client, host, answer, client.begun_at)
+            (Bound, ^DHCP::agree, true) -> settle(client, host, answer, client.asked_at)
+            (Asking, ^DHCP::refuse, _) -> {
+                begin_again(client, host)
+                false
+            }
+            (Bound, ^DHCP::refuse, _) -> {
+                begin_again(client, host)
+                true
+            }
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    A client that has its address leaves the answers of other servers to the same question out (RFC
+    2131, figure 5).
+    """
+    is_for(client: Client, answer: DHCP::Message) = bool {
+        is_ours = answer.number == client.number and answer.card == client.card
+
+        is_ours and client.is_waiting and not answer.is_question
+    }
+
+    is_whole(answer: DHCP::Message) = bool {
+        answer.given != DHCP::nobody and answer.server != DHCP::nobody
+    }
+
+    settle(
+        change client: Client,
+        change host: IP::Host,
+        answer: DHCP::Message,
+        begun_at: Time::Moment,
+    ) = bool {
+        is_other = host.address != answer.given
+        host.address = answer.given
+        client.stage = Bound
+        client.network = answer
+        client.begun_at = begun_at
+        client.span = max([min([answer.seconds, longest]), 1]) * 1000
+        let_ask(client)
+
+        is_other
+    }
+}

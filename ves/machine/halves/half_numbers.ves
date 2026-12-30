@@ -1,0 +1,412 @@
+module Machine::Halves::HalfNumbers {
+    use Base::Wide
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::HalfCalls
+    use Machine::Halves::HalfShifts
+    use Machine::Halves::HalfValues
+    use Machine::Halves::WordCalls
+    use Work
+
+    keep_result(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        low_half: u32,
+        high_half: u32,
+    ) = none {
+        when HalfValues::is_wide(held) {
+            true -> HalfValues::keep(work, number, low_half, high_half)
+            false -> HalfValues::keep(work, number, low_half, 0)
+        }
+    } $ {
+        public
+    }
+
+    plain(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        var made: Program::Operation = held
+        made.first = HalfValues::low(work, held.first)
+        made.second = HalfValues::low(work, held.second)
+        copied = Builder::emit(work, made)
+        HalfValues::keep(work, number, copied, 0)
+    } $ {
+        public
+    }
+
+    copy_constant(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when HalfValues::is_wide(held) {
+            true -> {
+                low_bits = HalfValues::low_word(held.constant)
+                low_half = Builder::number(work, low_bits)
+
+                high_half = when HalfValues::fixed_high(work, held) {
+                    Some(made) -> made
+                    Nothing -> 0
+                }
+
+                HalfValues::keep(work, number, low_half, high_half)
+            }
+            false -> {
+                made = Builder::constant(work, Program::low_of(held))
+                HalfValues::keep(work, number, made, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        is_wide = HalfValues::is_wide(held)
+
+        when (held.kind, is_wide) {
+            (Add, true) -> add(work, number, held, AddCarry)
+            (Subtract, true) -> add(work, number, held, SubtractBorrow)
+            (Multiply, true) -> multiply(work, number, held)
+            (MultiplyHigh, _) -> HalfCalls::multiply_high(work, number, held)
+            (AndBits, true) -> combine(work, number, held)
+            (OrBits, true) -> combine(work, number, held)
+            (XorBits, true) -> combine(work, number, held)
+            (ShiftLeft, _) -> HalfShifts::left(work, number, held)
+            (ShiftRight, _) -> HalfShifts::right(work, number, held)
+            (ShiftRightSigned, _) -> HalfShifts::right(work, number, held)
+            (DivideUnsigned, _) -> divide(work, number, held)
+            (DivideSigned, _) -> divide(work, number, held)
+            (RemainderUnsigned, _) -> divide(work, number, held)
+            (RemainderSigned, _) -> divide(work, number, held)
+            _ -> plain(work, number, held)
+        }
+    } $ {
+        public
+    }
+
+    add(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        high_kind: Program::OperationKind,
+    ) = none {
+        one_low = HalfValues::low(work, held.first)
+        two_low = HalfValues::low(work, held.second)
+        one_high = HalfValues::high(work, held.first)
+        two_high = HalfValues::high(work, held.second)
+
+        when HalfValues::is_word(work, two_low, 0) {
+            true -> {
+                high_half = high_alone(work, held, one_high, two_high)
+                HalfValues::keep(work, number, one_low, high_half)
+
+                ret
+            }
+            false -> none
+        }
+
+        low_half = HalfValues::emit(work, held.kind, one_low, two_low)
+
+        high_half = when HalfValues::fixed_high(work, held) {
+            Some(made) -> made
+            Nothing -> {
+                var made: Program::Operation = HalfValues::word(high_kind, one_high, two_high)
+                made.third = low_half
+                HalfValues::read_as_high(made, held)
+                Builder::emit(work, made)
+            }
+        }
+
+        HalfValues::keep(work, number, low_half, high_half)
+    }
+
+    high_alone(
+        change work: Work::Tables,
+        held: Program::Operation,
+        one_high: u32,
+        two_high: u32,
+    ) = u32 {
+        when HalfValues::is_word(work, two_high, 0) {
+            true -> ret one_high
+            false -> none
+        }
+
+        var made: Program::Operation = HalfValues::word(held.kind, one_high, two_high)
+        HalfValues::read_as_high(made, held)
+
+        Builder::emit(work, made)
+    }
+
+    multiply(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        one = work.program.operations[held.first]
+        two = work.program.operations[held.second]
+        one_low = HalfValues::low(work, held.first)
+        two_low = HalfValues::low(work, held.second)
+        both_unsigned = HalfValues::fits_unsigned(one) and HalfValues::fits_unsigned(two)
+        both_signed = HalfValues::fits_signed(one) and HalfValues::fits_signed(two)
+
+        when (both_unsigned or both_signed) and work.settings.is_small {
+            true -> {
+                is_signed = not both_unsigned
+                (low_half, high_half) = WordCalls::product(work, one_low, two_low, is_signed)
+                WordCalls::read_high(work, high_half, held)
+                HalfValues::keep(work, number, low_half, high_half)
+
+                ret
+            }
+            false -> none
+        }
+
+        when both_unsigned or both_signed {
+            true -> {
+                low_half = HalfValues::emit(work, Multiply, one_low, two_low)
+
+                kind: Program::OperationKind = when both_unsigned {
+                    true -> MultiplyHigh
+                    false -> MultiplyHighSigned
+                }
+
+                var made: Program::Operation = HalfValues::word(kind, one_low, two_low)
+                made.third = low_half
+                HalfValues::read_as_high(made, held)
+                high_half = Builder::emit(work, made)
+                HalfValues::keep(work, number, low_half, high_half)
+
+                ret
+            }
+            false -> none
+        }
+
+        one_high = HalfValues::high(work, held.first)
+        two_high = HalfValues::high(work, held.second)
+        (low_half, whole) = lowest_product(work, one_low, two_low)
+        with_two = add_product(work, whole, one_low, two_high)
+        high_half = add_product(work, with_two, one_high, two_low)
+        HalfValues::keep(work, number, low_half, high_half)
+    }
+
+    lowest_product(change work: Work::Tables, one: u32, two: u32) = (u32, u32) {
+        _ = not work.settings.is_small or ret WordCalls::product(work, one, two, false)
+        low_half = HalfValues::emit(work, Multiply, one, two)
+        var made: Program::Operation = HalfValues::word(MultiplyHigh, one, two)
+        made.third = low_half
+        high_half = Builder::emit(work, made)
+
+        (low_half, high_half)
+    }
+
+    add_product(change work: Work::Tables, sum: u32, one: u32, two: u32) = u32 {
+        nothing = HalfValues::is_word(work, one, 0) or HalfValues::is_word(work, two, 0)
+
+        when nothing {
+            true -> ret sum
+            false -> none
+        }
+
+        product = HalfValues::emit(work, Multiply, one, two)
+
+        HalfValues::emit(work, Add, product, sum)
+    }
+
+    combine(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        one_low = HalfValues::low(work, held.first)
+        two_low = HalfValues::low(work, held.second)
+        one_high = HalfValues::high(work, held.first)
+        two_high = HalfValues::high(work, held.second)
+        low_half = combine_words(work, held.kind, one_low, two_low)
+        high_half = combine_words(work, held.kind, one_high, two_high)
+        HalfValues::keep(work, number, low_half, high_half)
+    }
+
+    combine_words(
+        change work: Work::Tables,
+        kind: Program::OperationKind,
+        one: u32,
+        two: u32,
+    ) = u32 {
+        when (HalfValues::known_word(work, one), HalfValues::known_word(work, two)) {
+            (Some(_), Nothing) -> combine_known(work, kind, two, one)
+            _ -> combine_known(work, kind, one, two)
+        }
+    } $ {
+        public
+    }
+
+    combine_known(
+        change work: Work::Tables,
+        kind: Program::OperationKind,
+        one: u32,
+        two: u32,
+    ) = u32 {
+        by = when HalfValues::known_word(work, two) {
+            Some(value) -> value
+            Nothing -> ret HalfValues::emit(work, kind, one, two)
+        }
+
+        when HalfValues::known_word(work, one) {
+            Some(value) -> ret Builder::number(
+                work,
+                when kind {
+                    AndBits -> value & by
+                    OrBits -> value | by
+                    _ -> value ^ by
+                },
+            )
+            Nothing -> none
+        }
+
+        when (kind, by) {
+            (AndBits, 0) -> two
+            (AndBits, ^HalfValues::word_end) -> one
+            (OrBits, 0) -> one
+            (OrBits, ^HalfValues::word_end) -> two
+            (XorBits, 0) -> one
+            _ -> HalfValues::emit(work, kind, one, two)
+        }
+    }
+
+    divide(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        one = work.program.operations[held.first]
+        two = work.program.operations[held.second]
+        both_unsigned = HalfValues::fits_unsigned(one) and HalfValues::fits_unsigned(two)
+        both_signed = HalfValues::fits_signed(one) and HalfValues::fits_signed(two)
+        fits = both_unsigned or (both_signed and not HalfValues::is_wide(held))
+
+        when fits {
+            true -> {
+                var made: Program::Operation = held
+                made.kind = kind_for(held.kind, both_unsigned)
+
+                when WordCalls::lacks(work, made) and not WordCalls::is_shift(work, made) {
+                    true -> WordCalls::divide(work, number, made)
+                    false -> plain(work, number, made)
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        is_unsigned = not one.negative and not two.negative
+
+        power: u32 = when two.kind == Constant and is_unsigned {
+            true -> power_of(two.constant)
+            false -> 64
+        }
+
+        when power {
+            64 -> HalfCalls::divide(work, number, held, kind_for(held.kind, is_unsigned))
+            _ -> divide_by_power(work, number, held, power)
+        }
+    }
+
+    kind_for(kind: Program::OperationKind, is_unsigned: bool) = Program::OperationKind {
+        when (kind, is_unsigned) {
+            (DivideSigned, true) -> DivideUnsigned
+            (RemainderSigned, true) -> RemainderUnsigned
+            _ -> kind
+        }
+    }
+
+    type Place: u32 ? 0..63
+
+    power_of(value: u64) = u32 {
+        one: u64 = 1
+
+        for power in 0..63 {
+            place: Place = power as Place
+
+            when value == (one << place) {
+                true -> ret place
+                false -> none
+            }
+        }
+
+        64
+    }
+
+    divide_by_power(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        power: u32,
+    ) = none {
+        is_division = held.kind == DivideUnsigned or held.kind == DivideSigned
+
+        when is_division {
+            true -> {
+                HalfShifts::right_by(work, number, held, power, false)
+
+                ret
+            }
+            false -> none
+        }
+
+        place: Place = clamp(power, Place)
+        one: u64 = 1
+        mask = (one << place) -% 1
+        low_mask = Builder::number(work, HalfValues::low_word(mask))
+        high_mask = Builder::number(work, mask >> 32)
+        one_low = HalfValues::low(work, held.first)
+        one_high = HalfValues::high(work, held.first)
+        low_half = combine_words(work, AndBits, one_low, low_mask)
+        high_half = combine_words(work, AndBits, one_high, high_mask)
+        keep_result(work, number, held, low_half, high_half)
+    }
+
+    turn_bytes(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        low_half = HalfValues::low(work, held.first)
+
+        when held.constant {
+            8 -> {
+                high_half = HalfValues::high(work, held.first)
+                turned_high = turn_word(work, high_half)
+                turned_low = turn_word(work, low_half)
+                HalfValues::keep(work, number, turned_high, turned_low)
+            }
+            _ -> {
+                var made: Program::Operation = held
+                made.first = low_half
+                copied = Builder::emit(work, made)
+                HalfValues::keep(work, number, copied, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    turn_word(change work: Work::Tables, half: u32) = u32 {
+        var made: Program::Operation = HalfValues::word(TurnBytes, half, 0)
+        made.constant = 4
+
+        Builder::emit(work, made)
+    }
+
+    extend_sign(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        low_half = HalfValues::low(work, held.first)
+
+        when held.constant {
+            0..31 -> {
+                var made: Program::Operation = held
+                made.first = low_half
+                copied = Builder::emit(work, made)
+                HalfValues::keep(work, number, copied, 0)
+            }
+            32 -> {
+                var made: Program::Operation = HalfValues::word(Known, low_half, 0)
+                HalfValues::read_as(made, held)
+                copied = Builder::emit(work, made)
+                HalfValues::keep(work, number, copied, 0)
+            }
+            33..63 -> {
+                high_half = HalfValues::high(work, held.first)
+                var made: Program::Operation = HalfValues::word(ExtendSign, high_half, 0)
+                made.constant = held.constant -% 32
+                HalfValues::read_as_high(made, held)
+                extended = Builder::emit(work, made)
+                HalfValues::keep(work, number, low_half, extended)
+            }
+            _ -> {
+                high_half = HalfValues::high(work, held.first)
+                HalfValues::keep(work, number, low_half, high_half)
+            }
+        }
+    } $ {
+        public
+    }
+}

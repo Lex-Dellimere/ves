@@ -1,0 +1,548 @@
+module X86::Lanes::LaneConversions {
+    use Machine::Vectors::VectorSteps
+    use Work
+    use X86::Selection::Encoder
+    use X86::Lanes::LaneMemory
+    use X86::Lanes::LaneOperations
+    use X86::Lanes::VectorCodes
+    use X86::Lanes::VectorState
+
+    widen_code(from: u8, width: u8, is_signed: bool) = u32 {
+        code: u32 = when (from, width) {
+            (1, 2) -> 0x1220
+            (1, 4) -> 0x1221
+            (1, 8) -> 0x1222
+            (2, 4) -> 0x1223
+            (2, 8) -> 0x1224
+            _ -> 0x1225
+        }
+
+        when is_signed {
+            true -> code
+            false -> code + 0x10
+        }
+    }
+
+    widen(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        when work.vector_frame.homes[number].is_crossed {
+            true -> {
+                widen_crossed(work, number, step)
+
+                ret
+            }
+            false -> none
+        }
+
+        when work.vector_frame.homes[step.first].is_waiting {
+            true -> {
+                widen_from_memory(work, number, step)
+
+                ret
+            }
+            false -> none
+        }
+
+        for part in 1..VectorState::parts_of(work, step.width) {
+            register = VectorState::new_register(work)
+            VectorState::set_part(work, number, part - 1, register)
+            widen_part(work, step, step.first, part - 1, register)
+        }
+    } $ {
+        public
+    }
+
+    widen_crossed(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        size = VectorState::size_of(work, step.from)
+
+        for index in 1..VectorState::parts_of(work, step.width) {
+            part: u32 = index - 1
+            from = VectorState::part(work, step.first, part / 2)
+            register = VectorState::new_register(work)
+            VectorState::set_part(work, number, part, register)
+            unpack(work, step.from, step.is_signed, size, register, from, part % 2 == 1)
+        }
+    }
+
+    widen_part(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        source: u32,
+        part: u32,
+        to: u8,
+    ) = none {
+        bytes = VectorState::bytes_of(work, step.width)
+        size = VectorState::size_of(work, step.width)
+        taken: u32 = (bytes *% step.from) / max([step.width, 1])
+        whole = max([work.vector_frame.bytes, 1])
+        offset: u32 = part *% taken
+        from = VectorState::part(work, source, offset / whole)
+
+        when work.settings.lanes {
+            128 -> unpack_piece(work, step.from, step, to, from, part)
+            _ -> {
+                held = piece(work, to, from, offset % whole)
+                code = widen_code(step.from, step.width, step.is_signed)
+                LaneOperations::two(work, code, size, to, held)
+            }
+        }
+    } $ {
+        public
+    }
+
+    widen_from_memory(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        load = VectorState::step_of(work, step.first)
+        parts = VectorState::parts_of(work, step.width)
+        bytes = VectorState::bytes_of(work, step.width)
+        size = VectorState::size_of(work, step.width)
+        taken: u32 = (bytes *% step.from) / max([step.width, 1])
+        code = widen_code(step.from, step.width, step.is_signed)
+
+        for part in 1..parts {
+            register = VectorState::new_register(work)
+            VectorState::set_part(work, number, part - 1, register)
+            place = LaneMemory::place_for(work, load, load.width, (part - 1) *% taken)
+
+            when bytes < 16 {
+                true -> {
+                    LaneMemory::load_from(work, register, place, taken)
+                    LaneOperations::two(work, code, size, register, register)
+                }
+                false -> {
+                    work.vector_frame.memory_size = taken
+                    VectorCodes::write(work, code, size, register, VectorCodes::unused, place)
+                }
+            }
+        }
+    }
+
+    piece(change work: Work::Tables, to: u8, from: u8, offset: u32) = u8 {
+        is_long = work.settings.lanes == 512
+        lane: u8 = clamp(offset / 16, u8)
+
+        held = when lane {
+            0 -> from
+            _ -> {
+                when (is_long, offset == 32) {
+                    (true, true) -> take_out(work, 0x1_133B, 64, to, from, 1)
+                    (true, false) -> take_out(work, 0x1339, 64, to, from, lane)
+                    (false, _) -> take_out(work, 0x1339, 32, to, from, lane)
+                }
+
+                to
+            }
+        }
+
+        when offset % 16 {
+            0 -> held
+            rest -> {
+                LaneOperations::by_number(work, 0x1173, 3, 16, to, held, rest as u8)
+                to
+            }
+        }
+    }
+
+    take_out(change work: Work::Tables, code: u32, size: u32, to: u8, from: u8, index: u8) = none {
+        VectorCodes::write(work, code, size, from, VectorCodes::unused, Encoder::in_register(to))
+        Encoder::byte(work, index)
+    } $ {
+        public
+    }
+
+    low_codes: [u32; 4] = [0x1160, 0x1161, 0x1162, 0x1_116C]
+    high_codes: [u32; 4] = [0x1168, 0x1169, 0x116A, 0x1_116D]
+
+    unpack_piece(
+        change work: Work::Tables,
+        width: u8,
+        step: VectorSteps::Step,
+        to: u8,
+        from: u8,
+        part: u32,
+    ) = none {
+        ratio: u32 = max([step.width / max([width, 1]), 2])
+        index: u32 = part % ratio
+        is_high = index >= ratio / 2
+        unpack(work, width, step.is_signed, 16, to, from, is_high)
+
+        when ratio {
+            2 -> none
+            _ -> unpack_piece(work, width *| 2, step, to, to, index % max([ratio / 2, 1]))
+        }
+    } $ {
+        depth 4
+    }
+
+    unpack(
+        change work: Work::Tables,
+        width: u8,
+        is_signed: bool,
+        size: u32,
+        to: u8,
+        from: u8,
+        is_high: bool,
+    ) = none {
+        code = when is_high {
+            true -> LaneOperations::code_for(width, high_codes)
+            false -> LaneOperations::code_for(width, low_codes)
+        }
+
+        when (is_signed, width) {
+            (false, _) -> {
+                nothing = LaneOperations::number(work, 0)
+                LaneOperations::three(work, code, size, to, from, nothing, false)
+            }
+            (true, 4) -> {
+                sign = VectorState::new_register(work)
+                LaneOperations::by_number(work, 0x1172, 4, size, sign, from, 31)
+                LaneOperations::three(work, code, size, to, from, sign, false)
+                VectorState::free(work, sign)
+            }
+            _ -> {
+                LaneOperations::three(work, code, size, to, from, from, false)
+                double: u8 = width *| 2
+                count: u8 = width *| 8
+                LaneOperations::shift(work, ShiftsRightSigned, double, size, to, to, count)
+            }
+        }
+    }
+
+    narrow(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        is_crossed = work.vector_frame.homes[step.first].is_crossed
+
+        when work.settings.lanes == 512 and not is_crossed {
+            true -> narrow_long(work, number, step)
+            false -> narrow_by_packing(work, number, step)
+        }
+    } $ {
+        public
+    }
+
+    type Held: record {
+        register: u8
+        is_owned: bool
+    }
+
+    no_held: Held = Held { register = 0, is_owned = false }
+
+    narrow_by_packing(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        parts = VectorState::parts_of(work, step.width)
+        sources = VectorState::parts_of(work, step.from)
+        count: u32 = max([sources / max([parts, 1]), 1])
+
+        for part in 1..parts {
+            var held: [Held; 8] = [
+                no_held,
+                no_held,
+                no_held,
+                no_held,
+                no_held,
+                no_held,
+                no_held,
+                no_held,
+            ]
+
+            for index in 1..count {
+                place = ((part - 1) *% count) +% (index - 1)
+                source = VectorState::part(work, step.first, place)
+                held[(index - 1) & 7] = prepared(work, step, source)
+            }
+
+            register = packed(work, step, held, count)
+            VectorState::set_part(work, number, part - 1, register)
+        }
+    }
+
+    owned(register: u8) = Held -> Held { register = register, is_owned = true }
+
+    masked(change work: Work::Tables, size: u32, source: u8, mask: u8) = Held {
+        register = VectorState::new_register(work)
+        LaneOperations::three(work, LaneOperations::and_code, size, register, source, mask, true)
+
+        owned(register)
+    }
+
+    without_negatives(change work: Work::Tables, size: u32, source: u8) = Held {
+        register = VectorState::new_register(work)
+        LaneOperations::shift(work, ShiftsRightSigned, 4, size, register, source, 31)
+        code = LaneOperations::and_not_code
+        LaneOperations::three(work, code, size, register, register, source, false)
+
+        owned(register)
+    }
+
+    sign_filled(change work: Work::Tables, size: u32, source: u8) = Held {
+        register = VectorState::new_register(work)
+        LaneOperations::shift(work, ShiftsLeft, 4, size, register, source, 16)
+        LaneOperations::shift(work, ShiftsRightSigned, 4, size, register, register, 16)
+
+        owned(register)
+    }
+
+    prepared(change work: Work::Tables, step: VectorSteps::Step, source: u8) = Held {
+        size = VectorState::size_of(work, step.from)
+        is_cut = step.kind == NarrowLanes and step.fit == FitsNeither
+        is_plain = work.settings.lanes == 128
+
+        needs_floor = (step.kind == HoldLanes and is_plain and step.from == 4 and
+            step.width == 2 and not step.is_signed)
+
+        when needs_floor {
+            true -> ret without_negatives(work, size, source)
+            false -> none
+        }
+
+        is_word_cut = is_plain and step.width == 2
+
+        when is_cut and step.width != 4 and not (step.from == 8 and is_word_cut) {
+            true -> none
+            false -> ret Held { register = source, is_owned = false }
+        }
+
+        when step.from == 4 and is_word_cut {
+            true -> ret sign_filled(work, size, source)
+            false -> none
+        }
+
+        keeps: u64 = when step.width {
+            1 -> 0xFF
+            _ -> 0xFFFF
+        }
+
+        mask = LaneOperations::splat(work, keeps, step.from)
+
+        masked(work, size, source, mask)
+    }
+
+    packed(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        given: [Held; 8],
+        given_count: u32,
+    ) = u8 {
+        var held: [Held; 8] = given
+        var count: u32 = given_count
+        var from: u8 = step.from
+
+        for _ in 1..3 {
+            when from == step.width {
+                true -> ret held[0].register
+                false -> none
+            }
+
+            pairs: u32 = max([(count +% 1) / 2, 1])
+
+            for pair in 1..pairs {
+                first: u32 = (pair - 1) *% 2
+                one = held[first & 7]
+                has_two = first +% 1 < count
+
+                two = when has_two {
+                    true -> held[(first +% 1) & 7]
+                    false -> one
+                }
+
+                to = when one.is_owned {
+                    true -> one.register
+                    false -> VectorState::new_register(work)
+                }
+
+                pack(work, step, from, to, one.register, two.register)
+
+                when has_two and two.is_owned {
+                    true -> VectorState::free(work, two.register)
+                    false -> none
+                }
+
+                held[(pair - 1) & 7] = owned(to)
+            }
+
+            count = pairs
+            from = from / 2
+        }
+
+        held[0].register
+    }
+
+    word_code(work: Work::Tables, step: VectorSteps::Step) = u32 {
+        is_plain = work.settings.lanes == 128
+        is_cut = step.kind == NarrowLanes and step.fit == FitsNeither
+        is_last = step.width == 2
+
+        takes_signed = when (is_last, step.kind == HoldLanes) {
+            (true, true) -> step.is_signed
+            (true, false) -> step.fit == FitsSigned or (is_plain and is_cut)
+            (false, _) -> not is_cut or is_plain
+        }
+
+        when takes_signed {
+            true -> 0x116B
+            false -> 0x122B
+        }
+    }
+
+    pack(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        from: u8,
+        to: u8,
+        one: u8,
+        two: u8,
+    ) = none {
+        size = VectorState::size_of(work, step.from)
+        is_plain = work.settings.lanes == 128
+        is_cut = step.kind == NarrowLanes and step.fit == FitsNeither
+
+        when from {
+            8 -> {
+                LaneOperations::three_with(work, 0x01C6, size, to, one, two, 0x88)
+
+                when is_plain and is_cut and step.width == 2 {
+                    true -> {
+                        LaneOperations::shift(work, ShiftsLeft, 4, size, to, to, 16)
+                        LaneOperations::shift(work, ShiftsRightSigned, 4, size, to, to, 16)
+                    }
+                    false -> none
+                }
+            }
+            4 -> {
+                code = word_code(work, step)
+
+                when is_plain and code == 0x122B {
+                    true -> pack_words_plain(work, size, to, one, two)
+                    false -> LaneOperations::three(work, code, size, to, one, two, false)
+                }
+            }
+            _ -> {
+                is_signed = when step.kind {
+                    HoldLanes -> step.is_signed
+                    _ -> step.fit == FitsSigned
+                }
+
+                code: u32 = when is_signed {
+                    true -> 0x1163
+                    false -> 0x1167
+                }
+
+                LaneOperations::three(work, code, size, to, one, two, false)
+            }
+        }
+
+        when size == 32 and not work.vector_frame.homes[step.first].is_crossed {
+            true -> LaneOperations::two_with(work, 0x3_1300, 32, to, to, 0xD8)
+            false -> none
+        }
+    }
+
+    pack_words_plain(change work: Work::Tables, size: u32, to: u8, one: u8, two: u8) = none {
+        shift = LaneOperations::splat(work, 0x8000, 4)
+        sign = LaneOperations::splat(work, 0x8000, 2)
+        spare = VectorState::new_register(work)
+        LaneOperations::three(work, 0x11FA, size, spare, two, shift, false)
+
+        when one == two {
+            true -> LaneOperations::three(work, 0x116B, size, to, spare, spare, false)
+            false -> {
+                LaneOperations::three(work, 0x11FA, size, to, one, shift, false)
+                LaneOperations::three(work, 0x116B, size, to, to, spare, false)
+            }
+        }
+
+        LaneOperations::three(work, LaneOperations::xor_code, size, to, to, sign, true)
+        VectorState::free(work, spare)
+    }
+
+    long_code(from: u8, width: u8) = u32 {
+        when (from, width) {
+            (2, 1) -> 0x2230
+            (4, 1) -> 0x2231
+            (8, 1) -> 0x2232
+            (4, 2) -> 0x2233
+            (8, 2) -> 0x2234
+            _ -> 0x2235
+        }
+    }
+
+    narrow_long(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        parts = VectorState::parts_of(work, step.width)
+        sources = VectorState::parts_of(work, step.from)
+        size = VectorState::size_of(work, step.from)
+        made: u32 = (VectorState::bytes_of(work, step.from) *% step.width) / max([step.from, 1])
+        code = long_code(step.from, step.width)
+        count: u32 = max([sources / max([parts, 1]), 1])
+
+        for part in 1..parts {
+            whole = VectorState::new_register(work)
+            VectorState::set_part(work, number, part - 1, whole)
+
+            for index in 1..count {
+                place = ((part - 1) *% count) +% (index - 1)
+                source = VectorState::part(work, step.first, place)
+                narrow_piece(work, step, code, size, source, whole, index - 1, made)
+            }
+        }
+    }
+
+    narrow_piece(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        code: u32,
+        size: u32,
+        source: u8,
+        whole: u8,
+        index: u32,
+        made: u32,
+    ) = none {
+        settled = settled_source(work, step, size, source)
+
+        when index {
+            0 -> {
+                held = Encoder::in_register(whole)
+                VectorCodes::write(work, code, size, settled, VectorCodes::unused, held)
+            }
+            _ -> {
+                spare = VectorState::new_register(work)
+                held = Encoder::in_register(spare)
+                VectorCodes::write(work, code, size, settled, VectorCodes::unused, held)
+                put_in(work, whole, spare, made, clamp(index, u8))
+                VectorState::free(work, spare)
+            }
+        }
+
+        when settled == source {
+            true -> none
+            false -> VectorState::free(work, settled)
+        }
+    }
+
+    put_in(change work: Work::Tables, whole: u8, piece: u8, made: u32, index: u8) = none {
+        when made {
+            32 -> LaneOperations::three_with(work, 0x1_133A, 64, whole, whole, piece, index)
+            16 -> LaneOperations::three_with(work, 0x1338, 64, whole, whole, piece, index)
+            _ -> VectorState::fail(work)
+        }
+    }
+
+    settled_source(change work: Work::Tables, step: VectorSteps::Step, size: u32, source: u8) = u8 {
+        when step.kind {
+            HoldLanes -> none
+            _ -> ret source
+        }
+
+        ends: (u64, u64) = when (step.is_signed, step.width) {
+            (true, 1) -> (0xFFFF_FFFF_FFFF_FF80, 0x7F)
+            (true, 2..8) -> (0xFFFF_FFFF_FFFF_8000, 0x7FFF)
+            (false, 1) -> (0, 0xFF)
+            (false, 2..8) -> (0, 0xFFFF)
+            _ -> (0, 0)
+        }
+
+        (low, high) = ends
+        least = LaneOperations::splat(work, low, step.from)
+        most = LaneOperations::splat(work, high, step.from)
+        register = VectorState::new_register(work)
+        LaneOperations::extreme(work, true, step.from, true, size, register, source, least)
+        LaneOperations::extreme(work, false, step.from, true, size, register, register, most)
+
+        register
+    }
+}

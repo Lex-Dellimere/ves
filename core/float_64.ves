@@ -1,0 +1,737 @@
+@module """
+Arithmetic on f64 for chips with no floating point unit. A float is held as its 64 bits in a u64.
+Every result is the nearest float, ties to even, as a unit gives it. A result with no value is
+not_a_number and one that is too large is an infinity, and is_number is false for both.
+"""
+module Float64 {
+    use Float
+
+    sign: u64 = 0x8000_0000_0000_0000
+
+    @doc """
+    Every number is closer to zero than this.
+    """
+    infinity: u64 = 0x7FF0_0000_0000_0000 $ {
+        public
+    }
+
+    @doc """
+    The result of an operation that has no value, such as zero divided by zero.
+    """
+    not_a_number: u64 = 0x7FF8_0000_0000_0000 $ {
+        public
+    }
+
+    @type """
+    A size of size / 2^63 * 2^(power - 1023).
+    """
+    type Parts: record {
+        power: i64
+        size: u64
+    }
+
+    @function """
+    False for an infinity and for not_a_number.
+    """
+    is_number(value: u64) = bool {
+        absolute(value) < infinity
+    } $ {
+        public
+    }
+
+    @function """
+    The value with no sign.
+    """
+    absolute(value: u64) = u64 {
+        value & 0x7FFF_FFFF_FFFF_FFFF
+    } $ {
+        public
+    }
+
+    @function """
+    The value with its sign turned over.
+    """
+    negate(value: u64) = u64 {
+        value ^ sign
+    } $ {
+        public
+    }
+
+    flag(holds: bool) = u64 -> bits(holds, u8)
+
+    @function """
+    Shifts right, and sets the lowest bit when a bit that is not zero was dropped.
+    """
+    shift_out(value: u64, count: u32) = u64 {
+        high = wrap(value >> 32, u32)
+        low = wrap(value, u32)
+
+        when count {
+            0..31 -> shift_words(high, low, 0, count)
+            32..63 -> shift_words(0, high, low, count - 32)
+            _ -> flag(value != 0)
+        }
+    }
+
+    type InWord: u32 ? 0..31
+
+    shift_words(high: u32, low: u32, dropped: u32, count: InWord) = u64 {
+        whole: u64 = (wrap(high, u64) << 32) | low
+        out = (low << 1) << (31 - count)
+
+        (whole >> count) | flag((out | dropped) != 0)
+    }
+
+    split(value: u64) = Parts {
+        power = (value >> 52) & 0x7FF
+
+        when power {
+            0 -> Parts { power = 1, size = value << 11 }
+            _ -> Parts { power = wrap(power, i64), size = (value << 11) | sign }
+        }
+    }
+
+    @function """
+    Shifts the size left until its highest bit is set. A size of zero stays zero.
+    """
+    raise(parts: Parts) = Parts {
+        when parts.size >= sign {
+            true -> ret parts
+            false -> none
+        }
+
+        free = zeros_above(parts.size)
+
+        Parts { power = parts.power -% wrap(free, i64), size = parts.size << free }
+    }
+
+    @function """
+    How far a size can move left until its highest bit is set, and 0 for a size of zero.
+    """
+    zeros_above(size: u64) = u32 ! result <= 63 {
+        high = wrap(size >> 32, u32)
+        low = wrap(size, u32)
+
+        when high {
+            0 -> when low {
+                0 -> 0
+                _ -> 32 + (Processor::leading_zeros_32(low) & 31)
+            }
+            _ -> Processor::leading_zeros_32(high) & 31
+        }
+    }
+
+    @function """
+    Whether a power is one of a normal number, neither zero nor endless.
+    """
+    is_plain(power: u32) = bool -> power -% 1 < 0x7FE
+
+    power_of(value: u64) = u32 -> wrap(value >> 52, u32) & 0x7FF
+
+    size_of(value: u64) = u64 -> (value & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000
+
+    @function """
+    The float nearest to size / 2^63 * 2^(power - 1023). negative is 0 or 0x8000_0000.
+    """
+    join(negative: u32, power: i64, size: u64) = u64 {
+        when size {
+            0 -> ret joined(negative, 0)
+            _ -> none
+        }
+
+        whole = raise(Parts { power = power, size = size })
+
+        when whole.power {
+            1..2046 -> nearest(negative, wrap(whole.power, u32) -% 1, whole.size)
+            2047..9_223_372_036_854_775_807 -> joined(negative | 0x7FF0_0000, 0)
+            _ -> nearest(negative, 0, shift_out(whole.size, clamp(1 -% whole.power, u32)))
+        }
+    }
+
+    @function """
+    The float nearest to size / 2^63 * 2^(power - 1023), for a size with its highest bit set.
+    """
+    rounded(negative: u32, power: i32, size: u64) = u64 {
+        when power {
+            1..2046 -> nearest(negative, wrap(power, u32) -% 1, size)
+            2047..2_147_483_647 -> joined(negative | 0x7FF0_0000, 0)
+            _ -> nearest(negative, 0, shift_out(size, wrap(1 -% power, u32)))
+        }
+    }
+
+    joined(high: u32, low: u32) = u64 -> (wrap(high, u64) << 32) | low
+
+    nearest(negative: u32, before: u32, size: u64) = u64 {
+        pack(negative | (before << 20), size, half_up(size))
+    }
+
+    @function """
+    1 when the 11 bits below a float round up, ties to even, and 0 otherwise.
+    """
+    half_up(size: u64) = u32 {
+        low = wrap(size, u32)
+
+        ((low & 0x7FF) + ((low >> 11) & 1) + 0x3FF) >> 11
+    }
+
+    pack(head: u32, size: u64, up: u32) = u64 -> ((size >> 11) +% joined(head, 0)) +% up
+
+    @function """
+    The sum of two floats.
+    """
+    add(left: u64, right: u64) = u64 {
+        large = when absolute(left) < absolute(right) {
+            true -> right
+            false -> left
+        }
+
+        small = (left ^ right) ^ large
+
+        when power_of(large) {
+            0x7FF -> ret add_endless(large, small)
+            _ -> none
+        }
+
+        power = max([power_of(large), 1])
+        distance = power -% max([power_of(small), 1])
+        one = half_size(large, power_of(large))
+        two = shift_out(half_size(small, power_of(small)), distance)
+
+        (before, size) = when sign_of(large ^ small) {
+            0 -> raise_once(power, one +% two)
+            _ -> when one -% two {
+                0 -> ret 0
+                rest -> raise_rest(power -% 1, rest << 1)
+            }
+        }
+
+        when before >= 0x7FE {
+            true -> joined(sign_of(large) | 0x7FF0_0000, 0)
+            false -> pack(sign_of(large) | (before << 20), size, half_up(size))
+        }
+    } $ {
+        public
+    }
+
+    sign_of(value: u64) = u32 -> wrap(value >> 32, u32) & 0x8000_0000
+
+    raise_once(power: u32, size: u64) = (u32, u64) {
+        when size >= sign {
+            true -> (power, size)
+            false -> (power -% 1, size << 1)
+        }
+    }
+
+    raise_rest(power: u32, size: u64) = (u32, u64) {
+        when size >= sign {
+            true -> ret (power, size)
+            false -> none
+        }
+
+        free = min([zeros_above(size), power])
+
+        (power -% free, size << (free & 63))
+    }
+
+    add_endless(large: u64, small: u64) = u64 {
+        when absolute(large) > infinity or small == negate(large) {
+            true -> not_a_number
+            false -> large
+        }
+    }
+
+    @function """
+    The 53 bits of a float below a free bit, in units of 2^(power - 1085).
+    """
+    half_size(value: u64, power: u32) = u64 {
+        whole: u64 = when power {
+            0 -> 0
+            _ -> 0x4000_0000_0000_0000
+        }
+
+        ((value & 0xF_FFFF_FFFF_FFFF) << 10) | whole
+    }
+
+    @function """
+    The left float less the right one.
+    """
+    subtract(left: u64, right: u64) = u64 {
+        add(left, negate(right))
+    } $ {
+        public
+    }
+
+    @function """
+    The product of two floats.
+    """
+    multiply(left: u64, right: u64) = u64 {
+        negative = sign_of(left ^ right)
+
+        (power, one, two) = when is_plain(power_of(left)) and is_plain(power_of(right)) {
+            true -> (power_of(left) +% power_of(right), (left << 11) | sign, (right << 11) | sign)
+            false -> when has_no_product(left, right) {
+                true -> ret multiply_endless(left, right)
+                false -> {
+                    (first_power, first) = raised(left)
+                    (second_power, second) = raised(right)
+
+                    (first_power +% second_power, first, second)
+                }
+            }
+        }
+
+        (before, size) = raise_once(power -% 1023, product(one, two))
+
+        when before < 2046 {
+            true -> pack(negative | (before << 20), size, half_up(size))
+            false -> rounded(negative, wrap(before +% 1, i32), size)
+        }
+    } $ {
+        public
+    }
+
+    top_bit(size: u64) = u32 -> wrap(size >> 63, u32)
+
+    @function """
+    The power and the size of a float that is neither zero nor endless. The size has its highest bit
+    set, and the power wraps around below zero.
+    """
+    raised(value: u64) = (u32, u64) {
+        parts = raise(split(value))
+
+        (wrap(parts.power, u32), parts.size)
+    }
+
+    is_finite(value: u64) = bool -> power_of(value) != 0x7FF
+
+    has_no_product(left: u64, right: u64) = bool {
+        is_open = not is_finite(left) or not is_finite(right)
+
+        is_open or absolute(left) == 0 or absolute(right) == 0
+    }
+
+    multiply_endless(left: u64, right: u64) = u64 {
+        is_lost = absolute(left) > infinity or absolute(right) > infinity
+        is_nothing = absolute(left) == 0 or absolute(right) == 0
+
+        when (is_lost, is_nothing, is_finite(left) and is_finite(right)) {
+            (true, _, _) -> not_a_number
+            (false, true, false) -> not_a_number
+            (false, true, true) -> joined(sign_of(left ^ right), 0)
+            (false, false, _) -> joined(sign_of(left ^ right) | 0x7FF0_0000, 0)
+        }
+    }
+
+    @function """
+    The high half of a product, with its lowest bit set when the low half is not zero.
+    """
+    product(left: u64, right: u64) = u64 {
+        left_low = wrap(left, u32)
+        left_high = wrap(left >> 32, u32)
+        right_low = wrap(right, u32)
+        right_high = wrap(right >> 32, u32)
+        lowest: u64 = left_low * right_low
+        first = (left_high * right_low) +% (lowest >> 32)
+        second = (left_low * right_high) +% (first & 0xFFFF_FFFF)
+        high = ((left_high * right_high) +% (first >> 32)) +% (second >> 32)
+
+        high | flag(((second | lowest) & 0xFFFF_FFFF) != 0)
+    }
+
+    @function """
+    The left float divided by the right one. A number divided by zero is an infinity.
+    """
+    divide(left: u64, right: u64) = u64 {
+        negative = sign_of(left ^ right)
+
+        (power, one, two) = when is_plain(power_of(left)) and is_plain(power_of(right)) {
+            true -> (power_of(left) -% power_of(right), size_of(left), size_of(right))
+            false -> when has_no_product(left, right) {
+                true -> ret divide_endless(left, right)
+                false -> {
+                    (first_power, first) = raised(left)
+                    (second_power, second) = raised(right)
+
+                    (first_power -% second_power, first >> 11, second >> 11)
+                }
+            }
+        }
+
+        less: u32 = bits(one < two, u8)
+        size = quotient(one << less, two)
+        before = power +% 1022 -% less
+
+        when before < 2046 {
+            true -> pack(negative | (before << 20), size, half_up(size))
+            false -> rounded(negative, wrap(before +% 1, i32), size)
+        }
+    } $ {
+        public
+    }
+
+    type Upper: u32 ? 0x8000_0000..0xFFFF_FFFF
+
+    @function """
+    Just below 2^63 / (value + 1), by at most one part in 2^28.
+    """
+    reciprocal(value: Upper) = u32 {
+        half = (value >> 15) | 1
+        near: u32 = ((0xFFFF_FFFF - (half >> 1)) / half) + 1
+        whole: u64 = near * value
+        left = wrap((0x1_0000_0000_0000 -% whole) >> 16, u32)
+        second: u64 = near * left
+
+        wrap(second >> 15, u32) -% 3
+    }
+
+    @function """
+    The quotient of two sizes, 1 or more and below 2, in units of 2^-63. Its lowest bit is set when
+    a rest is left. Each step gives 27 bits and leaves an exact rest below twice the divisor.
+    """
+    quotient(one: u64, two: u64) = u64 {
+        inverse = reciprocal(clamp(wrap(two >> 21, u32), Upper))
+        first: u64 = upper_product(wrap(one >> 22, u32), inverse) >> 3
+        rest = (one << 27) -% (first *% two)
+        second: u64 = upper_product(wrap(rest >> 23, u32), inverse) >> 2
+        last = (rest << 27) -% (second *% two)
+        whole = ((first << 27) +% second) +% flag(last >= two)
+
+        (whole << 9) | flag(last != 0 and last != two)
+    }
+
+    upper_product(left: u32, right: u32) = u32 {
+        whole: u64 = left * right
+
+        wrap(whole >> 32, u32)
+    }
+
+    divide_endless(left: u64, right: u64) = u64 {
+        is_lost = absolute(left) > infinity or absolute(right) > infinity
+        is_open = (is_finite(left), absolute(left) == 0) == (is_finite(right), absolute(right) == 0)
+
+        when is_lost or is_open {
+            true -> not_a_number
+            false -> when not is_finite(right) or absolute(left) == 0 {
+                true -> joined(sign_of(left ^ right), 0)
+                false -> joined(sign_of(left ^ right) | 0x7FF0_0000, 0)
+            }
+        }
+    }
+
+    @function """
+    The square root of a float. A number below zero has none.
+    """
+    square_root(value: u64) = u64 {
+        when absolute(value) {
+            0 -> ret value
+            _ -> none
+        }
+
+        when value {
+            0..0x7FEF_FFFF_FFFF_FFFF -> none
+            0x7FF0_0000_0000_0000 -> ret value
+            _ -> ret not_a_number
+        }
+
+        (power, size) = raised(value)
+        raised_twice = wrap(power, i32) -% 1023
+        square = size >> (power & 1)
+        middle = root_middle(square)
+        goes = wrap((square << 46) -% (middle *% middle), i64) > 0
+        before = wrap((raised_twice >> 1) +% 1022, u32)
+
+        ((middle >> 2) +% joined(before << 20, 0)) +% flag(goes)
+    } $ {
+        public
+    }
+
+    @function """
+    The place halfway between the two floats around the square root, in units of 2^-23. The square
+    has one of its two highest bits set.
+    """
+    root_middle(square: u64) = u64 {
+        high = max([wrap(square >> 32, u32), 0x4000_0000])
+        guess: u32 = (high >> 18) * 3 + 19114
+        near: u32 = (guess + high / guess) >> 1
+        close: u32 = max([(near + high / max([near, 1])) >> 1, 2]) - 1
+        rest = square -% (wrap(close *% close, u64) << 32)
+        more: u32 = wrap(rest >> 18, u32) / close
+        word = ((close << 16) +% (more << 1)) -% 4
+        root = clamp(word, Upper)
+        last = square -% root * root
+        part: u64 = upper_product(wrap(last >> 4, u32), reciprocal(root)) >> 5
+
+        (((wrap(root, u64) << 23) +% part) | 3) ^ 1
+    }
+
+    place_of(value: u64) = i64 {
+        size = wrap(absolute(value), i64)
+
+        when value >= sign {
+            true -> 0 -% size
+            false -> size
+        }
+    }
+
+    has_order(left: u64, right: u64) = bool {
+        absolute(left) <= infinity and absolute(right) <= infinity
+    }
+
+    @function """
+    Whether the left float is less than the right one. False when either is not_a_number.
+    """
+    is_less(left: u64, right: u64) = bool {
+        has_order(left, right) and place_of(left) < place_of(right)
+    } $ {
+        public
+    }
+
+    @function """
+    Whether the left float is at most the right one. False when either is not_a_number.
+    """
+    is_at_most(left: u64, right: u64) = bool {
+        has_order(left, right) and place_of(left) <= place_of(right)
+    } $ {
+        public
+    }
+
+    @function """
+    Whether two floats are equal. The two zeros are equal, and not_a_number equals nothing.
+    """
+    is_equal(left: u64, right: u64) = bool {
+        has_order(left, right) and place_of(left) == place_of(right)
+    } $ {
+        public
+    }
+
+    @function """
+    The float nearest to a whole number.
+    """
+    from_unsigned(number: u64) = u64 {
+        when number {
+            0 -> ret 0
+            _ -> none
+        }
+
+        free = zeros_above(number)
+
+        nearest(0, 1085 -% free, number << free)
+    } $ {
+        public
+    }
+
+    @function """
+    The float nearest to a whole number with a sign.
+    """
+    from_signed(number: i64) = u64 {
+        when number < 0 {
+            true -> sign | from_unsigned(0 -% wrap(number, u64))
+            false -> from_unsigned(wrap(number, u64))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The size of a float rounded to a whole number, ties to even. Nothing when it needs more than
+    64 bits.
+    """
+    whole_size(value: u64) = Maybe<u64> {
+        parts = split(value)
+        count = 1086 -% parts.power
+
+        when count {
+            0 -> Some(parts.size)
+            1..63 -> {
+                kept = parts.size >> count
+                rest = parts.size << (64 - count)
+                Some(kept +% flag(rest > sign or (rest == sign and (kept & 1) == 1)))
+            }
+            64 -> Some(flag(parts.size > sign))
+            65..9_223_372_036_854_775_807 -> Some(0)
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    The nearest whole number, ties to even. Nothing when it does not fit a u64.
+    """
+    to_unsigned(value: u64) = Maybe<u64> {
+        when whole_size(value) {
+            Some(size) if value < sign or size == 0 -> Some(size)
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The nearest whole number, ties to even. Nothing when it does not fit an i64.
+    """
+    to_signed(value: u64) = Maybe<i64> {
+        when (whole_size(value), value >= sign) {
+            (Some(size), false) if size < sign -> Some(wrap(size, i64))
+            (Some(size), true) if size <= sign -> Some(wrap(0 -% size, i64))
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The f64 with the value of an f32, which it always holds exactly.
+    """
+    from_32(value: u32) = u64 {
+        high: u64 = value & 0x8000_0000
+        negative = high << 32
+        power = (value >> 23) & 0xFF
+        fraction: u64 = value & 0x007F_FFFF
+
+        when (power, fraction) {
+            (0, _) -> join(value & 0x8000_0000, 897, fraction << 40)
+            (255, 0) -> negative | infinity
+            (255, 1..0x007F_FFFF) -> not_a_number
+            _ -> negative | (((power + 896) as u64) << 52) | (fraction << 29)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The f32 nearest to an f64, as its 32 bits.
+    """
+    to_32(value: u64) = u32 {
+        negative = wrap(value >> 32, u32) & 0x8000_0000
+
+        when absolute(value) {
+            0..0x7FEF_FFFF_FFFF_FFFF -> none
+            0x7FF0_0000_0000_0000 -> ret negative | Float::infinity
+            _ -> ret Float::not_a_number
+        }
+
+        join_32(negative, split(value))
+    } $ {
+        public
+    }
+
+    join_32(negative: u32, given: Parts) = u32 {
+        parts = raise(given)
+        size = wrap(parts.size >> 32, u32) | wrap(flag(wrap(parts.size, u32) != 0), u32)
+
+        Float::join(negative, wrap(parts.power -% 896, i32), size)
+    }
+
+    @function """
+    The nearest whole number, ties to even, for a float that is known to fit an i64.
+    """
+    nearest_signed(value: u64) = i64 {
+        size = when whole_size(value) {
+            Some(number) -> number
+            Nothing -> 0
+        }
+
+        when value >= sign {
+            true -> wrap(0 -% size, i64)
+            false -> wrap(size, i64)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The nearest whole number, ties to even, for a float that is known to fit a u64.
+    """
+    nearest_unsigned(value: u64) = u64 {
+        when whole_size(value) {
+            Some(number) if value < sign -> number
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The rest when the left float is divided by the right one and the quotient is cut toward zero. It
+    is exact and has the sign of the left float.
+    """
+    remainder(left: u64, right: u64) = u64 {
+        is_lost = not is_number(left) or absolute(right) > infinity or absolute(right) == 0
+
+        when (is_lost, absolute(left) < absolute(right)) {
+            (true, _) -> ret not_a_number
+            (false, true) -> ret left
+            (false, false) -> none
+        }
+
+        (first_power, first) = raised(left)
+        (second_power, second) = raised(right)
+        by = second >> 11
+        inverse = reciprocal(clamp(wrap(second >> 32, u32), Upper))
+        distance = first_power -% second_power
+        var rest: u64 = reduce_by(first >> 11, by, inverse, distance % 27)
+
+        for _ in 1..(distance / 27) {
+            rest = reduce_by(rest, by, inverse, 27)
+        }
+
+        last = when rest >= by {
+            true -> rest -% by
+            false -> rest
+        }
+
+        join(sign_of(left), wrap(wrap(second_power, i32), i64), last << 11)
+    } $ {
+        public
+    }
+
+    type Step: u32 ? 0..27
+
+    @function """
+    Shifts a rest to the left and takes the divisor away as often as the reciprocal says. The rest
+    is below twice the divisor before and after.
+    """
+    reduce_by(rest: u64, by: u64, inverse: u32, count: Step) = u64 {
+        times: u64 = upper_product(wrap(rest >> 22, u32), inverse) >> (30 - count)
+
+        (rest << count) -% (times *% by)
+    }
+
+    @function """
+    The f32 nearest to a whole number of 64 bits.
+    """
+    unsigned_to_32(number: u64) = u32 {
+        join_32(0, Parts { power = 1086, size = number })
+    } $ {
+        public
+    }
+
+    @function """
+    The f32 nearest to a whole number of 64 bits with a sign.
+    """
+    signed_to_32(number: i64) = u32 {
+        when number < 0 {
+            true -> join_32(0x8000_0000, Parts { power = 1086, size = 0 -% wrap(number, u64) })
+            false -> unsigned_to_32(wrap(number, u64))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The whole number of 64 bits nearest to an f32 that is known to fit.
+    """
+    unsigned_from_32(value: u32) = u64 {
+        nearest_unsigned(from_32(value))
+    } $ {
+        public
+    }
+
+    @function """
+    The whole number of 64 bits with a sign nearest to an f32 that is known to fit.
+    """
+    signed_from_32(value: u32) = i64 {
+        nearest_signed(from_32(value))
+    } $ {
+        public
+    }
+}

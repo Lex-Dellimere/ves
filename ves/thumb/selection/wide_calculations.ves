@@ -1,0 +1,258 @@
+module Thumb::Selection::WideCalculations {
+    use IR::Program
+    use Machine::Halves::HalfShifts
+    use Machine::Registers::Shape
+    use Thumb::Selection::Compares
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::LongSums
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Thumb::Encoding::Registers
+    use Thumb::Selection::Sums
+    use Work
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.kind {
+            AddCarry -> when LongSums::write_sum(work, number) {
+                true -> none
+                false -> with_carry(work, number, held, AddCarryLogic)
+            }
+            SubtractBorrow -> with_carry(work, number, held, SubtractCarryLogic)
+            MultiplyHigh -> multiply_high(work, number, held)
+            MultiplyHighSigned -> multiply_high(work, number, held)
+            ShiftLeftHigh -> shift_through(work, number, held, LeftShift, RightShift)
+            ShiftRightLow -> shift_through(work, number, held, RightShift, LeftShift)
+            ShiftRightLowSigned -> shift_signed(work, number, held)
+            _ -> work.thumb.failed = true
+        }
+    } $ {
+        public
+    }
+
+    write_low(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        second: u32,
+        logic_kind: Encoder::Logic,
+    ) = none {
+        one = Operands::in_register(work, first)
+
+        when Operands::number_of(work, second) {
+            Some(value) -> when value != 0 and Immediates::fits_compare(value) {
+                true -> {
+                    to = Operands::target(work, number)
+
+                    Sums::add_flagged(
+                        work,
+                        to,
+                        one,
+                        when logic_kind {
+                            AddLogic -> value
+                            _ -> 0 -% value
+                        },
+                    )
+
+                    Operands::keep(work, number, to)
+
+                    ret
+                }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        two = Operands::in_register(work, second)
+        to = Operands::target(work, number)
+        all_low = Encoder::is_low(to) and Encoder::is_low(one) and Encoder::is_low(two)
+
+        when (all_low, logic_kind == AddLogic) {
+            (true, true) -> Encoder::add_registers(work, to, one, two)
+            (true, false) -> Encoder::subtract_registers(work, to, one, two)
+            _ -> Encoder::logic_shifted(work, logic_kind, true, to, one, two, LeftShift, 0)
+        }
+
+        Operands::keep(work, number, to)
+    } $ {
+        public
+    }
+
+    is_zero(work: Work::Tables, operand: u32) = bool {
+        when Operands::number_of(work, operand) {
+            Some(value) -> value == 0
+            Nothing -> false
+        }
+    }
+
+    with_carry(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        logic_kind: Encoder::Logic,
+    ) = none {
+        (first, second) = Patterns::ordered(work, held)
+        only_carry = is_zero(work, first) and is_zero(work, second)
+
+        when only_carry and held.kind == AddCarry {
+            true -> {
+                Compares::write_truth(work, number, 2)
+
+                ret
+            }
+            false -> none
+        }
+
+        work.thumb.keeps_flags = true
+        one = Operands::in_register(work, first)
+
+        field = when Operands::number_of(work, second) {
+            Some(value) -> Immediates::encode(value)
+            Nothing -> Nothing
+        }
+
+        when field {
+            Some(bits_used) -> {
+                to = Operands::target(work, number)
+                Encoder::logic_number(work, logic_kind, false, to, one, bits_used)
+                Operands::keep(work, number, to)
+            }
+            Nothing -> {
+                two = Operands::in_register(work, second)
+                to = Operands::target(work, number)
+                carry_registers(work, logic_kind, to, one, two)
+                Operands::keep(work, number, to)
+            }
+        }
+
+        work.thumb.keeps_flags = false
+    }
+
+    carry_registers(
+        change work: Work::Tables,
+        logic_kind: Encoder::Logic,
+        to: u8,
+        one: u8,
+        two: u8,
+    ) = none {
+        all_low = Encoder::is_low(to) and Encoder::is_low(one) and Encoder::is_low(two)
+
+        when (all_low, logic_kind, to == one, to == two) {
+            (true, AddCarryLogic, true, _) -> Encoder::short_logic(work, 5, to, two)
+            (true, AddCarryLogic, false, true) -> Encoder::short_logic(work, 5, to, one)
+            (true, SubtractCarryLogic, true, _) -> Encoder::short_logic(work, 6, to, two)
+            _ -> Encoder::logic_registers(work, logic_kind, to, one, two)
+        }
+    }
+
+    long_start(kind: Program::OperationKind) = u32 {
+        when kind {
+            MultiplyHighSigned -> 0xFB80
+            _ -> 0xFBA0
+        }
+    }
+
+    writes_both(change work: Work::Tables, number: u32, held: Program::Operation) = bool {
+        next = Patterns::high_product(work, number)
+        upper = work.program.operations[next]
+        is_plain = next != 0 and Shape::role_of(work, next) == Plain
+
+        when is_plain and Patterns::has_same_factors(work, number, next) {
+            true -> none
+            false -> ret false
+        }
+
+        low_place = Frame::spot(work, number)
+        high_place = Frame::spot(work, next)
+
+        fits = (not low_place.is_memory and not high_place.is_memory and
+            low_place.register != high_place.register)
+
+        when fits {
+            true -> none
+            false -> ret false
+        }
+
+        (first, second) = Patterns::ordered(work, held)
+        one = Operands::in_register(work, first)
+        two = Operands::in_register(work, second)
+        start = long_start(upper.kind)
+        lower: u32 = (low_place.register as u32) *% 4096
+        Encoder::three(work, start, one, lower, high_place.register, two)
+        work.thumb.written_high = next
+
+        true
+    } $ {
+        public
+    }
+
+    multiply_high(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when work.thumb.written_high == number {
+            true -> ret
+            false -> none
+        }
+
+        (first, second) = Patterns::ordered(work, held)
+        one = Operands::in_register(work, first)
+        two = Operands::in_register(work, second)
+        to = Operands::target(work, number)
+        lower = Registers::far_spare(work)
+        Encoder::three(work, long_start(held.kind), one, (lower as u32) *% 4096, to, two)
+        Operands::keep(work, number, to)
+    }
+
+    shift_through(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        kind: Encoder::ShiftKind,
+        other: Encoder::ShiftKind,
+    ) = none {
+        value = Operands::in_register(work, held.first)
+        by = Operands::in_register(work, held.second)
+        crossing = Operands::in_register(work, held.third)
+        whole = Registers::spare(work)
+        part = Registers::spare(work)
+        Encoder::shift_register(work, kind, whole, value, by)
+        Encoder::logic_number(work, ReverseLogic, false, part, by, 32)
+        Encoder::shift_register(work, other, part, crossing, part)
+
+        when HalfShifts::stays_in_word(work, held.second) {
+            true -> none
+            false -> {
+                Encoder::logic_registers(work, OrLogic, whole, whole, part)
+                Encoder::logic_number(work, SubtractLogic, false, part, by, 32)
+                Encoder::shift_register(work, kind, part, crossing, part)
+            }
+        }
+
+        to = Operands::target(work, number)
+        Encoder::logic_registers(work, OrLogic, to, whole, part)
+        Operands::keep(work, number, to)
+    }
+
+    shift_signed(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        value = Operands::in_register(work, held.first)
+        by = Operands::in_register(work, held.second)
+        crossing = Operands::in_register(work, held.third)
+        whole = Registers::spare(work)
+        part = Registers::spare(work)
+        Encoder::shift_register(work, RightShift, whole, value, by)
+        Encoder::logic_number(work, ReverseLogic, false, part, by, 32)
+        Encoder::shift_register(work, LeftShift, part, crossing, part)
+        Encoder::logic_registers(work, OrLogic, whole, whole, part)
+
+        when HalfShifts::stays_in_word(work, held.second) {
+            true -> ret Operands::keep(work, number, whole)
+            false -> none
+        }
+
+        Encoder::logic_number(work, SubtractLogic, true, part, by, 32)
+        work.thumb.keeps_flags = true
+        Encoder::choose(work, 5, false)
+        Encoder::shift_register(work, SignedShift, whole, crossing, part)
+        work.thumb.keeps_flags = false
+        Operands::keep(work, number, whole)
+    }
+}

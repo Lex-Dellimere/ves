@@ -1,0 +1,324 @@
+module Debug::Target::Machine {
+    use Debug::Target::Remote
+    use Debug::State
+    use Linux::Tracing
+    use Trace::Following
+    use Live::Session
+    use ToolCalls
+
+    counter_register: usize = 16
+
+    pointer_register: usize = 19
+
+    register_count: usize = 27
+
+    word_size: usize = usize::size
+
+    can_hold() = bool {
+        Session::is_same(ToolCalls::own_target, "LinuxX86_64")
+    } $ {
+        public
+    }
+
+    choose_registers(change debug: State::Table) = none {
+        numbers: [usize; 3] = when debug.processor {
+            X86 -> [counter_register, pointer_register, 0]
+            Thumb -> [15, 13, 14]
+            RISCV -> [32, 2, 1]
+        }
+
+        debug.counter = debug.registers[numbers[0]]
+        debug.pointer = debug.registers[numbers[1]]
+        debug.link = debug.registers[numbers[2]]
+    }
+
+    read_registers(change debug: State::Table) = none {
+        when debug.way {
+            Here -> {
+                _ = Tracing::read_registers(debug.process, debug.registers)
+                choose_registers(debug)
+            }
+            Remote -> {
+                Remote::read_registers(debug)
+                choose_registers(debug)
+            }
+            Cable -> {
+                Remote::find_board(debug)
+                choose_registers(debug)
+            }
+            NoMachine -> none
+        }
+    } $ {
+        public
+    }
+
+    move_counter(change debug: State::Table, address: u64) = none {
+        debug.counter = address
+
+        when debug.way {
+            Here -> {
+                debug.registers[counter_register] = wrap(address, usize)
+                registers = debug.registers
+                _ = Tracing::write_registers(debug.process, registers, register_count)
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    read(change debug: State::Table, address: u64, count: usize) = bool {
+        Bounded::clear(debug.bytes)
+
+        when debug.way {
+            Here -> Tracing::read_memory(debug.process, wrap(address, usize), count, debug.bytes)
+            Remote -> Remote::read(debug, address, count)
+            Cable -> debug.phase != Joining and Remote::read(debug, address, count)
+            NoMachine -> false
+        }
+    } $ {
+        public
+    }
+
+    write_byte(change debug: State::Table, address: u64, byte: u8) = Maybe<u8> {
+        when debug.way {
+            Here -> write_here(debug, wrap(address, usize), byte)
+            _ -> Nothing
+        }
+    }
+
+    write_here(change debug: State::Table, address: usize, byte: u8) = Maybe<u8> {
+        skip: usize = address % word_size
+        start: usize = address -| skip
+
+        when read(debug, start, word_size) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        old = when skip < length(debug.bytes) {
+            true -> debug.bytes[skip]
+            false -> ret Nothing
+        }
+
+        debug.bytes[skip] = byte
+
+        value = for back in 1..length(debug.bytes), reduce total: usize = 0 {
+            (total << 8) | debug.bytes[length(debug.bytes) - back]
+        }
+
+        when Tracing::write_word(debug.process, start, value) {
+            true -> Some(old)
+            false -> Nothing
+        }
+    }
+
+    write(change debug: State::Table, address: u64, list: [u8; ..4096]) = bool {
+        debug.window_start = 0
+        Bounded::clear(debug.window)
+
+        when debug.way {
+            Remote -> ret Remote::write_memory(debug, address, list)
+            Cable -> ret Remote::write_memory(debug, address, list)
+            Here -> ret Tracing::write_memory(debug.process, wrap(address, usize), list)
+            NoMachine -> ret false
+        }
+    } $ {
+        public
+    }
+
+    set_trap(change debug: State::Table, number: u32) = none {
+        trap = debug.traps[number]
+
+        when trap.is_set {
+            true -> ret
+            false -> none
+        }
+
+        when debug.way {
+            Remote -> {
+                debug.traps[number].is_set = Remote::set_trap(debug, trap.address, true)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when write_byte(debug, trap.address, 0xCC) {
+            Some(old) -> {
+                debug.traps[number].old = old
+                debug.traps[number].is_set = true
+            }
+            Nothing -> none
+        }
+    } $ {
+        public
+    }
+
+    lift_trap(change debug: State::Table, number: u32) = none {
+        trap = debug.traps[number]
+
+        when trap.is_set {
+            true -> {
+                when debug.way {
+                    Remote -> {
+                        _ = Remote::set_trap(debug, trap.address, false)
+                    }
+                    _ -> {
+                        _ = write_byte(debug, trap.address, trap.old)
+                    }
+                }
+
+                debug.traps[number].is_set = false
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    lift_all(change debug: State::Table) = none {
+        each(1..length(debug.traps), (index) -> lift_trap(debug, (index -| 1) as u32))
+    } $ {
+        public
+    }
+
+    clear_copy(change debug: State::Table, copied: usize) = none {
+        process = debug.process
+        debug.process = copied
+
+        for index in 1..length(debug.traps) {
+            trap = debug.traps[index -| 1]
+
+            when trap.is_set {
+                true -> {
+                    _ = write_byte(debug, trap.address, trap.old)
+                }
+                false -> none
+            }
+        }
+
+        debug.process = process
+    } $ {
+        public
+    }
+
+    is_traced(debug: State::Table) = bool {
+        when debug.trace.mode {
+            NoTrace -> false
+            _ -> true
+        }
+    } $ {
+        public
+    }
+
+    is_trace_over(debug: State::Table) = bool {
+        debug.trace.is_over or debug.trace.is_broken or length(debug.trace.problem) > 0
+    } $ {
+        public
+    }
+
+    go_on(change debug: State::Table, signal: usize) = none {
+        when debug.way {
+            Here -> {
+                kills: usize = 9
+
+                _ = when (is_traced(debug), is_trace_over(debug)) {
+                    (false, _) -> Tracing::go_on(debug.process, signal)
+                    (true, true) -> Tracing::go_on(debug.process, kills)
+                    (true, false) -> Tracing::go_to_call(debug.process, signal)
+                }
+            }
+            Remote -> Remote::go_on(debug)
+            Cable -> Remote::go_on(debug)
+            NoMachine -> none
+        }
+    } $ {
+        public
+    }
+
+    step(change debug: State::Table, signal: usize) = none {
+        when debug.way {
+            Here -> {
+                _ = Tracing::step(debug.process, signal)
+            }
+            Remote -> Remote::step(debug)
+            Cable -> none
+            NoMachine -> none
+        }
+    } $ {
+        public
+    }
+
+    hold(change debug: State::Table) = none {
+        when debug.way {
+            Here -> Tracing::hold(debug.process)
+            Remote -> Remote::hold(debug)
+            Cable -> Remote::hold(debug)
+            NoMachine -> none
+        }
+    } $ {
+        public
+    }
+
+    find_trap_address(debug: State::Table) = u64 {
+        when debug.way {
+            Here -> debug.counter -| 1
+            _ -> debug.counter
+        }
+    } $ {
+        public
+    }
+
+    take_own_news(change debug: State::Table, waits: bool) = Tracing::Told {
+        process = debug.process
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            told = Tracing::take_news(process, waits)
+
+            is_call = when told {
+                Held(^Tracing::call_stop) -> true
+                _ -> false
+            }
+
+            when is_call and Following::take_call(debug.trace, process) {
+                true -> {
+                    _ = Tracing::go_to_call(process, 0)
+                }
+                false -> ret told
+            }
+        }
+
+        Lost
+    }
+
+    take_news(change debug: State::Table, waits: bool) = Tracing::Told {
+        when debug.way {
+            Here -> take_own_news(debug, waits)
+            Remote -> Remote::take_news(debug, waits)
+            Cable -> Remote::take_news(debug, waits)
+            NoMachine -> Lost
+        }
+    } $ {
+        public
+    }
+
+    get_news_line(debug: State::Table) = usize {
+        when debug.way {
+            Remote -> debug.line
+            Cable -> debug.line
+            _ -> debug.news
+        }
+    } $ {
+        public
+    }
+
+    clear_news(debug: State::Table) = none {
+        when debug.way {
+            Here -> Tracing::clear_news(debug.news)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+}

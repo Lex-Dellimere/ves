@@ -1,0 +1,259 @@
+module RISCV::Calls::Calls {
+    use Check::Calling::NativeCalls
+    use Diagnostics::Report
+    use IR::Program
+    use Machine::Secrecy::SecretCalls
+    use Machine::Registers::Shape
+    use RISCV::Selection::Branches
+    use RISCV::Calls::Clearing
+    use RISCV::Selection::Controls
+    use RISCV::Selection::DeviceOrder
+    use RISCV::Selection::Distances
+    use RISCV::Selection::Encoder
+    use RISCV::Calls::Frame
+    use RISCV::Selection::Moves
+    use RISCV::Selection::Operands
+    use RISCV::Calls::Prologue
+    use RISCV::Calls::Returns
+    use RISCV::Selection::Selection
+    use Work
+
+    take_parameters(change work: Work::Tables) = none {
+        for index in 0..(length(work.shape.values) - 1) {
+            number = wrap(index +% work.shape.first, u32)
+            operation = work.program.operations[number]
+            is_needed = work.shape.values[index].role == Plain and operation.kind == Parameter
+
+            when is_needed {
+                true -> {
+                    from = Frame::arrival(work, wrap(operation.constant, u32))
+                    Moves::add_place(work, Frame::location(work, number), from)
+                }
+                false -> none
+            }
+        }
+
+        Moves::run(work)
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        for index in 0..(operation.second - 1) {
+            value = work.program.operands[index +% operation.first]
+            Moves::add(work, value, Frame::departure(work, index))
+        }
+
+        Moves::run(work)
+        function = wrap(operation.constant, u32)
+
+        when Selection::is_last(work, number) {
+            true -> {
+                Prologue::close(work)
+                Branches::call(work, function, Encoder::zero)
+            }
+            false -> {
+                Branches::call(work, function, Encoder::return_address)
+
+                when SecretCalls::is_boundary(work, operation) {
+                    true -> clear_after(work, number, function)
+                    false -> none
+                }
+
+                keep_result(work, number)
+            }
+        }
+    } $ {
+        public
+    }
+
+    clear_after(change work: Work::Tables, number: u32, function: u32) = none {
+        value = work.shape.values[Shape::index_of(work, number)]
+        after = work.program.operations[number].next
+
+        has_high = (work.program.operations[after].kind == HighResult and
+            Shape::role_of(work, after) == Plain)
+
+        Clearing::after_call(work, function, value.use_count > 0, has_high)
+    }
+
+    keep_result(change work: Work::Tables, number: u32) = none {
+        add_result(work, number, 0)
+        after = work.program.operations[number].next
+
+        when work.program.operations[after].kind {
+            HighResult -> add_result(work, after, 1)
+            _ -> none
+        }
+
+        Moves::run(work)
+    }
+
+    add_result(change work: Work::Tables, number: u32, index: u32) = none {
+        value = work.shape.values[Shape::index_of(work, number)]
+
+        when value.role == Plain and value.uses != 0 {
+            true -> {
+                from = Frame::departure(work, index)
+                Moves::add_place(work, Frame::location(work, number), from)
+            }
+            false -> none
+        }
+    }
+
+    native(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        result = Encoder::first_argument
+
+        when operation.constant {
+            ^NativeCalls::system_call -> system_call(work, operation)
+            ^NativeCalls::process_stack -> {
+                Operands::static_address(work, result, work.image.stack_static, 0)
+
+                Operands::load_place(
+                    work,
+                    result,
+                    Frame::Place { is_memory = true, register = result, distance = 0 },
+                )
+            }
+            ^NativeCalls::fault_table -> {
+                Operands::static_address(work, result, work.image.fault_static, 0)
+            }
+            ^NativeCalls::secret_memory -> {
+                Operands::static_address(work, result, work.image.secret_static, 0)
+            }
+            ^NativeCalls::caller -> {
+                place = Prologue::return_place(work)
+                Operands::load_place(work, result, place)
+            }
+            ^NativeCalls::keep_place -> {
+                Returns::keep_place(work, work.program.operands[operation.first])
+            }
+            ^NativeCalls::go_back -> {
+                Returns::go_back(work, work.program.operands[operation.first])
+            }
+            ^NativeCalls::code_start -> {
+                Operands::static_address(work, result, work.image.code_static, 0)
+            }
+            ^NativeCalls::process_exit -> stop(work, operation)
+            ^NativeCalls::call_on -> call_on(work, operation)
+            _ -> on_chip(work, operation)
+        }
+
+        keep_result(work, number)
+    } $ {
+        public
+    }
+
+    stop(change work: Work::Tables, operation: Program::Operation) = none {
+        when work.settings.ground {
+            LinuxGround -> {
+                code = work.program.operands[operation.first]
+                Operands::load(work, code, Encoder::first_argument)
+                Clearing::before_exit(work)
+                Clearing::every_register(work, Encoder::first_argument)
+                exit_call: u32 = 94
+
+                Encoder::with_number(
+                    work,
+                    Encoder::add_number,
+                    Encoder::call_number,
+                    Encoder::zero,
+                    exit_call,
+                )
+
+                Encoder::whole(work, Encoder::system_call)
+            }
+            BareGround -> {
+                Clearing::before_exit(work)
+                Clearing::every_register(work, Encoder::no_register)
+                Encoder::whole(work, Controls::wait_for_interrupt)
+                back: u32 = 0xFFFF_FFFC
+                Encoder::half(work, 0xA001 | wrap(Distances::short_jump(back), u16))
+            }
+        }
+    }
+
+    call_on(change work: Work::Tables, operation: Program::Operation) = none {
+        (top, stack) = (Encoder::first_argument, Encoder::stack_pointer)
+        end = work.program.operands[operation.first]
+        Operands::load(work, end, top)
+        Encoder::with_number(work, Encoder::and_number, top, top, 0 -% stack_step)
+        Encoder::with_number(work, Encoder::add_number, top, top, 0 -% stack_step)
+
+        (store, load) = when Encoder::is_wide(work) {
+            true -> (store_long, load_long)
+            false -> (store_word, load_word)
+        }
+
+        Encoder::whole(work, Encoder::join(store, 0, top, stack))
+        Encoder::whole(work, Encoder::join(Encoder::add_number, stack, top, 0))
+        Branches::call(work, operation.third, Encoder::return_address)
+        Encoder::whole(work, Encoder::join(load, stack, stack, 0))
+    }
+
+    stack_step: u32 = 16
+    store_word: u32 = 0x2023
+    store_long: u32 = 0x3023
+    load_word: u32 = 0x2003
+    load_long: u32 = 0x3003
+
+    on_chip(change work: Work::Tables, operation: Program::Operation) = none {
+        result = Encoder::first_argument
+
+        when operation.constant {
+            ^NativeCalls::memory_start -> {
+                Operands::static_address(work, result, work.image.data_static, 0)
+            }
+            ^NativeCalls::memory_end -> {
+                Operands::static_address(work, result, work.image.end_static, 0)
+            }
+            ^NativeCalls::used_memory -> {
+                Operands::static_address(work, result, work.image.used_static, 0)
+            }
+            ^NativeCalls::wait_for_interrupt -> {
+                Encoder::whole(work, DeviceOrder::all_before_all)
+                Encoder::whole(work, Controls::wait_for_interrupt)
+            }
+            ^NativeCalls::hold_interrupts -> {
+                Controls::hold_interrupts(work, result)
+                bit = Controls::interrupts_on
+                Encoder::with_number(work, Encoder::and_number, result, result, bit)
+            }
+            ^NativeCalls::let_interrupts -> {
+                before = work.program.operands[operation.first]
+                Operands::load(work, before, result)
+                Controls::set_bits(work, Controls::core_status, result)
+            }
+            ^NativeCalls::run_at -> {
+                function = work.program.operands[operation.first]
+                Operands::load(work, function, result)
+                Encoder::whole(work, run_handler)
+            }
+            ^NativeCalls::restart_from_fault -> Returns::restart_from_fault(work, operation)
+            ^NativeCalls::start_program -> Returns::start_program(work, operation)
+            _ -> refuse(work, operation)
+        }
+    }
+
+    run_handler: u32 = 0x0005_00E7
+
+    refuse(change work: Work::Tables, operation: Program::Operation) = none {
+        work.messages.quiet = false
+        held = work.program.functions[work.shape.function]
+        reason = " needs an operation that this processor has no code for"
+        Report::named(work, 9001, operation.node, held.word, reason)
+    }
+
+    system_call(change work: Work::Tables, operation: Program::Operation) = none {
+        number = work.program.operands[operation.first]
+        Moves::add(work, number, Frame::in_register(Encoder::call_number))
+
+        for index in 0..5 {
+            value = work.program.operands[operation.first +% 1 +% wrap(index, u32)]
+            Moves::add(work, value, Frame::departure(work, index as u32))
+        }
+
+        Moves::run(work)
+        Encoder::whole(work, Encoder::system_call)
+    }
+}

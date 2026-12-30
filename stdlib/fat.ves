@@ -1,0 +1,334 @@
+@module """
+Files on a card that every computer can read, in the forms FAT16 and FAT32, with long names.
+
+Each function begins a job, and take_step says which block the program reads or writes next. So a
+volume can lie on an SD card, a flash chip or a disk. SDCard::Files and BlockCache::Files do the
+steps for a card and for a cache.
+
+A file keeps all bytes from before its last save or close that finished, also when the power fails
+later. A cut may leave clusters that belong to no file, which cost room and harm nothing. This rests
+on a device that keeps either the old block or the new one when its power fails.
+
+It makes no folders, deletes and renames nothing, and writes only behind the end of a file. A new
+name has 1 to 195 letters of ASCII. Cards of 64 GB and more come with exFAT, which it refuses, so
+format them as FAT32.
+"""
+module FAT {
+    use Date
+    use FAT::Contents
+    use FAT::Entry
+    use FAT::Folder
+    use FAT::Growth
+    use FAT::LongName
+    use FAT::Making
+    use FAT::Mounting
+    use FAT::Shape
+    use FAT::Stage
+    use FAT::Stamp
+
+    @type """
+    How a job ended. After Failed the device did not do what it was asked, and the volume has to be
+    mounted again. Unready says that the job does not fit what went before it.
+    """
+    type Answer: choice -> u8 {
+        Finished
+        AtEnd
+        NotFound
+        NoRoom
+        WrongName
+        WrongKind
+        Locked
+        Damaged
+        NoVolume
+        Failed
+        Unready
+    } $ {
+        public
+    }
+
+    @type """
+    What the program does next: read a block of the device into volume.block, write volume.block to
+    it, or take the answer.
+    """
+    type Step: choice -> u8 {
+        Read: u32
+        Write: u32
+        Over: Answer
+    } $ {
+        public
+    }
+
+    @type """
+    What a file is open for.
+    """
+    type Mode: choice -> u8 {
+        Closed
+        ToRead
+        ToAppend
+    } $ {
+        public
+    }
+
+    @type """
+    An open file. cluster holds the byte in front of place. is_changed says that the folder does not
+    know the size yet.
+    """
+    type File: record {
+        mode: Mode
+        size: u32
+        place: u32
+        first: u32
+        cluster: u32
+        entry_block: u32
+        entry_slot: Entry::Slot
+        is_changed: bool
+    } $ {
+        public
+    }
+
+    @type """
+    A volume with one block of it, about 1,500 bytes. text holds what the last job brought: bytes of
+    the file or a name. Zeroed memory is a volume that is not mounted. A program with several files
+    saves the one in file, keeps a copy of that record, and puts it back when it goes on.
+    """
+    type Volume: record {
+        block: [u8; 512]
+        text: Bounded<u8, 512>
+        file: File
+        found: Entry::Details
+        free_clusters: u32
+        now: Stamp::Stamp
+        shape: Shape::Shape
+        blocks: u32
+        job: Stage::Job
+        buffer: Stage::Buffer
+        search: Folder::Search
+        making: Making::Making
+        growth: Growth::Growth
+        progress: Contents::Progress
+    } $ {
+        public
+    }
+
+    @function """
+    Finds the volume on a device with a number of blocks: on all of it, or in its first partition
+    with FAT16 or FAT32.
+    """
+    mount(change volume: Volume, blocks: u32) = none {
+        forget(volume)
+        _ = Stage::begin(volume, Mounting) or ret
+        volume.blocks = blocks
+
+        volume.job.want = Stage::go(volume, FirstBlock, Load(0))
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a file by its path, such as "logs/today.txt". A file to append to is made when it is not
+    there. The file that was open has to be saved.
+    """
+    open(change volume: Volume, path: [u8; ..255], mode: Mode) = none {
+        is_ready = is_mounted(volume) and not volume.file.is_changed and mode != Closed
+        volume.file.mode = Closed
+
+        when is_ready {
+            true -> Folder::begin_path(
+                volume,
+                path,
+                when mode {
+                    ToAppend -> OpeningToAppend
+                    _ -> OpeningToRead
+                },
+            )
+            false -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Puts the next bytes of the file into volume.text, 512 at most.
+    """
+    read(change volume: Volume) = none {
+        when volume.file.mode {
+            ToRead -> Contents::begin_read(volume)
+            _ -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Puts bytes behind the file. They are safe from a loss of power once save or close has finished.
+    """
+    append(change volume: Volume, bytes: [u8; ..512]) = none {
+        when volume.file.mode {
+            ToAppend -> Contents::begin_append(volume, bytes)
+            _ -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes all that was appended, and the new size.
+    """
+    save(change volume: Volume) = none {
+        when volume.file.mode {
+            ToAppend -> Contents::begin_save(volume, Saving)
+            _ -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Saves the file and closes it.
+    """
+    close(change volume: Volume) = none {
+        when volume.file.mode {
+            ToAppend -> Contents::begin_save(volume, Closing)
+            ToRead -> {
+                _ = Stage::begin(volume, Closing)
+            }
+            Closed -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Goes to a folder whose names read_name gives. The path "" is the outermost one. Opening a file
+    ends the list.
+    """
+    list(change volume: Volume, path: [u8; ..255]) = none {
+        when is_mounted(volume) {
+            true -> Folder::begin_path(volume, path, Listing)
+            false -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Puts the next name of the folder into volume.text, in UTF-8, and what the folder says of it into
+    volume.found. A name of more than 255 bytes or with a line break in it comes as its short one.
+    """
+    read_name(change volume: Volume) = none {
+        when volume.search.is_listing {
+            true -> Folder::begin_name(volume)
+            false -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Counts the free clusters, for count_free_bytes. It reads the whole table: 8 MB on a card of
+    64 GB with clusters of 32 KB.
+    """
+    measure_free(change volume: Volume) = none {
+        when is_mounted(volume) {
+            true -> Growth::begin_count(volume)
+            false -> Stage::refuse(volume)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives in bytes what measure_free has counted last.
+    """
+    count_free_bytes(volume: Volume) = u64 {
+        ((volume.free_clusters as u64) * 512) << volume.shape.shift
+    } $ {
+        public
+    }
+
+    @function """
+    Sets the time that the files get which are made or saved from now on. Without it they get
+    1 January 1980.
+    """
+    set_time(change volume: Volume, seconds: Date::Seconds) = none {
+        volume.now = Stamp::from_seconds(seconds)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a volume is mounted, which a failure of the device ends.
+    """
+    is_mounted(volume: Volume) = bool {
+        volume.shape.kind != NoKind
+    } $ {
+        public
+    }
+
+    forget(change volume: Volume) = none {
+        volume.shape.kind = NoKind
+        volume.shape.notes = 0
+        volume.file.mode = Closed
+        volume.file.is_changed = false
+        volume.search.is_listing = false
+        volume.growth.is_told = false
+        volume.buffer.is_held = false
+        volume.buffer.is_changed = false
+        volume.buffer.asked = NothingAsked
+        volume.job.want = Rested
+    }
+
+    @function """
+    Gives the next step of the job that was begun last. was_done says whether the device did the
+    step before it, and is true for the first one.
+    """
+    take_step(change volume: Volume, was_done: bool) = Step {
+        when was_done {
+            true -> Stage::note_done(volume)
+            false -> {
+                forget(volume)
+
+                ret Over(Failed)
+            }
+        }
+
+        for _ in 1..1000 {
+            when Stage::meet_want(volume) {
+                Some(step) -> ret step
+                Nothing -> volume.job.want = run_stage(volume)
+            }
+        }
+
+        Stage::end_job(volume, Damaged)
+    } $ {
+        public
+    }
+
+    @function """
+    Does what a stage has to do with the block it asked for, and gives what the next one wants.
+    """
+    run_stage(change volume: Volume) = Stage::Want {
+        when volume.job.stage {
+            Rest -> Finish(Finished)
+            FirstBlock -> Mounting::read_first(volume)
+            PartitionStart -> Mounting::read_partition(volume)
+            Notes -> Mounting::read_notes(volume)
+            InFolder -> Folder::look(volume)
+            FolderLink -> Folder::follow(volume)
+            RoomLink -> Making::follow(volume)
+            FileWalk -> Contents::walk(volume)
+            FileLink -> Contents::follow(volume)
+            Piece -> Contents::take_piece(volume)
+            Tail -> Contents::fill_tail(volume)
+            Size -> Contents::write_size(volume)
+            NewEntry -> Making::write_entry(volume)
+            OldEnd -> Making::fill_old_end(volume)
+            Seek -> Growth::seek(volume)
+            Clear -> Growth::clear(volume)
+            NoteUnknown -> Growth::write_unknown(volume)
+            Mark -> Growth::mark(volume)
+            Join -> Growth::join(volume)
+            Count -> Growth::count(volume)
+        }
+    }
+}

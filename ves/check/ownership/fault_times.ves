@@ -1,0 +1,360 @@
+module Check::Ownership::FaultTimes {
+    use Base::Wide
+    use Check::Reactions::Alarms
+    use Check::Reactions::CycleCounters
+    use Check::Ownership::Faulting
+    use Check::Calling::NativeCalls
+    use Check::Reactions::Overruns
+    use Check::Looping::Places
+    use Check::Reactions::Reactors
+    use Check::Reactions::Schedule
+    use Check::Evaluation::Steps
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Image::ChipFacts
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Work
+
+    type Table: record {
+        epoch: u32
+        instant: u32
+        is_current: u32
+        hertz: u64
+    } $ {
+        public
+    }
+
+    core_speed(change work: Work::Tables) = u64 {
+        when work.settings.clock {
+            0 -> ChipFacts::of_module(work, "CoreSpeed", "hertz", NativeCalls::speed_of(work))
+            given -> given
+        }
+    } $ {
+        public
+    }
+
+    prepare(change work: Work::Tables) = none {
+        work.fault_times.hertz = core_speed(work)
+
+        when Steps::are_used(work) {
+            true -> ret
+            false -> none
+        }
+
+        starts_fail = any_start_again(work)
+        has_events = any(work.reactions, (reaction) -> reaction.level != 0)
+        has_timers = any(work.reactions, (reaction) -> reaction.trigger == Tree::on_every)
+
+        when starts_fail and (has_events or has_timers) {
+            true -> work.fault_times.epoch = Schedule::new_time(work)
+            false -> none
+        }
+
+        when any_guarded(work, Tree::on_input) {
+            true -> {
+                work.fault_times.instant = Schedule::new_time(work)
+                work.fault_times.is_current = Schedule::new_time(work)
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    any_start_again(change work: Work::Tables) = bool {
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            when starts_again(work, reaction) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    starts_again(change work: Work::Tables, start: Reactors::Reaction) = bool {
+        when start.trigger == Tree::on_start and is_guarded(work, start) {
+            true -> none
+            false -> ret false
+        }
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+            is_other = reaction.owner == start.owner and reaction.trigger != Tree::on_start
+
+            when is_other and is_guarded(work, reaction) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    any_guarded(change work: Work::Tables, trigger: u64) = bool {
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+            is_wanted = reaction.trigger == trigger and is_from_event(work, reaction)
+
+            when is_wanted and is_guarded(work, reaction) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    is_from_event(change work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        Bounded::clear(work.colours)
+        each(work.ports, (_) -> Bounded::append(work.colours, 0))
+        is_input = reaction.trigger == Tree::on_input and reaction.port != 0
+
+        answer = when is_input and reaction.level == 0 {
+            true -> brings_event(work, reaction.port -% 1)
+            false -> false
+        }
+
+        Bounded::clear(work.colours)
+
+        answer
+    }
+
+    brings_event(change work: Work::Tables, port: u32) = bool {
+        when work.colours[port] {
+            0 -> work.colours[port] = 1
+            _ -> ret false
+        }
+
+        for connection in work.connections {
+            when connection.to == port and sends_event(work, connection.from) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 4096
+    }
+
+    sends_event(change work: Work::Tables, output_port: u32) = bool {
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            sends = any(
+                work.sendings,
+                (sending) -> sending.port == output_port and sending.reaction == reaction.node,
+            )
+
+            is_event = when (sends, reaction.level, reaction.trigger == Tree::on_input) {
+                (false, _, _) -> false
+                (true, 0, true) -> when reaction.port {
+                    0 -> false
+                    port -> brings_event(work, port -% 1)
+                }
+                (true, 0, false) -> false
+                (true, 1..0xFFFF_FFFF, _) -> true
+            }
+
+            when is_event {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 4096
+    }
+
+    is_guarded(change work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        Faulting::can_fault(work, reaction.function) or Overruns::is_watched(work, reaction)
+    } $ {
+        public
+    }
+
+    place(change work: Work::Tables, number: u32) = Terms::Term -> Schedule::due_place(work, number)
+
+    begin(change work: Work::Tables) = none {
+        when work.fault_times.epoch {
+            0 -> none
+            epoch -> {
+                start = Schedule::time_now(work)
+                Places::store(work, place(work, epoch), start)
+            }
+        }
+    } $ {
+        public
+    }
+
+    start_time(change work: Work::Tables) = u32 {
+        when work.fault_times.epoch {
+            0 -> Schedule::time_now(work)
+            epoch -> Places::load(work, place(work, epoch))
+        }
+    } $ {
+        public
+    }
+
+    pass_to(change work: Work::Tables, time: u32) = none {
+        when work.fault_times.instant {
+            0 -> none
+            instant -> {
+                Places::store(work, place(work, instant), time)
+                mark_current(work, 1)
+            }
+        }
+    } $ {
+        public
+    }
+
+    current_mark(change work: Work::Tables) = Terms::Term {
+        var mark: Terms::Term = place(work, work.fault_times.is_current)
+        mark.kind = Types::unsigned_32
+
+        mark
+    }
+
+    mark_current(change work: Work::Tables, value: u32) = none {
+        Places::store(work, current_mark(work), Builder::number(work, value))
+    }
+
+    expire(change work: Work::Tables) = none {
+        when work.fault_times.instant {
+            0 -> none
+            _ -> mark_current(work, 0)
+        }
+    } $ {
+        public
+    }
+
+    open(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        has_time = work.fault_times.instant != 0 and reaction.is_guarded
+
+        when has_time and is_from_event(work, reaction) {
+            true -> none
+            false -> ret
+        }
+
+        is_current = Places::load(work, current_mark(work))
+        is_new = Builder::compare(work, Equal, is_current, Builder::number(work, 0))
+        next = Schedule::open_run(work, is_new)
+        mark_current(work, 1)
+        time = Schedule::time_now(work)
+        Places::store(work, place(work, work.fault_times.instant), time)
+        Builder::jump(work, next)
+        Places::forget_all(work)
+        Builder::start_block(work, next)
+    } $ {
+        public
+    }
+
+    has_count(work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        is_event = reaction.level != 0 and reaction.trigger != Tree::on_every
+
+        is_event and reaction.trigger != Tree::on_start and CycleCounters::has_one(work)
+    }
+
+    note(change work: Work::Tables, reaction: Reactors::Reaction) = u32 {
+        when has_count(work, reaction) {
+            true -> CycleCounters::read(work)
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    minus(change work: Work::Tables, time: u32, passed: u32) = u32 {
+        entry = work.types.list[Types::unsigned_64]
+        var operation: Program::Operation = Builder::ranged(Subtract, entry.low, entry.high)
+        operation.first = time
+        operation.second = passed
+        operation.third = 1
+
+        Builder::pure(work, operation)
+    }
+
+    event_time(change work: Work::Tables, reaction: Reactors::Reaction, count: u32) = u32 {
+        when has_count(work, reaction) {
+            true -> none
+            false -> ret Schedule::time_now(work)
+        }
+
+        cycles = CycleCounters::gone(work, count, CycleCounters::read(work))
+        now = Schedule::time_now(work)
+        entry = work.types.list[Types::unsigned_64]
+        for_microsecond = Builder::number(work, max([work.fault_times.hertz / 1_000_000, 1]))
+
+        whole = Builder::binary(
+            work,
+            DivideUnsigned,
+            cycles,
+            for_microsecond,
+            entry.low,
+            Wide::from_unsigned(0xFFFF_FFFF),
+        )
+
+        thousand = Builder::number(work, 1000)
+        passed = Builder::binary(work, Multiply, whole, thousand, entry.low, entry.high)
+
+        minus(work, now, passed)
+    }
+
+    absolute(change work: Work::Tables, reaction: Reactors::Reaction, count: u32) = u32 {
+        when reaction.level {
+            0 -> none
+            _ -> when reaction.trigger == Tree::on_every {
+                true -> {
+                    due = Places::load(work, Schedule::due_place(work, reaction.due))
+
+                    ret minus(work, due, Builder::number(work, Alarms::period_of(work, reaction)))
+                }
+                false -> ret event_time(work, reaction, count)
+            }
+        }
+
+        when work.fault_times.instant != 0 and is_from_event(work, reaction) {
+            true -> ret Places::load(work, place(work, work.fault_times.instant))
+            false -> none
+        }
+
+        place = Schedule::logical_time(work)
+
+        when Steps::are_used(work) {
+            true -> Places::load(work, Steps::as_steps(place))
+            false -> Places::load(work, place)
+        }
+    }
+
+    is_at_boot(change work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        has_timers = any(
+            work.reactions,
+            (other) -> other.trigger == Tree::on_every and other.level == 0,
+        )
+
+        reaction.level == 0 and not has_timers and not is_from_event(work, reaction)
+    }
+
+    of_instant(change work: Work::Tables, reaction: Reactors::Reaction, count: u32) = u32 {
+        when is_at_boot(work, reaction) {
+            true -> ret Builder::number(work, 0)
+            false -> none
+        }
+
+        time = absolute(work, reaction, count)
+
+        when work.fault_times.epoch {
+            0 -> time
+            epoch -> minus(work, time, Places::load(work, place(work, epoch)))
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,319 @@
+module Check::Reactions::HeldBack {
+    use IR::Builder
+    use IR::Program
+    use Source::Words
+    use Work
+
+    type Step: choice -> u8 {
+        Neither
+        Holds
+        LetsThrough
+    }
+
+    thumb_holds: [u8; 19] = "1011 0110 0111 0010"
+    thumb_lets_through: [u8; 19] = "1011 0110 0110 0010"
+    thumb_sets_level: [u8; 39] = "1111 0011 1000 aaaa 1000 1000 0001 0001"
+    riscv_holds: [u8; 39] = "0011 0000 0000 0100 0111 0000 0111 0011"
+    riscv_lets_through: [u8; 39] = "0011 0000 0000 0100 0110 0000 0111 0011"
+
+    never_held: u8 = 1
+    let_through: u8 = 2
+    held_back: u8 = 4
+
+    most_nested: u32 = 8
+
+    most_rounds: u32 = 16
+
+    state_behind(work: Work::Tables, operation: Program::Operation, state: u8) = u8 {
+        called = Program::called_by(operation)
+        _ = called < length(work.apart.ways_out) or ret state
+
+        when work.apart.ways_out[called] {
+            0 -> state
+            left -> left
+        }
+    }
+
+    leaves_held(work: Work::Tables, operation: Program::Operation) = bool {
+        called = Program::called_by(operation)
+
+        called < length(work.apart.ways_out) and work.apart.ways_out[called] == held_back
+    } $ {
+        public
+    }
+
+    has_step(change work: Work::Tables, held: Program::Function) = bool {
+        for index in 1..held.operation_count {
+            operation = work.program.operations[held.first_operation +% index -% 1]
+
+            when step_of(work, operation) != Neither or state_behind(work, operation, 0) != 0 {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    way_out(change work: Work::Tables, function: u32) = u8 {
+        held = work.program.functions[function]
+        _ = (held.is_done and has_step(work, held)) or ret 0
+
+        at_ends = for index in 1..held.operation_count, reduce found: u8 = 0 {
+            at = held.first_operation +% index -% 1
+
+            when work.program.operations[at].kind {
+                Return -> found | states_at(work, function, at)
+                _ -> found
+            }
+        }
+
+        when (at_ends == held_back, (at_ends & let_through) != 0) {
+            (true, _) -> held_back
+            (false, true) -> let_through
+            (false, false) -> 0
+        }
+    }
+
+    follow_calls(change work: Work::Tables) = none {
+        Bounded::clear(work.apart.ways_out)
+        count = length(work.program.functions)
+        each(1..count, (_) -> Bounded::append(work.apart.ways_out, 0))
+
+        for _ in 1..most_rounds {
+            var has_changed: bool = false
+
+            for function in 1..(count - 1) {
+                left = way_out(work, wrap(function, u32))
+
+                when left == work.apart.ways_out[function] {
+                    true -> none
+                    false -> {
+                        work.apart.ways_out[function] = left
+                        has_changed = true
+                    }
+                }
+            }
+
+            _ = has_changed or ret
+        }
+    } $ {
+        public
+    }
+
+    forget_calls(change work: Work::Tables) = none {
+        Bounded::clear(work.apart.ways_out)
+    } $ {
+        public
+    }
+
+    is_held(change work: Work::Tables, function: u32, at: u32) = bool {
+        holds_at(work, function, at, 0)
+    } $ {
+        public
+    }
+
+    may_be_held(change work: Work::Tables, function: u32, at: u32) = bool {
+        (states_at(work, function, at) & held_back) != 0
+    } $ {
+        public
+    }
+
+    holds(change work: Work::Tables, operation: Program::Operation) = bool {
+        step_of(work, operation) == Holds
+    } $ {
+        public
+    }
+
+    sets_level(change work: Work::Tables, operation: Program::Operation) = bool {
+        operation.kind == Instruction and is_code(work, operation.constant, thumb_sets_level)
+    } $ {
+        public
+    }
+
+    stays_held(change work: Work::Tables, function: u32, from: u32, to: u32) = bool {
+        held = work.program.functions[function]
+        open_states(work, held.block_count)
+        first: u32 = length(work.pending)
+        next = work.program.operations[from].next
+        var found: u8 = walk_from(work, held.block_start, next, held_back, (to, true))
+
+        for _ in 1..100_000_000 {
+            count: u32 = length(work.pending)
+            _ = count > first or ret found == held_back
+            found = found | walk_next(work, held.block_start, (to, true))
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    holds_at(change work: Work::Tables, function: u32, at: u32, level: u32) = bool {
+        found = states_at(work, function, at)
+
+        when found {
+            ^held_back -> ret true
+            _ -> none
+        }
+
+        is_open = (found & let_through) != 0
+
+        when is_open or level >= most_nested {
+            true -> false
+            false -> every_caller_holds(work, function, level +% 1)
+        }
+    } $ {
+        depth 40
+    }
+
+    every_caller_holds(change work: Work::Tables, function: u32, level: u32) = bool {
+        var is_called: bool = false
+
+        for at in 1..(length(work.program.operations) - 1) {
+            when Program::called_by(work.program.operations[at]) == function {
+                true -> {
+                    is_called = true
+                    caller = function_of(work, wrap(at, u32))
+                    _ = holds_at(work, caller, wrap(at, u32), level) or ret false
+                }
+                false -> none
+            }
+        }
+
+        is_called
+    } $ {
+        depth 40
+    }
+
+    function_of(work: Work::Tables, at: u32) = u32 {
+        for number in 1..(length(work.program.functions) - 1) {
+            held = work.program.functions[number]
+
+            when at >= held.first_operation and at -% held.first_operation < held.operation_count {
+                true -> ret wrap(number, u32)
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    states_at(change work: Work::Tables, function: u32, target: u32) = u8 {
+        held = work.program.functions[function]
+        open_states(work, held.block_count)
+        first: u32 = length(work.pending)
+        open_block(work, held.block_start, held.first_block, never_held)
+
+        for _ in 1..100_000_000, reduce found: u8 = 0 {
+            count: u32 = length(work.pending)
+            _ = count > first or ret found
+
+            found | walk_next(work, held.block_start, (target, false))
+        }
+    }
+
+    open_states(change work: Work::Tables, blocks: u32) = none {
+        Bounded::clear(work.apart.ways_in)
+        each(1..blocks, (_) -> Bounded::append(work.apart.ways_in, 0))
+    }
+
+    walk_next(change work: Work::Tables, base: u32, target: (u32, bool)) = u8 {
+        count = length(work.pending)
+        _ = count > 0 or ret 0
+        packed = work.pending[count - 1]
+        Bounded::shorten(work.pending, count - 1)
+
+        walk_from(work, base, work.program.blocks[packed >> 3].first, wrap(packed & 7, u8), target)
+    }
+
+    walk_from(
+        change work: Work::Tables,
+        base: u32,
+        first: u32,
+        given: u8,
+        target: (u32, bool),
+    ) = u8 {
+        (wanted, is_one_part) = target
+        var state: u8 = given
+        var at: u32 = first
+
+        for _ in 1..100_000_000 {
+            _ = at != wanted or ret state
+            _ = at != 0 or ret 0
+
+            operation = work.program.operations[at]
+
+            when step_of(work, operation) {
+                Holds -> when is_one_part {
+                    true -> none
+                    false -> state = held_back
+                }
+                LetsThrough -> state = let_through
+                Neither -> state = state_behind(work, operation, state)
+            }
+
+            when operation.kind {
+                Jump -> {
+                    open_block(work, base, operation.first, state)
+
+                    ret 0
+                }
+                Branch -> {
+                    open_block(work, base, operation.second, state)
+                    open_block(work, base, operation.third, state)
+
+                    ret 0
+                }
+                _ -> at = operation.next
+            }
+        }
+
+        0
+    }
+
+    open_block(change work: Work::Tables, base: u32, block: u32, state: u8) = none {
+        seen = work.apart.ways_in[block -% base]
+
+        when seen & state {
+            0 -> {
+                work.apart.ways_in[block -% base] = seen | state
+                Bounded::append(work.pending, (block << 3) | state)
+            }
+            _ -> none
+        }
+    }
+
+    step_of(change work: Work::Tables, operation: Program::Operation) = Step {
+        _ = operation.kind == Instruction or ret Neither
+        code = operation.constant
+        _ = not is_code(work, code, thumb_holds) or ret Holds
+        _ = not is_code(work, code, riscv_holds) or ret Holds
+        _ = not is_code(work, code, thumb_lets_through) or ret LetsThrough
+        _ = not is_code(work, code, riscv_lets_through) or ret LetsThrough
+        _ = is_code(work, code, thumb_sets_level) or ret Neither
+
+        when lifts_level(work, operation) {
+            true -> LetsThrough
+            false -> Holds
+        }
+    }
+
+    is_code(change work: Work::Tables, code: u64, wanted: [u8; ..64]) = bool {
+        code == Words::add_text(work.words, wanted)
+    }
+
+    lifts_level(work: Work::Tables, operation: Program::Operation) = bool {
+        for index in 1..operation.second {
+            given = Builder::source_of(work, work.program.operands[operation.first +% index -% 1])
+            held = work.program.operations[given]
+
+            when held.kind == Constant and held.constant == 0 {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+}

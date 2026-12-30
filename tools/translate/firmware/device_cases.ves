@@ -1,0 +1,223 @@
+module Translate::Firmware::DeviceCases {
+    use Translate::Reading::BasicTypes
+    use Translate::Reading::BitFields
+    use Translate::Reading::CTypes
+    use Translate::Firmware::Devices
+    use Translate::Firmware::DeviceWriter
+    use Translate::Firmware::DriverWriter
+    use Translate::Writing::Output
+    use Translate::Comparison::Pretending
+    use Translate::Store
+    use Translate::Writing::TypeWriter
+
+    type Spot: record {
+        ves: DriverWriter::Path
+        c: DriverWriter::Path
+        level: u32
+    }
+
+    add_reader(change path: DriverWriter::Path, store: Store::Table, c_type: u32) = none {
+        when CTypes::basic_of(store, c_type) {
+            ^BasicTypes::truth_type -> DriverWriter::add_text(path, "COMPARE_U8(")
+            ^BasicTypes::u8_type -> DriverWriter::add_text(path, "COMPARE_U8(")
+            ^BasicTypes::i8_type -> DriverWriter::add_text(path, "COMPARE_I8(")
+            ^BasicTypes::u16_type -> DriverWriter::add_text(path, "COMPARE_U16(")
+            ^BasicTypes::i16_type -> DriverWriter::add_text(path, "COMPARE_I16(")
+            ^BasicTypes::i32_type -> DriverWriter::add_text(path, "COMPARE_I32(")
+            ^BasicTypes::u64_type -> DriverWriter::add_text(path, "COMPARE_U64(")
+            ^BasicTypes::i64_type -> DriverWriter::add_text(path, "COMPARE_I64(")
+            ^BasicTypes::f32_type -> DriverWriter::add_text(path, "COMPARE_F32(")
+            ^BasicTypes::f64_type -> DriverWriter::add_text(path, "COMPARE_F64(")
+            _ -> DriverWriter::add_text(path, "COMPARE_U32(")
+        }
+    }
+
+    leaf_path(
+        store: Store::Table,
+        spot: Spot,
+        c_type: u32,
+        side: DriverWriter::Side,
+    ) = DriverWriter::Path {
+        when side {
+            InVes -> ret spot.ves
+            InC -> none
+        }
+
+        var path: DriverWriter::Path = Bounded()
+        add_reader(path, store, c_type)
+        each(spot.c, (letter) -> DriverWriter::add_text(path, [letter]))
+        DriverWriter::add_text(path, ")")
+
+        path
+    }
+
+    walk_list(
+        change store: Store::Table,
+        spot: Spot,
+        held: Store::CType,
+        work: DriverWriter::Work,
+        side: DriverWriter::Side,
+    ) = none {
+        var inner: Spot = spot
+        inner.level = spot.level +| 1
+
+        when side {
+            InVes -> DriverWriter::begin_places(store, inner.ves, held.count, side, spot.level)
+            InC -> {
+                var unread: DriverWriter::Path = Bounded()
+                DriverWriter::begin_places(store, unread, held.count, side, spot.level)
+                DriverWriter::add_text(inner.c, " + place_")
+                DriverWriter::add_number(inner.c, spot.level)
+                DriverWriter::add_text(inner.c, " * ")
+                DriverWriter::add_number(inner.c, CTypes::size_of(store, held.item))
+                DriverWriter::add_text(inner.c, "u")
+            }
+        }
+
+        walk(store, inner, held.item, work, side)
+        Output::write(store, "\}\n")
+    } $ {
+        depth 64
+    }
+
+    write_bits(
+        change store: Store::Table,
+        spot: Spot,
+        part: Store::Field,
+        work: DriverWriter::Work,
+    ) = none {
+        var path: DriverWriter::Path = Bounded("COMPARE_BITS(")
+        each(spot.c, (letter) -> DriverWriter::add_text(path, [letter]))
+        DriverWriter::add_text(path, ", ")
+        DriverWriter::add_number(path, part.front % 8)
+        DriverWriter::add_text(path, ", ")
+        DriverWriter::add_number(path, part.width)
+        DriverWriter::add_text(path, ")")
+        DriverWriter::walk(store, path, part.c_type, work, InC, 0)
+    }
+
+    walk_part(
+        change store: Store::Table,
+        spot: Spot,
+        part: Store::Field,
+        work: DriverWriter::Work,
+        side: DriverWriter::Side,
+    ) = none {
+        is_masked = BitFields::needs_mask(store, part)
+
+        when (part.width, side, work) {
+            (0, _, _) -> walk(store, spot, part.c_type, work, side)
+            (_, InC, _) if part.width != 0 -> write_bits(store, spot, part, work)
+            (_, InVes, Draws) if part.width != 0 and is_masked -> DriverWriter::write_masked_draw(
+                store,
+                spot.ves,
+                part,
+            )
+            _ -> walk(store, spot, part.c_type, work, side)
+        }
+    } $ {
+        depth 64
+    }
+
+    walk_fields(
+        change store: Store::Table,
+        spot: Spot,
+        record_number: u32,
+        work: DriverWriter::Work,
+        side: DriverWriter::Side,
+    ) = none {
+        _ = for _ in 1..131_072, reduce field: u32 = store.records[record_number].first_field {
+            when field {
+                0 -> ret
+                _ -> none
+            }
+
+            part = store.fields[field]
+
+            is_known = (not part.is_bits and not part.has_gap and
+                not Devices::is_reserved(store, field))
+
+            when TypeWriter::is_plain(store, part.c_type) and is_known {
+                true -> {
+                    var inner: Spot = spot
+                    DriverWriter::add_text(inner.ves, ".")
+                    DriverWriter::add_word(inner.ves, store, part.name)
+                    DriverWriter::add_text(inner.c, " + ")
+                    DriverWriter::add_number(inner.c, part.offset)
+                    DriverWriter::add_text(inner.c, "u")
+                    walk_part(store, inner, part, work, side)
+                }
+                false -> none
+            }
+
+            part.next
+        }
+    } $ {
+        depth 64
+    }
+
+    walk(
+        change store: Store::Table,
+        spot: Spot,
+        c_type: u32,
+        work: DriverWriter::Work,
+        side: DriverWriter::Side,
+    ) = none {
+        held = store.types[c_type]
+
+        when held.kind {
+            ListType -> walk_list(store, spot, held, work, side)
+            RecordType -> walk_fields(store, spot, held.record_number, work, side)
+            _ -> {
+                path = leaf_path(store, spot, c_type, side)
+                DriverWriter::walk(store, path, c_type, work, side, 0)
+            }
+        }
+    } $ {
+        depth 64
+    }
+
+    write_values(
+        change store: Store::Table,
+        function: u32,
+        work: DriverWriter::Work,
+        side: DriverWriter::Side,
+    ) = none {
+        for number in Pretending::list_all(store, function) {
+            device = store.devices[number]
+            var spot: Spot = Spot { ves = Bounded(), c = Bounded(), level = 0 }
+            DriverWriter::add_word(spot.ves, store, store.symbols[device.symbol].name)
+            DriverWriter::add_number(spot.c, wrap(device.address, u32))
+            DriverWriter::add_text(spot.c, "u")
+            walk_fields(store, spot, device.record_number, work, side)
+        }
+    } $ {
+        public
+    }
+
+    write_lending(change store: Store::Table) = none {
+        for number in 1..(length(store.devices) - 1) {
+            device = store.devices[number]
+            Output::write(store, "compare_lend(")
+            Output::write_number(store, device.address)
+            Output::write(store, "u, ")
+            Output::write_number(store, Devices::size_of(store, number as u32))
+            Output::write(store, "u);\n")
+        }
+    } $ {
+        public
+    }
+
+    write_argument(change store: Store::Table, device: u32, side: DriverWriter::Side) = none {
+        when side {
+            InVes -> DeviceWriter::write_name(store, device)
+            InC -> {
+                Output::write(store, "(void *)")
+                Output::write_number(store, store.devices[device].address)
+                Output::write(store, "u")
+            }
+        }
+    } $ {
+        public
+    }
+}

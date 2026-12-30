@@ -1,0 +1,688 @@
+@module """
+A serial port over the USB cable. Output waits in a ring of 4096 bytes until a program on the host
+opens the port. When the ring is full, the oldest lines give way, so a program never waits for the
+host, and the host reads how many are lost. Input waits in a ring of 256 bytes, and the host waits
+while it is full. Opening and closing the port at 1200 baud starts the USB loader of the chip, which
+shows the drive RP2350.
+
+The interrupt of the port alone talks to the host and to the controller. A program only writes into
+one ring and reads from the other, and then asks for that interrupt.
+"""
+module USBSerial {
+    use USBOutput
+
+    input_size: usize = 256
+    packet_size: usize = 64
+
+    arriving: [u8; 256] $ {
+        zeroed
+    }
+
+    @doc """
+    Speed, stop bits, parity and width, as the host sets them. A USB cable needs none of them. The
+    speed takes the first word, and the others a byte each of the second.
+    """
+    line_settings: [u32; 2] $ {
+        zeroed
+    }
+
+    state: [u32; 15] $ {
+        zeroed
+    }
+
+    @doc """
+    The numbers of the words in state.
+    """
+    start_stage: usize = 0
+
+    new_address: usize = 1
+    is_configured: usize = 2
+    is_opened: usize = 3
+    answer_place: usize = 4
+    answer_left: usize = 5
+    answer_ends_short: usize = 6
+    answer_is_odd: usize = 7
+    awaited: usize = 8
+    input_read: usize = 9
+    input_written: usize = 10
+    sends_odd: usize = 11
+    receives_odd: usize = 12
+    in_flight: usize = 13
+
+    @doc """
+    Whether serve runs.
+    """
+    is_serving: usize = 14
+
+    @doc """
+    The stages of the start: a program has begun it, and the controller is on.
+    """
+    is_starting: usize = 1
+
+    is_on: usize = 2
+
+    @doc """
+    What endpoint 0 waits for: nothing, the end of an answer, the settings of the port, or the size
+    of a block, which the network card has fixed.
+    """
+    awaits_nothing: usize = 0
+
+    awaits_answer: usize = 1
+    awaits_settings: usize = 2
+    awaits_size: usize = 3
+
+    get(slot: usize) = usize -> Native::load_word(bits(ref state, usize) +% (slot *% 4))
+
+    put(slot: usize, value: usize) = none {
+        Native::store_word(bits(ref state, usize) +% (slot *% 4), value)
+    }
+
+    flip(slot: usize) = bool {
+        old = get(slot)
+        put(slot, old ^ 1)
+
+        old != 0
+    }
+
+    copy_bytes(from: usize, to: usize, count: usize) = none {
+        for index in 1..count {
+            Native::store_byte(to +% index -% 1, Native::load_byte(from +% index -% 1))
+        }
+    }
+
+    @function """
+    Sends the next packet of an answer on endpoint 0.
+    """
+    send_part() = none {
+        size = min([get(answer_left), packet_size])
+        copy_bytes(get(answer_place), USBBus::control_buffer, size)
+        put(answer_place, get(answer_place) +% size)
+        put(answer_left, get(answer_left) -% size)
+        USBBus::send(USBBus::control_in, size, flip(answer_is_odd))
+    }
+
+    @function """
+    Begins an answer. When it is shorter than what the host asked for and fills its last packet, an
+    empty packet ends it.
+    """
+    answer(place: usize, size: usize, wanted: usize) = none {
+        count = min([size, wanted])
+        put(answer_place, place)
+        put(answer_left, count)
+        ends_short = count < wanted and count % packet_size == 0 and count != 0
+
+        put(
+            answer_ends_short,
+            when ends_short {
+                true -> 1
+                false -> 0
+            },
+        )
+
+        put(awaited, awaits_answer)
+        send_part()
+    }
+
+    @function """
+    Tells the host that a request without an answer is done.
+    """
+    agree() = none {
+        put(awaited, awaits_nothing)
+        USBBus::send(USBBus::control_in, 0, true)
+    }
+
+    go_on_answering() = none {
+        address = get(new_address)
+
+        when address {
+            0 -> none
+            _ -> {
+                put(new_address, 0)
+                USBBus::set_address(address)
+            }
+        }
+
+        when get(awaited) {
+            ^awaits_answer -> none
+            _ -> ret
+        }
+
+        when (get(answer_left), get(answer_ends_short)) {
+            (0, 0) -> {
+                put(awaited, awaits_nothing)
+                USBBus::receive(USBBus::control_out, true)
+            }
+            (0, 1..0xFFFF_FFFF) -> {
+                put(answer_ends_short, 0)
+                send_part()
+            }
+            (1..0xFFFF_FFFF, _) -> send_part()
+        }
+    }
+
+    take_settings() = none {
+        when get(awaited) {
+            ^awaits_settings -> {
+                size = min([USBBus::size_of(USBBus::control_out), 7])
+                copy_bytes(USBBus::control_buffer, bits(ref line_settings, usize), size)
+                agree()
+            }
+            ^awaits_size -> agree()
+            _ -> none
+        }
+    }
+
+    speed() = usize -> Native::load_word(bits(ref line_settings, usize))
+
+    open_or_close(opens: usize) = none {
+        was_open = get(is_opened)
+        put(is_opened, opens)
+        agree()
+
+        when was_open == 0 and opens != 0 {
+            true -> USBOutput::begin_anew()
+            false -> none
+        }
+
+        when was_open != 0 and opens == 0 and speed() == 1200 {
+            true -> USBLoader::start()
+            false -> none
+        }
+    }
+
+    configure() = none {
+        put(is_configured, 1)
+        put(is_opened, 0)
+        put(sends_odd, 0)
+        put(receives_odd, 0)
+        put(in_flight, 0)
+        USBBus::open_endpoints()
+
+        when USBWords::has_network {
+            true -> USBNetwork::forget_host()
+            false -> none
+        }
+
+        USBBus::receive(USBBus::serial_out, flip(receives_odd))
+        agree()
+    }
+
+    @function """
+    Lets a packet of the log leave once more. An empty one leaves because a full one came before it.
+    """
+    take_packet_back(size: usize) = none {
+        USBOutput::refill_packet(size)
+
+        put(
+            in_flight,
+            when size {
+                0 -> 2
+                _ -> 0
+            },
+        )
+    }
+
+    @function """
+    Starts the count of even and odd packets of one endpoint again, as the host asks after an error.
+    A packet that it has not taken leaves once more.
+    """
+    begin_again(endpoint: usize) = none {
+        when endpoint {
+            0x82 -> {
+                put(sends_odd, 0)
+
+                when get(in_flight) & 1 {
+                    0 -> none
+                    _ -> take_packet_back(USBBus::size_of(USBBus::serial_in))
+                }
+            }
+            0x02 -> {
+                put(receives_odd, get(receives_odd) & 2)
+
+                when get(receives_odd) {
+                    0 -> USBBus::receive(USBBus::serial_out, flip(receives_odd))
+                    _ -> none
+                }
+            }
+            _ -> none
+        }
+    }
+
+    zeros: [u8; 2] = [0, 0]
+    ones: [u8; 1] = [1]
+
+    describe(wanted: usize, most: usize) = none {
+        (place, size) = USBWords::find(wanted)
+
+        when size {
+            0 -> USBBus::refuse()
+            _ -> answer(place, size, most)
+        }
+    }
+
+    @function """
+    Carries out a request. The low half of its first word holds the kind and the number, and the
+    high half a value. The high half of the second word says how many bytes follow or are wanted.
+    """
+    take_request() = none {
+        (first, second) = USBBus::take_request()
+        value = first >> 16
+        most = second >> 16
+        put(new_address, 0)
+        put(answer_is_odd, 1)
+        put(awaited, awaits_nothing)
+        is_for_card = (first & 0x1F) == 1 and (second & 0xFE) == 2
+
+        when USBWords::has_network and is_for_card {
+            true -> {
+                take_card_request(first & 0xFFFF, value, most)
+
+                ret
+            }
+            false -> none
+        }
+
+        when first & 0xFFFF {
+            0x0680 -> describe(value, most)
+            0x0681 -> describe(value, most)
+            0x0500 -> {
+                put(new_address, value & 0x7F)
+                agree()
+            }
+            0x0900 -> configure()
+            0x0880 -> answer(bits(ref ones, usize), get(is_configured), most)
+            0x0080..0x0082 -> answer(bits(ref zeros, usize), 2, most)
+            0x0A81 -> answer(bits(ref zeros, usize), 1, most)
+            0x0100..0x0101 -> agree()
+            0x0102 -> {
+                begin_again(second & 0xFF)
+
+                when USBWords::has_network {
+                    true -> USBNetwork::begin_again(second & 0xFF)
+                    false -> none
+                }
+
+                agree()
+            }
+            0x0300..0x0302 -> agree()
+            0x0B01 -> agree()
+            0x2021 -> {
+                put(awaited, awaits_settings)
+                USBBus::receive(USBBus::control_out, true)
+            }
+            0x21A1 -> answer(bits(ref line_settings, usize), 7, most)
+            0x2221 -> open_or_close(value & 1)
+            0x2321 -> agree()
+            _ -> USBBus::refuse()
+        }
+    }
+
+    @function """
+    Carries out a request for the interfaces 2 and 3, which belong to the network card.
+    """
+    take_card_request(request: usize, value: usize, wanted: usize) = none {
+        when request {
+            0x0B01 -> {
+                USBNetwork::switch(value)
+                agree()
+            }
+            0x8621 -> {
+                put(awaited, awaits_size)
+                USBBus::receive(USBBus::control_out, true)
+            }
+            0x4321 -> agree()
+            0x0081 -> answer(bits(ref zeros, usize), 2, wanted)
+            _ -> {
+                (place, size) = USBNetwork::find(request)
+
+                when size {
+                    0 -> USBBus::refuse()
+                    _ -> answer(place, size, wanted)
+                }
+            }
+        }
+    }
+
+    @function """
+    Sends the next bytes of the output ring, when the port is open and the last packet has left. A
+    packet of 64 bytes with nothing behind it is followed by an empty one, or the host would wait
+    for more.
+    """
+    send_output() = none {
+        waits = get(in_flight)
+
+        when get(is_opened) == 0 or (waits & 1) != 0 {
+            true -> ret
+            false -> none
+        }
+
+        count = USBOutput::fill_packet()
+
+        when count == 0 and waits == 0 {
+            true -> ret
+            false -> none
+        }
+
+        stage: usize = when count {
+            ^packet_size -> 3
+            _ -> 1
+        }
+
+        USBBus::prepare_packet(USBBus::serial_in, count, get(sends_odd) != 0)
+        _ = FrameEnds::has_time() or ret
+        held = Native::hold_interrupts()
+
+        when FrameEnds::is_in_time() {
+            true -> {
+                put(in_flight, stage)
+                put(sends_odd, get(sends_odd) ^ 1)
+                USBOutput::end_packet()
+                USBBus::release(USBBus::serial_in)
+                FrameEnds::note_sent()
+            }
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+    }
+
+    take_input() = none {
+        size = min([USBBus::size_of(USBBus::serial_out), packet_size])
+
+        for index in 1..size {
+            count = get(input_written)
+            byte = Native::load_byte(USBBus::receiving_buffer +% index -% 1)
+
+            when HostLink::takes(byte) {
+                true -> none
+                false -> {
+                    Native::store_byte(bits(ref arriving, usize) +% (count % input_size), byte)
+                    put(input_written, count +% 1)
+                }
+            }
+        }
+
+        put(receives_odd, get(receives_odd) | 2)
+    }
+
+    @function """
+    Lets the host send again once the ring has room for a whole packet. Bit 1 of receives_odd says
+    that the host waits.
+    """
+    ask_for_input() = none {
+        held = get(receives_odd)
+        count = get(input_written) -% get(input_read)
+        has_room = count <= input_size -% packet_size
+
+        when (held & 2) != 0 and has_room {
+            true -> {
+                put(receives_odd, (held & 1) ^ 1)
+                USBBus::receive(USBBus::serial_out, (held & 1) != 0)
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Takes the endpoints whose packets are done, and notes in the same step that the log may send the
+    next one.
+    """
+    note_done() = usize {
+        held = Native::hold_interrupts()
+        done = USBBus::take_done()
+
+        when done & 0x10 {
+            0 -> none
+            _ -> put(in_flight, get(in_flight) & 2)
+        }
+
+        _ = Native::let_interrupts(held)
+
+        done
+    }
+
+    take_done() = none {
+        done = note_done()
+
+        when done & 1 {
+            0 -> none
+            _ -> go_on_answering()
+        }
+
+        when done & 2 {
+            0 -> none
+            _ -> take_settings()
+        }
+
+        when done & 0x20 {
+            0 -> none
+            _ -> take_input()
+        }
+
+        when USBWords::has_network {
+            true -> USBNetwork::take_done(done)
+            false -> none
+        }
+    }
+
+    forget_host() = none {
+        when USBWords::has_network {
+            true -> USBNetwork::forget_host()
+            false -> none
+        }
+
+        put(new_address, 0)
+        put(is_configured, 0)
+        put(is_opened, 0)
+        put(awaited, awaits_nothing)
+        put(in_flight, 0)
+        USBBus::take_reset()
+        FrameEnds::begin_anew()
+        BusRest::begin()
+    }
+
+    @function """
+    Does what the bus asks for, and sends what waits. The interrupt of the USB controller calls it,
+    and so does a program that has ended and only waits.
+    """
+    serve() = none {
+        when get(start_stage) {
+            ^is_on -> none
+            _ -> ret
+        }
+
+        put(is_serving, 1)
+        events = USBBus::events()
+        BusRest::watch(events)
+        FrameEnds::watch(events)
+
+        when events & USBBus::packet_done {
+            0 -> none
+            _ -> take_done()
+        }
+
+        when events & USBBus::bus_reset {
+            0 -> none
+            _ -> forget_host()
+        }
+
+        when events & USBBus::request_came {
+            0 -> none
+            _ -> take_request()
+        }
+
+        ask_for_input()
+        send_output()
+
+        when USBWords::has_network {
+            true -> USBNetwork::go_on()
+            false -> none
+        }
+
+        put(is_serving, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Does the work of the interrupt of the port in its place. It gives false in a reaction that has
+    cut the interrupt in the middle of its work, since nothing can leave before that goes on.
+    """
+    serve_in_its_place() = bool {
+        _ = get(is_serving) == 0 or ret false
+        LineSwitches::turn_off(Lines::usb)
+        serve()
+        LineSwitches::turn_on(Lines::usb)
+
+        true
+    }
+
+    @function """
+    Goes on with the port at the end of the program, whatever the fault or the call that ended it
+    has cut. Interrupts are held from here on.
+    """
+    take_over() = none {
+        when get(start_stage) {
+            0 -> ret
+            ^is_starting -> {
+                put(start_stage, 0)
+                start()
+            }
+            _ -> USBBus::join_bus()
+        }
+
+        put(is_serving, 0)
+        USBOutput::drop_torn_lines()
+    }
+
+    @function """
+    Lets the interrupt of the port look for work.
+    """
+    ask() = none -> Pending::set(Lines::usb)
+
+    claim_start() = bool {
+        held = Native::hold_interrupts()
+        is_first = get(start_stage) == 0
+
+        when is_first {
+            true -> put(start_stage, is_starting)
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+
+        is_first
+    }
+
+    @function """
+    Connects the board to the bus, once. The clocks take some time, and interrupts come meanwhile.
+    """
+    start() = none {
+        when get(start_stage) == 0 and claim_start() {
+            true -> {
+                USBBus::start()
+                put(start_stage, is_on)
+                USBBus::join_bus()
+                ask()
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a program on the host has the port open, once start, a write or a read has started
+    it.
+    """
+    is_open() = bool {
+        get(is_opened) != 0
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether output waits for the host.
+    """
+    has_output() = bool {
+        USBOutput::has_any() or (get(in_flight) & 1) != 0
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a byte to the output of a port that has started.
+    """
+    append(byte: u8) = none {
+        USBOutput::add_loose(byte)
+        ask()
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a byte to the output.
+    """
+    write(byte: u8) = none {
+        start()
+        append(byte)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a line of the log, whose bytes lie at an address. Nothing lands between them.
+    """
+    write_line(from: usize, count: usize) = none {
+        start()
+
+        found = USBOutput::begin_line(count)
+
+        place = when found {
+            Some(start) -> start
+            Nothing -> ret
+        }
+
+        USBOutput::copy_line(from, place, count)
+        USBOutput::end_line(place, count)
+        ask()
+    }
+
+    @function """
+    Takes the oldest byte of the input that has not been read.
+    """
+    take_byte() = Maybe<u8> {
+        held = Native::hold_interrupts()
+        count = get(input_read)
+
+        found: Maybe<u8> = when get(input_written) -% count {
+            0 -> Nothing
+            _ -> {
+                put(input_read, count +% 1)
+                Some(Native::load_byte(bits(ref arriving, usize) +% (count % input_size)))
+            }
+        }
+
+        _ = Native::let_interrupts(held)
+
+        found
+    }
+
+    @function """
+    Gives the next byte that the host sent. The first call connects the board, as the first write
+    does.
+    """
+    read() = Maybe<u8> {
+        start()
+        found = take_byte()
+
+        when found {
+            Some(_) -> ask()
+            Nothing -> none
+        }
+
+        found
+    } $ {
+        public
+    }
+}

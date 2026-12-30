@@ -1,0 +1,414 @@
+module Trace::Reading {
+    use Linux::Handles
+    use Trace::Traces
+
+    peek(change trace: Traces::Table) = u8 {
+        when trace.taken < length(trace.letters) {
+            true -> ret trace.letters[trace.taken]
+            false -> none
+        }
+
+        Bounded::clear(trace.letters)
+        trace.taken = 0
+        _ = Handles::read(trace.file, trace.letters, 65_536)
+
+        when length(trace.letters) {
+            0 -> 0
+            _ -> trace.letters[0]
+        }
+    } $ {
+        public
+    }
+
+    step(change trace: Traces::Table) = none {
+        trace.taken = trace.taken +| 1
+    } $ {
+        public
+    }
+
+    read_more(change trace: Traces::Table) = bool {
+        when trace.is_between {
+            true -> ret false
+            false -> none
+        }
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            when peek(trace) {
+                0x20 -> step(trace)
+                0x0D -> step(trace)
+                0x0A -> {
+                    step(trace)
+                    trace.line = trace.line +| 1
+
+                    when peek(trace) {
+                        0x20 -> none
+                        _ -> {
+                            trace.is_between = true
+
+                            ret false
+                        }
+                    }
+                }
+                0x00 -> {
+                    trace.is_between = true
+
+                    ret false
+                }
+                _ -> ret true
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    read_word(change trace: Traces::Table) = Bounded<u8, 16> {
+        var list: Bounded<u8, 16> = Bounded()
+
+        for _ in 1..64 {
+            letter = peek(trace)
+
+            when letter {
+                0x61..0x7A -> {
+                    step(trace)
+
+                    when length(list) < 16 {
+                        true -> Bounded::append(list, letter)
+                        false -> trace.is_broken = true
+                    }
+                }
+                _ -> ret list
+            }
+        }
+
+        list
+    } $ {
+        public
+    }
+
+    is_word(change trace: Traces::Table, wanted: [u8; ..16]) = bool {
+        found = read_word(trace)
+
+        length(found) == length(wanted) and all(zip(found, wanted), ((one, two)) -> one == two)
+    } $ {
+        public
+    }
+
+    read_number(change trace: Traces::Table) = u64 {
+        when read_more(trace) {
+            true -> read_digits(trace, 20)
+            false -> {
+                trace.is_broken = true
+                0
+            }
+        }
+    } $ {
+        public
+    }
+
+    read_handle(change trace: Traces::Table) = none {
+        when trace.has_handle {
+            true -> ret
+            false -> none
+        }
+
+        trace.record_handle = read_number(trace)
+        trace.has_handle = true
+    } $ {
+        public
+    }
+
+    read_digits(change trace: Traces::Table, most: u32) = u64 {
+        var count: u32 = 0
+
+        total = for _ in 1..most, reduce total: u64 = 0 {
+            letter = peek(trace)
+
+            when letter {
+                0x30..0x39 -> {
+                    step(trace)
+                    count = count +| 1
+                    (total *| 10) +| (letter - 0x30)
+                }
+                _ -> total
+            }
+        }
+
+        when count {
+            0 -> trace.is_broken = true
+            _ -> none
+        }
+
+        total
+    }
+
+    read_time(change trace: Traces::Table) = u64 {
+        seconds = read_digits(trace, 10)
+
+        when peek(trace) {
+            0x2E -> step(trace)
+            _ -> ret seconds *| 1_000_000_000
+        }
+
+        rest = for unit in Traces::units, reduce rest: u64 = 0 {
+            letter = peek(trace)
+
+            when letter {
+                0x30..0x39 -> {
+                    step(trace)
+                    rest +| (unit *| (letter - 0x30))
+                }
+                _ -> rest
+            }
+        }
+
+        (seconds *| 1_000_000_000) +| rest
+    }
+
+    parse_hex_digit(letter: u8) = Maybe<u8> {
+        when letter {
+            0x30..0x39 -> Some(letter - 0x30)
+            0x61..0x66 -> Some(letter - 0x57)
+            0x41..0x46 -> Some(letter - 0x37)
+            _ -> Nothing
+        }
+    }
+
+    read_hex_digit(change trace: Traces::Table) = u8 {
+        when parse_hex_digit(peek(trace)) {
+            Some(value) -> {
+                step(trace)
+                value
+            }
+            Nothing -> {
+                trace.is_broken = true
+                0
+            }
+        }
+    }
+
+    read_escaped(change trace: Traces::Table) = u8 {
+        letter = peek(trace)
+        step(trace)
+
+        when letter {
+            0x30 -> 0x00
+            0x6E -> 0x0A
+            0x72 -> 0x0D
+            0x74 -> 0x09
+            0x22 -> 0x22
+            0x5C -> 0x5C
+            0x78 -> {
+                high = read_hex_digit(trace)
+                low = read_hex_digit(trace)
+                (high << 4) | low
+            }
+            _ -> {
+                trace.is_broken = true
+                0
+            }
+        }
+    }
+
+    read_piece(change trace: Traces::Table) = bool {
+        Bounded::clear(trace.piece)
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            when trace.is_in_text {
+                true -> take_letter(trace)
+                false -> {
+                    is_text = read_more(trace) and peek(trace) == 0x22
+
+                    when is_text {
+                        true -> {
+                            step(trace)
+                            trace.is_in_text = true
+                        }
+                        false -> ret length(trace.piece) > 0
+                    }
+                }
+            }
+
+            when length(trace.piece) >= 4096 or trace.is_broken {
+                true -> ret not trace.is_broken
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    read_text(change trace: Traces::Table) = bool {
+        Bounded::clear(trace.piece)
+
+        when read_more(trace) and peek(trace) == 0x22 {
+            true -> step(trace)
+            false -> ret false
+        }
+
+        trace.is_in_text = true
+
+        for _ in 1..20_000 {
+            when trace.is_in_text and not trace.is_broken {
+                true -> take_letter(trace)
+                false -> ret not trace.is_broken
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    take_letter(change trace: Traces::Table) = none {
+        letter = peek(trace)
+
+        when letter {
+            0x22 -> {
+                step(trace)
+                trace.is_in_text = false
+            }
+            0x5C -> {
+                step(trace)
+                add_letter(trace, read_escaped(trace))
+            }
+            0x00 -> trace.is_broken = true
+            0x0A -> trace.is_broken = true
+            _ -> {
+                step(trace)
+                add_letter(trace, letter)
+            }
+        }
+    }
+
+    add_letter(change trace: Traces::Table, letter: u8) = none {
+        when length(trace.piece) < 4096 {
+            true -> Bounded::append(trace.piece, letter)
+            false -> trace.is_broken = true
+        }
+    }
+
+    read_end(change trace: Traces::Table) = Traces::End {
+        when read_more(trace) {
+            true -> none
+            false -> ret Cut
+        }
+
+        when peek(trace) {
+            0x73 -> {
+                _ = read_word(trace)
+                Signal(wrap(read_number(trace), u8))
+            }
+            _ -> Code(wrap(read_number(trace), u8))
+        }
+    }
+
+    look(change trace: Traces::Table) = none {
+        when trace.has_record {
+            true -> ret
+            false -> none
+        }
+
+        pass_empty(trace)
+        trace.is_between = false
+        trace.has_record = true
+        trace.record_line = trace.line +| 1
+        Bounded::clear(trace.name)
+
+        when peek(trace) {
+            0x00 -> trace.is_between = true
+            _ -> {
+                trace.time = read_time(trace)
+
+                when read_more(trace) {
+                    true -> trace.name = read_word(trace)
+                    false -> trace.is_broken = true
+                }
+
+                when length(trace.name) == 3 and trace.name[0] == 0x65 {
+                    true -> trace.end = read_end(trace)
+                    false -> none
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    pass_empty(change trace: Traces::Table) = none {
+        for _ in 1..9_223_372_036_854_775_807 {
+            when peek(trace) {
+                0x0A -> {
+                    step(trace)
+                    trace.line = trace.line +| 1
+                }
+                0x0D -> step(trace)
+                0x20 -> step(trace)
+                0x23 -> pass_line(trace)
+                _ -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    pass_line(change trace: Traces::Table) = none {
+        for _ in 1..9_223_372_036_854_775_807 {
+            when peek(trace) {
+                0x0A -> ret
+                0x00 -> ret
+                _ -> step(trace)
+            }
+        }
+    }
+
+    drop(change trace: Traces::Table) = none {
+        for _ in 1..9_223_372_036_854_775_807 {
+            when read_piece(trace) {
+                true -> none
+                false -> when read_more(trace) {
+                    true -> step(trace)
+                    false -> {
+                        trace.has_record = false
+                        trace.has_handle = false
+
+                        ret
+                    }
+                }
+            }
+
+            when trace.is_broken {
+                true -> ret
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    read_result(change trace: Traces::Table) = Maybe<i64> {
+        when read_more(trace) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        how = read_word(trace)
+        value = wrap(read_number(trace), i64)
+
+        when length(how) == 5 and how[0] == 0x67 {
+            true -> Some(value)
+            false -> when length(how) == 5 and how[0] == 0x66 {
+                true -> Some(0 -% value)
+                false -> {
+                    trace.is_broken = true
+                    Nothing
+                }
+            }
+        }
+    } $ {
+        public
+    }
+}

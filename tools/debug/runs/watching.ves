@@ -1,0 +1,692 @@
+module Debug::Runs::Watching {
+    use Debug::Engine
+    use Debug::Data::Lengths
+    use Debug::Target::Memory
+    use Debug::Symbols::Names
+    use Debug::Symbols::Naming
+    use Debug::Data::Showing
+    use Debug::State
+    use Debug::Stopping::Stops
+    use Debug::Data::Values
+    use Live::Telling::Sending
+    use Live::Session
+    use LSP::Desk
+    use LSP::Protocol::JSON
+    use LSP::Protocol::Page
+
+    second: u64 = 1_000_000_000
+
+    most_a_second: u32 = 60
+
+    usual_rate: u32 = 10
+
+    room: u32 = 120
+
+    is_inside(watch: State::Watch, range: State::Range) = bool {
+        (Naming::is_behind(watch.line, watch.column, range.line, range.column) and
+            Naming::is_behind(range.end_line, range.end_column, watch.line, watch.column))
+    }
+
+    find_local_around(debug: State::Table, watch: State::Watch, file: u32) = Maybe<u32> {
+        rows = Names::count_rows(debug.names, Names::local_table)
+
+        for index in 1..rows, reduce best: Maybe<u32> = Nothing {
+            row = index -| 1
+            range = Names::get_range(debug.names, Names::local_table, row, 6)
+            is_there = range.file == file and is_inside(watch, range)
+
+            when is_there and Naming::begins(debug, Names::local_table, row, watch.name) {
+                true -> {
+                    is_closer = when best {
+                        Some(other) -> {
+                            old = Names::get_range(debug.names, Names::local_table, other, 6)
+                            Naming::is_behind(range.line, range.column, old.line, old.column)
+                        }
+                        Nothing -> true
+                    }
+
+                    when is_closer {
+                        true -> Some(row)
+                        false -> best
+                    }
+                }
+                false -> best
+            }
+        }
+    }
+
+    find_declared_value(debug: State::Table, range: State::Range) = Maybe<u32> {
+        for index in 1..Names::count_rows(debug.names, Names::value_table) {
+            row = index -| 1
+            place = Names::get_range(debug.names, Names::value_table, row, 7)
+            is_line = place.file == range.file and place.line == range.line
+
+            when is_line and place.column == range.column {
+                true -> ret Some(row)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    find_reactor(debug: State::Table, file: u32, line: u32) = u32 {
+        for index in (1..
+            Names::count_rows(debug.names, Names::reactor_table)), reduce owner: u32 = 0 {
+            row = index -| 1
+            head = Names::get_range(debug.names, Names::reactor_table, row, 3)
+
+            when head.file == file and head.line <= line {
+                true -> Names::get_word(debug.names, Names::reactor_table, row, 0)
+                false -> owner
+            }
+        }
+    }
+
+    find_value_of_owner(debug: State::Table, watch: State::Watch, owner: u32) = Maybe<(u32, u32)> {
+        for index in 1..Names::count_rows(debug.names, Names::value_table) {
+            row = index -| 1
+            is_owned = Names::get_word(debug.names, Names::value_table, row, 6) == owner
+
+            size = when is_owned and owner != 0 {
+                true -> Naming::ends_with_own_name(debug, row, watch.name)
+                false -> 0
+            }
+
+            when size {
+                0 -> none
+                _ -> ret Some((row, size))
+            }
+        }
+
+        Nothing
+    }
+
+    find_local(debug: State::Table, watch: State::Watch) = Maybe<u32> {
+        for index in 1..Names::count_rows(debug.names, Names::local_table) {
+            row = index -| 1
+
+            when Naming::begins(debug, Names::local_table, row, watch.name) {
+                true -> ret Some(row)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    keep_value(change watch: State::Watch, row: u32, size: u32) = none {
+        watch.target = Kept
+        watch.row = row
+        watch.size = size
+    }
+
+    keep_local(change watch: State::Watch, debug: State::Table, row: u32) = none {
+        watch.target = Local
+        watch.row = row
+        watch.size = Names::get_word(debug.names, Names::local_table, row, 1)
+    }
+
+    find_near(change watch: State::Watch, debug: State::Table) = none {
+        file = when Stops::find_file(debug.names, watch.path) {
+            Some(found) -> found
+            Nothing -> ret
+        }
+
+        when find_local_around(debug, watch, file) {
+            Some(row) -> {
+                range = Names::get_range(debug.names, Names::local_table, row, 6)
+
+                when find_declared_value(debug, range) {
+                    Some(value) -> {
+                        size = Names::get_word(debug.names, Names::local_table, row, 1)
+                        keep_value(watch, value, size)
+                    }
+                    Nothing -> keep_local(watch, debug, row)
+                }
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when find_value_of_owner(debug, watch, find_reactor(debug, file, watch.line)) {
+            Some((row, size)) -> keep_value(watch, row, size)
+            Nothing -> none
+        }
+    }
+
+    find_target(change watch: State::Watch, debug: State::Table) = none {
+        watch.target = Unknown
+
+        when watch.has_place {
+            true -> find_near(watch, debug)
+            false -> none
+        }
+
+        when watch.target {
+            Unknown -> none
+            _ -> ret
+        }
+
+        when Naming::find_value(debug, watch.name) {
+            Some((row, size)) -> {
+                keep_value(watch, row, size)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when find_local(debug, watch) {
+            Some(row) -> keep_local(watch, debug, row)
+            Nothing -> none
+        }
+    }
+
+    find_all(change debug: State::Table) = none {
+        for index in 1..length(debug.watches) {
+            var watch: State::Watch = debug.watches[index -| 1]
+
+            when debug.has_names {
+                true -> find_target(watch, debug)
+                false -> watch.target = Unknown
+            }
+
+            debug.watches[index -| 1] = watch
+        }
+    } $ {
+        public
+    }
+
+    hold_in_frame(
+        change debug: State::Table,
+        watch: State::Watch,
+        frame: State::Frame,
+    ) = Maybe<State::Handle> {
+        placed = debug.names.placed[frame.function]
+
+        for back in 1..(placed.last_local -| placed.first_local) {
+            row = placed.last_local -| back
+
+            is_it = Naming::begins(debug, Names::local_table, row, watch.name)
+
+            when is_it and Naming::is_visible(debug, frame, row) {
+                true -> ret Naming::hold_local(debug, frame, row)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    hold_in_frames(change debug: State::Table, watch: State::Watch) = Maybe<State::Handle> {
+        when debug.phase {
+            Stands -> none
+            _ -> ret Nothing
+        }
+
+        wanted = Names::get_word(debug.names, Names::local_table, watch.row, 2)
+
+        for number in 1..length(debug.frames) {
+            frame = debug.frames[number -| 1]
+            placed = debug.names.placed[frame.function]
+            function = Names::get_word(debug.names, Names::function_table, placed.row, 2)
+
+            when function == wanted {
+                true -> when hold_in_frame(debug, watch, frame) {
+                    Some(found) -> ret Some(found)
+                    Nothing -> none
+                }
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    look_up(change debug: State::Table, watch: State::Watch) = Naming::Answer {
+        root = when watch.target {
+            Kept -> Naming::hold_current(debug, watch.row)
+            Local -> when hold_in_frames(debug, watch) {
+                Some(found) -> found
+                Nothing -> ret Fails(NotHere)
+            }
+            Unknown -> ret Fails(NotHere)
+        }
+
+        found = Naming::follow(debug, root, watch.name, watch.size)
+
+        when found {
+            Holds(held) -> when watch.wants_length {
+                true -> Lengths::hold_length(debug, held)
+                false -> found
+            }
+            Fails(_) -> found
+        }
+    }
+
+    say_missing(change debug: State::Table, watch: State::Watch, problem: Naming::Problem) = none {
+        Bounded::clear(debug.text)
+
+        when watch.target {
+            Unknown -> {
+                Values::say(debug, "this program has no such name")
+
+                ret
+            }
+            _ -> none
+        }
+
+        when (watch.target, problem) {
+            (Local, NotHere) -> {
+                Values::say(debug, "exists only inside ")
+                wanted = Names::get_word(debug.names, Names::local_table, watch.row, 2)
+
+                for index in 1..Names::count_rows(debug.names, Names::function_table) {
+                    row = index -| 1
+
+                    when Names::get_word(debug.names, Names::function_table, row, 2) == wanted {
+                        true -> {
+                            Values::say_name(debug, Names::function_table, row)
+
+                            ret
+                        }
+                        false -> none
+                    }
+                }
+            }
+            _ -> Values::say(debug, Showing::explain_problem(problem))
+        }
+    }
+
+    say(change debug: State::Table, watch: State::Watch) = bool {
+        when debug.phase {
+            Joining -> {
+                Bounded::clear(debug.text)
+                Values::say(debug, "the program on the board has not answered yet")
+
+                ret false
+            }
+            Off -> {
+                Bounded::clear(debug.text)
+                Values::say(debug, "no program runs")
+
+                ret false
+            }
+            _ -> none
+        }
+
+        when look_up(debug, watch) {
+            Holds(held) -> {
+                Bounded::clear(debug.text)
+                Naming::write(debug, held, room)
+                true
+            }
+            Fails(problem) -> {
+                say_missing(debug, watch, problem)
+                false
+            }
+        }
+    }
+
+    make_mark(debug: State::Table, is_there: bool) = u64 {
+        start: u64 = when is_there {
+            true -> 0xCBF2_9CE4_8422_2325
+            false -> 0x9E37_79B9_7F4A_7C15
+        }
+
+        reduce(debug.text, start, (total, letter) -> (total ^ letter) *% 0x100_0000_01B3)
+    }
+
+    write_state(change desk: Desk::Table, debug: State::Table, is_there: bool) = none {
+        when is_there {
+            true -> Showing::write_letters(desk, debug, "text")
+            false -> Showing::write_letters(desk, debug, "missing")
+        }
+    }
+
+    tell(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        is_forced: bool,
+    ) = none {
+        now = Linux::time_now()
+
+        count = for index in 1..length(debug.watches), reduce count: u32 = 0 {
+            watch = debug.watches[index -| 1]
+
+            when is_forced or watch.due <= now {
+                true -> count +| tell_one(desk, session, debug, index -| 1, now, is_forced, count)
+                false -> count
+            }
+        }
+
+        when count {
+            0 -> none
+            _ -> {
+                Page::close_list(desk.page)
+                Sending::finish(desk.page, session)
+            }
+        }
+
+        plan_look(debug)
+    } $ {
+        public
+    }
+
+    tell_one(
+        change desk: Desk::Table,
+        session: Session::Table,
+        change debug: State::Table,
+        index: usize,
+        now: u64,
+        is_forced: bool,
+        told: u32,
+    ) = u32 {
+        var watch: State::Watch = debug.watches[index]
+        is_there = say(debug, watch)
+        seen = make_mark(debug, is_there)
+        is_told = is_forced or seen != watch.seen or now -| watch.told >= second
+        watch.due = now +| watch.period
+        watch.seen = seen
+
+        when is_told {
+            true -> watch.told = now
+            false -> none
+        }
+
+        debug.watches[index] = watch
+
+        when is_told {
+            true -> none
+            false -> ret 0
+        }
+
+        when told {
+            0 -> {
+                Sending::start_event(desk.page, "watch")
+                Sending::write_time(desk.page, Session::now(session))
+                Page::name(desk.page, "values")
+                Page::open_list(desk.page)
+            }
+            _ -> none
+        }
+
+        Page::open_object(desk.page)
+        Page::name(desk.page, "watch")
+        Page::number(desk.page, watch.number)
+        write_state(desk, debug, is_there)
+        Page::close_object(desk.page)
+
+        1
+    }
+
+    plan_look(change debug: State::Table) = none {
+        debug.next_look = for watch in debug.watches, reduce next: u64 = u64::high {
+            min([next, watch.due])
+        }
+    } $ {
+        public
+    }
+
+    find_watch(debug: State::Table, number: u32) = Maybe<usize> {
+        for (index, watch) in enumerate(debug.watches) {
+            when watch.number == number {
+                true -> ret Some(index)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    take_letters(desk: Desk::Table, node: u32, change list: Bounded<u8, 252>) = bool {
+        held = desk.json.nodes[node]
+
+        when held.kind == LettersValue and held.count > 0 and held.count <= 252 {
+            true -> none
+            false -> ret false
+        }
+
+        for at in 0..(held.count - 1) {
+            when length(list) < 252 {
+                true -> Bounded::append(list, desk.json.letters[held.start + at])
+                false -> none
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    empty_watch: State::Watch = State::Watch {
+        number = 0,
+        name = Bounded(),
+        wants_length = false,
+        path = Bounded(),
+        line = 0,
+        column = 0,
+        has_place = false,
+        target = Unknown,
+        row = 0,
+        size = 0,
+        period = 0,
+        due = 0,
+        told = 0,
+        seen = 0,
+    }
+
+    take_name(change desk: Desk::Table, change watch: State::Watch, params: u32) = bool {
+        is_named = take_letters(desk, JSON::child(desk.json, params, "name"), watch.name)
+
+        when Lengths::take_inner_name(watch.name) {
+            Some(inner) -> {
+                watch.name = inner
+                watch.wants_length = true
+            }
+            Nothing -> none
+        }
+
+        is_named
+    }
+
+    take_place(change desk: Desk::Table, change watch: State::Watch, params: u32) = none {
+        place = JSON::child(desk.json, params, "place")
+        watch.has_place = take_letters(desk, JSON::child(desk.json, place, "file"), watch.path)
+        start = JSON::child(desk.json, place, "start")
+        watch.line = JSON::number(desk.json, JSON::child(desk.json, start, "line"))
+        watch.column = JSON::number(desk.json, JSON::child(desk.json, start, "column"))
+    }
+
+    find_period(desk: Desk::Table, params: u32) = u64 {
+        rate = when JSON::number(desk.json, JSON::child(desk.json, params, "rate")) {
+            0 -> usual_rate
+            given -> min([given, most_a_second])
+        }
+
+        second / max([rate, 1])
+    }
+
+    add(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        params: u32,
+    ) = none {
+        id = desk.id
+        var watch: State::Watch = empty_watch
+        is_named = take_name(desk, watch, params)
+        _ = (is_named and debug.has_names) or ret refuse_early(desk, session, is_named)
+        take_place(desk, watch, params)
+        watch.period = find_period(desk, params)
+        find_target(watch, debug)
+
+        when watch.target == Unknown or length(debug.watches) >= State::most_watches {
+            true -> {
+                sentence = "this program has no such name"
+                Sending::refuse(desk.page, session, id, NoSuchThing, sentence)
+
+                ret
+            }
+            false -> none
+        }
+
+        debug.last_watch = debug.last_watch +% 1
+        watch.number = debug.last_watch
+
+        when Engine::is_going(debug) and debug.way == Remote {
+            true -> none
+            false -> Memory::forget(debug)
+        }
+
+        write_answer(desk, session, debug, id, watch)
+        Bounded::append(debug.watches, watch)
+        plan_look(debug)
+    } $ {
+        public
+    }
+
+    refuse_early(change desk: Desk::Table, change session: Session::Table, is_named: bool) = none {
+        id = desk.id
+
+        when is_named {
+            true -> Sending::refuse(
+                desk.page,
+                session,
+                id,
+                NotNow,
+                "the program was not built with keeps_values",
+            )
+            false -> Sending::refuse(
+                desk.page,
+                session,
+                id,
+                BadParameters,
+                "watch needs a name of at most 252 letters",
+            )
+        }
+    }
+
+    write_answer(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        id: Bounded<u8, 4096>,
+        watch: State::Watch,
+    ) = none {
+        Sending::start_answer(desk.page, id)
+        Page::name(desk.page, "watch")
+        Page::number(desk.page, watch.number)
+        Sending::write_time(desk.page, Session::now(session))
+        Page::name(desk.page, "value")
+        Page::open_object(desk.page)
+        write_name(desk, debug, watch)
+        is_far = Engine::is_going(debug) and debug.way == Remote
+
+        when is_far {
+            true -> {
+                Page::name(desk.page, "missing")
+                Page::sentence(desk.page, "comes with the first event")
+            }
+            false -> {
+                is_there = say(debug, watch)
+                write_state(desk, debug, is_there)
+            }
+        }
+
+        range = when watch.target {
+            Kept -> Names::get_range(debug.names, Names::value_table, watch.row, 7)
+            _ -> Names::get_range(debug.names, Names::local_table, watch.row, 6)
+        }
+
+        Showing::write_place(desk, debug, range)
+        Page::close_object(desk.page)
+        Sending::finish(desk.page, session)
+    }
+
+    write_name(change desk: Desk::Table, change debug: State::Table, watch: State::Watch) = none {
+        table = when watch.target {
+            Kept -> Names::value_table
+            _ -> Names::local_table
+        }
+
+        Bounded::clear(debug.text)
+
+        when watch.wants_length {
+            true -> Values::say(debug, "length(")
+            false -> none
+        }
+
+        Values::say_name(debug, table, watch.row)
+
+        for at in watch.size..(length(watch.name) - 1) {
+            when length(debug.text) < 60_000 {
+                true -> Bounded::append(debug.text, watch.name[at])
+                false -> none
+            }
+        }
+
+        when watch.wants_length {
+            true -> Values::say(debug, ")")
+            false -> none
+        }
+
+        Showing::write_letters(desk, debug, "name")
+
+        when debug.phase {
+            Off -> ret
+            _ -> none
+        }
+
+        is_far = Engine::is_going(debug) and debug.way == Remote
+
+        when is_far or watch.wants_length or watch.size < length(watch.name) {
+            true -> ret
+            false -> none
+        }
+
+        field: u32 = when watch.target {
+            Kept -> 2
+            _ -> 3
+        }
+
+        kind = Names::get_word(debug.names, table, watch.row, field)
+        Showing::write_entry(desk, debug, "type", Names::type_table, kind)
+    }
+
+    remove(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        params: u32,
+    ) = none {
+        id = desk.id
+        number = JSON::number(desk.json, JSON::child(desk.json, params, "watch"))
+
+        index = when find_watch(debug, number) {
+            Some(found) -> found
+            Nothing -> {
+                Sending::refuse(desk.page, session, id, NoSuchThing, "there is no such watch")
+
+                ret
+            }
+        }
+
+        for place in (index +| 1)..(length(debug.watches) - 1) {
+            debug.watches[place - 1] = debug.watches[place]
+        }
+
+        size = length(debug.watches)
+        Bounded::shorten(debug.watches, size -| 1)
+        plan_look(debug)
+        Sending::start_answer(desk.page, id)
+        Page::name(desk.page, "watch")
+        Page::number(desk.page, number)
+        Sending::finish(desk.page, session)
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,358 @@
+module Figures::Pages::Givens {
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Work
+
+    type Given: record {
+        high: u64
+        is_open: bool
+    } $ {
+        public
+    }
+
+    type Table: record {
+        list: Bounded<Given, 1_000_000>
+        starts: Bounded<u32, 65_536>
+        sites: Bounded<u32, 1_000_000>
+        opened: Bounded<u32, 65_536>
+        opened_before: usize
+        is_settled: bool
+    } $ {
+        public
+    }
+
+    unknown: u64 = u64::high
+    first_negative: u64 = 0x8000_0000_0000_0000
+    most_turns: u32 = 24
+    most_steps: u32 = 8
+
+    open(change work: Work::Tables, function: u32) = none {
+        when function != 0 and length(work.givens.opened) < 65_536 {
+            true -> Bounded::append(work.givens.opened, function)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    is_valid(work: Work::Tables) = bool {
+        work.givens.is_settled and length(work.givens.opened) == work.givens.opened_before
+    } $ {
+        public
+    }
+
+    has_room(work: Work::Tables) = bool {
+        parameters = for held in work.program.functions, reduce total: u64 = 0 {
+            total +| held.parameter_count
+        }
+
+        length(work.program.functions) <= 65_536 and parameters <= 1_000_000
+    }
+
+    read(change work: Work::Tables) = none {
+        Bounded::clear(work.givens.list)
+        Bounded::clear(work.givens.starts)
+        Bounded::clear(work.givens.sites)
+        work.givens.is_settled = false
+
+        when work.figures.timing.is_known and has_room(work) {
+            true -> none
+            false -> ret
+        }
+
+        for number in 0..(length(work.program.functions) - 1) {
+            Bounded::append(work.givens.starts, length(work.givens.list))
+            note_function(work, number)
+        }
+
+        open(work, work.schedule)
+        open(work, work.image.fault_function)
+        each(work.image.vectors, (vector) -> open(work, vector.function))
+        each(work.givens.opened, (function) -> open_all(work, function))
+        work.givens.opened_before = length(work.givens.opened)
+        work.givens.is_settled = settle(work)
+    } $ {
+        public
+    }
+
+    note_function(change work: Work::Tables, number: usize) = none {
+        held = work.program.functions[number]
+
+        for index in 1..held.operation_count {
+            at = held.first_operation +% index -% 1
+            operation = work.program.operations[at]
+
+            when operation.kind {
+                Parameter -> {
+                    Bounded::append(work.givens.list, Given { high = 0, is_open = false })
+                    work.program.operations[at].second = length(work.givens.list)
+                }
+                Call -> Bounded::append(work.givens.sites, at)
+                Native -> open(work, operation.third)
+                Instruction -> open(work, operation.third)
+                _ -> none
+            }
+        }
+    }
+
+    open_all(change work: Work::Tables, function: u32) = none {
+        for index in 1..parameters_of(work, function) {
+            work.givens.list[work.givens.starts[function] +% index -% 1].is_open = true
+        }
+    }
+
+    parameters_of(work: Work::Tables, function: u32) = u32 {
+        first = work.givens.starts[function]
+
+        end: u32 = when function + 1 < length(work.givens.starts) {
+            true -> work.givens.starts[function + 1]
+            false -> length(work.givens.list)
+        }
+
+        end -| first
+    }
+
+    settle(change work: Work::Tables) = bool {
+        for _ in 1..most_turns {
+            var has_grown: bool = false
+
+            for site in work.givens.sites {
+                call = work.program.operations[site]
+                has_grown = take_call(work, call) or has_grown
+            }
+
+            when has_grown {
+                true -> none
+                false -> ret true
+            }
+        }
+
+        false
+    }
+
+    take_call(change work: Work::Tables, call: Program::Operation) = bool {
+        called = wrap(call.constant, u32)
+        wanted = parameters_of(work, called)
+
+        for index in 1..min([call.second, wanted]), reduce has_grown: bool = false {
+            place = work.givens.starts[called] +% index -% 1
+            high = highest(work, work.program.operands[call.first +% index -% 1], 0)
+
+            when high > work.givens.list[place].high {
+                true -> {
+                    work.givens.list[place].high = high
+                    true
+                }
+                false -> has_grown
+            }
+        }
+    }
+
+    of_parameter(work: Work::Tables, held: Program::Operation) = u64 {
+        when held.second != 0 and held.second <= length(work.givens.list) {
+            true -> none
+            false -> ret unknown
+        }
+
+        given = work.givens.list[held.second - 1]
+
+        when given.is_open {
+            true -> unknown
+            false -> given.high
+        }
+    }
+
+    highest(work: Work::Tables, value: u32, steps: u32) = u64 {
+        held = work.program.operations[value]
+
+        when held.is_float {
+            true -> ret unknown
+            false -> none
+        }
+
+        own: u64 = when held.negative and held.high >= first_negative {
+            true -> 0
+            false -> held.high
+        }
+
+        when steps < most_steps {
+            true -> min([own, by_kind(work, held, steps + 1)])
+            false -> own
+        }
+    } $ {
+        public
+        depth 16
+    }
+
+    whole_of(width: u8) = u64 {
+        when width {
+            1 -> 0xFF
+            2 -> 0xFFFF
+            4 -> 0xFFFF_FFFF
+            _ -> u64::high
+        }
+    } $ {
+        public
+    }
+
+    before_a_cut(work: Work::Tables, value: u32, steps: u32) = u64 {
+        source = work.program.operations[Builder::source_of(work, value)]
+
+        when source.kind == Add and not has_sign(work, source) and steps < most_steps {
+            true -> ret (highest(work, source.first, steps + 1) +|
+                highest(work, source.second, steps + 1))
+            false -> none
+        }
+
+        bound = highest(work, value, steps)
+
+        when bound >= whole_of(source.width) {
+            true -> bound +| 1
+            false -> bound
+        }
+    } $ {
+        public
+        depth 16
+    }
+
+    has_sign(work: Work::Tables, held: Program::Operation) = bool {
+        (held.negative or work.program.operations[held.first].negative or
+            work.program.operations[held.second].negative)
+    }
+
+    needs_sign(work: Work::Tables, held: Program::Operation) = bool {
+        when held.kind {
+            Add -> held.third != 0 and has_sign(work, held)
+            Multiply -> has_sign(work, held)
+            DivideUnsigned -> work.program.operations[held.first].negative
+            RemainderUnsigned -> work.program.operations[held.first].negative
+            ShiftRight -> work.program.operations[held.first].negative
+            AndBits -> has_sign(work, held)
+            _ -> false
+        }
+    }
+
+    by_kind(work: Work::Tables, held: Program::Operation, steps: u32) = u64 {
+        when needs_sign(work, held) {
+            true -> ret unknown
+            false -> none
+        }
+
+        when held.kind {
+            Constant -> held.constant
+            Parameter -> of_parameter(work, held)
+            Known -> highest(work, held.first, steps)
+            Merge -> of_merge(work, held, steps)
+            Select -> of_choice(work, held, steps)
+            Add -> highest(work, held.first, steps) +| highest(work, held.second, steps)
+            Subtract -> when held.third == 0 and not work.program.operations[held.second].negative {
+                true -> {
+                    least = work.program.operations[held.second].low
+                    before_a_cut(work, held.first, steps) -| least
+                }
+                false -> unknown
+            }
+            Multiply -> highest(work, held.first, steps) *| highest(work, held.second, steps)
+            DivideUnsigned -> {
+                divisor = work.program.operations[held.second].low
+                highest(work, held.first, steps) / max([divisor, 1])
+            }
+            RemainderUnsigned -> highest(work, held.first, steps)
+            ShiftRight -> {
+                distance = work.program.operations[held.second].low
+
+                when distance {
+                    0..63 -> highest(work, held.first, steps) >> distance
+                    _ -> unknown
+                }
+            }
+            AndBits -> min([highest(work, held.first, steps), highest(work, held.second, steps)])
+            _ -> unknown
+        }
+    } $ {
+        depth 16
+    }
+
+    is_same(work: Work::Tables, left: u32, right: u32) = bool {
+        left_source = Builder::source_of(work, left)
+        right_source = Builder::source_of(work, right)
+        first = work.program.operations[left_source]
+        second = work.program.operations[right_source]
+        both_fixed = first.kind == Constant and second.kind == Constant
+
+        left_source == right_source or (both_fixed and first.constant == second.constant)
+    }
+
+    takes_smaller(work: Work::Tables, held: Program::Operation) = bool {
+        test = work.program.operations[Builder::source_of(work, held.first)]
+
+        when test.kind == Compare {
+            true -> none
+            false -> ret false
+        }
+
+        in_order = is_same(work, test.first, held.second) and is_same(work, test.second, held.third)
+        turned = is_same(work, test.first, held.third) and is_same(work, test.second, held.second)
+
+        when test.condition {
+            Below -> in_order
+            BelowOrEqual -> in_order
+            Less -> in_order
+            LessOrEqual -> in_order
+            Above -> turned
+            AboveOrEqual -> turned
+            Greater -> turned
+            GreaterOrEqual -> turned
+            _ -> false
+        }
+    }
+
+    held_sum(work: Work::Tables, held: Program::Operation, steps: u32) = u64 {
+        test = work.program.operations[Builder::source_of(work, held.first)]
+        sum = work.program.operations[Builder::source_of(work, held.third)]
+
+        is_overflow = (test.kind == Compare and test.condition == Below and sum.kind == Add and
+            is_same(work, test.first, held.third) and
+            (is_same(work, test.second, sum.first) or is_same(work, test.second, sum.second)))
+
+        when is_overflow and not has_sign(work, sum) {
+            true -> none
+            false -> ret unknown
+        }
+
+        whole = highest(work, sum.first, steps) +| highest(work, sum.second, steps)
+
+        when whole < whole_of(sum.width) {
+            true -> whole
+            false -> unknown
+        }
+    } $ {
+        depth 16
+    }
+
+    of_choice(work: Work::Tables, held: Program::Operation, steps: u32) = u64 {
+        when_true = highest(work, held.second, steps)
+        when_false = highest(work, held.third, steps)
+
+        when takes_smaller(work, held) {
+            true -> min([when_true, when_false])
+            false -> min([max([when_true, when_false]), held_sum(work, held, steps)])
+        }
+    } $ {
+        depth 16
+    }
+
+    of_merge(work: Work::Tables, held: Program::Operation, steps: u32) = u64 {
+        for way in 1..held.second, reduce most: u64 = 0 {
+            place = held.first +% ((way -% 1) *% 2)
+
+            when work.program.operands[place] {
+                0 -> most
+                _ -> max([most, highest(work, work.program.operands[place +% 1], steps)])
+            }
+        }
+    } $ {
+        depth 16
+    }
+}

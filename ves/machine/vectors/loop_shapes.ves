@@ -1,0 +1,379 @@
+module Machine::Vectors::LoopShapes {
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorReasons
+    use Work
+
+    type CountedLoop: record {
+        header: u32
+        before: u32
+        latch: u32
+        test: u32
+        after: u32
+        counter: u32
+        next: u32
+        start: u32
+        limit: u32
+        includes_limit: bool
+        ends_on_equal: bool
+        node: u32
+    } $ {
+        public
+    }
+
+    empty: CountedLoop = CountedLoop {
+        header = 0,
+        before = 0,
+        latch = 0,
+        test = 0,
+        after = 0,
+        counter = 0,
+        next = 0,
+        start = 0,
+        limit = 0,
+        includes_limit = false,
+        ends_on_equal = false,
+        node = 0,
+    } $ {
+        public
+    }
+
+    most_blocks: u32 = 64
+
+    is_inside(work: Work::Tables, block: u32) = bool {
+        index = Shape::block_index(work, block)
+
+        index < length(work.vectors.inside) and work.vectors.inside[index]
+    } $ {
+        public
+    }
+
+    is_made_inside(work: Work::Tables, operation: u32) = bool {
+        index = Shape::index_of(work, operation)
+        is_old = index < length(work.shape.values)
+
+        (is_old and work.shape.values[index].home != 0 and
+            is_inside(work, work.shape.values[index].home))
+    } $ {
+        public
+    }
+
+    latch_of(work: Work::Tables, header: u32) = u32 {
+        held = work.shape.places[Shape::block_index(work, header)]
+
+        (_, found) = for _ in 1..held.way_count, reduce state: (u32, u32) = (held.ways, 0) {
+            (at, latch) = state
+            way = work.shape.ways[at]
+            from = work.shape.places[Shape::block_index(work, way.from)]
+
+            when from.first >= held.first {
+                true -> (way.next, way.from)
+                false -> (way.next, latch)
+            }
+        }
+
+        found
+    } $ {
+        public
+    }
+
+    entry_of(work: Work::Tables, header: u32, latch: u32) = u32 {
+        held = work.shape.places[Shape::block_index(work, header)]
+
+        when held.way_count {
+            2 -> none
+            _ -> ret 0
+        }
+
+        first = work.shape.ways[held.ways]
+        second = work.shape.ways[first.next]
+
+        when first.from == latch {
+            true -> second.from
+            false -> first.from
+        }
+    }
+
+    enter(change work: Work::Tables, block: u32) = none {
+        index = Shape::block_index(work, block)
+
+        when work.vectors.inside[index] {
+            true -> none
+            false -> {
+                work.vectors.inside[index] = true
+                Bounded::append(work.shape.pending, block)
+            }
+        }
+    }
+
+    mark_blocks(change work: Work::Tables, header: u32, latch: u32) = bool {
+        Bounded::clear(work.vectors.inside)
+        each(1..work.shape.block_count, (_) -> Bounded::append(work.vectors.inside, false))
+        Bounded::clear(work.shape.pending)
+        work.vectors.inside[Shape::block_index(work, header)] = true
+        enter(work, latch)
+
+        for _ in 1..most_blocks {
+            count = length(work.shape.pending)
+
+            when count {
+                0 -> ret true
+                _ -> none
+            }
+
+            block = work.shape.pending[count - 1]
+            Bounded::shorten(work.shape.pending, count - 1)
+            held = work.shape.places[Shape::block_index(work, block)]
+
+            _ = for _ in 1..held.way_count, reduce at: u32 = held.ways {
+                way = work.shape.ways[at]
+                enter(work, way.from)
+                way.next
+            }
+        }
+
+        false
+    }
+
+    list_blocks(change work: Work::Tables) = none {
+        Bounded::clear(work.vectors.region)
+
+        for index in 0..(length(work.shape.order) - 1) {
+            block = work.shape.order[index]
+
+            when is_inside(work, block) {
+                true -> Bounded::append(work.vectors.region, block)
+                false -> none
+            }
+        }
+    }
+
+    runs_forward(work: Work::Tables, header: u32) = bool {
+        for index in 0..(length(work.vectors.region) - 1) {
+            block = work.vectors.region[index]
+            held = work.shape.places[Shape::block_index(work, block)]
+            is_forward = block == header or comes_forward(work, held)
+
+            when is_forward {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    comes_forward(work: Work::Tables, held: Shape::Place) = bool {
+        _ = for _ in 1..held.way_count, reduce at: u32 = held.ways {
+            way = work.shape.ways[at]
+            from = work.shape.places[Shape::block_index(work, way.from)]
+
+            when from.first < held.first {
+                true -> way.next
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    count_exits(work: Work::Tables) = usize {
+        count(work.vectors.region, (block) -> leaves(work, block))
+    }
+
+    leaves(work: Work::Tables, block: u32) = bool {
+        end = work.program.operations[work.program.blocks[block].last]
+
+        when end.kind {
+            Jump -> not is_inside(work, end.first)
+            Branch -> not (is_inside(work, end.second) and is_inside(work, end.third))
+            _ -> true
+        }
+    }
+
+    find(change work: Work::Tables, header: u32) = CountedLoop {
+        var shape: CountedLoop = empty
+        shape.header = header
+        shape.latch = latch_of(work, header)
+        shape.before = entry_of(work, header, shape.latch)
+        shape.node = work.program.operations[work.program.blocks[header].last].node
+        is_marked = shape.before != 0 and mark_blocks(work, header, shape.latch)
+
+        when is_marked {
+            true -> list_blocks(work)
+            false -> {
+                VectorReasons::refuse(work, IsTooLarge, shape.node)
+
+                ret shape
+            }
+        }
+
+        when runs_forward(work, header) {
+            true -> none
+            false -> {
+                VectorReasons::refuse(work, HoldsLoop, shape.node)
+
+                ret shape
+            }
+        }
+
+        find_test(work, shape)
+        entry = work.program.operations[work.program.blocks[shape.before].last]
+
+        when entry.kind {
+            Jump -> none
+            _ -> VectorReasons::refuse(work, UnknownCount, shape.node)
+        }
+
+        shape
+    } $ {
+        public
+    }
+
+    find_test(change work: Work::Tables, change shape: CountedLoop) = none {
+        shape.test = when shape.latch == shape.header {
+            true -> shape.header
+            false -> test_block(work, shape)
+        }
+
+        end = work.program.operations[work.program.blocks[shape.test].last]
+        shape.node = end.node
+        is_plain = end.kind == Branch and leaves(work, shape.test)
+
+        when is_plain and count_exits(work) == 1 {
+            true -> none
+            false -> {
+                VectorReasons::refuse(work, EndsEarly, shape.node)
+
+                ret
+            }
+        }
+
+        stays = is_inside(work, end.second)
+
+        shape.after = when stays {
+            true -> end.third
+            false -> end.second
+        }
+
+        read_test(work, shape, Builder::source_of(work, end.first), stays)
+    }
+
+    test_block(work: Work::Tables, shape: CountedLoop) = u32 {
+        end = work.program.operations[work.program.blocks[shape.latch].last]
+        held = work.shape.places[Shape::block_index(work, shape.latch)]
+        is_empty = work.program.blocks[shape.latch].first == work.program.blocks[shape.latch].last
+
+        when end.kind == Jump and held.way_count == 1 and is_empty {
+            true -> work.shape.ways[held.ways].from
+            false -> shape.latch
+        }
+    }
+
+    read_test(change work: Work::Tables, change shape: CountedLoop, test: u32, stays: bool) = none {
+        held = work.program.operations[test]
+
+        when held.kind {
+            Compare -> none
+            _ -> {
+                VectorReasons::refuse(work, EndsEarly, shape.node)
+
+                ret
+            }
+        }
+
+        condition = when stays {
+            true -> held.condition
+            false -> Arithmetic::opposite(held.condition)
+        }
+
+        tested = Builder::source_of(work, held.first)
+        counter = counter_of(work, shape, tested)
+        shape.counter = counter
+        shape.limit = held.second
+
+        when counter {
+            0 -> VectorReasons::refuse(work, HidesCounter, shape.node)
+            _ -> none
+        }
+
+        shape.ends_on_equal = condition == NotEqual
+
+        shape.includes_limit = when (condition, tested == counter) {
+            (NotEqual, true) -> true
+            (NotEqual, false) -> false
+            (Below, false) -> false
+            (Less, false) -> false
+            _ -> {
+                VectorReasons::refuse(work, EndsEarly, shape.node)
+                false
+            }
+        }
+
+        when is_made_inside(work, held.second) and not is_constant(work, held.second) {
+            true -> VectorReasons::refuse(work, UnknownCount, shape.node)
+            false -> none
+        }
+    }
+
+    is_constant(work: Work::Tables, value: u32) = bool {
+        work.program.operations[value].kind == Constant
+    }
+
+    counter_of(work: Work::Tables, change shape: CountedLoop, tested: u32) = u32 {
+        held = work.program.operations[tested]
+
+        candidate = when held.kind {
+            Merge -> tested
+            Add -> Builder::source_of(work, held.first)
+            _ -> ret 0
+        }
+
+        merge = work.program.operations[candidate]
+        is_header_merge = merge.kind == Merge and is_first_in(work, shape.header, candidate)
+
+        when is_header_merge {
+            true -> none
+            false -> ret 0
+        }
+
+        shape.start = way_value(work, candidate, shape.before)
+        next = way_value(work, candidate, shape.latch)
+        shape.next = next
+        step = work.program.operations[Builder::source_of(work, next)]
+        one = work.program.operations[step.second]
+
+        steps_by_one = (step.kind == Add and Builder::source_of(work, step.first) == candidate and
+            one.kind == Constant and one.constant == 1)
+
+        is_next = held.kind == Merge or tested == Builder::source_of(work, next)
+
+        when steps_by_one and is_next {
+            true -> candidate
+            false -> 0
+        }
+    }
+
+    is_first_in(work: Work::Tables, block: u32, merge: u32) = bool {
+        work.shape.values[Shape::index_of(work, merge)].home == block
+    }
+
+    way_value(work: Work::Tables, merge: u32, from: u32) = u32 {
+        held = work.program.operations[merge]
+
+        for index in 1..held.second {
+            place = held.first +% ((index -% 1) *% 2)
+
+            when work.program.operands[place] == from {
+                true -> ret work.program.operands[place +% 1]
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+}

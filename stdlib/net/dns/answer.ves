@@ -1,0 +1,222 @@
+@module """
+Reads the answer to the question for the address of a name (RFC 1035, 4.1).
+"""
+module Net::DNS::Answer {
+    use Net::DNS::Name
+    use Net::DNS::Question
+    use Net::IP
+    use Net::IP::Header
+
+    @type """
+    An address, and for how many seconds it is good.
+    """
+    type Found: record {
+        address: IP::Address
+        seconds: u32
+    } $ {
+        public
+    }
+
+    @type """
+    Useless: it answers another question, is damaged or cut, or comes from a server in trouble.
+    """
+    type Finding: choice -> u8 {
+        Useless
+        NoAddress
+        HasAddress: Found
+    } $ {
+        public
+    }
+
+    @type """
+    One part of an answer. behind is the place where the next one begins.
+    """
+    type Entry: record {
+        kind: u16
+        class: u16
+        seconds: u32
+        value: usize
+        size: usize
+        behind: usize
+    }
+
+    @doc """
+    The bytes in front of the question that an answer repeats.
+    """
+    front_size: usize = 12 $ {
+        public
+    }
+
+    @doc """
+    The flags that say that a message is an answer to a plain question, and that it is cut.
+    """
+    kind_bits: u16 = 0xF800
+
+    plain_answer: u16 = 0x8000
+
+    cut_bit: u16 = 0x0200
+
+    reason_bits: u16 = 0x000F
+
+    no_trouble: u16 = 0
+
+    no_such_name: u16 = 3
+
+    @doc """
+    A part has at least 12 bytes, and a packet has no room for more of them than this.
+    """
+    most_entries: u16 = 125
+
+    @function """
+    The message stands in the packet from first to end.
+    """
+    read(name: [u8; ..256], packet: [u8; ..1500], first: usize, end: usize) = Finding {
+        flags = Header::read_pair(packet, first +| 2)
+        questions = Header::read_pair(packet, first +| 4)
+
+        when (flags & kind_bits) == plain_answer and questions == 1 {
+            true -> none
+            false -> ret Useless
+        }
+
+        behind = when find_place_behind_question(name, packet, first +| front_size, end) {
+            Some(place) -> place
+            Nothing -> ret Useless
+        }
+
+        is_cut = (flags & cut_bit) != 0
+
+        when flags & reason_bits {
+            ^no_trouble -> read_entries(packet, first, behind, end, is_cut)
+            ^no_such_name -> NoAddress
+            _ -> Useless
+        }
+    } $ {
+        public
+    }
+
+    make_small(letter: u8) = u8 {
+        when letter {
+            0x41..0x5A -> letter + 0x20
+            _ -> letter
+        }
+    }
+
+    @function """
+    Gives Nothing when the answer repeats another question.
+    """
+    find_place_behind_question(
+        name: [u8; ..256],
+        packet: [u8; ..1500],
+        first: usize,
+        end: usize,
+    ) = Maybe<usize> {
+        var wanted: Bounded<u8, 280> = Bounded()
+        Question::put_wish(wanted, name)
+
+        is_same = all(
+            enumerate(wanted),
+            ((index, byte)) -> (make_small(Header::read_byte(packet, first +| index)) ==
+                make_small(byte)),
+        )
+
+        behind = first +| length(wanted)
+
+        when is_same and behind <= end {
+            true -> Some(behind)
+            false -> Nothing
+        }
+    }
+
+    @function """
+    The first address is good as long as it and each name before it. A cut answer never says that
+    there is no address (RFC 2181, 9).
+    """
+    read_entries(
+        packet: [u8; ..1500],
+        first: usize,
+        behind: usize,
+        end: usize,
+        is_cut: bool,
+    ) = Finding {
+        count = Header::read_pair(packet, first +| 6)
+        var place: usize = behind
+        var seconds: u32 = u32::high
+
+        for _ in 1..min([count, most_entries]) {
+            entry = when read_entry(packet, place, end) {
+                Some(entry) -> entry
+                Nothing -> ret Useless
+            }
+
+            seconds = min([seconds, entry.seconds])
+            place = entry.behind
+
+            when is_address(entry) {
+                true -> ret take_address(packet, entry, seconds)
+                false -> none
+            }
+        }
+
+        when is_cut {
+            true -> Useless
+            false -> NoAddress
+        }
+    }
+
+    is_address(entry: Entry) = bool {
+        entry.kind == Question::address_type and entry.class == Question::internet_class
+    }
+
+    take_address(packet: [u8; ..1500], entry: Entry, seconds: u32) = Finding {
+        when entry.size {
+            4 -> none
+            _ -> ret Useless
+        }
+
+        found = Found {
+            address = map(0..3, (index) -> Header::read_byte(packet, entry.value +| index)),
+            seconds = seconds,
+        }
+
+        HasAddress(found)
+    }
+
+    read_entry(packet: [u8; ..1500], place: usize, end: usize) = Maybe<Entry> {
+        front = when Name::find_place_behind(packet, place, end) {
+            Some(front) -> front
+            Nothing -> ret Nothing
+        }
+
+        value = front +| 10
+        size: usize = Header::read_pair(packet, front +| 8)
+
+        when value +| size <= end {
+            true -> none
+            false -> ret Nothing
+        }
+
+        entry = Entry {
+            kind = Header::read_pair(packet, front),
+            class = Header::read_pair(packet, front +| 2),
+            seconds = read_seconds(packet, front +| 4),
+            value = value,
+            size = size,
+            behind = value +| size,
+        }
+
+        Some(entry)
+    }
+
+    @function """
+    A time with the highest bit counts as 0 (RFC 2181, 8).
+    """
+    read_seconds(packet: [u8; ..1500], place: usize) = u32 {
+        high = (Header::read_pair(packet, place) as u32) << 16
+
+        when high | Header::read_pair(packet, place +| 2) {
+            0x8000_0000..0xFFFF_FFFF -> 0
+            seconds -> seconds
+        }
+    }
+}

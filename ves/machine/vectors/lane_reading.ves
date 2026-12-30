@@ -1,0 +1,743 @@
+module Machine::Vectors::LaneReading {
+    use Base::Wide
+    use IR::Arithmetic
+    use IR::Program
+    use Machine::Vectors::LanePatterns
+    use Machine::Vectors::LanePlaces
+    use Machine::Vectors::LoopEnds
+    use Machine::Vectors::LoopShapes
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    prepare(change work: Work::Tables) = none {
+        VectorNodes::forget(work)
+        Bounded::clear(work.vectors.nodes)
+        Bounded::clear(work.vectors.accesses)
+        Bounded::clear(work.vectors.carried)
+        Bounded::clear(work.vectors.contributions)
+        Bounded::clear(work.vectors.tests)
+        Bounded::clear(work.vectors.ends)
+        Bounded::clear(work.vectors.finals)
+        Bounded::clear(work.vectors.final_blocks)
+        Bounded::append(work.vectors.nodes, VectorNodes::empty)
+        work.vectors.most_items = 1024
+    }
+
+    read(change work: Work::Tables, shape: LoopShapes::CountedLoop) = none {
+        prepare(work)
+
+        _ = for index in 0..(length(work.vectors.region) - 1), reduce furthest: u32 = 0 {
+            block = work.vectors.region[index]
+            read_block(work, shape, block, furthest <= index)
+
+            when VectorReasons::is_refused(work) {
+                true -> ret
+                false -> none
+            }
+
+            end = work.program.operations[work.program.blocks[block].last]
+
+            when end.kind {
+                Branch -> max([furthest, place_in(work, end.second), place_in(work, end.third)])
+                _ -> max([furthest, place_in(work, end.first)])
+            }
+        }
+    } $ {
+        public
+    }
+
+    place_in(work: Work::Tables, block: u32) = u32 {
+        for (index, held) in enumerate(work.vectors.region) {
+            when held == block {
+                true -> ret index as u32
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    read_block(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        block: u32,
+        is_sure: bool,
+    ) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..100_000, reduce at: u32 = first {
+            when at == 0 or VectorReasons::is_refused(work) {
+                true -> ret
+                false -> none
+            }
+
+            held = work.program.operations[at]
+            work.vectors.reason_node = held.node
+
+            node = when (held.kind, block == shape.header) {
+                (Merge, true) -> read_carried(work, shape, at, held)
+                (Merge, false) -> read_join(work, block, at, held)
+                _ -> read_operation(work, shape, at, held, is_sure)
+            }
+
+            when node {
+                0 -> none
+                _ -> VectorNodes::keep(work, Shape::index_of(work, at), node)
+            }
+
+            held.next
+        }
+    }
+
+    node_for(change work: Work::Tables, value: u32) = u32 {
+        index = Shape::index_of(work, value)
+        known = work.vectors.node_of[index]
+
+        when known {
+            0 -> {
+                made = VectorNodes::filled(work, value)
+                VectorNodes::keep(work, index, made)
+                made
+            }
+            _ -> known
+        }
+    } $ {
+        public
+    }
+
+    read_carried(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        number: u32,
+        held: Program::Operation,
+    ) = u32 {
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+
+        when number == shape.counter {
+            true -> ret VectorNodes::add(work, VectorNodes::ranged(CountLanes, 0, 0, low, high))
+            false -> none
+        }
+
+        count: u32 = length(work.vectors.carried)
+
+        when count >= 8 {
+            true -> {
+                VectorReasons::refuse(work, LacksRegisters, held.node)
+
+                ret 0
+            }
+            false -> none
+        }
+
+        var node: VectorNodes::Node = VectorNodes::ranged(CarriedLanes, 0, 0, low, high)
+        node.carries = count + 1
+        made = VectorNodes::add(work, node)
+
+        Bounded::append(
+            work.vectors.carried,
+            VectorNodes::Carried {
+                merge = number,
+                next = LoopShapes::way_value(work, number, shape.latch),
+                start = LoopShapes::way_value(work, number, shape.before),
+                node = made,
+                kind = NoLanes,
+                width = 0,
+                is_signed = false,
+                total = 0,
+            },
+        )
+
+        made
+    }
+
+    read_join(change work: Work::Tables, block: u32, number: u32, held: Program::Operation) = u32 {
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+        join = place_in(work, block)
+        Bounded::clear(work.vectors.ways)
+        each(1..length(work.vectors.region), (_) -> Bounded::append(work.vectors.ways, 0))
+
+        for back in 1..join {
+            index: u32 = join - back
+            from = work.vectors.region[index]
+            end = work.program.operations[work.program.blocks[from].last]
+
+            value = when end.kind {
+                Branch -> {
+                    holds = way_from(work, block, number, from, end.second)
+                    fails = way_from(work, block, number, from, end.third)
+                    joined(work, end.first, holds, fails, (low, high))
+                }
+                _ -> way_from(work, block, number, from, end.first)
+            }
+
+            work.vectors.ways[index] = value
+        }
+
+        found = work.vectors.ways[0]
+
+        VectorNodes::add(work, VectorNodes::ranged(SameLanes, found, 0, low, high))
+    }
+
+    way_from(change work: Work::Tables, join: u32, merge: u32, from: u32, target: u32) = u32 {
+        when target == join {
+            true -> {
+                value = LoopShapes::way_value(work, merge, from)
+                node_for(work, value)
+            }
+            false -> work.vectors.ways[place_in(work, target)]
+        }
+    }
+
+    joined(
+        change work: Work::Tables,
+        condition: u32,
+        holds: u32,
+        fails: u32,
+        ends: (Wide::Wide, Wide::Wide),
+    ) = u32 {
+        when holds == fails or fails == 0 {
+            true -> ret holds
+            false -> none
+        }
+
+        when holds {
+            0 -> ret fails
+            _ -> none
+        }
+
+        (low, high) = ends
+        test = node_for(work, condition)
+
+        LanePatterns::select(work, test, holds, fails, low, high)
+    }
+
+    read_operation(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        number: u32,
+        held: Program::Operation,
+        is_sure: bool,
+    ) = u32 {
+        when held.kind {
+            Constant -> 0
+            StaticAddress -> 0
+            FrameAddress -> 0
+            Jump -> 0
+            Branch -> 0
+            Load -> read_load(work, shape, number, held, is_sure)
+            Store -> read_store(work, shape, held, is_sure)
+            FaultWhen -> {
+                LoopEnds::read_fault(work, shape, held)
+                0
+            }
+            Call -> refused(work, CallsFunction, held.node)
+            Native -> refused(work, CallsFunction, held.node)
+            Instruction -> refused(work, CallsFunction, held.node)
+            Known -> read_pure(work, number, held)
+            Add -> read_pure(work, number, held)
+            Subtract -> read_pure(work, number, held)
+            Multiply -> read_pure(work, number, held)
+            AndBits -> read_pure(work, number, held)
+            OrBits -> read_pure(work, number, held)
+            XorBits -> read_pure(work, number, held)
+            ShiftLeft -> read_pure(work, number, held)
+            ShiftRight -> read_pure(work, number, held)
+            ShiftRightSigned -> read_pure(work, number, held)
+            DivideUnsigned -> read_pure(work, number, held)
+            RemainderUnsigned -> read_pure(work, number, held)
+            ExtendSign -> read_pure(work, number, held)
+            Compare -> read_pure(work, number, held)
+            Select -> read_pure(work, number, held)
+            _ -> when Program::has_effect(held.kind) {
+                true -> refused(work, LacksInstruction, held.node)
+                false -> VectorNodes::failed(work, LacksInstruction, number)
+            }
+        }
+    }
+
+    refused(change work: Work::Tables, reason: VectorReasons::Reason, node: u32) = u32 {
+        VectorReasons::refuse(work, reason, node)
+
+        0
+    }
+
+    read_pure(change work: Work::Tables, number: u32, held: Program::Operation) = u32 {
+        first = node_for(work, held.first)
+        takes_one = held.kind == Known or held.kind == ExtendSign
+
+        second = when takes_one {
+            true -> first
+            false -> node_for(work, held.second)
+        }
+
+        third = when held.kind {
+            Select -> node_for(work, held.third)
+            _ -> first
+        }
+
+        when bad_of(work, first, second, third) {
+            NoReason -> none
+            reason -> ret VectorNodes::failed(work, reason, number)
+        }
+
+        is_division = held.kind == DivideUnsigned or held.kind == RemainderUnsigned
+
+        is_steady = (VectorNodes::is_fixed(work, first) and VectorNodes::is_fixed(work, second) and
+            VectorNodes::is_fixed(work, third))
+
+        when is_steady and not is_division {
+            true -> ret VectorNodes::filled(work, number)
+            false -> none
+        }
+
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+
+        when held.kind {
+            Known -> {
+                VectorNodes::add(work, VectorNodes::ranged(SameLanes, first, 0, low, high))
+            }
+            Add -> read_sum(work, AddLanes, first, second, held)
+            Subtract -> read_sum(work, SubtractLanes, first, second, held)
+            Multiply -> read_product(work, first, second, held)
+            AndBits -> read_bits(work, AndLanes, first, second, held)
+            OrBits -> read_bits(work, OrLanes, first, second, held)
+            XorBits -> read_bits(work, XorLanes, first, second, held)
+            ShiftLeft -> read_shift(work, ShiftLeftLanes, first, second, held)
+            ShiftRight -> read_shift(work, ShiftRightLanes, first, second, held)
+            ShiftRightSigned -> read_shift(work, ShiftRightSignedLanes, first, second, held)
+            DivideUnsigned -> read_division(work, number, first, held, true)
+            RemainderUnsigned -> read_division(work, number, first, held, false)
+            ExtendSign -> read_sign(work, number, first, held)
+            Compare -> read_compare(work, number, first, second, held)
+            _ -> LanePatterns::select(work, first, second, third, low, high)
+        }
+    }
+
+    bad_of(work: Work::Tables, first: u32, second: u32, third: u32) = VectorReasons::Reason {
+        one = work.vectors.nodes[first].bad
+        two = work.vectors.nodes[second].bad
+
+        when (one == NoReason, two == NoReason) {
+            (false, _) -> one
+            (true, false) -> two
+            (true, true) -> work.vectors.nodes[third].bad
+        }
+    }
+
+    read_sum(
+        change work: Work::Tables,
+        kind: VectorSteps::StepKind,
+        first: u32,
+        second: u32,
+        held: Program::Operation,
+    ) = u32 {
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+        swaps = kind != SubtractLanes and VectorNodes::is_fixed(work, first)
+
+        (left, right) = when swaps {
+            true -> (second, first)
+            false -> (first, second)
+        }
+
+        var node: VectorNodes::Node = VectorNodes::ranged(kind, left, right, low, high)
+        node.constant = held.third
+        node.size = held.width
+
+        VectorNodes::add(work, node)
+    }
+
+    read_product(
+        change work: Work::Tables,
+        first: u32,
+        second: u32,
+        held: Program::Operation,
+    ) = u32 {
+        (bit, factor) = when VectorNodes::is_fixed(work, first) {
+            true -> (first, second)
+            false -> (second, first)
+        }
+
+        mask = LanePatterns::top_bit(work, factor)
+
+        when mask != 0 and VectorNodes::is_fixed(work, bit) {
+            true -> {
+                nothing = VectorNodes::number(work, Wide::zero)
+                low = Program::low_of(held)
+                high = Program::high_of(held)
+
+                condition = LanePatterns::truth(
+                    work,
+                    LanePatterns::Mask { node = mask, is_negated = false },
+                )
+
+                LanePatterns::select(work, condition, bit, nothing, low, high)
+            }
+            false -> read_sum(work, MultiplyLanes, first, second, held)
+        }
+    }
+
+    read_bits(
+        change work: Work::Tables,
+        kind: VectorSteps::StepKind,
+        first: u32,
+        second: u32,
+        held: Program::Operation,
+    ) = u32 {
+        when LanePatterns::is_truth(work, first) and LanePatterns::is_truth(work, second) {
+            true -> LanePatterns::combined_truths(work, kind, first, second)
+            false -> read_sum(work, kind, first, second, held)
+        }
+    }
+
+    read_shift(
+        change work: Work::Tables,
+        kind: VectorSteps::StepKind,
+        first: u32,
+        second: u32,
+        held: Program::Operation,
+    ) = u32 {
+        is_backward = kind == ShiftRightLanes and work.vectors.nodes[first].low.negative
+
+        when is_backward or not VectorNodes::is_fixed(work, second) {
+            true -> ret VectorNodes::failed(work, LacksInstruction, held.first)
+            false -> none
+        }
+
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+        is_unsigned = kind == ShiftRightSignedLanes and not work.vectors.nodes[first].low.negative
+
+        settled: VectorSteps::StepKind = when is_unsigned {
+            true -> ShiftRightLanes
+            false -> kind
+        }
+
+        declared = VectorNodes::ranged(settled, first, second, low, high)
+
+        var node: VectorNodes::Node = when kind {
+            ShiftLeftLanes -> declared
+            _ -> {
+                value = work.vectors.nodes[first]
+                least = Wide::smaller(value.low, Wide::zero)
+                most = Wide::larger(value.high, Wide::zero)
+                VectorNodes::within(declared, least, most)
+            }
+        }
+
+        node.constant = 1
+        node.size = held.width
+
+        VectorNodes::add(work, node)
+    }
+
+    read_division(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        held: Program::Operation,
+        gives_whole: bool,
+    ) = u32 {
+        by = work.program.operations[held.second]
+
+        is_power = (by.kind == Constant and by.constant != 0 and
+            (by.constant & (by.constant -% 1)) == 0)
+
+        when is_power {
+            true -> none
+            false -> ret VectorNodes::failed(work, LacksInstruction, number)
+        }
+
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+
+        when gives_whole {
+            true -> {
+                count = VectorNodes::number(work, Wide::from_unsigned(power_of(by.constant)))
+                shifted = VectorNodes::ranged(ShiftRightLanes, first, count, low, high)
+                VectorNodes::add(work, shifted)
+            }
+            false -> {
+                mask = VectorNodes::number(work, Wide::from_unsigned(by.constant -% 1))
+                VectorNodes::add(work, VectorNodes::ranged(AndLanes, first, mask, low, high))
+            }
+        }
+    }
+
+    power_of(value: u64) = u64 {
+        for power in 0..63, reduce found: u64 = 0 {
+            when (value >> power) & 1 {
+                1 -> power
+                _ -> found
+            }
+        }
+    }
+
+    read_sign(change work: Work::Tables, number: u32, first: u32, held: Program::Operation) = u32 {
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+
+        size: u8 = when held.constant {
+            8 -> 1
+            16 -> 2
+            32 -> 4
+            _ -> ret VectorNodes::failed(work, LacksInstruction, number)
+        }
+
+        var node: VectorNodes::Node = VectorNodes::ranged(SignLanes, first, 0, low, high)
+        node.size = size
+
+        VectorNodes::add(work, node)
+    }
+
+    read_compare(
+        change work: Work::Tables,
+        number: u32,
+        first: u32,
+        second: u32,
+        held: Program::Operation,
+    ) = u32 {
+        when is_plain_compare(work, first, second, held.condition) {
+            true -> none
+            false -> ret VectorNodes::failed(work, LacksInstruction, number)
+        }
+
+        kind: VectorSteps::StepKind = when held.condition {
+            Equal -> EqualLanes
+            NotEqual -> EqualLanes
+            _ -> GreaterLanes
+        }
+
+        (swaps, is_negated) = when held.condition {
+            Equal -> (false, false)
+            NotEqual -> (false, true)
+            Above -> (false, false)
+            Greater -> (false, false)
+            Below -> (true, false)
+            Less -> (true, false)
+            BelowOrEqual -> (false, true)
+            LessOrEqual -> (false, true)
+            AboveOrEqual -> (true, true)
+            GreaterOrEqual -> (true, true)
+        }
+
+        (left, right) = when swaps {
+            true -> (second, first)
+            false -> (first, second)
+        }
+
+        mask = LanePatterns::compared(work, kind, left, right)
+
+        LanePatterns::truth(work, LanePatterns::Mask { node = mask, is_negated = is_negated })
+    }
+
+    is_plain_compare(
+        work: Work::Tables,
+        first: u32,
+        second: u32,
+        condition: Program::Condition,
+    ) = bool {
+        one = work.vectors.nodes[first]
+        two = work.vectors.nodes[second]
+
+        is_signed_kind = when condition {
+            Less -> true
+            LessOrEqual -> true
+            Greater -> true
+            GreaterOrEqual -> true
+            _ -> false
+        }
+
+        when is_signed_kind {
+            true -> VectorNodes::fits_signed(one, 8) and VectorNodes::fits_signed(two, 8)
+            false -> when condition {
+                Equal -> Program::fits(
+                    Wide::smaller(one.low, two.low),
+                    Wide::larger(one.high, two.high),
+                )
+                NotEqual -> Program::fits(
+                    Wide::smaller(one.low, two.low),
+                    Wide::larger(one.high, two.high),
+                )
+                _ -> not one.low.negative and not two.low.negative
+            }
+        }
+    }
+
+    read_load(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        number: u32,
+        held: Program::Operation,
+        is_sure: bool,
+    ) = u32 {
+        when held.device {
+            true -> ret refused(work, ReadsDevice, held.node)
+            false -> none
+        }
+
+        place = LanePlaces::place_of(work, shape, held.first)
+        size: u8 = clamp(held.second, u8)
+
+        when place.is_good and place.base != 0 {
+            true -> none
+            false -> ret VectorNodes::failed(work, ReadsApart, number)
+        }
+
+        access = VectorNodes::Access {
+            node = 0,
+            base = place.base,
+            distance = place.distance +% held.constant,
+            size = size,
+            is_store = false,
+            is_steady = place.step == 0,
+            place = held.node,
+        }
+
+        is_known = (is_sure or
+            any(
+                work.vectors.accesses,
+                (other) -> (other.base == access.base and other.distance == access.distance and
+                    other.size == access.size),
+            ))
+
+        when is_known {
+            true -> none
+            false -> ret VectorNodes::failed(work, BranchesOverMemory, number)
+        }
+
+        when place.step {
+            0 -> read_steady_load(work, number, held, access)
+            _ -> {
+                when place.step == size {
+                    true -> none
+                    false -> ret VectorNodes::failed(work, ReadsApart, number)
+                }
+
+                low = Program::low_of(held)
+                high = Program::high_of(held)
+                var node: VectorNodes::Node = VectorNodes::ranged(LoadLanes, 0, 0, low, high)
+                node.size = size
+                keep_access(work, node, access)
+            }
+        }
+    }
+
+    keep_access(
+        change work: Work::Tables,
+        given: VectorNodes::Node,
+        access: VectorNodes::Access,
+    ) = u32 {
+        when length(work.vectors.accesses) >= 64 {
+            true -> ret refused(work, IsTooLarge, access.place)
+            false -> none
+        }
+
+        var node: VectorNodes::Node = given
+        node.access = length(work.vectors.accesses)
+        number = VectorNodes::add(work, node)
+        var kept: VectorNodes::Access = access
+        kept.node = number
+        Bounded::append(work.vectors.accesses, kept)
+
+        number
+    }
+
+    read_steady_load(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        access: VectorNodes::Access,
+    ) = u32 {
+        base = work.program.operations[access.base]
+
+        is_plain = when base.kind {
+            Parameter -> true
+            FrameAddress -> true
+            StaticAddress -> true
+            Load -> true
+            _ -> false
+        }
+
+        is_reached = is_plain or length(work.vectors.ends) == 0
+
+        when LanePlaces::is_steady(work, held.first) and is_reached {
+            true -> none
+            false -> ret VectorNodes::failed(work, MayFault, number)
+        }
+
+        var node: VectorNodes::Node = VectorNodes::ranged(
+            FillLanes,
+            0,
+            0,
+            Program::low_of(held),
+            Program::high_of(held),
+        )
+
+        node.operand = number
+
+        keep_access(work, node, access)
+    }
+
+    read_store(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        held: Program::Operation,
+        is_sure: bool,
+    ) = u32 {
+        when held.device {
+            true -> ret refused(work, ReadsDevice, held.node)
+            false -> none
+        }
+
+        when is_sure {
+            true -> none
+            false -> ret refused(work, BranchesOverMemory, held.node)
+        }
+
+        value = node_for(work, held.second)
+
+        when work.vectors.nodes[value].bad {
+            NoReason -> none
+            reason -> ret refused(work, reason, held.node)
+        }
+
+        place = LanePlaces::place_of(work, shape, held.first)
+        is_next = place.is_good and place.base != 0 and place.step == held.width
+
+        when is_next {
+            true -> none
+            false -> ret refused(work, ReadsApart, held.node)
+        }
+
+        var node: VectorNodes::Node = VectorNodes::ranged(
+            StoreLanes,
+            value,
+            0,
+            Wide::zero,
+            Wide::zero,
+        )
+
+        node.size = held.width
+
+        keep_access(
+            work,
+            node,
+            VectorNodes::Access {
+                node = 0,
+                base = place.base,
+                distance = place.distance +% held.constant,
+                size = held.width,
+                is_store = true,
+                is_steady = false,
+                place = held.node,
+            },
+        )
+    }
+}

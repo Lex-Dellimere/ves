@@ -1,0 +1,472 @@
+module Image::Homes {
+    use Archives::Calling
+    use Check::Memory::Regions
+    use Diagnostics::Report
+    use Image::Image
+    use Image::Layout
+    use Image::Writing
+    use IR::Program
+    use Project::Processors
+    use Project::Settings
+    use RISCV::Selection::Encoder
+    use Source::Words
+    use Work
+
+    word_form: u8 = 0
+
+    region_at(work: Work::Tables, at: u32) = u32 {
+        when at >= work.image.stub_start and work.image.stub_start != 0 {
+            true -> ret stub_region(work, at)
+            false -> none
+        }
+
+        for span in work.image.moved {
+            when at >= span.start and at -| span.start < span.size {
+                true -> ret span.region
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    stub_size(work: Work::Tables) = u32 {
+        when work.settings.is_small {
+            true -> 16
+            false -> 8
+        }
+    }
+
+    stub_region(work: Work::Tables, at: u32) = u32 {
+        for stub in work.image.stubs {
+            when at >= stub.at and at -| stub.at < stub_size(work) {
+                true -> ret stub.region
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    find_moved(change work: Work::Tables) = none {
+        for number in 1..(length(work.image.functions) -| 1) {
+            placed = work.image.functions[number]
+            region = work.program.functions[number].region
+
+            when region != 0 and placed.size != 0 {
+                true -> Bounded::append(
+                    work.image.moved,
+                    Image::Moved {
+                        region = region,
+                        start = placed.start,
+                        size = placed.size,
+                        run = 0,
+                    },
+                )
+                false -> none
+            }
+        }
+    }
+
+    crosses(work: Work::Tables, fixup: Image::Fixup) = Maybe<u32> {
+        when fixup.kind {
+            CallFixup -> none
+            _ -> ret Nothing
+        }
+
+        from = region_at(work, fixup.at)
+
+        when from == work.program.functions[fixup.target].region {
+            true -> Nothing
+            false -> Some(from)
+        }
+    }
+
+    stub_for(work: Work::Tables, region: u32, target: u32) = Maybe<u32> {
+        for stub in work.image.stubs {
+            when stub.region == region and stub.target == target {
+                true -> ret Some(stub.at)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    add_stubs(change work: Work::Tables) = none {
+        find_moved(work)
+
+        when length(work.image.moved) {
+            0 -> ret
+            _ -> none
+        }
+
+        for index in 0..(length(work.image.fixups) - 1) {
+            fixup = work.image.fixups[index]
+
+            when crosses(work, fixup) {
+                Some(region) -> when stub_for(work, region, fixup.target) {
+                    Some(_) -> none
+                    Nothing -> Bounded::append(
+                        work.image.stubs,
+                        Image::Stub { region = region, target = fixup.target, at = 0 },
+                    )
+                }
+                Nothing -> none
+            }
+        }
+
+        write_stubs(work)
+    } $ {
+        public
+    }
+
+    half(change work: Work::Tables, value: u16) = none {
+        Bounded::append(work.image.code, wrap(value, u8))
+        Bounded::append(work.image.code, wrap(value >> 8, u8))
+    }
+
+    pad_stubs(change work: Work::Tables) = none {
+        when work.settings.machine {
+            X86Machine -> none
+            RISCVMachine -> half(work, 1)
+            _ -> half(work, 0xBF00)
+        }
+    }
+
+    write_stubs(change work: Work::Tables) = none {
+        when length(work.image.code) % 4 {
+            0 -> none
+            _ -> pad_stubs(work)
+        }
+
+        work.image.stub_start = length(work.image.code)
+        write_stubs_of(work, 0)
+
+        for index in 0..(length(work.settings.regions) - 1) {
+            write_stubs_of(work, work.settings.regions[index].word)
+        }
+    }
+
+    write_stubs_of(change work: Work::Tables, region: u32) = none {
+        for index in 0..(length(work.image.stubs) - 1) {
+            stub = work.image.stubs[index]
+
+            when stub.region == region and stub.at == 0 {
+                true -> {
+                    at: u32 = length(work.image.code)
+                    work.image.stubs[index].at = at
+                    write_stub(work, stub.target, at)
+                }
+                false -> none
+            }
+        }
+    }
+
+    write_x86_stub(change work: Work::Tables, target: u32, at: u32) = none {
+        Bounded::append(work.image.code, 0xE9)
+        each(1..4, (_) -> Bounded::append(work.image.code, 0))
+
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = at +% 1,
+                target = target,
+                distance = 0,
+                kind = CallFixup,
+                form = 0,
+            },
+        )
+    }
+
+    write_stub(change work: Work::Tables, target: u32, at: u32) = none {
+        when work.settings.machine {
+            X86Machine -> ret write_x86_stub(work, target, at)
+            _ -> none
+        }
+
+        when work.settings.is_small {
+            true -> {
+                write_small_stub(work, target, at)
+
+                ret
+            }
+            false -> none
+        }
+
+        is_riscv = Processors::is_bare_riscv(work)
+
+        codes: [u16; 4] = when is_riscv {
+            true -> [0x0317, 0, 0x0067, 0x0003]
+            false -> [0xF8DF, 0xF000, 0, 0]
+        }
+
+        each(codes, (value) -> half(work, value))
+
+        (skipped, distance, form) = when is_riscv {
+            true -> (0 as u32, 0 as u32, Encoder::far_jump_form)
+            false -> (4 as u32, 1 as u32, word_form)
+        }
+
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = at +% skipped,
+                target = target,
+                distance = distance,
+                kind = CallFixup,
+                form = form,
+            },
+        )
+    }
+
+    write_small_stub(change work: Work::Tables, target: u32, at: u32) = none {
+        through_twelve: [u16; 8] = [0xB401, 0x4802, 0x4684, 0xBC01, 0x4760, 0xBF00, 0, 0]
+        each(through_twelve, (value) -> half(work, value))
+
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = at +% 12,
+                target = target,
+                distance = 1,
+                kind = CallFixup,
+                form = word_form,
+            },
+        )
+    }
+
+    run_of(work: Work::Tables, code_start: u64, at: u32) = u64 {
+        for span in work.image.moved {
+            when at >= span.start and at -| span.start < span.size {
+                true -> ret span.run +% (at -| span.start)
+                false -> none
+            }
+        }
+
+        code_start +% at
+    } $ {
+        public
+    }
+
+    behind_call(work: Work::Tables, code_start: u64, at: u32) = u64 {
+        run_of(work, code_start, at -% 1) +% 1
+    } $ {
+        public
+    }
+
+    target_of(work: Work::Tables, code_start: u64, fixup: Image::Fixup) = u64 {
+        place = when Calling::address_of(work, fixup.target) {
+            0 -> run_of(work, code_start, work.image.functions[fixup.target].start)
+            foreign -> foreign
+        }
+
+        is_direct = length(work.image.stubs) == 0 or fixup.at >= work.image.stub_start
+
+        when is_direct {
+            true -> ret place
+            false -> none
+        }
+
+        when crosses(work, fixup) {
+            Some(region) -> when stub_for(work, region, fixup.target) {
+                Some(at) -> run_of(work, code_start, at)
+                Nothing -> place
+            }
+            Nothing -> place
+        }
+    } $ {
+        public
+    }
+
+    add_row(change work: Work::Tables, row: Image::Row) = none {
+        Bounded::append(work.image.rows, row)
+    } $ {
+        public
+    }
+
+    add_used(change work: Work::Tables, start: u64, end: u64) = none {
+        when start == end {
+            true -> none
+            false -> Bounded::append(work.image.used, Image::Used { start = start, end = end })
+        }
+    } $ {
+        public
+    }
+
+    place_code(change work: Work::Tables, region: u32, from: u64, load: u64) = u64 {
+        var cursor: u64 = from
+
+        for index in 0..(length(work.image.moved) - 1) {
+            span = work.image.moved[index]
+
+            when span.region == region {
+                true -> {
+                    skipped: u32 = span.start % 4
+                    whole: u64 = Layout::round_up(span.size + skipped, 4)
+                    align = max([work.image.code_align, 1])
+
+                    needed: u32 = when span.start % align {
+                        0 -> max([align, 8])
+                        _ -> 8
+                    }
+
+                    cursor = Layout::round_up(cursor, needed)
+                    work.image.moved[index].run = cursor +% skipped
+                    first = (load +% span.start) -% skipped
+                    end = cursor +% whole
+                    add_row(work, Image::Row { load = first, run = cursor, zero = end, end = end })
+                    cursor = end
+                }
+                false -> none
+            }
+        }
+
+        place_stubs(work, region, cursor, load)
+    }
+
+    place_stubs(change work: Work::Tables, region: u32, from: u64, load: u64) = u64 {
+        var end: u64 = Layout::round_up(from, 8)
+
+        for index in 0..(length(work.image.stubs) - 1) {
+            stub = work.image.stubs[index]
+
+            when stub.region == region {
+                true -> {
+                    Bounded::append(
+                        work.image.moved,
+                        Image::Moved {
+                            region = region,
+                            start = stub.at,
+                            size = stub_size(work),
+                            run = end,
+                        },
+                    )
+
+                    next = end +% stub_size(work)
+                    first = load +% stub.at
+                    add_row(work, Image::Row { load = first, run = end, zero = next, end = next })
+                    end = next
+                }
+                false -> none
+            }
+        }
+
+        end
+    }
+
+    place_all(change work: Work::Tables, load: u64) = none {
+        when Regions::crash_place(work) {
+            0 -> none
+            place -> add_used(work, place, place +% Regions::crash_room)
+        }
+
+        for index in 0..(length(work.settings.regions) - 1) {
+            region = work.settings.regions[index]
+
+            when uses(work, region.word) {
+                true -> place_region(work, region, load)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    uses(work: Work::Tables, word: u32) = bool {
+        has_code = any(work.image.moved, (span) -> span.region == word)
+
+        has_code or any(work.program.statics, (held) -> held.is_reached and held.region == word)
+    }
+
+    place_region(change work: Work::Tables, region: Settings::RegionEntry, load: u64) = none {
+        code_end = place_code(work, region.word, region.start, load)
+        align = max([Layout::largest_in(work, region.word), 8])
+        start = Layout::round_up(code_end, align)
+        Writing::fill_to(work, clamp(align, u32))
+        place: u32 = length(work.image.file)
+
+        Bounded::append(
+            work.image.bases,
+            Image::Base { region = region.word, base = start -% place },
+        )
+
+        Layout::place_loaded(work, region.word, start -% place)
+        Writing::fill_to(work, 4)
+        zero = start +% (length(work.image.file) -% place)
+        small_end = Layout::place_zeroed(work, zero, false, 4, region.word)
+        end = Layout::round_up(Layout::place_zeroed(work, small_end, true, 4, region.word), 4)
+        add_used(work, region.start, end)
+        is_kept = region.word == Words::word_noinit
+
+        when is_kept or start == end {
+            true -> none
+            false -> {
+                first = work.image.base +% place
+                add_row(work, Image::Row { load = first, run = start, zero = zero, end = end })
+            }
+        }
+
+        room: u64 = when is_kept {
+            true -> region.size -| Regions::crash_room
+            false -> region.size
+        }
+
+        when end -% region.start > room {
+            true -> {
+                work.messages.quiet = false
+                Report::start(work, 1602, region.node)
+                Report::word(work, region.word)
+                Report::add(work, " holds ")
+                Report::number(work, room)
+                Report::add(work, " bytes, and what the program puts there takes ")
+                Report::number(work, end -% region.start)
+                Report::finish(work)
+            }
+            false -> none
+        }
+    }
+
+    write_rows(change work: Work::Tables) = none {
+        Writing::fill_to(work, 4)
+        place: u32 = length(work.image.file)
+        rows_static = work.image.rows_static
+        work.program.statics[rows_static].place = work.image.base +% place
+        Writing::word(work, length(work.image.rows) as u32)
+
+        for row in work.image.rows {
+            Writing::word(work, wrap(row.load, u32))
+            Writing::word(work, wrap(row.run, u32))
+            Writing::word(work, wrap(row.zero, u32))
+            Writing::word(work, wrap(row.end, u32))
+        }
+
+        used: u32 = length(work.image.file)
+        used_static = work.image.used_static
+        work.program.statics[used_static].place = work.image.base +% used
+        Writing::word(work, length(work.image.used) as u32)
+
+        for held in work.image.used {
+            Writing::word(work, wrap(held.start, u32))
+            Writing::word(work, wrap(held.end, u32))
+        }
+    } $ {
+        public
+    }
+
+    base_of(work: Work::Tables, held: Program::Static) = u64 {
+        for base in work.image.bases {
+            when base.region == held.region and held.region != 0 {
+                true -> ret base.base
+                false -> none
+            }
+        }
+
+        when Program::is_loaded(held) {
+            true -> work.image.data_base
+            false -> work.image.base
+        }
+    } $ {
+        public
+    }
+}

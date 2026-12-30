@@ -1,0 +1,335 @@
+@module """
+Polynomials modulo 3329 for ML-KEM, from FIPS 203 sections 4.2 and 4.3.
+"""
+module Crypto::Parts::MLKEMPolynomials {
+    use Crypto::Parts::MLKEMField
+    use Crypto::Secrets
+    use Crypto::SHAKE256
+
+    reverse_bits(index: u32) = u32 ? index <= 127 {
+        reduce(0..6, 0, (total, bit) -> total | (((index >> bit) & 1) << (6 - bit)))
+    }
+
+    find_root(index: u32) = MLKEMField::Coefficient ? index <= 127 {
+        for _ in 1..reverse_bits(index), reduce power: u32 = 2285 {
+            (power * 17) % 3329
+        }
+    }
+
+    @doc """
+    The powers of 17 in bit reversed order, each times 2^16 modulo 3329.
+    """
+    roots: [MLKEMField::Coefficient; 128] = map(0..127, (index) -> find_root(index)) $ {
+        public
+    }
+
+    @function """
+    Transforms a polynomial in place, after which products go pair by pair.
+    """
+    transform(change polynomial: secret [MLKEMField::Coefficient; 256]) = none {
+        for layer in 0..6 {
+            distance: usize = 128 >> layer
+
+            for block in 0..((128 / distance) - 1) {
+                factor = roots[((128 / distance) + block) & 127]
+                first: usize = block * distance * 2
+
+                for index in first..(first + distance - 1) {
+                    low = polynomial[index & 255]
+                    high = MLKEMField::fold(polynomial[(index + distance) & 255] * factor)
+                    polynomial[index & 255] = MLKEMField::reduce(low + high)
+                    polynomial[(index + distance) & 255] = MLKEMField::reduce((low + 6658) - high)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Turns a transformed polynomial back, and makes good the division by 2^16 that one product left.
+    """
+    turn_back(change polynomial: secret [MLKEMField::Coefficient; 256]) = none {
+        for layer in 0..6 {
+            blocks: usize = 64 >> layer
+            distance: usize = 128 / blocks
+
+            for block in 0..(blocks - 1) {
+                factor = roots[((2 * blocks) - 1 - block) & 127]
+                first: usize = block * distance * 2
+
+                for index in first..(first + distance - 1) {
+                    low = polynomial[index & 255]
+                    high = polynomial[(index + distance) & 255]
+                    polynomial[index & 255] = MLKEMField::reduce(low + high)
+                    turned = MLKEMField::fold(((high + 3329) - low) * factor)
+                    polynomial[(index + distance) & 255] = MLKEMField::reduce(turned)
+                }
+            }
+        }
+
+        scale(polynomial, 1441)
+    } $ {
+        public
+    }
+
+    @function """
+    Multiplies every coefficient by a factor and divides it by 2^16.
+    """
+    scale(
+        change polynomial: secret [MLKEMField::Coefficient; 256],
+        factor: MLKEMField::Coefficient,
+    ) = none {
+        for index in 0..255 {
+            folded = MLKEMField::fold(polynomial[index] * factor)
+            polynomial[index] = MLKEMField::reduce(folded)
+        }
+    } $ {
+        public
+    }
+
+    type OneCount: u32 ? 0..3
+
+    count_ones(bits: secret u32) = secret OneCount {
+        (bits & 1) + ((bits >> 1) & 1) + ((bits >> 2) & 1)
+    }
+
+    @function """
+    Adds noise that a seed and a number give, from the binomial distribution of the width 2 or 3.
+    """
+    add_noise(
+        change polynomial: secret [MLKEMField::Coefficient; 256],
+        seed: secret [u8; 32],
+        number: u8,
+        width: usize,
+    ) = none ? width >= 2 and width <= 3 {
+        var message = SHAKE256::start()
+        SHAKE256::add(message, seed)
+        SHAKE256::add(message, [number])
+        var stream = SHAKE256::finish(message)
+        var bytes: Secrets::Held<u8, 24> = Secrets::Held { items = map(0..23, (_) -> 0) }
+        ones: u32 = 7 >> (3 - width)
+
+        for part in 0..7 {
+            SHAKE256::read(stream, bytes.items[0..((width * 8) - 1)])
+
+            for group in 0..7 {
+                first: secret u32 = bytes.items[group * width]
+                second: secret u32 = bytes.items[(group * width) + 1]
+                third: secret u32 = bytes.items[(group * width) + 2]
+                word = first | (second << 8) | (third << 16)
+
+                for place in 0..3 {
+                    bits = word >> (place * width * 2)
+                    more = count_ones(bits & ones)
+                    less = count_ones((bits >> width) & ones)
+                    index: usize = (part * 32) + (group * 4) + place
+                    sum: secret u32 = polynomial[index] + 3329 + more - less
+                    polynomial[index] = MLKEMField::reduce(sum)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    How many bits a coefficient takes in packed form.
+    """
+    type Width: u32 ? 4..12 $ {
+        public
+    }
+
+    @type """
+    Coefficients on their way to bytes: the bits not given yet, and the next coefficient.
+    """
+    type Packer: record {
+        bits: secret u32
+        held: u32
+        next: usize
+    }
+
+    refill(
+        change packer: Packer,
+        polynomial: secret [MLKEMField::Coefficient; 256],
+        width: Width,
+    ) = none {
+        value: secret u32 = when width {
+            12 -> polynomial[packer.next & 255]
+            _ -> MLKEMField::compress(polynomial[packer.next & 255], width)
+        }
+
+        packer.bits = packer.bits | (value << (packer.held & 7))
+        packer.held = packer.held +% width
+        packer.next = packer.next +% 1
+    }
+
+    pack_next_byte(
+        change packer: Packer,
+        polynomial: secret [MLKEMField::Coefficient; 256],
+        width: Width,
+    ) = secret u8 {
+        for _ in 1..2 {
+            when packer.held < 8 {
+                true -> refill(packer, polynomial, width)
+                false -> none
+            }
+        }
+
+        byte = wrap(packer.bits, u8)
+        packer.bits = packer.bits >> 8
+        packer.held = packer.held -% 8
+
+        byte
+    }
+
+    @function """
+    Writes a polynomial with width bits for each coefficient, 32 times width bytes. A width below 12
+    rounds the coefficients first.
+    """
+    store(
+        polynomial: secret [MLKEMField::Coefficient; 256],
+        width: Width,
+        change bytes: secret [u8; ..1_073_741_824],
+    ) = none {
+        var packer = Packer { bits = 0, held = 0, next = 0 }
+
+        for index in 0..(length(bytes) - 1) {
+            bytes[index] = pack_next_byte(packer, polynomial, width)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes what store writes, for a public key or a cipher text.
+    """
+    publish(
+        polynomial: secret [MLKEMField::Coefficient; 256],
+        width: Width,
+        change bytes: [u8; ..1_073_741_824],
+    ) = none {
+        var packer = Packer { bits = 0, held = 0, next = 0 }
+
+        for index in 0..(length(bytes) - 1) {
+            bytes[index] = declassify(pack_next_byte(packer, polynomial, width))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Compares bytes with those that store would write. The result is 0 when they are all the same.
+    """
+    find_difference(
+        polynomial: secret [MLKEMField::Coefficient; 256],
+        width: Width,
+        bytes: [u8; ..1_073_741_824],
+    ) = secret u8 {
+        var packer = Packer { bits = 0, held = 0, next = 0 }
+
+        for index in 0..(length(bytes) - 1), reduce found: secret u8 = 0 {
+            byte = pack_next_byte(packer, polynomial, width)
+            found | (byte ^ bytes[index])
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a polynomial of width bits for each coefficient. A width below 12 stands for rounded ones.
+    """
+    load(
+        change polynomial: secret [MLKEMField::Coefficient; 256],
+        width: Width,
+        bytes: secret [u8; ..1_073_741_824],
+    ) = none {
+        var packer = Packer { bits = 0, held = 0, next = 0 }
+        most: u32 = 0xFFF
+
+        for byte in bytes {
+            wide: secret u32 = byte
+            packer.bits = packer.bits | (wide << (packer.held & 15))
+            packer.held = packer.held +% 8
+
+            for _ in 1..2 {
+                when packer.held >= width {
+                    true -> {
+                        value = packer.bits & (most >> (12 - width))
+                        polynomial[packer.next & 255] = read_coefficient(value, width)
+                        packer.bits = packer.bits >> width
+                        packer.held = packer.held -% width
+                        packer.next = packer.next +% 1
+                    }
+                    false -> none
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    read_coefficient(value: secret u32, width: Width) = secret MLKEMField::Coefficient {
+        when width {
+            12 -> MLKEMField::reduce(value & 0xFFF)
+            _ -> MLKEMField::decompress(value, width)
+        }
+    }
+
+    @function """
+    Adds one polynomial to another.
+    """
+    add(
+        change total: secret [MLKEMField::Coefficient; 256],
+        other: secret [MLKEMField::Coefficient; 256],
+    ) = none {
+        for index in 0..255 {
+            total[index] = MLKEMField::reduce(total[index] + other[index])
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sets every coefficient to 0.
+    """
+    clear(change polynomial: secret [MLKEMField::Coefficient; 256]) = none {
+        polynomial = map(0..255, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a message of 256 bits, each of which becomes 0 or half of 3329.
+    """
+    add_message(
+        change polynomial: secret [MLKEMField::Coefficient; 256],
+        message: secret [u8; 32],
+    ) = none {
+        for index in 0..255 {
+            bit = (message[index >> 3] >> (index & 7)) & 1
+            polynomial[index] = MLKEMField::reduce(polynomial[index] + (bit * 1665))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Rounds each coefficient of the difference of two polynomials to one bit of a message.
+    """
+    find_message(
+        one: secret [MLKEMField::Coefficient; 256],
+        other: secret [MLKEMField::Coefficient; 256],
+        change message: secret [u8; 32],
+    ) = none {
+        message = map(0..31, (_) -> 0)
+
+        for index in 0..255 {
+            apart = MLKEMField::reduce((one[index] + 3329) - other[index])
+            bit = wrap(MLKEMField::compress(apart, 1), u8)
+            message[index >> 3] = message[index >> 3] | (bit << (index & 7))
+        }
+    } $ {
+        public
+    }
+}

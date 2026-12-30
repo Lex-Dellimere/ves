@@ -1,0 +1,294 @@
+@module """
+Keeps the last 16 flights in flash, with 20 lines a second for up to 204 seconds of each.
+"""
+module Diary {
+    use Line
+    use Rocket
+    use Time
+
+    @type """
+    The flash of a flight has to be blank before the launch, since an erase stops the program for up
+    to 240 milliseconds.
+    """
+    type State: choice -> u8 {
+        Erasing
+        Blank
+        Writing
+        Closed
+    }
+
+    type Place: usize ? 0..15 $ {
+        public
+    }
+
+    @type """
+    Four lines, which go into flash together.
+    """
+    type Group: usize ? 0..1023 $ {
+        public
+    }
+
+    type Words: [u32; 16]
+
+    @type """
+    number counts the flights from 1 on, and sector is the next one to look at before a flight.
+    """
+    type Diary: record {
+        state: State
+        place: Place
+        number: u32
+        sector: usize ? 0..15
+        group: Group
+        words: Words
+        count: usize ? 0..3
+        noted_at: Time::Moment
+    } $ {
+        public
+    }
+
+    sector_size: usize = 4096
+
+    group_size: usize = 64
+
+    flight_size: usize = 65_536
+
+    blank: u32 = 0xFFFF_FFFF
+
+    @doc """
+    Stands before the number of each flight.
+    """
+    mark: u32 = 0xF11E_1701
+
+    pause: Time::Span = 50
+
+    empty_words: Words = map(0..15, (_) -> blank)
+
+    @function """
+    Looks for the newest flight and begins behind it.
+    """
+    open(flights: Region) = Diary {
+        var diary: Diary = Diary {
+            state = Erasing,
+            place = 0,
+            number = 1,
+            sector = 0,
+            group = 1,
+            words = empty_words,
+            count = 0,
+            noted_at = 0,
+        }
+
+        when find_newest(flights) {
+            Some(newest) -> {
+                diary.place = (newest + 1) % 16
+                diary.number = read_number(flights, newest) +% 1
+            }
+            Nothing -> none
+        }
+
+        diary
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on with the newest flight after a restart in the air.
+    """
+    go_on(flights: Region) = Diary {
+        var diary: Diary = open(flights)
+
+        place = when find_newest(flights) {
+            Some(newest) -> newest
+            Nothing -> ret diary
+        }
+
+        diary.place = place
+        diary.number = diary.number -% 1
+
+        diary.state = when find_blank_group(flights, place) {
+            Some(group) -> {
+                diary.group = group
+
+                Writing
+            }
+            Nothing -> Closed
+        }
+
+        diary
+    } $ {
+        public
+    }
+
+    @function """
+    Call it on the pad in each step. It takes up to 240 milliseconds for one of 16 sectors.
+    """
+    prepare(change diary: Diary, change flights: Region) = none {
+        when diary.state {
+            Erasing -> none
+            _ -> ret
+        }
+
+        sector: usize = diary.place * 16 + diary.sector
+
+        when is_blank(flights, sector *% sector_size, sector_size / 4) {
+            true -> none
+            false -> {
+                _ = FlashPages::erase_sector(flights, sector)
+            }
+        }
+
+        when diary.sector {
+            15 -> diary.state = Blank
+            _ -> diary.sector = min([diary.sector, 14]) + 1
+        }
+    } $ {
+        public
+    }
+
+    is_ready(diary: Diary) = bool {
+        diary.state != Erasing
+    } $ {
+        public
+    }
+
+    @function """
+    Call it in each step of a flight.
+    """
+    note(
+        change diary: Diary,
+        change flights: Region,
+        rocket: Rocket::Rocket,
+        now: Time::Moment,
+    ) = none {
+        when diary.state {
+            Blank -> begin(diary, flights)
+            Writing if Time::is_over(diary.noted_at, now, pause) -> none
+            _ -> ret
+        }
+
+        diary.noted_at = now
+        line = Line::make_line(rocket, now)
+        first: usize = diary.count * 4
+
+        for index in 0..3 {
+            diary.words[first + index] = line[index]
+        }
+
+        when diary.count {
+            3 -> write_group(diary, flights)
+            _ -> diary.count = min([diary.count, 2]) + 1
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes the last lines, and gets the next place ready.
+    """
+    close(change diary: Diary, change flights: Region) = none {
+        when diary.state {
+            Writing -> write_group(diary, flights)
+            Closed -> none
+            _ -> ret
+        }
+
+        diary = open(flights)
+    } $ {
+        public
+    }
+
+    begin(change diary: Diary, change flights: Region) = none {
+        diary.state = Writing
+        diary.group = 1
+        place = find_group(diary.place, 0)
+        _ = FlashPages::program_words(flights, place, [mark, diary.number, 0 -% diary.number, 0])
+    }
+
+    write_group(change diary: Diary, change flights: Region) = none {
+        place = find_group(diary.place, diary.group)
+        _ = FlashPages::program_words(flights, place, diary.words)
+        diary.words = empty_words
+        diary.count = 0
+
+        when diary.group {
+            1023 -> diary.state = Closed
+            _ -> diary.group = min([diary.group, 1022]) + 1
+        }
+    }
+
+    @function """
+    Where a group of a flight begins in the region. The first one holds the number of the flight.
+    """
+    find_group(place: Place, group: Group) = usize {
+        place * flight_size + group * group_size
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a word of the region.
+    """
+    read_word(flights: Region, place: usize) = u32 {
+        Flash::read(flights.start +% place)
+    } $ {
+        public
+    }
+
+    @function """
+    The number of the flight in a place, or 0 when none is there.
+    """
+    read_number(flights: Region, place: Place) = u32 {
+        start = find_group(place, 0)
+        number = read_word(flights, start +% 4)
+
+        is_whole = (read_word(flights, start) == mark and
+            read_word(flights, start +% 8) +% number == 0)
+
+        when is_whole {
+            true -> number
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    find_newest(flights: Region) = Maybe<Place> {
+        var newest: Place = 0
+
+        for place in 0..15 {
+            when read_number(flights, place) > read_number(flights, newest) {
+                true -> newest = place
+                false -> none
+            }
+        }
+
+        when read_number(flights, newest) {
+            0 -> Nothing
+            _ -> Some(newest)
+        }
+    } $ {
+        public
+    }
+
+    find_blank_group(flights: Region, place: Place) = Maybe<Group> {
+        for group in 1..1023 {
+            when is_blank(flights, find_group(place, group), 16) {
+                true -> ret Some(group)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    is_blank(flights: Region, place: usize, words: usize) = bool {
+        for index in 0..(words - 1) {
+            when read_word(flights, place +% index *% 4) == blank {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+}

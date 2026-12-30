@@ -1,0 +1,423 @@
+module Translate::Source::CLexer {
+    use Source::Words
+    use Translate::Source::CMarks
+    use Translate::Comments::Notes
+    use Translate::Store
+
+    type Reader: record {
+        at: u32
+        end: u32
+        line: u32
+        file: u16
+        begins_line: bool
+        follows_space: bool
+        first_open_note: u32
+    }
+
+    plain_token: Store::Token = Store::Token {
+        kind = LastToken,
+        mark = NoMark,
+        begins_line = false,
+        follows_space = false,
+        is_hex = false,
+        is_unsigned = false,
+        is_long = false,
+        file = 0,
+        line = 0,
+        word = 0,
+        value = 0,
+        hidden = 0,
+        macro = 0,
+        origin = 0,
+        call_origin = 0,
+    } $ {
+        public
+    }
+
+    letter_at(store: Store::Table, reader: Reader, at: u32) = u8 {
+        when at < reader.end {
+            true -> store.letters[at]
+            false -> 0
+        }
+    }
+
+    is_digit(letter: u8) = bool -> letter >= 0x30 and letter <= 0x39
+
+    is_name_letter(letter: u8) = bool {
+        when letter {
+            0x30..0x39 -> true
+            0x41..0x5A -> true
+            0x61..0x7A -> true
+            0x5F -> true
+            0x24 -> true
+            _ -> false
+        }
+    }
+
+    digit_of(letter: u8) = u8 {
+        when letter {
+            0x30..0x39 -> letter - 0x30
+            0x41..0x46 -> letter - 0x37
+            0x61..0x66 -> letter - 0x57
+            _ -> 255
+        }
+    }
+
+    keep(change store: Store::Table, change reader: Reader, token: Store::Token, end: u32) = none {
+        var kept: Store::Token = token
+        kept.file = reader.file
+        kept.line = reader.line
+        kept.begins_line = reader.begins_line
+        kept.follows_space = reader.follows_space
+        Notes::meet_code(store, reader.first_open_note, reader.line)
+        reader.first_open_note = length(store.notes)
+
+        when length(store.tokens) < Store::most_tokens {
+            true -> Bounded::append(store.tokens, kept)
+            false -> store.is_full = true
+        }
+
+        reader.at = end
+        reader.begins_line = false
+        reader.follows_space = false
+    }
+
+    find_name_end(store: Store::Table, reader: Reader, start: u32) = u32 {
+        for at in start..reader.end {
+            when is_name_letter(letter_at(store, reader, at)) {
+                true -> none
+                false -> ret at
+            }
+        }
+
+        reader.end
+    }
+
+    read_name(change store: Store::Table, change reader: Reader) = none {
+        end = find_name_end(store, reader, reader.at)
+        var token: Store::Token = plain_token
+        token.kind = NameToken
+        token.word = Words::add(store.words, store.letters, reader.at, end -| reader.at)
+        keep(store, reader, token, end)
+    }
+
+    find_number_end(store: Store::Table, reader: Reader) = u32 {
+        for at in reader.at..reader.end {
+            letter = letter_at(store, reader, at)
+            before = letter_at(store, reader, at -| 1)
+            is_sign = letter == 0x2B or letter == 0x2D
+            is_power = is_sign and (before == 0x65 or before == 0x45)
+
+            is_hex = (letter_at(store, reader, reader.at) == 0x30 and
+                (letter_at(store, reader, reader.at +| 1) | 0x20) == 0x78)
+
+            when is_name_letter(letter) or letter == 0x2E or (is_power and not is_hex) {
+                true -> none
+                false -> ret at
+            }
+        }
+
+        reader.end
+    }
+
+    has_letter(store: Store::Table, start: u32, end: u32, wanted: u8) = bool {
+        any(start..(end - 1), (at) -> (store.letters[at] | 0x20) == wanted)
+    }
+
+    read_number(change store: Store::Table, change reader: Reader) = none {
+        start = reader.at
+        end = find_number_end(store, reader)
+        second = letter_at(store, reader, start +| 1) | 0x20
+        begins_with_zero = letter_at(store, reader, start) == 0x30
+        is_hex = begins_with_zero and second == 0x78
+        has_point = any(start..(end - 1), (at) -> store.letters[at] == 0x2E)
+        has_power = not is_hex and has_letter(store, start, end, 0x65)
+        var token: Store::Token = plain_token
+        token.is_hex = is_hex
+
+        when has_point or has_power {
+            true -> {
+                token.kind = DecimalToken
+                token.is_long = not has_letter(store, start, end, 0x66)
+                token.word = Words::add(store.words, store.letters, start, end -| start)
+                keep(store, reader, token, end)
+
+                ret
+            }
+            false -> none
+        }
+
+        (base, first) = when (is_hex, begins_with_zero and second == 0x62, begins_with_zero) {
+            (true, _, _) -> (16 as u64, start +| 2)
+            (false, true, _) -> (2 as u64, start +| 2)
+            (false, false, true) -> (8 as u64, start)
+            (false, false, false) -> (10 as u64, start)
+        }
+
+        token.kind = WholeToken
+
+        for at in first..(end - 1) {
+            letter = store.letters[at]
+            digit = digit_of(letter)
+
+            when (digit < base, letter | 0x20) {
+                (true, _) -> token.value = (token.value *% base) +% digit
+                (false, 0x75) -> token.is_unsigned = true
+                (false, 0x6C) -> {
+                    is_double = letter_at(store, reader, at +| 1) == letter
+                    token.is_long = token.is_long or is_double or store.is_wide
+                }
+                _ -> token.kind = StrangeToken
+            }
+        }
+
+        keep(store, reader, token, end)
+    }
+
+    find_quote_end(store: Store::Table, reader: Reader, closing: u8) = u32 {
+        _ = for at in (reader.at +| 1)..reader.end, reduce is_escaped: bool = false {
+            letter = letter_at(store, reader, at)
+
+            when (is_escaped, letter == closing, letter) {
+                (true, _, _) -> false
+                (false, true, _) -> ret at
+                (false, false, 0x5C) -> true
+                (false, false, 0x0A) -> ret at
+                _ -> false
+            }
+        }
+
+        reader.end
+    }
+
+    type Unquoted: record {
+        value: u8
+        size: u32
+    } $ {
+        public
+    }
+
+    read_octal(letters: [u8; ..16_777_216], start: u32) = Unquoted {
+        begin = Unquoted { value = 0, size = 0 }
+
+        for at in start..(start +| 2), reduce so_far: Unquoted = begin {
+            letter = when at < length(letters) {
+                true -> letters[at]
+                false -> 0
+            }
+
+            when letter {
+                0x30..0x37 -> Unquoted {
+                    value = (so_far.value << 3) | (letter & 7),
+                    size = so_far.size +| 1,
+                }
+                _ -> ret so_far
+            }
+        }
+    }
+
+    read_hex(letters: [u8; ..16_777_216], start: u32) = Unquoted {
+        begin = Unquoted { value = 0, size = 1 }
+
+        for at in start..(start +| 8), reduce so_far: Unquoted = begin {
+            letter = when at < length(letters) {
+                true -> letters[at]
+                false -> 0
+            }
+
+            digit = digit_of(letter)
+
+            when digit {
+                0..15 -> Unquoted { value = (so_far.value << 4) | digit, size = so_far.size +| 1 }
+                _ -> ret so_far
+            }
+        }
+    }
+
+    unquote(letters: [u8; ..16_777_216], at: u32) = Unquoted {
+        letter = letters[at]
+
+        when letter {
+            0x5C -> none
+            _ -> ret Unquoted { value = letter, size = 1 }
+        }
+
+        second = when at +| 1 < length(letters) {
+            true -> letters[at +| 1]
+            false -> 0
+        }
+
+        found: Unquoted = when second {
+            0x30..0x37 -> read_octal(letters, at +| 1)
+            0x78 -> read_hex(letters, at +| 2)
+            0x6E -> Unquoted { value = 0x0A, size = 1 }
+            0x74 -> Unquoted { value = 0x09, size = 1 }
+            0x72 -> Unquoted { value = 0x0D, size = 1 }
+            0x61 -> Unquoted { value = 0x07, size = 1 }
+            0x62 -> Unquoted { value = 0x08, size = 1 }
+            0x66 -> Unquoted { value = 0x0C, size = 1 }
+            0x76 -> Unquoted { value = 0x0B, size = 1 }
+            _ -> Unquoted { value = second, size = 1 }
+        }
+
+        Unquoted { value = found.value, size = found.size +| 1 }
+    } $ {
+        public
+    }
+
+    read_quoted(change store: Store::Table, change reader: Reader, closing: u8) = none {
+        start = reader.at
+        end = find_quote_end(store, reader, closing)
+        first = start +| 1
+        var token: Store::Token = plain_token
+        token.word = Words::add(store.words, store.letters, first, end -| first)
+
+        when closing {
+            0x22 -> token.kind = QuotedToken
+            _ -> {
+                token.kind = LetterToken
+                token.value = unquote(store.letters, first).value
+            }
+        }
+
+        keep(store, reader, token, end +| 1)
+    }
+
+    skip_line(store: Store::Table, change reader: Reader) = none {
+        for at in reader.at..reader.end {
+            when letter_at(store, reader, at) {
+                0x0A -> {
+                    reader.at = at
+
+                    ret
+                }
+                _ -> none
+            }
+        }
+
+        reader.at = reader.end
+    }
+
+    skip_note(store: Store::Table, change reader: Reader) = none {
+        for at in (reader.at +| 2)..reader.end {
+            when (letter_at(store, reader, at), letter_at(store, reader, at +| 1)) {
+                (0x2A, 0x2F) -> {
+                    reader.at = at +| 2
+
+                    ret
+                }
+                (0x0A, _) -> reader.line = reader.line +| 1
+                _ -> none
+            }
+        }
+
+        reader.at = reader.end
+    }
+
+    read_note(change store: Store::Table, change reader: Reader, is_short: bool) = none {
+        start = reader.at
+        line = reader.line
+
+        when is_short {
+            true -> skip_line(store, reader)
+            false -> skip_note(store, reader)
+        }
+
+        Notes::keep(
+            store,
+            Store::Note {
+                file = reader.file,
+                line = line,
+                last_line = reader.line,
+                next_line = 0,
+                start = start,
+                count = reader.at -| start,
+                stands_alone = reader.begins_line,
+                goes_on = false,
+                is_apart = false,
+                is_front = false,
+                is_told = false,
+                owner = Notes::no_owner,
+            },
+        )
+
+        reader.follows_space = true
+    }
+
+    read_mark(change store: Store::Table, change reader: Reader) = none {
+        first = letter_at(store, reader, reader.at)
+        second = letter_at(store, reader, reader.at +| 1)
+        third = letter_at(store, reader, reader.at +| 2)
+        found = CMarks::find_mark(first, second, third)
+        var token: Store::Token = plain_token
+        token.mark = found.mark
+
+        token.kind = when found.mark {
+            NoMark -> StrangeToken
+            _ -> MarkToken
+        }
+
+        keep(store, reader, token, reader.at +| found.size)
+    }
+
+    read_next(change store: Store::Table, change reader: Reader) = none {
+        letter = letter_at(store, reader, reader.at)
+        second = letter_at(store, reader, reader.at +| 1)
+
+        when (letter, second) {
+            (0x0A, _) -> {
+                reader.line = reader.line +| 1
+                reader.at = reader.at +| 1
+                reader.begins_line = true
+                reader.follows_space = true
+            }
+            (0x20, _) -> skip_space(reader)
+            (0x09, _) -> skip_space(reader)
+            (0x0B, _) -> skip_space(reader)
+            (0x0C, _) -> skip_space(reader)
+            (0x0D, _) -> skip_space(reader)
+            (0x5C, 0x0A) -> {
+                reader.line = reader.line +| 1
+                reader.at = reader.at +| 2
+                reader.follows_space = true
+            }
+            (0x5C, 0x0D) -> skip_space(reader)
+            (0x2F, 0x2F) -> read_note(store, reader, true)
+            (0x2F, 0x2A) -> read_note(store, reader, false)
+            (0x22, _) -> read_quoted(store, reader, 0x22)
+            (0x27, _) -> read_quoted(store, reader, 0x27)
+            (0x2E, 0x30..0x39) -> read_number(store, reader)
+            (0x30..0x39, _) -> read_number(store, reader)
+            _ -> when is_name_letter(letter) {
+                true -> read_name(store, reader)
+                false -> read_mark(store, reader)
+            }
+        }
+    }
+
+    skip_space(change reader: Reader) = none {
+        reader.at = reader.at +| 1
+        reader.follows_space = true
+    }
+
+    read_tokens(change store: Store::Table, start: u32, file: u16) = none {
+        var reader: Reader = Reader {
+            at = start,
+            end = length(store.letters),
+            line = 1,
+            file = file,
+            begins_line = true,
+            follows_space = false,
+            first_open_note = length(store.notes),
+        }
+
+        for _ in start..reader.end {
+            when reader.at < reader.end {
+                true -> read_next(store, reader)
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,357 @@
+module Project::FieldChecks {
+    use Check::States::Guards
+    use Diagnostics::Report
+    use Project::FieldKinds
+    use Project::Settings
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    inspect(change work: Work::Tables, project: Tree::Node) = none {
+        for index in 0..(project.count - 1) {
+            node = Tree::child(work.tree, project, index)
+            field = work.tree.nodes[node]
+
+            when field.word {
+                ^Words::word_silicon -> refuse(
+                    work,
+                    node,
+                    "no chip module holds anything that depends on a silicon revision yet",
+                )
+                ^Words::word_watchdog -> inspect_watchdog(work, node, field.first)
+                ^Words::word_cores -> inspect_cores(work, node, field.first)
+                ^Words::word_image -> inspect_image(work, field.first)
+                ^Words::word_clock -> inspect_clock(work, node)
+                ^Words::word_lanes -> inspect_lanes(work, node)
+                ^Words::word_energy -> refuse_process(
+                    work,
+                    node,
+                    "a process has no energy file, since it shares its processor",
+                )
+                ^Words::word_costs -> refuse_process(
+                    work,
+                    node,
+                    "a process has no table of cycles, since it shares its processor",
+                )
+                ^Words::word_power -> inspect_power(work, node)
+                ^Words::word_regions -> inspect_list(work, node, field.first)
+                ^Words::word_faults -> inspect_policy(work, field.first)
+                _ -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    inspect_watchdog(change work: Work::Tables, node: u32, value: u32) = none {
+        given = work.tree.nodes[value]
+
+        when (work.settings.ground, work.settings.board_word == 0) {
+            (LinuxGround, _) -> refuse(work, node, "a process has no watchdog")
+            (BareGround, true) -> refuse(work, node, "a core alone has no watchdog, a chip has one")
+            (BareGround, false) -> inspect_parts(
+                work,
+                value,
+                given,
+                [Words::word_period, Words::word_requires],
+            )
+        }
+    }
+
+    refuse(change work: Work::Tables, node: u32, reason: [u8; ..200]) = none {
+        Report::simple(work, 1605, node, reason)
+    }
+
+    inspect_core_lanes(change work: Work::Tables, node: u32) = none {
+        when work.settings.lanes {
+            128 -> none
+            _ -> refuse(work, node, "lanes is 0 or 128 bits here: an interrupt keeps no wider ones")
+        }
+    }
+
+    inspect_lanes(change work: Work::Tables, node: u32) = none {
+        when work.settings.lanes {
+            0 -> ret
+            _ -> none
+        }
+
+        is_half = work.settings.lanes == 32
+
+        when (work.settings.machine, is_half) {
+            (X86Machine, true) -> {
+                refuse(work, node, "lanes is 0, 128, 256 or 512 bits on this target")
+            }
+            (X86Machine, false) -> when work.settings.ground {
+                LinuxGround -> none
+                BareGround -> inspect_core_lanes(work, node)
+            }
+            (ThumbMachine, true) -> none
+            (ThumbMachine, false) -> refuse(work, node, "lanes is 0 or 32 bits on this target")
+            (Arm64Machine, _) -> when work.settings.lanes {
+                128 -> none
+                _ -> refuse(work, node, "lanes is 0 or 128 bits on this target")
+            }
+            _ -> refuse(work, node, "this target has no vector loops, so lanes can only be 0")
+        }
+    }
+
+    refuse_process(change work: Work::Tables, node: u32, reason: [u8; ..200]) = none {
+        when work.settings.ground {
+            LinuxGround -> refuse(work, node, reason)
+            BareGround -> none
+        }
+    }
+
+    inspect_power(change work: Work::Tables, node: u32) = none {
+        when work.settings.ground {
+            LinuxGround -> refuse(work, node, "a process has no power of its own to limit")
+            BareGround -> {
+                value = work.tree.nodes[node].first
+                given = work.tree.nodes[value]
+                inspect_parts(work, value, given, [Words::word_energy, Words::word_period])
+            }
+        }
+    }
+
+    inspect_clock(change work: Work::Tables, node: u32) = none {
+        when (work.settings.ground, work.settings.board_word == 0) {
+            (LinuxGround, _) -> refuse(work, node, "a process has no core clock of its own")
+            (BareGround, true) -> none
+            (BareGround, false) -> refuse(work, node, "the board gives the clock of its core")
+        }
+    }
+
+    inspect_cores(change work: Work::Tables, node: u32, list: u32) = none {
+        items = work.tree.nodes[list]
+
+        for index in 0..(items.count - 1) {
+            item = Tree::child(work.tree, items, index)
+            assignment = work.tree.nodes[item]
+
+            when assignment.kind == RecordNode and assignment.word == Words::name_core_assignment {
+                true -> none
+                false -> {
+                    Report::start(work, 510, item)
+                    Report::source(work, item)
+                    Report::add(work, " is no CoreAssignment, as CoreAssignment \{ index = 0, ")
+                    Report::add(work, "reactors = [Main] }")
+                    Report::finish(work)
+
+                    ret
+                }
+            }
+
+            inspect_parts(work, item, assignment, [Words::word_index, Words::word_reactors])
+
+            for place in 0..(assignment.count - 1) {
+                given = Tree::child(work.tree, assignment, place)
+                field = work.tree.nodes[given]
+                value = work.tree.nodes[field.first].value
+
+                when field.word == Words::word_index and value != 0 {
+                    true -> refuse(work, given, "every reactor runs on core 0 of this target")
+                    false -> none
+                }
+            }
+        }
+
+        when items.count {
+            0 -> refuse(work, node, "cores is empty, so it says nothing")
+            _ -> none
+        }
+    }
+
+    inspect_image(change work: Work::Tables, record_node: u32) = none {
+        image = work.tree.nodes[record_node]
+
+        for index in 0..(image.count - 1) {
+            node = Tree::child(work.tree, image, index)
+            field = work.tree.nodes[node]
+            value = work.tree.nodes[field.first]
+
+            when field.word {
+                ^Words::word_format -> when value.word {
+                    ^Words::name_elf -> none
+                    _ -> refuse(work, node, "the build writes an ELF file and no other format yet")
+                }
+                ^Words::word_signed -> when value.word {
+                    ^Words::word_false -> none
+                    _ -> refuse(work, node, "the build signs no image yet")
+                }
+                ^Words::word_region -> inspect_region(work, field.first, value.word)
+                _ -> FieldKinds::refuse_unknown(
+                    work,
+                    node,
+                    Words::name_image,
+                    [Words::word_format, Words::word_region, Words::word_signed],
+                )
+            }
+        }
+    }
+
+    inspect_list(change work: Work::Tables, node: u32, list: u32) = none {
+        items = work.tree.nodes[list]
+
+        for index in 0..(items.count - 1) {
+            item = Tree::child(work.tree, items, index)
+            word = work.tree.nodes[item].word
+            inspect_region(work, item, word)
+
+            is_twin = any(
+                0..(index - 1),
+                (other) -> (work.tree.nodes[Tree::child(work.tree, items, other as u32)].word ==
+                    word),
+            )
+
+            when is_twin {
+                true -> Report::named(work, 210, item, word, " stands in this list twice")
+                false -> none
+            }
+        }
+
+        for region in work.settings.regions {
+            is_listed = any(
+                0..(items.count - 1),
+                (index) -> (work.tree.nodes[Tree::child(work.tree, items, index as u32)].word ==
+                    region.word),
+            )
+
+            when is_listed {
+                true -> none
+                false -> Report::named(
+                    work,
+                    1605,
+                    node,
+                    region.word,
+                    " is a region of build.ves that this list leaves out",
+                )
+            }
+        }
+    }
+
+    inspect_policy(change work: Work::Tables, record_node: u32) = none {
+        policy = work.tree.nodes[record_node]
+
+        inspect_parts(
+            work,
+            record_node,
+            policy,
+            [Words::word_limit, Words::word_within, Words::word_then],
+        )
+
+        for index in 0..(policy.count - 1) {
+            field = work.tree.nodes[Tree::child(work.tree, policy, index)]
+            value = work.tree.nodes[field.first]
+            is_known = value.word == Words::name_reset_board or value.word == Words::name_exit
+            is_limit = field.word == Words::word_limit
+
+            when is_limit and work.settings.fault_limit > Guards::most_kept {
+                true -> refuse(
+                    work,
+                    field.first,
+                    "a reactor keeps the times of 1024 faults, so limit is 1024 at most",
+                )
+                false -> none
+            }
+
+            when field.word == Words::word_then and not is_known {
+                true -> Report::simple(work, 201, field.first, "then is ResetBoard or Exit")
+                false -> none
+            }
+
+            when field.word == Words::word_then and value.word == Words::name_reset_board {
+                true -> refuse_process(
+                    work,
+                    field.first,
+                    "a process has no board to reset, so then is Exit",
+                )
+                false -> none
+            }
+        }
+    }
+
+    inspect_parts(
+        change work: Work::Tables,
+        node: u32,
+        given: Tree::Node,
+        wanted: [u32; ..3],
+    ) = none {
+        for index in 0..(given.count - 1) {
+            field = Tree::child(work.tree, given, index)
+            word = work.tree.nodes[field].word
+
+            when any(wanted, (one) -> one == word) {
+                true -> {
+                    _ = FieldKinds::fits_part(work, given, field)
+                }
+                false -> FieldKinds::refuse_unknown(work, field, given.word, wanted)
+            }
+        }
+
+        for name in wanted {
+            is_given = any(
+                0..(given.count - 1),
+                (index) -> (work.tree.nodes[Tree::child(work.tree, given, index as u32)].word ==
+                    name),
+            )
+
+            when is_given {
+                true -> none
+                false -> {
+                    Report::start(work, 210, node)
+                    Report::add(work, "this ")
+                    Report::word(work, given.word)
+                    Report::add(work, " has no field ")
+                    Report::word(work, name)
+                    Report::finish(work)
+                }
+            }
+        }
+    }
+
+    model_start: u64 = 0x0800_0000
+
+    model_end: u64 = 0x0810_0000
+
+    is_model_flash(work: Work::Tables, node: u32) = bool {
+        any(
+            work.settings.regions,
+            (region) -> (region.node == node and region.start >= model_start and
+                region.start +% region.size <= model_end),
+        )
+    }
+
+    inspect_memory(change work: Work::Tables, node: u32, given: Tree::Node) = none {
+        when given.word {
+            ^Words::name_region -> {
+                inspect_parts(work, node, given, [Words::word_start, Words::word_size])
+
+                when work.settings.ground {
+                    LinuxGround -> when is_model_flash(work, node) {
+                        true -> none
+                        false -> refuse(work, node, "a process has the one region ram")
+                    }
+                    BareGround -> none
+                }
+            }
+            ^Words::name_allocator -> {
+                inspect_parts(work, node, given, [Words::word_region, Words::word_size])
+            }
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    inspect_region(change work: Work::Tables, node: u32, word: u32) = none {
+        when any(work.settings.regions, (region) -> region.word == word) {
+            true -> none
+            false -> {
+                Report::start(work, 201, node)
+                Report::source(work, node)
+                Report::add(work, " is no region of build.ves")
+                Report::finish(work)
+            }
+        }
+    }
+}

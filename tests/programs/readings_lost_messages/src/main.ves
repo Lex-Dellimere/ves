@@ -1,0 +1,347 @@
+use Dice
+use Readings
+
+type Packet: record {
+    is_used: bool
+    due: u32
+    bytes: Bounded<u8, 40>
+}
+
+@type """
+A board that measures, a computer that takes, and the messages on their way. The file of the
+computer outlives it. given is the count of readings that the board has made since its start.
+"""
+type World: record {
+    store: Readings::Store<50, 6>
+    taker: Readings::Taker<6>
+    there: [Packet; 32]
+    back: [Packet; 32]
+    now: u32
+    mark: u32
+    first: u32
+    given: u32
+    file_mark: u32
+    file_next: u32
+    file_lines: u32
+    has_file: bool
+    is_away: bool
+    is_calm: bool
+    lose: u32
+    repeat: u32
+    delay: u32
+    restart: u32
+    wrong: u32
+    out_of_order: u32
+    kept: u32
+    gaps: u32
+    restarts: u32
+    fresh: u32
+}
+
+var world_memory: World $ {
+    zeroed
+}
+
+happens(world: World, change dice: Dice::Source, chance: u32) = bool {
+    Dice::take_below(dice, 1000) < chance and not world.is_calm
+}
+
+make_reading(mark: u32, number: u32) = [u8; 6] {
+    mixed = (number *% 2_654_435_761) ^ mark
+
+    [
+        wrap(mixed, u8),
+        wrap(mixed >> 8, u8),
+        wrap(mixed >> 16, u8),
+        wrap(mixed >> 24, u8),
+        wrap(number, u8),
+        wrap(mark, u8),
+    ]
+}
+
+put(change list: [Packet; 32], due: u32, message: Bounded<u8, 40>) = none {
+    for place in 0..31 {
+        when list[place].is_used {
+            true -> none
+            false -> {
+                list[place] = Packet { is_used = true, due = due, bytes = message }
+
+                ret
+            }
+        }
+    }
+}
+
+send(
+    change world: World,
+    change dice: Dice::Source,
+    message: Bounded<u8, 40>,
+    is_there: bool,
+) = none {
+    copies: u32 = when (happens(world, dice, world.lose), happens(world, dice, world.repeat)) {
+        (true, _) -> 0
+        (false, true) -> 2
+        (false, false) -> 1
+    }
+
+    for _ in 1..copies {
+        delay = when world.is_calm {
+            true -> 1
+            false -> Dice::take_below(dice, world.delay +| 1)
+        }
+
+        due = world.now +% delay
+
+        when is_there {
+            true -> put(world.there, due, message)
+            false -> put(world.back, due, message)
+        }
+    }
+}
+
+@function """
+Starts the board again with an empty store and another mark. The line brings nothing from before
+that, as Link sees to. The numbers begin close to the end of 32 bits at times, so they wrap here.
+"""
+start_board(change world: World, change dice: Dice::Source) = none {
+    world.mark = world.mark +% 1
+    world.given = 0
+
+    world.first = when Dice::take_below(dice, 2) {
+        0 -> 0
+        _ -> 0 -% Dice::take_below(dice, 200)
+    }
+
+    for place in 0..31 {
+        world.there[place].is_used = false
+        world.back[place].is_used = false
+    }
+
+    Readings::open(world.store, world.mark, 40)
+    world.store.first = world.first
+    world.store.end = world.first
+    world.store.talk.had = world.first
+    world.store.talk.sent = world.first
+}
+
+start_computer(change world: World) = none {
+    when world.has_file {
+        true -> Readings::resume(world.taker, world.file_mark, world.file_next -% 1)
+        false -> Readings::clear(world.taker)
+    }
+
+    Readings::renew(world.store)
+}
+
+@function """
+Writes a reading into the file, and compares it with what the board has measured. A gap may only
+hold readings that are gone from the store.
+"""
+write_down(change world: World, reading: Readings::Reading<6>) = none {
+    mark = world.taker.mark
+    world.kept = world.kept +% 1
+
+    is_same = all(
+        zip(reading.bytes, make_reading(mark, reading.number)),
+        ((left, right)) -> left == right,
+    )
+
+    when is_same {
+        true -> none
+        false -> world.wrong = world.wrong +% 1
+    }
+
+    when world.has_file and world.file_mark == mark {
+        true -> {
+            gap = reading.number -% world.file_next
+            is_gone = world.mark != mark or world.store.first -% world.file_next >= gap
+
+            when gap {
+                0 -> none
+                _ -> world.gaps = world.gaps +% 1
+            }
+
+            when gap < 0x8000_0000 and is_gone {
+                true -> none
+                false -> world.out_of_order = world.out_of_order +% 1
+            }
+        }
+        false -> none
+    }
+
+    world.has_file = true
+    world.file_mark = mark
+    world.file_next = reading.number +% 1
+    world.file_lines = world.file_lines +% 1
+}
+
+hear_computer(change world: World, change dice: Dice::Source, message: Bounded<u8, 40>) = none {
+    when world.is_away {
+        true -> ret
+        false -> none
+    }
+
+    var bytes: Bounded<u8, 40> = message
+
+    when Readings::hear_store(world.taker, bytes) {
+        NewReadings -> none
+        _ -> ret
+    }
+
+    for count in 1..40 {
+        when Readings::read_next(world.taker, bytes) {
+            Some(reading) -> write_down(world, reading)
+            Nothing -> {
+                when count {
+                    1 -> world.wrong = world.wrong +% 1
+                    _ -> none
+                }
+
+                ret
+            }
+        }
+
+        when happens(world, dice, world.restart) {
+            true -> {
+                world.restarts = world.restarts +% 1
+                start_computer(world)
+
+                ret
+            }
+            false -> none
+        }
+    }
+}
+
+deliver(change world: World, change dice: Dice::Source) = none {
+    for place in 0..31 {
+        packet = world.there[place]
+
+        when packet.is_used and world.now -% packet.due < 0x8000_0000 {
+            true -> {
+                world.there[place].is_used = false
+                hear_computer(world, dice, packet.bytes)
+            }
+            false -> none
+        }
+
+        answer = world.back[place]
+
+        when answer.is_used and world.now -% answer.due < 0x8000_0000 {
+            true -> {
+                world.back[place].is_used = false
+                var bytes: Bounded<u8, 40> = answer.bytes
+                _ = Readings::hear(world.store, bytes)
+            }
+            false -> none
+        }
+    }
+}
+
+disturb(change world: World, change dice: Dice::Source) = none {
+    when happens(world, dice, world.restart) {
+        true -> none
+        false -> ret
+    }
+
+    world.restarts = world.restarts +% 1
+
+    when Dice::take_below(dice, 8) {
+        0 -> start_board(world, dice)
+        1 -> {
+            world.has_file = false
+            world.fresh = world.fresh +% 1
+            start_computer(world)
+        }
+        2..4 -> world.is_away = not world.is_away
+        _ -> start_computer(world)
+    }
+}
+
+measure(change world: World) = none {
+    Readings::add(world.store, make_reading(world.mark, world.first +% world.given))
+    world.given = world.given +% 1
+}
+
+step(change world: World, change dice: Dice::Source) = none {
+    world.now = world.now +% 1
+    disturb(world, dice)
+
+    when Dice::take_below(dice, 3) {
+        0 -> measure(world)
+        _ -> none
+    }
+
+    var message: Bounded<u8, 40> = Bounded()
+
+    when Readings::transmit(world.store, message, world.now) {
+        true -> send(world, dice, message, true)
+        false -> none
+    }
+
+    var answer: Bounded<u8, 40> = Bounded()
+
+    when not world.is_away and Readings::reply(world.taker, answer) {
+        true -> send(world, dice, answer, false)
+        false -> none
+    }
+
+    deliver(world, dice)
+}
+
+@function """
+Tells whether the file has all that the board made, down to the last reading, and whether the board
+knows it.
+"""
+is_done(world: World) = bool {
+    is_whole = world.file_next == world.first +% world.given and world.file_mark == world.mark
+
+    (is_whole or world.given == 0) and Readings::count_waiting(world.store) == 0
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_memory
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 11 }
+        var late: u32 = 0
+        start_board(world, dice)
+        start_computer(world)
+
+        for _ in 1..300 {
+            world.lose = Dice::take_below(dice, 300)
+            world.repeat = Dice::take_below(dice, 300)
+            world.delay = Dice::take_below(dice, 12)
+            world.restart = Dice::take_below(dice, 25)
+            world.is_calm = false
+            each(1..(50 + Dice::take_below(dice, 300)), (_) -> step(world, dice))
+            world.is_calm = true
+            world.is_away = false
+
+            for round in 1..400 {
+                when round < 200 or not is_done(world) {
+                    true -> step(world, dice)
+                    false -> none
+                }
+            }
+
+            when is_done(world) {
+                true -> none
+                false -> late = late +% 1
+            }
+        }
+
+        Claims::claim(out, "every reading that is there arrives ", late == 0)
+        Claims::claim(out, "none is wrong, comes twice or out of order ", world.wrong == 0)
+        Claims::claim(out, "only readings that are gone are missing ", world.out_of_order == 0)
+
+        Claims::claim(
+            out,
+            "all tried ",
+            world.restarts > 300 and world.gaps > 50 and world.fresh > 20,
+        )
+
+        Linux::exit(0)
+    }
+}

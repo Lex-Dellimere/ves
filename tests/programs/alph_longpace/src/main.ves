@@ -1,0 +1,186 @@
+use Alph::Cluster
+use Alph::Cluster::Plan
+use Show
+
+@type """
+Four physical boards. Boards 0 and 1 here both carry the number 0, and boards 2 and 3 carry 1 and 2.
+"""
+type World: record {
+    boards: [Cluster::Cluster<3, 2>; 4]
+    is_on: [bool; 4]
+    can_hear: [[bool; 4]; 4]
+    now: u32
+    doubled: u32
+    held: [u32; 4]
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+plan: [Plan::Duty<3>; 2] = [
+    Plan::Duty { boards = [0, 1, 2], kind = Exclusive, load = 30 },
+    Plan::Duty { boards = [0, 1, 2], kind = Shared, load = 30 },
+]
+
+@doc """
+The slow paces of a cluster on a radio that speaks every 10 seconds. The leases of the last two
+differ by 65,536 ms.
+"""
+short_pace: Cluster::Pace = Cluster::Pace {
+    beat = 10_000,
+    silence = 40_000,
+    settle = 50_000,
+    lease = 41_000,
+}
+
+near_pace: Cluster::Pace = Cluster::Pace {
+    beat = 10_000,
+    silence = 40_000,
+    settle = 50_000,
+    lease = 106_000,
+}
+
+long_pace: Cluster::Pace = Cluster::Pace {
+    beat = 10_000,
+    silence = 40_000,
+    settle = 50_000,
+    lease = 106_536,
+}
+
+numbers: [u8; 4] = [0, 0, 1, 2]
+
+@doc """
+How many milliseconds before the first moment each board started, so their beats take turns.
+"""
+earlier: [u32; 4] = [0, 2500, 4000, 1500]
+
+begin(change world: World, first: Cluster::Pace, others: Cluster::Pace) = none {
+    world.now = 1000
+
+    for board in 0..3 {
+        world.is_on[board] = board != 1
+
+        for other in 0..3 {
+            world.can_hear[board][other] = other != board
+        }
+
+        chosen = when board {
+            0 -> first
+            _ -> others
+        }
+
+        start: u32 = 5 + (board as u32) * 3
+        begun = world.now -% earlier[board]
+
+        Cluster::begin(world.boards[board], plan, numbers[board], start, chosen, begun)
+    }
+}
+
+step(change world: World) = none {
+    world.now = world.now +% 1
+    now = world.now
+
+    for from in 0..3 {
+        var packet: Bounded<u8, 32> = Bounded()
+
+        when world.is_on[from] and Cluster::transmit(world.boards[from], plan, now, packet) {
+            true -> for to in 0..3 {
+                when world.is_on[to] and world.can_hear[from][to] {
+                    true -> {
+                        _ = Cluster::hear(world.boards[to], packet, now)
+                    }
+                    false -> none
+                }
+            }
+            false -> none
+        }
+    }
+
+    var holders: u32 = 0
+
+    for board in 0..3 {
+        when world.is_on[board] and Cluster::holds(world.boards[board], plan, 0, now) {
+            true -> {
+                holders = holders +% 1
+                world.held[board] = world.held[board] +% 1
+            }
+            false -> none
+        }
+    }
+
+    when holders > 1 {
+        true -> world.doubled = world.doubled +% 1
+        false -> none
+    }
+}
+
+watch_for(change world: World, time: usize) = none {
+    world.doubled = 0
+
+    for board in 0..3 {
+        world.held[board] = 0
+    }
+
+    each(1..time, (_) -> step(world))
+}
+
+tell(change out: Stdout, world: World, words: [u8; ..64]) = none {
+    Show::words(out, words)
+    Show::words(out, ": ms with two holders ")
+    Show::unsigned(out, world.doubled)
+    Show::words(out, ", ms held by each physical board ")
+
+    for held in world.held {
+        Show::unsigned(out, held)
+
+        Show::words(out, " ")
+    }
+
+    Show::words(out, ", promise kept ")
+    Show::truth(out, world.doubled == 0)
+
+    Show::line(out)
+}
+
+test_paces(
+    change out: Stdout,
+    change world: World,
+    first: Cluster::Pace,
+    others: Cluster::Pace,
+    words: [u8; ..64],
+) = none {
+    begin(world, first, others)
+    each(1..400_000, (_) -> step(world))
+    was_held = Cluster::holds(world.boards[0], plan, 0, world.now)
+
+    for other in 0..3 {
+        world.can_hear[0][other] = false
+        world.can_hear[other][0] = false
+    }
+
+    watch_for(world, 400_000)
+
+    when was_held {
+        true -> tell(out, world, words)
+        false -> tell(out, world, "board 0 never had the duty")
+    }
+
+    Show::words(out, "  beats that others counted as another plan ")
+    Show::unsigned(out, world.boards[2].others_plan)
+
+    Show::line(out)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+
+    on start {
+        test_paces(out, world, short_pace, short_pace, "leases 41000 and 41000")
+        test_paces(out, world, near_pace, short_pace, "leases 106000 and 41000")
+        test_paces(out, world, long_pace, short_pace, "leases 106536 and 41000")
+
+        Linux::exit(0)
+    }
+}

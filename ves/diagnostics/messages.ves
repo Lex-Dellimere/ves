@@ -1,0 +1,493 @@
+module Diagnostics::Messages {
+    use Base::Text
+    use Diagnostics::FollowUps
+    use Source::Files
+    use Source::Tokens
+
+    type Inner: record {
+        start: u32
+        count: u32
+    } $ {
+        public
+    }
+
+    type Message: record {
+        code: u16
+        warning: bool
+        first: u32
+        last: u32
+        inner: Inner
+        title: u32
+        title_end: u32
+        copy_size: u32
+        notes_end: u32
+    } $ {
+        public
+    }
+
+    type Table: record {
+        list: Bounded<Message, 4096>
+        letters: Bounded<u8, 4_194_304>
+        inner: Inner
+        errors: u32
+        quiet: bool
+        in_dead_code: bool
+    } $ {
+        public
+    }
+
+    shown(byte: u8) = u8 {
+        when byte {
+            0..8 -> 0x3F
+            11..31 -> 0x3F
+            _ -> byte
+        }
+    }
+
+    add_byte(change messages: Table, byte: u8) = none {
+        when messages.quiet or length(messages.letters) >= 4_194_304 {
+            true -> none
+            false -> Bounded::append(messages.letters, shown(byte))
+        }
+    } $ {
+        public
+    }
+
+    add_text(change messages: Table, message: [u8; ..4096]) = none {
+        each(message, (byte) -> add_byte(messages, byte))
+    } $ {
+        public
+    }
+
+    add_number(change messages: Table, value: u64) = none {
+        when value {
+            0..9 -> add_byte(messages, 0x30 + value)
+            _ -> {
+                add_number(messages, value / 10)
+                add_byte(messages, 0x30 + (value % 10))
+            }
+        }
+    } $ {
+        public
+        depth 20
+    }
+
+    rests_on_ranges(code: u16) = bool {
+        when code {
+            222 -> true
+            301..303 -> true
+            306 -> true
+            410..413 -> true
+            417 -> true
+            501..504 -> true
+            508 -> true
+            620 -> true
+            801 -> true
+            901 -> true
+            906 -> true
+            1505 -> true
+            1508 -> true
+            _ -> false
+        }
+    }
+
+    start(change messages: Table, code: u16, first: u32, last: u32) = none {
+        is_moot = messages.in_dead_code and rests_on_ranges(code)
+
+        when is_moot or length(messages.list) >= 4096 {
+            true -> messages.quiet = true
+            false -> none
+        }
+
+        when messages.quiet {
+            true -> none
+            false -> Bounded::append(
+                messages.list,
+                Message {
+                    code = code,
+                    warning = false,
+                    first = first,
+                    last = last,
+                    inner = messages.inner,
+                    title = length(messages.letters),
+                    title_end = 0,
+                    copy_size = 0,
+                    notes_end = 0,
+                },
+            )
+        }
+    } $ {
+        public
+    }
+
+    is_in_title(messages: Table) = bool {
+        count = length(messages.list)
+
+        count != 0 and messages.list[count -| 1].title_end == 0
+    } $ {
+        public
+    }
+
+    end_title(change messages: Table) = none {
+        count = length(messages.list)
+
+        when messages.quiet or count == 0 {
+            true -> none
+            false -> when messages.list[count - 1].title_end {
+                0 -> messages.list[count - 1].title_end = length(messages.letters)
+                _ -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    finish(change messages: Table) = none {
+        count = length(messages.list)
+
+        when messages.quiet or count == 0 {
+            true -> none
+            false -> {
+                when messages.list[count - 1].title_end {
+                    0 -> end_title(messages)
+                    _ -> none
+                }
+
+                messages.list[count - 1].notes_end = length(messages.letters)
+                messages.errors = messages.errors +% 1
+                messages.quiet = true
+            }
+        }
+    } $ {
+        public
+    }
+
+    finish_warning(change messages: Table) = none {
+        count = length(messages.list)
+
+        when messages.quiet or count == 0 {
+            true -> none
+            false -> {
+                when messages.list[count - 1].title_end {
+                    0 -> end_title(messages)
+                    _ -> none
+                }
+
+                messages.list[count - 1].notes_end = length(messages.letters)
+                messages.list[count - 1].warning = true
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_repeat(messages: Table) = bool {
+        count = length(messages.list)
+
+        when count < 2 {
+            true -> ret false
+            false -> none
+        }
+
+        latest = messages.list[count -| 1]
+
+        any(0..(count - 2), (number) -> says_same(messages, messages.list[number], latest))
+    } $ {
+        public
+    }
+
+    has_same_letters(messages: Table, one: Inner, two: Inner) = bool {
+        (one.count == two.count and
+            all(
+                1..one.count,
+                (at) -> (messages.letters[(one.start +% at) -% 1] ==
+                    messages.letters[(two.start +% at) -% 1]),
+            ))
+    }
+
+    title_of(message: Message) = Inner {
+        Inner { start = message.title, count = message.title_end -| message.title }
+    }
+
+    notes_of(message: Message) = Inner {
+        start = message.title_end +| message.copy_size
+
+        Inner { start = start, count = message.notes_end -| start }
+    }
+
+    says_same(messages: Table, earlier: Message, latest: Message) = bool {
+        same_code = earlier.code == latest.code and earlier.first == latest.first
+        same_span = same_code and earlier.last == latest.last
+
+        (same_span and has_same_letters(messages, title_of(earlier), title_of(latest)) and
+            has_same_letters(messages, notes_of(earlier), notes_of(latest)))
+    }
+
+    close_copy_line(change messages: Table) = none {
+        count = length(messages.list)
+
+        when messages.quiet or count == 0 {
+            true -> none
+            false -> {
+                message = messages.list[count - 1]
+                size: u32 = length(messages.letters)
+                messages.list[count - 1].copy_size = size -| message.title_end
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_code(change buffer: Text::Buffer, code: u16) = none {
+        Text::write_byte(buffer, 0x56)
+        Text::write_byte(buffer, 0x30 + (code / 1000) % 10)
+        Text::write_byte(buffer, 0x30 + (code / 100) % 10)
+        Text::write_byte(buffer, 0x30 + (code / 10) % 10)
+        Text::write_byte(buffer, 0x30 + (code % 10))
+    } $ {
+        public
+    }
+
+    line_start(files: Files::Table, file: Files::File, place: u32) = u32 {
+        for _ in 0..(place - file.start), reduce at: u32 = place {
+            when at > file.start and files.bytes[(at -| 1) as u32] != 0x0A {
+                true -> at -| 1
+                false -> ret at
+            }
+        }
+    }
+
+    most_letters: u32 = 150
+    kept_before: u32 = 50
+
+    is_inside_letter(files: Files::Table, at: u32) = bool -> (files.bytes[at] & 0xC0) == 0x80
+
+    letters_between(files: Files::Table, from: u32, end: u32) = u32 {
+        for at in from..(end - 1), reduce total: u32 = 0 {
+            when is_inside_letter(files, at) {
+                true -> total
+                false -> total +% 1
+            }
+        }
+    }
+
+    line_end(files: Files::Table, file: Files::File, place: u32) = u32 {
+        file_end = file.start +% file.count
+
+        for at in place..file_end, reduce end: u32 = place {
+            when at < file_end and files.bytes[at] != 0x0A {
+                true -> when files.bytes[at] {
+                    0x20 -> end
+                    0x0D -> end
+                    _ -> at +% 1
+                }
+                false -> ret end
+            }
+        }
+    }
+
+    type Window: record {
+        from: u32
+        end: u32
+        is_cut_before: bool
+        is_cut_after: bool
+    }
+
+    window_around(files: Files::Table, opening: u32, closing: u32, place: u32) = Window {
+        when closing -| opening <= most_letters {
+            true -> ret Window {
+                from = opening,
+                end = closing,
+                is_cut_before = false,
+                is_cut_after = false,
+            }
+            false -> none
+        }
+
+        wanted = when place -| opening > most_letters - 30 {
+            true -> place -| kept_before
+            false -> opening
+        }
+
+        from = letter_start(files, wanted)
+        end = letter_start(files, min([closing, from +| most_letters]))
+
+        Window {
+            from = from,
+            end = end,
+            is_cut_before = from > opening,
+            is_cut_after = end < closing,
+        }
+    }
+
+    letter_start(files: Files::Table, place: u32) = u32 {
+        for more in 0..3 {
+            at = place -| more
+
+            when at < length(files.bytes) and is_inside_letter(files, at) {
+                true -> none
+                false -> ret at
+            }
+        }
+
+        place
+    }
+
+    write_shown(change buffer: Text::Buffer, byte: u8) = none {
+        when byte {
+            0..31 -> Text::write_byte(buffer, 0x20)
+            127 -> Text::write_byte(buffer, 0x20)
+            _ -> Text::write_byte(buffer, byte)
+        }
+    }
+
+    shown_part(token: Tokens::Token, inner: Inner) = Tokens::Token {
+        lies_inside = (inner.count > 0 and inner.start >= token.start and
+            inner.start +| inner.count <= token.start +| token.count)
+
+        var part: Tokens::Token = token
+
+        when lies_inside {
+            true -> {
+                part.start = inner.start
+                part.count = inner.count
+            }
+            false -> none
+        }
+
+        part
+    } $ {
+        public
+    }
+
+    write_caret(
+        change buffer: Text::Buffer,
+        files: Files::Table,
+        tokens: Tokens::Table,
+        message: Message,
+    ) = none {
+        first = shown_part(tokens.list[message.first], message.inner)
+        last = shown_part(tokens.list[message.last], message.inner)
+        file = files.list[first.file]
+        opening = line_start(files, file, first.start)
+        closing = line_end(files, file, first.start)
+        window = window_around(files, opening, closing, first.start)
+        Text::write(buffer, "    ")
+
+        when window.is_cut_before {
+            true -> Text::write(buffer, "... ")
+            false -> none
+        }
+
+        each(window.from..(window.end - 1), (at) -> write_shown(buffer, files.bytes[at]))
+
+        when window.is_cut_after {
+            true -> Text::write(buffer, " ...")
+            false -> none
+        }
+
+        Text::write(buffer, "\n    ")
+
+        when window.is_cut_before {
+            true -> Text::write(buffer, "    ")
+            false -> none
+        }
+
+        end = when last.line == first.line and last.start >= first.start {
+            true -> last.start +% last.count
+            false -> closing
+        }
+
+        Text::write_spaces(buffer, letters_between(files, window.from, first.start))
+        width = letters_between(files, first.start, min([end, max([window.end, first.start])]))
+        each(1..max([width, 1]), (_) -> Text::write_byte(buffer, 0x5E))
+        Text::write_byte(buffer, 0x0A)
+    }
+
+    write_message(
+        change buffer: Text::Buffer,
+        files: Files::Table,
+        tokens: Tokens::Table,
+        messages: Table,
+        message: Message,
+    ) = none {
+        first = tokens.list[message.first]
+        file = files.list[first.file]
+
+        when message.warning {
+            true -> Text::write(buffer, "warning[")
+            false -> Text::write(buffer, "error[")
+        }
+
+        write_code(buffer, message.code)
+        Text::write(buffer, "]: ")
+        title_size = (message.title_end - message.title) as u32
+        Text::write_part(buffer, messages.letters, message.title, title_size)
+        Text::write(buffer, "\nat ")
+        Text::write_part(buffer, files.paths, file.shown.start, file.shown.count)
+        Text::write(buffer, ":")
+        Text::write_number(buffer, first.line)
+        Text::write(buffer, "\n")
+        write_caret(buffer, files, tokens, message)
+        notes_size = (message.notes_end - message.title_end) as u32
+        Text::write_part(buffer, messages.letters, message.title_end, notes_size)
+    }
+
+    comes_first(tokens: Tokens::Table, one: Message, other: Message) = bool {
+        left = tokens.list[one.first]
+        right = tokens.list[other.first]
+
+        when left.file == right.file {
+            true -> left.start < right.start
+            false -> left.file < right.file
+        }
+    }
+
+    bring_forward(tokens: Tokens::Table, change messages: Table, place: usize) = Message {
+        count = length(messages.list)
+
+        best = for index in place..(count - 1), reduce best_so_far: usize = place {
+            when comes_first(tokens, messages.list[index], messages.list[best_so_far]) {
+                true -> index
+                false -> best_so_far
+            }
+        }
+
+        chosen = messages.list[best]
+        messages.list[best] = messages.list[place]
+        messages.list[place] = chosen
+
+        chosen
+    } $ {
+        public
+    }
+
+    write_all(
+        change buffer: Text::Buffer,
+        files: Files::Table,
+        tokens: Tokens::Table,
+        change messages: Table,
+        most: usize,
+    ) = none {
+        has_cause = FollowUps::has_cause(messages)
+        var written: usize = 0
+        var left_out: usize = 0
+
+        for place in 0..(length(messages.list) - 1) {
+            chosen = bring_forward(tokens, messages, place)
+
+            when (has_cause and FollowUps::may_follow(chosen.code), written < most) {
+                (true, _) -> left_out = left_out +| 1
+                (false, true) -> {
+                    write_message(buffer, files, tokens, messages, chosen)
+                    written = written +| 1
+                }
+                (false, false) -> none
+            }
+        }
+
+        FollowUps::write_count(buffer, left_out)
+    } $ {
+        public
+    }
+}

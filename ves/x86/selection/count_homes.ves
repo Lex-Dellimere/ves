@@ -1,0 +1,226 @@
+module X86::Selection::CountHomes {
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Registers::Families
+    use Machine::Registers::Shape
+    use Work
+    use X86::Selection::Encoder
+    use X86::Calls::Frame
+
+    most_touches: usize = 1_000_000
+
+    most_values: usize = 500_000
+
+    most_tries: u32 = 64
+
+    tried_register: u8 = 17
+
+    type Touch: record {
+        operation: u32
+        is_count: bool
+    } $ {
+        public
+    }
+
+    type Moved: record {
+        index: u32
+        location: u32
+    } $ {
+        public
+    }
+
+    type Table: record {
+        operation: u32
+        touches: Bounded<Touch, most_touches>
+        members: Bounded<u32, most_values>
+        moved: Bounded<Moved, most_values>
+    } $ {
+        public
+    }
+
+    clear(change work: Work::Tables) = none {
+        work.count_homes.operation = 0
+        Bounded::clear(work.count_homes.touches)
+    } $ {
+        public
+    }
+
+    count_of(work: Work::Tables, operation: u32) = u32 {
+        Shape::index_of(work, Shape::source(work, work.program.operations[operation].second))
+    }
+
+    has_home(work: Work::Tables, count: u32) = bool {
+        (Shape::role_of(work, count) == Plain and
+            Frame::location(work, count).register == tried_register)
+    } $ {
+        public
+    }
+
+    note_count(change work: Work::Tables, touches: u32) = none {
+        operation = work.count_homes.operation
+        Bounded::shorten(work.count_homes.touches, touches)
+        Bounded::append(work.count_homes.touches, Touch { operation = operation, is_count = true })
+    } $ {
+        public
+    }
+
+    note_target(change work: Work::Tables, target: u8) = none {
+        when target {
+            ^tried_register -> Encoder::note_rcx(work, true)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    is_within(work: Work::Tables, operation: u32, index: u32) = bool {
+        place = work.shape.values[Shape::index_of(work, operation)].place
+        value = work.shape.values[index]
+
+        place +% 1 >= value.start and place <= value.end
+    }
+
+    overlap(one: Shape::Value, two: Shape::Value) = bool {
+        one.start <= two.end and two.start <= one.end
+    }
+
+    is_member(change work: Work::Tables, index: u32, count: u32) = bool {
+        value = work.shape.values[index]
+        is_there = value.role == Plain and value.location == work.shape.values[count].location
+
+        is_there and Families::first_of(work, index) == Families::first_of(work, count)
+    }
+
+    list_members(change work: Work::Tables, count: u32) = none {
+        Bounded::clear(work.count_homes.members)
+
+        for index in 0..(length(work.shape.values) - 1) {
+            when is_member(work, index as u32, count) {
+                true -> Bounded::append(work.count_homes.members, index as u32)
+                false -> none
+            }
+        }
+    }
+
+    may_leave(work: Work::Tables, index: u32) = bool {
+        value = work.shape.values[index]
+        kind = work.program.operations[work.shape.first +% index].kind
+        is_ours = kind != Parameter and not value.crosses_call and not value.in_unit
+
+        (is_ours and
+            all(
+                work.count_homes.moved,
+                (moved) -> not overlap(value, work.shape.values[moved.index]),
+            ))
+    }
+
+    has_member(work: Work::Tables, index: u32) = bool {
+        any(work.count_homes.members, (member) -> member == index)
+    }
+
+    bears(work: Work::Tables, touch: Touch) = bool {
+        is_ours = touch.is_count and has_member(work, count_of(work, touch.operation))
+
+        when is_ours {
+            true -> not has_member(work, Shape::index_of(work, touch.operation))
+            false -> not any(
+                work.count_homes.members,
+                (member) -> is_within(work, touch.operation, member),
+            )
+        }
+    }
+
+    can_move(change work: Work::Tables, count: u32) = bool {
+        value = work.shape.values[count]
+        is_register = value.location != 0 and value.location < tried_register
+        _ = (value.role == Plain and is_register) or ret false
+        list_members(work, count)
+
+        (all(work.count_homes.members, (member) -> may_leave(work, member)) and
+            all(work.count_homes.touches, (touch) -> bears(work, touch)))
+    }
+
+    move_members(change work: Work::Tables) = none {
+        for index in work.count_homes.members {
+            location = work.shape.values[index].location
+            Bounded::append(work.count_homes.moved, Moved { index = index, location = location })
+            work.shape.values[index].location = tried_register + 1
+        }
+    }
+
+    settle(change work: Work::Tables) = bool {
+        Bounded::clear(work.count_homes.moved)
+
+        _ = for index in 0..(length(work.count_homes.touches) - 1), reduce tries: u32 = 0 {
+            touch = work.count_homes.touches[index]
+            _ = tries < most_tries or ret length(work.count_homes.moved) > 0
+
+            when touch.is_count {
+                true -> {
+                    when can_move(work, count_of(work, touch.operation)) {
+                        true -> move_members(work)
+                        false -> none
+                    }
+
+                    tries +% 1
+                }
+                false -> tries
+            }
+        }
+
+        length(work.count_homes.moved) > 0
+    } $ {
+        public
+    }
+
+    is_empty(work: Work::Tables, location: u32) = bool {
+        not any(work.shape.values, (value) -> value.role == Plain and value.location == location)
+    }
+
+    free_registers(change work: Work::Tables) = none {
+        for index in 1..length(work.count_homes.moved) {
+            location = work.count_homes.moved[index -% 1].location
+
+            when is_empty(work, location) {
+                true -> {
+                    bit: u32 = 1 << clamp(location -% 1, Allocation::Place)
+                    work.registers.used = work.registers.used & (bit ^ 0xFFFF_FFFF)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    disturbs(work: Work::Tables, operation: u32) = bool {
+        _ = operation != 0 or ret false
+        _ = work.program.operations[operation].kind != Jump or ret true
+
+        any(work.count_homes.moved, (moved) -> is_within(work, operation, moved.index))
+    }
+
+    hold(work: Work::Tables) = bool {
+        not any(work.count_homes.touches, (touch) -> disturbs(work, touch.operation))
+    } $ {
+        public
+    }
+
+    confirm(change work: Work::Tables) = none {
+        for index in 1..length(work.count_homes.moved) {
+            value = work.count_homes.moved[index -% 1].index
+            work.shape.values[value].location = Encoder::rcx + 1
+        }
+    } $ {
+        public
+    }
+
+    take_back(change work: Work::Tables) = none {
+        for index in 1..length(work.count_homes.moved) {
+            moved = work.count_homes.moved[index -% 1]
+            work.shape.values[moved.index].location = moved.location
+        }
+    } $ {
+        public
+    }
+}

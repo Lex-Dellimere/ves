@@ -1,0 +1,244 @@
+module Check::Looping::WrittenRanges {
+    use Base::Wide
+    use Check::Looping::Changes
+    use Check::Evaluation::Constants
+    use Check::Looping::Loops
+    use Check::Looping::Places
+    use Check::Naming::Scope
+    use Check::Typing::Types
+    use IR::Builder
+    use Source::Stream
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Range: record of Wide::Wide {
+        low
+        high
+    } $ {
+        public
+    }
+
+    most_nested: u32 = 12
+
+    of_value(work: Work::Tables, value: u32) = Range {
+        Range { low = Builder::low(work, value), high = Builder::high(work, value) }
+    } $ {
+        public
+    }
+
+    over(one: Range, two: Range) = Range {
+        Range { low = Wide::smaller(one.low, two.low), high = Wide::larger(one.high, two.high) }
+    } $ {
+        public
+    }
+
+    in_rounds(change work: Work::Tables, walk: Loops::Walk, number: u32) = Maybe<Range> {
+        local = work.locals[number]
+        entry = work.types.list[local.kind]
+        is_whole = local.form == ValueLocal and entry.form == IntegerForm and entry.scale == 0
+        is_open = walk.body != 0 and local.value != 0 and not local.forced
+
+        when is_whole and is_open {
+            true -> none
+            false -> ret Nothing
+        }
+
+        before = of_value(work, local.value)
+
+        written = when walk.total == number {
+            true -> from_result(work, walk, local.word, walk.body, before, 0)
+            false -> from_writes(work, walk, number, before)
+        }
+
+        when written {
+            Some(range) -> Some(inside(range, Places::range_of(work, local.kind)))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    inside(range: Range, ends: (Wide::Wide, Wide::Wide)) = Range {
+        (least, most) = ends
+
+        Range { low = Wide::larger(range.low, least), high = Wide::smaller(range.high, most) }
+    }
+
+    from_writes(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        number: u32,
+        before: Range,
+    ) = Maybe<Range> {
+        whole = work.tree.nodes[walk.body]
+        word = work.locals[number].word
+        target = Changes::Target { root = work.locals[number].root, local = number, field = 0 }
+
+        for back in 0..walk.body, reduce found: Maybe<Range> = Some(before) {
+            at = walk.body -% back
+            item = work.tree.nodes[at]
+
+            when item.token < whole.token {
+                true -> ret found
+                false -> none
+            }
+
+            given = when found {
+                Some(range) -> range
+                Nothing -> ret Nothing
+            }
+
+            is_plain = item.kind == AssignNode and Tree::is_name(work.tree.nodes[item.first], word)
+
+            when is_plain {
+                true -> from_result(work, walk, word, item.second, given, 0)
+                false -> when Changes::changes_here(work, at, target) {
+                    true -> Nothing
+                    false -> found
+                }
+            }
+        }
+    }
+
+    from_result(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        word: u32,
+        node: u32,
+        before: Range,
+        depth: u32,
+    ) = Maybe<Range> {
+        item = work.tree.nodes[node]
+
+        when depth > most_nested {
+            true -> ret Nothing
+            false -> none
+        }
+
+        when item.kind {
+            GroupNode -> from_result(work, walk, word, item.first, before, depth +% 1)
+            BlockNode -> when item.count {
+                0 -> Nothing
+                _ -> {
+                    last = Tree::child(work.tree, item, (item.count - 1) as u32)
+                    from_result(work, walk, word, last, before, depth +% 1)
+                }
+            }
+            WhenNode -> from_rows(work, walk, word, item, before, depth +% 1)
+            _ -> when Tree::is_name(item, word) {
+                true -> Some(before)
+                false -> when of_node(work, walk, node, 0) {
+                    Some(given) -> Some(over(before, given))
+                    Nothing -> Nothing
+                }
+            }
+        }
+    } $ {
+        depth 64
+    }
+
+    from_rows(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        word: u32,
+        item: Tree::Node,
+        before: Range,
+        depth: u32,
+    ) = Maybe<Range> {
+        for index in 0..(item.count - 1), reduce found: Maybe<Range> = Some(before) {
+            row = work.tree.nodes[Tree::child(work.tree, item, index)]
+
+            when found {
+                Some(range) -> from_result(work, walk, word, row.third, range, depth)
+                Nothing -> ret Nothing
+            }
+        }
+    } $ {
+        depth 64
+    }
+
+    of_node(change work: Work::Tables, walk: Loops::Walk, node: u32, depth: u32) = Maybe<Range> {
+        item = work.tree.nodes[node]
+
+        when depth > most_nested {
+            true -> ret Nothing
+            false -> none
+        }
+
+        when item.kind {
+            NumberNode -> when Constants::evaluate(work, work.scope.module_number, node, 0) {
+                Some(number) -> Some(Range { low = number, high = number })
+                Nothing -> Nothing
+            }
+            GroupNode -> of_node(work, walk, item.first, depth +% 1)
+            NameNode -> of_name(work, walk, item.word)
+            BinaryNode -> when item.word {
+                ^Words::mark_plus -> of_both(work, walk, item, depth +% 1)
+                ^Words::mark_minus -> of_both(work, walk, item, depth +% 1)
+                _ -> Nothing
+            }
+            _ -> Nothing
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    of_both(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        item: Tree::Node,
+        depth: u32,
+    ) = Maybe<Range> {
+        left = of_node(work, walk, item.first, depth)
+        right = of_node(work, walk, item.second, depth)
+
+        when (left, right) {
+            (Some(one), Some(two)) -> Some(when item.word == Words::mark_plus {
+                true -> Range {
+                    low = Wide::add(one.low, two.low),
+                    high = Wide::add(one.high, two.high),
+                }
+                false -> Range {
+                    low = Wide::subtract(one.low, two.high),
+                    high = Wide::subtract(one.high, two.low),
+                }
+            })
+            _ -> Nothing
+        }
+    } $ {
+        depth 64
+    }
+
+    of_name(change work: Work::Tables, walk: Loops::Walk, word: u32) = Maybe<Range> {
+        when walk.counted == word and word != 0 {
+            true -> ret Some(of_counter(work, walk))
+            false -> none
+        }
+
+        number = Scope::find(work, word)
+        local = work.locals[number]
+
+        is_number = (number != 0 and local.form == ValueLocal and local.value != 0 and
+            work.types.list[local.kind].form == IntegerForm and
+            work.types.list[local.kind].scale == 0)
+
+        when is_number and not Loops::may_change(work, number, walk.body) {
+            true -> Some(of_value(work, local.value))
+            false -> Nothing
+        }
+    }
+
+    of_counter(work: Work::Tables, walk: Loops::Walk) = Range {
+        first = Builder::low(work, walk.first)
+        end = Builder::high(work, walk.last)
+
+        last = when walk.passes {
+            true -> end
+            false -> Wide::subtract(end, Wide::one)
+        }
+
+        Range { low = first, high = Wide::larger(first, last) }
+    }
+}

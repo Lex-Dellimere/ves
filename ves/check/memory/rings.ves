@@ -1,0 +1,256 @@
+module Check::Memory::Rings {
+    use Base::Wide
+    use Check::Memory::Buffers
+    use Check::Reactions::Interrupts
+    use Check::Calling::LibraryCalls
+    use Check::Naming::Names
+    use Check::Choices::Patterns
+    use Check::Reactions::Reactors
+    use Check::Calling::Signatures
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Ring: record {
+        owner: u32
+        word: u32
+        memory: u32
+        kind: u32
+        channel: u64
+        channel_kind: u32
+    } $ {
+        public
+    }
+
+    note(change work: Work::Tables, node: u32, index: u32, mark: u32) = none {
+        held = work.signatures.list[index]
+        declaration = work.names.list[held.declaration]
+
+        is_circular = (declaration.word == Words::word_circular and
+            Buffers::is_transfer(work, held.declaration) and held.count >= 2)
+
+        when is_circular {
+            true -> none
+            false -> ret
+        }
+
+        channel = work.terms[mark]
+        buffer = work.terms[mark + 1]
+        number = work.program.operations[Builder::source_of(work, channel.value)]
+        memory = work.program.operations[Builder::source_of(work, buffer.value)]
+
+        when number.kind == Constant and memory.kind == StaticAddress {
+            true -> Bounded::append(
+                work.rings,
+                Ring {
+                    owner = 0,
+                    word = 0,
+                    memory = clamp(memory.constant, u32),
+                    kind = buffer.kind,
+                    channel = number.constant,
+                    channel_kind = channel.kind,
+                },
+            )
+            false -> Report::simple(
+                work,
+                1003,
+                node,
+                "a circular transfer takes a channel and a buffer that the reactor owns",
+            )
+        }
+    } $ {
+        public
+    }
+
+    name_last(change work: Work::Tables, before: usize, word: u32) = none {
+        count = length(work.rings)
+
+        when count > before {
+            true -> {
+                work.rings[count - 1].owner = work.making.owner
+                work.rings[count - 1].word = word
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    find(work: Work::Tables, owner: u32, word: u32) = Maybe<u32> {
+        for index in 0..(length(work.rings) - 1) {
+            ring = work.rings[index]
+
+            when ring.owner == owner and ring.word == word {
+                true -> ret Some(index as u32)
+                false -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    holds(work: Work::Tables, term: Terms::Term) = bool {
+        held = work.program.operations[Builder::source_of(work, term.value)]
+
+        (held.kind == StaticAddress and
+            any(work.rings, (ring) -> ring.owner != 0 and ring.memory == held.constant))
+    } $ {
+        public
+    }
+
+    open_half(change work: Work::Tables, item: Tree::Node, node: u32) = u32 {
+        number = when find(work, work.making.owner, item.word) {
+            Some(found) -> found
+            Nothing -> {
+                Report::named(
+                    work,
+                    1003,
+                    node,
+                    item.word,
+                    " is set by no DMA::circular of on start",
+                )
+
+                ret 0
+            }
+        }
+
+        ring = work.rings[number]
+        entry = work.types.list[ring.kind]
+        count: u64 = entry.count / 2
+        inner = Types::marked_as(work.types, entry.item, 1)
+        list = Types::make_list(work.types, ArrayForm, inner, count)
+
+        distance: u64 = when item.value {
+            ^Tree::on_dma_full -> count *% work.types.list[entry.item].size
+            _ -> 0
+        }
+
+        address = Builder::static_address(work, ring.memory)
+        half = Terms::place_of(list, address, distance, 0, false)
+        Patterns::take_apart(work, item.first, half)
+
+        number +% 1
+    } $ {
+        public
+    }
+
+    line_of(change work: Work::Tables, ring: Ring, node: u32) = Interrupts::Source {
+        for number in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[number]
+
+            same = (declaration.kind == ValueName and declaration.is_constant and
+                declaration.constant == ring.channel and
+                declaration.module_number == work.names.chip and
+                work.types.list[declaration.kind_number].word == Words::name_dma_channel)
+
+            when same {
+                true -> ret Interrupts::find(work, work.names.entry, node, declaration.word)
+                false -> none
+            }
+        }
+
+        Interrupts::find(work, work.names.entry, node, Words::name_dma)
+    }
+
+    run_half(change work: Work::Tables, flags: u32, bit: u64, trigger: u64, number: usize) = none {
+        ring = work.rings[number]
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            same = (reaction.owner == ring.owner and reaction.word == ring.word and
+                reaction.trigger == trigger)
+
+            when same {
+                true -> {
+                    mask = Builder::number(work, bit)
+
+                    one = Builder::binary(
+                        work,
+                        AndBits,
+                        flags,
+                        mask,
+                        Wide::zero,
+                        Wide::from_unsigned(bit),
+                    )
+
+                    nothing = Builder::number(work, 0)
+                    is_set = Builder::compare(work, NotEqual, one, nothing)
+                    runs = Builder::new_block(work)
+                    next = Builder::new_block(work)
+                    Builder::branch(work, is_set, runs, next)
+                    Builder::start_block(work, runs)
+                    Interrupts::run_reaction(work, reaction)
+                    Builder::jump(work, next)
+                    Builder::start_block(work, next)
+                }
+                false -> none
+            }
+        }
+    }
+
+    first_reaction(work: Work::Tables, ring: Ring) = Maybe<Reactors::Reaction> {
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+            is_dma = reaction.trigger == Tree::on_dma_half or reaction.trigger == Tree::on_dma_full
+
+            when is_dma and reaction.owner == ring.owner and reaction.word == ring.word {
+                true -> ret Some(reaction)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    make_wrappers(change work: Work::Tables) = none {
+        for number in 0..(length(work.rings) - 1) {
+            ring = work.rings[number]
+
+            when first_reaction(work, ring) {
+                Some(reaction) -> make_wrapper(work, reaction, ring, number)
+                Nothing -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    make_wrapper(
+        change work: Work::Tables,
+        reaction: Reactors::Reaction,
+        ring: Ring,
+        number: usize,
+    ) = none {
+        source = line_of(work, ring, reaction.node)
+        function = Interrupts::wrapper(work, reaction)
+        mark: u32 = length(work.terms)
+        channel = Builder::number(work, ring.channel)
+        Bounded::append(work.terms, Terms::value_of(ring.channel_kind, channel))
+        word = Words::word_take_flags
+        flags = LibraryCalls::call_library(work, 0, Words::name_dma, word, mark)
+        Bounded::shorten(work.terms, mark)
+
+        when flags.form == ValueTerm {
+            true -> {
+                run_half(work, flags.value, 1, Tree::on_dma_half, number)
+                run_half(work, flags.value, 2, Tree::on_dma_full, number)
+            }
+            false -> none
+        }
+
+        Interrupts::close(work, function)
+
+        when source.is_known {
+            true -> Interrupts::add_vector(work, source.line, function, reaction.level -| 1)
+            false -> none
+        }
+    }
+}

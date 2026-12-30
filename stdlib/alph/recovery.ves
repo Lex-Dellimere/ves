@@ -1,0 +1,404 @@
+@module """
+Stops and starts the parts of a system in the right order after a fault, as a supervisor does.
+"""
+module Alph::Recovery {
+    use Time
+
+    @type """
+    needs has a bit for each earlier part that must run first. pause doubles with each failure, up
+    to steady. A part may take patience to start or to stop, and steady more to forget its failures.
+    """
+    type Part: record {
+        needs: u32
+        limit: u8
+        steady: Time::Span
+        pause: Time::Span
+        patience: Time::Span
+    } $ {
+        public
+    }
+
+    @type """
+    What a part does at the moment.
+    """
+    type Stage: choice -> u8 {
+        Down
+        Starting
+        Up
+        Failing
+        Stopping
+    } $ {
+        public
+    }
+
+    @type """
+    The number is the part. ResetBoard names one that failed more than limit times, or did not stop.
+    """
+    type Step: choice -> u8 {
+        Rest
+        Start: u8
+        Stop: u8
+        ResetBoard: u8
+    } $ {
+        public
+    }
+
+    @type """
+    rest is the wait that counts from failed_at, and pause is the one after the next failure.
+    """
+    type Condition: record {
+        stage: Stage
+        failures: u8
+        since: Time::Moment
+        failed_at: Time::Moment
+        rest: Time::Span
+        pause: Time::Span
+    } $ {
+        public
+    }
+
+    @type """
+    There are 32 parts at most. lost is the part that the board has to reset for.
+    """
+    type Plan<count: usize>: record {
+        parts: [Part; count]
+        conditions: [Condition; count]
+        lost: Maybe<u8>
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether each part needs only earlier ones, so none need each other in a circle.
+    """
+    is_ordered(parts: [Part; ..32]) = bool {
+        for (index, part) in enumerate(parts) {
+            when part.needs >> index {
+                0 -> none
+                _ -> ret false
+            }
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the parts, all of them down. Gives false when they are not ordered, and then the plan is
+    of no use.
+    """
+    begin(change plan: Plan<count>, parts: [Part; count], now: Time::Moment) = bool {
+        plan.parts = parts
+        plan.lost = Nothing
+
+        for (index, part) in enumerate(parts) {
+            plan.conditions[index] = Condition {
+                stage = Down,
+                since = now,
+                failures = 0,
+                failed_at = now,
+                rest = 0,
+                pause = part.pause,
+            }
+        }
+
+        is_ordered(parts)
+    } $ {
+        public
+    }
+
+    @function """
+    Call it when a part that was to start is running. It does nothing for a part that was not
+    starting.
+    """
+    note_started(change plan: Plan<count>, part: u8) = none {
+        change_stage(plan, part, Starting, Up)
+    } $ {
+        public
+    }
+
+    @function """
+    Call it when a part that was to stop stands still. It does nothing for a part that was not
+    stopping.
+    """
+    note_stopped(change plan: Plan<count>, part: u8) = none {
+        change_stage(plan, part, Stopping, Down)
+    } $ {
+        public
+    }
+
+    change_stage(change plan: Plan<count>, part: u8, from: Stage, to: Stage) = none {
+        when part < count {
+            true -> when plan.conditions[part].stage == from {
+                true -> plan.conditions[part].stage = to
+                false -> none
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    The part stops, and so does every part that needs it.
+    """
+    note_failed(change plan: Plan<count>, part: u8, now: Time::Moment) = none {
+        when part < count {
+            true -> none
+            false -> ret
+        }
+
+        when is_active(plan.conditions[part].stage) {
+            true -> none
+            false -> ret
+        }
+
+        count_failure(plan, part, now)
+        plan.conditions[part].stage = Failing
+        plan.conditions[part].failed_at = now
+
+        fail_dependents(plan, part)
+    } $ {
+        public
+    }
+
+    @function """
+    Parts need only earlier ones, so one pass finds those that need the part through another one.
+    """
+    fail_dependents(change plan: Plan<count>, part: u8) = none {
+        one: u32 = 1
+        first: u32 = one << (part & 31)
+
+        _ = for index in 0..(count - 1), reduce stopping: u32 = first {
+            is_hit = (plan.parts[index].needs & stopping) != 0
+
+            when is_hit and is_active(plan.conditions[index].stage) {
+                true -> {
+                    plan.conditions[index].stage = Failing
+                    plan.conditions[index].rest = 0
+                    stopping | (one << (index & 31))
+                }
+                false -> stopping
+            }
+        }
+    }
+
+    count_failure(change plan: Plan<count>, part: u8, now: Time::Moment) = none {
+        forget_failures(plan, part, now)
+
+        when part < count {
+            true -> none
+            false -> ret
+        }
+
+        when plan.conditions[part].failures >= plan.parts[part].limit {
+            true -> plan.lost = Some(part)
+            false -> none
+        }
+
+        pause = plan.conditions[part].pause
+        plan.conditions[part].failures = plan.conditions[part].failures +| 1
+        plan.conditions[part].rest = min([pause, plan.parts[part].steady])
+        plan.conditions[part].pause = pause *| 2
+    }
+
+    @function """
+    choose_step calls it often, so the clock can't wrap in between.
+    """
+    forget_failures(change plan: Plan<count>, part: u8, now: Time::Moment) = none {
+        when part < count {
+            true -> none
+            false -> ret
+        }
+
+        when plan.conditions[part].failures {
+            0 -> ret
+            _ -> none
+        }
+
+        time_to_forget = plan.parts[part].patience +| plan.parts[part].steady
+        is_steady = Time::is_over(plan.conditions[part].since, now, time_to_forget)
+
+        when plan.conditions[part].stage == Up and is_steady {
+            true -> {
+                plan.conditions[part].failures = 0
+                plan.conditions[part].pause = plan.parts[part].pause
+            }
+            false -> none
+        }
+    }
+
+    is_active(stage: Stage) = bool {
+        when stage {
+            Starting -> true
+            Up -> true
+            _ -> false
+        }
+    }
+
+    @function """
+    Call it until it gives Rest, and again after each report and every few milliseconds. ResetBoard
+    comes again on every call.
+    """
+    choose_step(change plan: Plan<count>, now: Time::Moment) = Step {
+        check_patience(plan, now)
+
+        when plan.lost {
+            Some(part) -> ret ResetBoard(part)
+            Nothing -> none
+        }
+
+        when is_up(plan) {
+            true -> ret Rest
+            false -> none
+        }
+
+        for back in 0..(count - 1) {
+            index = (count -| 1) -| back
+
+            when may_stop(plan, index) {
+                true -> ret give_order(plan, index, Stopping, now)
+                false -> none
+            }
+        }
+
+        for index in 0..(count - 1) {
+            when may_start(plan, index, now) {
+                true -> ret give_order(plan, index, Starting, now)
+                false -> none
+            }
+        }
+
+        Rest
+    } $ {
+        public
+    }
+
+    @function """
+    How long choose_step gives Rest when no report comes, or 0 when there is something to do.
+    """
+    find_sleep_time(plan: Plan<count>, now: Time::Moment) = Time::Span {
+        when plan.lost {
+            Some(_) -> ret 0
+            Nothing -> none
+        }
+
+        for index in 0..(count - 1), reduce least: Time::Span = Time::Span::high {
+            min([least, find_time_of_part(plan, index, now)])
+        }
+    } $ {
+        public
+    }
+
+    find_time_of_part(plan: Plan<count>, index: usize, now: Time::Moment) = Time::Span {
+        when index < count {
+            true -> none
+            false -> ret Time::Span::high
+        }
+
+        condition = plan.conditions[index]
+        until_late = Time::count_left(condition.since, now, plan.parts[index].patience)
+
+        when condition.stage {
+            Starting -> until_late
+            Stopping -> until_late
+            Up -> Time::Span::high
+            Failing -> when may_stop(plan, index) {
+                true -> 0
+                false -> Time::Span::high
+            }
+            Down -> when has_all_needs(plan, index) {
+                true -> Time::count_left(condition.failed_at, now, condition.rest)
+                false -> Time::Span::high
+            }
+        }
+    }
+
+    give_order(change plan: Plan<count>, index: usize, stage: Stage, now: Time::Moment) = Step {
+        when index < count {
+            true -> {
+                plan.conditions[index].stage = stage
+                plan.conditions[index].since = now
+            }
+            false -> none
+        }
+
+        part = wrap(index, u8)
+
+        when stage {
+            Stopping -> Stop(part)
+            _ -> Start(part)
+        }
+    }
+
+    check_patience(change plan: Plan<count>, now: Time::Moment) = none {
+        for index in 0..(count - 1) {
+            is_late = Time::is_over(plan.conditions[index].since, now, plan.parts[index].patience)
+            part = wrap(index, u8)
+
+            when (plan.conditions[index].stage, is_late) {
+                (Starting, true) -> note_failed(plan, part, now)
+                (Stopping, true) -> plan.lost = Some(part)
+                (Up, _) -> forget_failures(plan, part, now)
+                _ -> none
+            }
+        }
+    }
+
+    may_stop(plan: Plan<count>, index: usize) = bool {
+        when index < count {
+            true -> none
+            false -> ret false
+        }
+
+        is_failing = plan.conditions[index].stage == Failing
+
+        (is_failing and
+            all(
+                0..(count - 1),
+                (other) -> (plan.conditions[other].stage == Down or
+                    not has_need(plan.parts[other].needs, index)),
+            ))
+    }
+
+    may_start(plan: Plan<count>, index: usize, now: Time::Moment) = bool {
+        when index < count {
+            true -> none
+            false -> ret false
+        }
+
+        when plan.conditions[index].stage {
+            Down -> none
+            _ -> ret false
+        }
+
+        rest = plan.conditions[index].rest
+        is_rested = Time::is_over(plan.conditions[index].failed_at, now, rest)
+
+        is_rested and has_all_needs(plan, index)
+    }
+
+    has_all_needs(plan: Plan<count>, index: usize) = bool {
+        when index < count {
+            true -> none
+            false -> ret false
+        }
+
+        needs = plan.parts[index].needs
+
+        all(
+            0..(count - 1),
+            (other) -> plan.conditions[other].stage == Up or not has_need(needs, other),
+        )
+    }
+
+    has_need(needs: u32, index: usize) = bool -> ((needs >> (index & 31)) & 1) != 0
+
+    @function """
+    Says whether every part is running.
+    """
+    is_up(plan: Plan<count>) = bool {
+        all(plan.conditions, (condition) -> condition.stage == Up)
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,213 @@
+module Live::Hardware::Drives {
+    use Linux::Children
+    use Live::Hardware::Loaders
+    use Live::Session
+
+    type State: choice -> u8 {
+        NoDrive
+        Unmounted
+        Ready
+        SeveralDrives
+    } $ {
+        public
+    }
+
+    type Drive: record {
+        state: State
+        device: Bounded<u8, 4096>
+        place: Bounded<u8, 4096>
+    } $ {
+        public
+    }
+
+    no_drive: Drive = Drive { state = NoDrive, device = Bounded(), place = Bounded() } $ {
+        public
+    }
+
+    trimmed(copy line: Bounded<u8, 4096>) = Bounded<u8, 4096> {
+        for _ in 1..4096 {
+            size = length(line)
+
+            when size {
+                0 -> ret line
+                _ -> none
+            }
+
+            when line[size - 1] {
+                0x0A -> Bounded::shorten(line, size - 1)
+                0x0D -> Bounded::shorten(line, size - 1)
+                0x20 -> Bounded::shorten(line, size - 1)
+                _ -> ret line
+            }
+        }
+
+        line
+    } $ {
+        public
+    }
+
+    first_line(disk: Files, path: Bounded<u8, 4096>) = Bounded<u8, 4096> {
+        var held: Bounded<u8, 4096> = Bounded()
+        _ = Linux::read_file(disk, path, held)
+
+        trimmed(held)
+    } $ {
+        public
+    }
+
+    says_it_is_the_board(disk: Files, place: Bounded<u8, 4096>, loader: Loaders::Loader) = bool {
+        var wanted: Bounded<u8, 4096> = Bounded("Board-ID: ")
+        Session::say(wanted, loader.drive)
+        var path: Bounded<u8, 4096> = Bounded()
+        Session::say(path, place)
+        Session::say(path, "/INFO_UF2.TXT")
+        var held: Bounded<u8, 4096> = Bounded()
+
+        when Linux::read_file(disk, path, held) {
+            true -> Bounded::append(held, 0x0A)
+            false -> ret false
+        }
+
+        var line: Bounded<u8, 4096> = Bounded()
+
+        for letter in held {
+            when letter {
+                0x0A -> {
+                    when Session::is_same(trimmed(line), wanted) {
+                        true -> ret true
+                        false -> Bounded::clear(line)
+                    }
+                }
+                _ -> Session::say(line, [letter])
+            }
+        }
+
+        false
+    }
+
+    is_another_model(disk: Files, device: Bounded<u8, 4096>, loader: Loaders::Loader) = bool {
+        var path: Bounded<u8, 4096> = Bounded()
+        Session::say(path, "/sys/class/block/")
+        folder = length(path)
+
+        for letter in device {
+            when letter {
+                0x2F -> Bounded::shorten(path, folder)
+                _ -> Session::say(path, [letter])
+            }
+        }
+
+        Session::say(path, "/../device/model")
+        model = first_line(disk, path)
+
+        length(model) > 0 and not Session::is_same(model, loader.disk)
+    }
+
+    is_board(
+        disk: Files,
+        device: Bounded<u8, 4096>,
+        place: Bounded<u8, 4096>,
+        loader: Loaders::Loader,
+    ) = bool {
+        start: text = "/dev/"
+
+        when length(device) > 5 {
+            true -> none
+            false -> ret false
+        }
+
+        is_device = all(0..4, (at) -> device[at] == start[at])
+
+        (is_device and Children::is_there(device) and says_it_is_the_board(disk, place, loader) and
+            not is_another_model(disk, device, loader))
+    }
+
+    find(change session: Session::Table, disk: Files, loader: Loaders::Loader) = Drive {
+        Bounded::clear(session.letters)
+        _ = Linux::read_file(disk, "/proc/self/mounts", session.letters)
+        var found: Drive = no_drive
+        var device: Bounded<u8, 4096> = Bounded()
+        var place: Bounded<u8, 4096> = Bounded()
+        var field: u32 = 0
+        var digits: u32 = 0
+        var value: u32 = 0
+
+        for letter in session.letters {
+            when (letter, digits) {
+                (0x0A, _) -> {
+                    when is_board(disk, device, place, loader) {
+                        true -> add(found, device, place)
+                        false -> none
+                    }
+
+                    Bounded::clear(device)
+                    Bounded::clear(place)
+                    field = 0
+                    digits = 0
+                }
+                (0x20, _) -> field = field +| 1
+                (0x5C, _) -> {
+                    digits = 3
+                    value = 0
+                }
+                (0x30..0x37, 1..3) -> {
+                    value = (value *% 8) +% (letter - 0x30)
+                    digits = digits -| 1
+
+                    when digits {
+                        0 -> add_letter(device, place, field, wrap(value, u8))
+                        _ -> none
+                    }
+                }
+                _ -> add_letter(device, place, field, letter)
+            }
+        }
+
+        when found.state == NoDrive and Children::is_there(label_path(loader)) {
+            true -> found.state = Unmounted
+            false -> none
+        }
+
+        found
+    } $ {
+        public
+    }
+
+    label_path(loader: Loaders::Loader) = Bounded<u8, 4096> {
+        var path: Bounded<u8, 4096> = Bounded("/dev/disk/by-label/")
+        Session::say(path, loader.drive)
+
+        path
+    } $ {
+        public
+    }
+
+    add_letter(
+        change device: Bounded<u8, 4096>,
+        change place: Bounded<u8, 4096>,
+        field: u32,
+        letter: u8,
+    ) = none {
+        when field {
+            0 -> Session::say(device, [letter])
+            1 -> Session::say(place, [letter])
+            _ -> none
+        }
+    }
+
+    add(change found: Drive, device: Bounded<u8, 4096>, place: Bounded<u8, 4096>) = none {
+        when found.state {
+            NoDrive -> found = Drive { state = Ready, device = device, place = place }
+            _ -> when Session::is_same(found.device, device) {
+                true -> found.place = place
+                false -> found.state = SeveralDrives
+            }
+        }
+    }
+
+    is_gone(drive: Drive) = bool {
+        not Children::is_there(drive.device)
+    } $ {
+        public
+    }
+}

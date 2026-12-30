@@ -1,0 +1,245 @@
+module Trace::Comparing {
+    use Linux::Tracing
+    use Live::Session
+    use Trace::Calls
+    use Trace::Reading
+    use Trace::Traces
+
+    has_rest(change trace: Traces::Table) = bool {
+        when trace.piece_start < length(trace.piece) {
+            true -> ret true
+            false -> none
+        }
+
+        trace.piece_start = 0
+
+        Reading::read_piece(trace)
+    } $ {
+        public
+    }
+
+    note(change trace: Traces::Table, at: usize, has_wanted: bool, has_got: bool) = none {
+        when trace.difference.happened {
+            true -> ret
+            false -> none
+        }
+
+        trace.difference.happened = true
+
+        trace.difference.time = when has_wanted {
+            true -> trace.time
+            false -> trace.now
+        }
+
+        trace.difference.line = trace.record_line
+        trace.difference.has_wanted = has_wanted
+        trace.difference.has_got = has_got
+        trace.difference.wanted = show_line(trace, trace.piece, trace.piece_start +| at)
+        trace.difference.got = show_line(trace, trace.memory, at)
+    }
+
+    keep_written(change trace: Traces::Table, letter: u8) = none {
+        when letter {
+            0x0A -> Bounded::clear(trace.written)
+            _ -> when length(trace.written) < 200 {
+                true -> Bounded::append(trace.written, letter)
+                false -> none
+            }
+        }
+    }
+
+    show_line(trace: Traces::Table, list: [u8; ..4096], first: usize) = Traces::Shown {
+        var shown: Traces::Shown = trace.written
+
+        for place in first..(length(list) - 1) {
+            when length(shown) < 200 {
+                true -> Bounded::append(shown, list[place])
+                false -> ret shown
+            }
+
+            when list[place] {
+                0x0A -> ret shown
+                _ -> none
+            }
+        }
+
+        shown
+    }
+
+    note_missing(change trace: Traces::Table) = none {
+        trace.has_output = true
+
+        when trace.difference.happened {
+            true -> ret
+            false -> none
+        }
+
+        _ = Reading::read_number(trace)
+        trace.piece_start = 0
+        Bounded::clear(trace.memory)
+        _ = Reading::read_piece(trace)
+        note(trace, 0, true, false)
+        Bounded::clear(trace.piece)
+    } $ {
+        public
+    }
+
+    note_rest(change trace: Traces::Table) = none {
+        Bounded::clear(trace.memory)
+
+        when has_rest(trace) {
+            true -> note(trace, 0, true, false)
+            false -> none
+        }
+
+        trace.is_open = false
+        trace.piece_start = 0
+        Bounded::clear(trace.piece)
+    } $ {
+        public
+    }
+
+    open_output(change trace: Traces::Table, call: Calls::Call) = bool {
+        when trace.is_open and has_rest(trace) {
+            true -> ret Session::is_same(trace.name, call.name) and is_same_handle(trace)
+            false -> none
+        }
+
+        trace.is_open = false
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            Reading::look(trace)
+            is_time = Session::is_same(trace.name, "clock") or Session::is_same(trace.name, "sleep")
+
+            when is_time and not trace.is_broken {
+                true -> {
+                    trace.now = max([trace.now, trace.time])
+                    Reading::drop(trace)
+                }
+                false -> {
+                    when Session::is_same(trace.name, call.name) {
+                        true -> none
+                        false -> ret false
+                    }
+
+                    when trace.has_handle {
+                        true -> none
+                        false -> {
+                            trace.record_handle = Reading::read_number(trace)
+                            trace.has_handle = true
+                        }
+                    }
+
+                    ret is_same_handle(trace)
+                }
+            }
+        }
+
+        false
+    }
+
+    is_same_handle(trace: Traces::Table) = bool -> trace.record_handle == trace.given[0]
+
+    is_stopped_here(trace: Traces::Table) = bool {
+        when trace.end {
+            Signal(_) -> Session::is_same(trace.name, "end")
+            _ -> false
+        }
+    }
+
+    leave_output(change trace: Traces::Table, process: usize, count: usize, size: usize) = none {
+        when is_stopped_here(trace) {
+            true -> trace.is_over = true
+            false -> {
+                read_own(trace, process, count, size)
+                note(trace, 0, false, true)
+            }
+        }
+    }
+
+    take_output(change trace: Traces::Table, process: usize, call: Calls::Call) = none {
+        size = trace.given[2]
+        var count: usize = 0
+        trace.result = wrap(size, i64)
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            when count < size or size == 0 {
+                true -> none
+                false -> ret
+            }
+
+            when open_output(trace, call) and not trace.is_broken {
+                true -> none
+                false -> ret leave_output(trace, process, count, size)
+            }
+
+            trace.has_output = true
+            trace.now = max([trace.now, trace.time])
+
+            when has_rest(trace) {
+                true -> {
+                    read_own(trace, process, count, size)
+                    count = count +| compare(trace)
+                }
+                false -> none
+            }
+
+            trace.is_open = has_rest(trace)
+
+            when trace.is_open {
+                true -> none
+                false -> when finish_record(trace) {
+                    Some(result) -> {
+                        trace.result = when result < 0 {
+                            true -> result
+                            false -> wrap(count, i64)
+                        }
+
+                        ret
+                    }
+                    Nothing -> when size {
+                        0 -> ret
+                        _ -> none
+                    }
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    finish_record(change trace: Traces::Table) = Maybe<i64> {
+        result = Reading::read_result(trace)
+        Reading::drop(trace)
+
+        result
+    }
+
+    read_own(change trace: Traces::Table, process: usize, count: usize, size: usize) = none {
+        Bounded::clear(trace.memory)
+        address: usize = trace.given[1] +% count
+        _ = Tracing::read_memory(process, address, min([size -| count, 4096]), trace.memory)
+    }
+
+    compare(change trace: Traces::Table) = usize {
+        start = trace.piece_start
+        size = min([length(trace.piece) -| start, length(trace.memory)])
+
+        for number in 1..size {
+            at: usize = number - 1
+            place = start +| at
+
+            when at < length(trace.memory) and place < length(trace.piece) {
+                true -> when trace.memory[at] == trace.piece[place] {
+                    true -> keep_written(trace, trace.memory[at])
+                    false -> note(trace, at, true, true)
+                }
+                false -> none
+            }
+        }
+
+        trace.piece_start = start +| size
+
+        size
+    }
+}

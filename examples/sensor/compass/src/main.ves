@@ -1,0 +1,137 @@
+use Advice
+use Flight::Motion
+use Sensor::Compass
+use Sensor::Compass::Correction
+use Sensor::Compass::Learning
+use Sensor::Field
+use Sensor::MPU6050
+use Sensor::OverI2C
+use Sensor::Placing
+use Sensor::QMC5883
+use Sign
+
+@doc """
+GP4 is the wire SDA, and GP5 is SCL. Both sensors hang on them.
+"""
+sensor_bus: I2C = i2c0 $ {
+    pins gp4, gp5
+}
+
+@doc """
+Joined to ground while the board starts, it asks for a new lesson.
+"""
+lesson_pin: Pin = gp15 $ {
+    input
+}
+
+@type """
+What the last lesson has found. Ten zeros mean that there was none.
+"""
+type Kept: journal in flash version 1 {
+    lesson: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+find_now() = u32 -> wrap(Bare::time_now() / 1_000_000, u32)
+
+@doc """
+A compass that stays right when it leans. It learns what the iron near it does while a person turns
+it around in all directions, and keeps that. Then the light is on while it points north.
+"""
+reactor Main {
+    owns storage: Region = flash
+    owns bus: I2C = sensor_bus
+    owns clock: Clock = core_clock
+    owns light: Pin = Board::led
+    owns again: Pin = lesson_pin
+    var kept: Kept
+    var weight: MPU6050::Sensor = MPU6050::make_sensor(Placing::flat)
+    var compass: QMC5883::Sensor = QMC5883::make_sensor(Placing::flat)
+    var down: Maybe<Motion::Down> = Nothing
+    var learning: Learning::Learning = Learning::make_learning()
+    var advice: Advice::Advice = Advice::make_advice()
+    var correction: Maybe<Correction::Correction> = Nothing
+    var sign: Sign::Sign = NoSensor
+
+    on start {
+        bus = I2C::start(bus, clock)
+        kept = Kept::recover(storage)
+
+        correction = when GPIO::read(again) {
+            true -> Correction::unpack(kept.lesson)
+            false -> Nothing
+        }
+    }
+
+    on every 5ms {
+        now = find_now()
+
+        when ask_weight(bus, weight, now) {
+            Some(motion) -> down = Compass::find_down(motion.push)
+            Nothing -> none
+        }
+
+        when (ask_compass(bus, compass, now), down, correction) {
+            (Some(field), Some(ground), Some(known)) -> {
+                sign = Sign::read_view(Compass::find_heading(known, field, ground))
+            }
+            (Some(field), Some(ground), Nothing) -> {
+                progress = Learning::add(learning, field, ground)
+                Advice::tell(advice, Learning::find_missing_side(learning))
+                sign = Sign::read_progress(progress)
+
+                when progress {
+                    Learned(found) -> {
+                        correction = Some(found)
+                        kept.lesson = Correction::pack(found)
+                        keep(storage, kept)
+                    }
+                    WrongPlacing -> Log::error("the X arrows of the sensors point different ways")
+                    _ -> none
+                }
+            }
+            _ -> none
+        }
+
+        shown = check_sensors(weight, compass, sign)
+
+        when Sign::is_lit(shown, now) {
+            true -> GPIO::high(light)
+            false -> GPIO::low(light)
+        }
+    }
+}
+
+ask_weight(
+    change bus: I2C in On,
+    change weight: MPU6050::Sensor,
+    now: u32,
+) = Maybe<Motion::Motion> {
+    order = MPU6050::find_order(weight, now)
+
+    MPU6050::hear(weight, OverI2C::obey(bus, MPU6050::usual_address, order), now)
+}
+
+ask_compass(
+    change bus: I2C in On,
+    change compass: QMC5883::Sensor,
+    now: u32,
+) = Maybe<Field::Field> {
+    order = QMC5883::find_order(compass, now)
+
+    QMC5883::hear(compass, OverI2C::obey(bus, QMC5883::find_address(compass), order), now)
+}
+
+keep(change storage: Region, kept: Kept) = none {
+    when Kept::commit(kept, storage) {
+        Kept -> Log::info("the lesson is over and kept")
+        _ -> Log::error("the lesson is over, and the flash did not keep it")
+    }
+}
+
+check_sensors(weight: MPU6050::Sensor, compass: QMC5883::Sensor, sign: Sign::Sign) = Sign::Sign {
+    when (weight.trouble, compass.trouble) {
+        (Nothing, Nothing) -> sign
+        (Nothing, Some(TooStrong)) -> Disturbed
+        _ -> NoSensor
+    }
+}

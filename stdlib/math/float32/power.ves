@@ -1,0 +1,302 @@
+@module """
+x^y on the bits of two f32.
+"""
+module Math::Float32::Power {
+    use Math::Float32::Parts
+    use Math::Float32::Subnormal
+    use Math::Kernel::PowerLong
+    use Math::Kernel::PowerOfTwo
+    use Math::Kernel::PowerShort
+    use Math::Kernel::PowerTie
+    use Processor
+
+    largest: u32 = 0x7F7F_FFFF
+
+    @type """
+    The size of y as factor * 2^(place - 32), where factor has its highest bit set. Sign is all ones
+    for y below 0.
+    """
+    type Factor: record {
+        factor: u32
+        place: i32
+        sign: u32
+    }
+
+    @function """
+    Gives x^y for x above 0, or for an x of 0 and a y of 0 and more. 0^0 is 1, and a result past
+    the largest f32 is that number.
+    """
+    raise_positive(base: u32, exponent: u32) = u32 {
+        factor = Factor {
+            factor = Parts::upper_fraction_of(exponent),
+            place = wrap((exponent >> 23) & 0xFF, i32) - 126,
+            sign = wrap(wrap(exponent, i32) >> 31, u32),
+        }
+
+        find_power(base, factor)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives x^n for an x other than 0, or an n of 0 and more. A result past the largest f32 is that
+    number, with the sign of the result.
+    """
+    raise_whole(base: u32, exponent: i32) = u32 {
+        sign = wrap(exponent >> 31, u32)
+        size = (wrap(exponent, u32) ^ sign) -% sign
+        zeros = Processor::zeros_above_32(size)
+
+        factor = Factor {
+            factor = size << (zeros & 31),
+            place = wrap(32 -% zeros, i32),
+            sign = sign,
+        }
+
+        odd = wrap(exponent, u32) & 1
+
+        find_power(Parts::size_of(base), factor) | (((base >> 31) & odd) << 31)
+    } $ {
+        public
+    }
+
+    @doc """
+    How far a size may lie below and above what the first phase finds for it, and how much more it
+    may be for the largest y. All count units of 2^-55.
+    """
+    below: u32 = when Processor::has_wide_products {
+        true -> fine_below
+        false -> 0x2_0000
+    }
+
+    above: u32 = when Processor::has_wide_products {
+        true -> fine_above
+        false -> 0x18_0000
+    }
+
+    most_more: u32 = when Processor::has_wide_products {
+        true -> fine_more
+        false -> 0xC0_0000
+    }
+
+    @doc """
+    The same for the phase in 64 bit words.
+    """
+    fine_below: u32 = 0x40
+
+    fine_above: u32 = 0x1000
+    fine_more: u32 = 0x5000
+
+    find_power(base: u32, factor: Factor) = u32 {
+        shift = find_shift(factor)
+
+        when is_normal(base) and shift < 32 {
+            true -> round_first_phase(base, factor, shift & 31)
+            false -> settle_result(Parts::size_of(base), factor)
+        }
+    }
+
+    find_shift(factor: Factor) = u32 -> wrap(12 -% factor.place, u32)
+
+    is_normal(base: u32) = bool -> (base >> 23) -% 1 < 254
+
+    @function """
+    Rounds the power that the first phase finds. On chips without wide products it leaves one of
+    3,000 results open.
+    """
+    round_first_phase(base: u32, factor: Factor, shift: PowerShort::Shift) = u32 {
+        found = when Processor::has_wide_products {
+            true -> find_fine_power(base, factor, shift)
+            false -> PowerShort::find_power(
+                base,
+                factor.factor,
+                shift,
+                factor.sign,
+                PowerShort::find_quick_logarithm,
+                PowerShort::find_quick_size,
+            )
+        }
+
+        place = wrap(found.whole, u32) +% 126
+        more = most_more >> shift
+        start = (wrap(found.size >> 7, u32) +% 0x8000_0000) +% (above +% more)
+
+        when place > 252 or start < (above +% below) +% (more << 1) {
+            true -> settle_result(base, factor)
+            false -> (((wrap(found.size >> 32, u32) >> 6) +% 1) >> 1) +% (place << 23)
+        }
+    }
+
+    find_fine_power(base: u32, factor: Factor, shift: PowerShort::Shift) = PowerShort::Size {
+        PowerShort::find_power(
+            base,
+            factor.factor,
+            shift,
+            factor.sign,
+            PowerShort::find_logarithm,
+            PowerShort::find_size,
+        )
+    }
+
+    @function """
+    Says whether y is 0. A y of 0 comes as the smallest factor and place, or as the factor 0.
+    """
+    is_zero(factor: Factor) = bool {
+        factor.factor == 0 or (factor.factor == 0x8000_0000 and factor.place == -126)
+    }
+
+    @function """
+    Gives the power for every x and y, from 64 bit words where they do and else from a logarithm of
+    128 bits.
+    """
+    settle_result(base: u32, factor: Factor) = u32 {
+        when base == 0 and not is_zero(factor) {
+            true -> ret 0
+            false -> none
+        }
+
+        is_one = base == 0 or base == Parts::one or factor.factor == 0 or factor.place < -31
+
+        when is_one {
+            true -> ret Parts::one
+            false -> none
+        }
+
+        shift = find_shift(factor)
+
+        found = when is_normal(base) and shift < 32 {
+            true -> find_fine_power(base, factor, shift & 31)
+            false -> find_long_power(base, factor)
+        }
+
+        round_near_tie(base, factor, found, (fine_above + fine_more) as u64 << 7)
+    }
+
+    @function """
+    Gives the bits of a number above 0 as a fraction of 54 bits.
+    """
+    read_number(raw: u32) = PowerLong::Number {
+        full = when raw < Parts::leading_one {
+            true -> Subnormal::raised(max([raw, 1]))
+            false -> raw
+        }
+
+        PowerLong::Number {
+            fraction = Parts::fraction_of(full) as u64 << 30,
+            exponent = (wrap(full, i32) >> 23) - 127,
+        }
+    }
+
+    @function """
+    Gives the power from a logarithm of 128 bits.
+    """
+    find_long_power(base: u32, factor: Factor) = PowerShort::Size {
+        power = factor.factor as u64 << 32
+        found = PowerLong::find_exponent(read_number(base), power, factor.place)
+
+        flip: u64 = when (base < Parts::one) == (factor.sign == 0) {
+            true -> u64::high
+            false -> 0
+        }
+
+        PowerShort::Size {
+            size = PowerOfTwo::size((found.part ^ flip) >> 9, 0),
+            whole = wrap(found.whole, i32) ^ wrap(wrap(flip, u32), i32),
+        }
+    }
+
+    @function """
+    Turns a size whose room reaches 2 into a 1 with the next exponent.
+    """
+    move_past_two(found: PowerShort::Size, room: u64) = PowerShort::Size {
+        when (found.size +% room) >> 63 {
+            0 -> found
+            _ -> PowerShort::Size { size = 0x4000_0000_0000_0000, whole = found.whole +% 1 }
+        }
+    }
+
+    @function """
+    Rounds the ends of the room that a power lies in, and finds its side of the tie where they
+    differ.
+    """
+    round_near_tie(base: u32, factor: Factor, given: PowerShort::Size, room: u64) = u32 {
+        found = move_past_two(given, room)
+
+        when found.whole {
+            -150..127 -> none
+            _ -> when found.whole > 0 {
+                true -> ret largest
+                false -> ret 0
+            }
+        }
+
+        low = round_size(found.size -% room, found.whole)
+        high = round_size(found.size +% room, found.whole)
+
+        when low == high {
+            true -> low
+            false -> decide_rounding(base, factor, find_tie(found.size +% room, found.whole), low)
+        }
+    }
+
+    type Whole: i32 ? -150..127
+
+    @function """
+    Gives how many of the lowest bits of a size a result drops.
+    """
+    count_dropped(whole: Whole) = u32 ! 39..63 -> 39 + max([-126 - whole, 0])
+
+    @function """
+    Gives the bits of the f32 nearest to size * 2^(whole - 62), ties to even.
+    """
+    round_size(size: u64, whole: Whole) = u32 {
+        dropped = count_dropped(whole)
+        kept = wrap(size >> dropped, u32)
+        rest = size << (64 - dropped)
+
+        up: u32 = when rest > 0x8000_0000_0000_0000 {
+            true -> 1
+            false -> wrap(rest >> 63, u32) & kept
+        }
+
+        place: u32 = max([whole + 126, 0])
+
+        min([((kept +% up) & 0x1FF_FFFF) +% (place << 23), largest])
+    }
+
+    find_tie(size: u64, whole: Whole) = PowerLong::Number {
+        PowerLong::Number {
+            fraction = (size & (u64::high << (count_dropped(whole) - 1))) >> 9,
+            exponent = whole,
+        }
+    }
+
+    @function """
+    Gives the even one of two neighbours for a tie, and else the one on the side of the power.
+    """
+    decide_rounding(base: u32, factor: Factor, tie: PowerLong::Number, low: u32) = u32 {
+        number = read_number(base)
+
+        is_early = PowerTie::ends_early(
+            number.fraction,
+            number.exponent -% 53,
+            factor.factor,
+            factor.place - 32,
+            factor.sign != 0,
+            0x200_0000,
+        )
+
+        when is_early {
+            true -> ret low +% (low & 1)
+            false -> none
+        }
+
+        power = factor.factor as u64 << 32
+        zeros: [u32; 4] = [0, 0, 0, 0]
+
+        when PowerLong::is_above(number, power, factor.place, tie, zeros) {
+            true -> low +% 1
+            false -> low
+        }
+    }
+}

@@ -1,0 +1,809 @@
+module Translate::Reading::DeclarationReader {
+    use Translate::Reading::BasicTypes
+    use Translate::Reading::BitFields
+    use Translate::Reading::CTypes
+    use Translate::Source::CWords
+    use Translate::Reading::ExpressionReader
+    use Translate::Reading::Nodes
+    use Translate::Comments::Notes
+    use Translate::Source::Reading
+    use Translate::Store
+    use Translate::Reading::Symbols
+
+    type Specified: record {
+        c_type: u32
+        is_type: bool
+        is_static: bool
+        is_extern: bool
+        is_fixed: bool
+        is_volatile: bool
+        is_begun: bool
+    } $ {
+        public
+    }
+
+    type Declared: record {
+        word: u32
+        token: u32
+        c_type: u32
+        is_fixed: bool
+    } $ {
+        public
+    }
+
+    file_module(store: Store::Table, token: u32) = u32 {
+        store.files[store.ready[min([token, length(store.ready) - 1])].file].module_number
+    } $ {
+        public
+    }
+
+    is_header(store: Store::Table, token: u32) = bool {
+        store.files[store.ready[min([token, length(store.ready) - 1])].file].is_header
+    } $ {
+        public
+    }
+
+    read_specifiers(change store: Store::Table) = Specified {
+        var found: Specified = Specified {
+            c_type = 0,
+            is_type = false,
+            is_static = false,
+            is_extern = false,
+            is_fixed = false,
+            is_volatile = false,
+            is_begun = false,
+        }
+
+        var spelling: BasicTypes::Spelling = BasicTypes::begin_spelling(store.is_wide)
+
+        for _ in store.at..store.end {
+            when read_specifier(store, found, spelling) {
+                true -> none
+                false -> {
+                    when spelling.is_begun {
+                        true -> {
+                            found.c_type = BasicTypes::spelled_type(spelling)
+                            found.is_begun = true
+                        }
+                        false -> none
+                    }
+
+                    ret found
+                }
+            }
+        }
+
+        found
+    } $ {
+        public
+        depth 64
+    }
+
+    read_specifier(
+        change store: Store::Table,
+        change found: Specified,
+        change spelling: BasicTypes::Spelling,
+    ) = bool {
+        token = Reading::now(store)
+
+        when token.kind {
+            NameToken -> none
+            _ -> ret false
+        }
+
+        is_begun = found.is_begun or spelling.is_begun
+
+        when token.word {
+            ^CWords::word_typedef -> found.is_type = true
+            ^CWords::word_static -> found.is_static = true
+            ^CWords::word_extern -> found.is_extern = true
+            ^CWords::word_const -> found.is_fixed = true
+            ^CWords::word_const_again -> found.is_fixed = true
+            ^CWords::word_volatile -> found.is_volatile = true
+            ^CWords::word_volatile_again -> found.is_volatile = true
+            ^CWords::word_inline -> none
+            ^CWords::word_inline_again -> none
+            ^CWords::word_inline_again_again -> none
+            ^CWords::word_register -> none
+            ^CWords::word_auto -> none
+            ^CWords::word_extension -> none
+            ^CWords::word_noreturn -> none
+            ^CWords::word_attribute -> {
+                Reading::step(store)
+                Reading::skip_group(store)
+
+                ret true
+            }
+            ^CWords::word_struct -> {
+                found.c_type = read_record(store, false)
+                found.is_begun = true
+
+                ret true
+            }
+            ^CWords::word_union -> {
+                found.c_type = read_record(store, true)
+                found.is_begun = true
+
+                ret true
+            }
+            ^CWords::word_enum -> {
+                found.c_type = read_enum(store)
+                found.is_begun = true
+
+                ret true
+            }
+            _ -> {
+                symbol = Symbols::find(store, token.word)
+                is_type = symbol != 0 and store.symbols[symbol].kind == TypeSymbol
+
+                when (is_begun, is_type) {
+                    (false, true) -> {
+                        found.c_type = store.symbols[symbol].c_type
+                        found.is_begun = true
+                    }
+                    (true, true) -> ret false
+                    (_, false) -> when BasicTypes::add_word(spelling, token.word) {
+                        true -> none
+                        false -> ret false
+                    }
+                }
+            }
+        }
+
+        Reading::step(store)
+
+        true
+    }
+
+    find_tag(store: Store::Table, word: u32, is_enum: bool) = u32 {
+        for _ in 1..16_384, reduce held: u32 = store.tag_heads[word] {
+            when held {
+                0 -> ret 0
+                _ -> none
+            }
+
+            when store.records[held].is_enum == is_enum {
+                true -> ret held
+                false -> none
+            }
+
+            store.records[held].outer
+        }
+    }
+
+    add_record(change store: Store::Table, word: u32, is_union: bool, is_enum: bool) = u32 {
+        number: u32 = length(store.records)
+
+        when number < 16_384 {
+            true -> none
+            false -> {
+                store.is_full = true
+                store.has_failed = true
+
+                ret 0
+            }
+        }
+
+        var held: Store::CType = CTypes::plain
+        held.record_number = number
+
+        held.kind = when is_enum {
+            true -> EnumType
+            false -> RecordType
+        }
+
+        c_type = CTypes::add(store, held)
+
+        Bounded::append(
+            store.records,
+            Store::Record {
+                word = word,
+                name = 0,
+                token = store.at,
+                first_field = 0,
+                module_number = file_module(store, store.at),
+                c_type = c_type,
+                type_word = 0,
+                is_union = is_union,
+                is_enum = is_enum,
+                is_whole = false,
+                is_shared = is_header(store, store.at),
+                is_choice = is_enum,
+                is_wanted = false,
+                is_device = false,
+                place = 0,
+                edge = 1,
+                outer = store.tag_heads[word],
+                joined = 0,
+            },
+        )
+
+        when word {
+            0 -> none
+            _ -> store.tag_heads[word] = number
+        }
+
+        number
+    } $ {
+        public
+    }
+
+    open_tag(change store: Store::Table, is_union: bool, is_enum: bool) = u32 {
+        Reading::step(store)
+
+        when Reading::accept_word(store, CWords::word_attribute) {
+            true -> Reading::skip_group(store)
+            false -> none
+        }
+
+        token = Reading::now(store)
+
+        word = when token.kind {
+            NameToken -> token.word
+            _ -> 0
+        }
+
+        when word {
+            0 -> ret add_record(store, 0, is_union, is_enum)
+            _ -> Reading::step(store)
+        }
+
+        found = find_tag(store, word, is_enum)
+
+        when found {
+            0 -> add_record(store, word, is_union, is_enum)
+            _ -> found
+        }
+    }
+
+    read_record(change store: Store::Table, is_union: bool) = u32 {
+        number = open_tag(store, is_union, false)
+
+        when Reading::accept(store, OpenCurly) {
+            true -> none
+            false -> ret store.records[number].c_type
+        }
+
+        store.records[number].is_whole = true
+        store.records[number].module_number = file_module(store, store.at)
+
+        _ = for _ in store.at..store.end, reduce last: u32 = 0 {
+            when Reading::accept(store, CloseCurly) or store.has_failed {
+                true -> ret store.records[number].c_type
+                false -> {
+                    start = store.at
+                    next = read_fields(store, number, last)
+                    own_field(store, start, number, last)
+                    next
+                }
+            }
+        }
+
+        store.records[number].c_type
+    }
+
+    own_field(change store: Store::Table, start: u32, number: u32, last: u32) = none {
+        field = when last {
+            0 -> store.records[number].first_field
+            _ -> store.fields[last].next
+        }
+
+        when field {
+            0 -> none
+            _ -> {
+                owner = Store::Owner { kind = FieldOwner, number = field }
+                Notes::own_tokens(store, start, store.at, owner, false)
+            }
+        }
+    }
+
+    read_fields(change store: Store::Table, number: u32, last: u32) = u32 {
+        specified = read_specifiers(store)
+
+        when specified.is_begun {
+            true -> none
+            false -> {
+                Reading::fail_type(store)
+
+                ret last
+            }
+        }
+
+        for _ in store.at..store.end, reduce before: u32 = last {
+            declared = read_declarator(store, specified.c_type, specified.is_fixed)
+
+            field = when Reading::accept(store, Colon) {
+                true -> read_bits(store, number, before, declared)
+                false -> {
+                    place = place_whole(store, number, declared.c_type)
+                    add_field(store, number, before, declared, place, 0)
+                }
+            }
+
+            when Reading::accept(store, Comma) {
+                true -> field
+                false -> {
+                    Reading::need(store, Semicolon)
+
+                    ret field
+                }
+            }
+        }
+    }
+
+    settle_place(change store: Store::Table, number: u32, start: u32, count: u32, edge: u32) = u32 {
+        held = store.records[number]
+
+        place = when held.is_union {
+            true -> 0
+            false -> start
+        }
+
+        store.records[number].edge = max([held.edge, edge])
+        store.records[number].place = max([held.place, place +| count])
+
+        place
+    }
+
+    place_whole(change store: Store::Table, number: u32, c_type: u32) = u32 {
+        held = store.records[number].place
+        bytes = CTypes::next_place(store, (held +| 7) / 8, c_type)
+        size = CTypes::size_of(store, c_type)
+
+        settle_place(store, number, bytes *| 8, size *| 8, CTypes::edge_of(store, c_type))
+    }
+
+    place_bits(change store: Store::Table, number: u32, c_type: u32, width: u32) = u32 {
+        held = store.records[number].place
+        unit = max([CTypes::size_of(store, c_type) *| 8, 8])
+        is_inside = width > 0 and held / unit == ((held +| width) -| 1) / unit
+
+        start = when is_inside {
+            true -> held
+            false -> CTypes::round_up(held, unit)
+        }
+
+        settle_place(store, number, start, width, CTypes::edge_of(store, c_type))
+    }
+
+    read_bits(change store: Store::Table, number: u32, last: u32, declared: Declared) = u32 {
+        count = ExpressionReader::read_choice(store)
+        held = Nodes::evaluate(store, count)
+
+        width: u32 = when held.is_good and held.value <= 64 {
+            true -> held.value as u32
+            false -> 64
+        }
+
+        place = place_bits(store, number, declared.c_type, width)
+
+        when declared.word == 0 or width == 0 {
+            true -> ret last
+            false -> none
+        }
+
+        var kept: Declared = declared
+        carrier = BitFields::carrier_of(store, declared.c_type, width)
+
+        when carrier {
+            0 -> ret add_field(store, number, last, kept, place, no_carrier)
+            _ -> kept.c_type = carrier
+        }
+
+        add_field(store, number, last, kept, place, width)
+    }
+
+    no_carrier: u32 = 255
+
+    add_field(
+        change store: Store::Table,
+        number: u32,
+        last: u32,
+        declared: Declared,
+        place: u32,
+        width: u32,
+    ) = u32 {
+        field: u32 = length(store.fields)
+
+        when field < 131_072 {
+            true -> Bounded::append(
+                store.fields,
+                Store::Field {
+                    word = declared.word,
+                    name = 0,
+                    c_type = declared.c_type,
+                    token = declared.token,
+                    next = 0,
+                    offset = place / 8,
+                    front = place,
+                    width = width,
+                    is_fixed = declared.is_fixed,
+                    is_met = false,
+                    is_bits = width == no_carrier,
+                    has_gap = false,
+                },
+            )
+            false -> {
+                store.is_full = true
+                store.has_failed = true
+
+                ret last
+            }
+        }
+
+        when last {
+            0 -> store.records[number].first_field = field
+            _ -> store.fields[last].next = field
+        }
+
+        field
+    }
+
+    read_enum(change store: Store::Table) = u32 {
+        number = open_tag(store, false, true)
+        c_type = store.records[number].c_type
+
+        when Reading::accept(store, OpenCurly) {
+            true -> none
+            false -> ret c_type
+        }
+
+        store.records[number].is_whole = true
+        store.records[number].module_number = file_module(store, store.at)
+        var last: u32 = 0
+
+        _ = for _ in store.at..store.end, reduce value: u64 = 0 {
+            when Reading::accept(store, CloseCurly) or store.has_failed {
+                true -> ret c_type
+                false -> none
+            }
+
+            token = Reading::now(store)
+            place = store.at
+            Reading::step(store)
+
+            held = when Reading::accept(store, Assign) {
+                true -> {
+                    node = ExpressionReader::read_choice(store)
+                    Nodes::evaluate(store, node).value
+                }
+                false -> value
+            }
+
+            var symbol: Store::Symbol = Symbols::plain
+            symbol.word = token.word
+            symbol.kind = ConstantSymbol
+            symbol.c_type = c_type
+            symbol.value = held
+            symbol.token = place
+            symbol.record_number = number
+            symbol.module_number = store.records[number].module_number
+            symbol.is_shared = is_header(store, place)
+            added = Symbols::add(store, symbol)
+
+            when last {
+                0 -> store.records[number].first_field = added
+                _ -> store.symbols[last].next_parameter = added
+            }
+
+            last = added
+            _ = Reading::accept(store, Comma)
+            owner = Store::Owner { kind = SymbolOwner, number = added }
+            Notes::own_tokens(store, place, store.at, owner, false)
+            held +% 1
+        }
+
+        c_type
+    }
+
+    read_type_name(change store: Store::Table) = u32 {
+        specified = read_specifiers(store)
+
+        when specified.is_begun {
+            true -> read_declarator(store, specified.c_type, specified.is_fixed).c_type
+            false -> {
+                Reading::fail_type(store)
+                0
+            }
+        }
+    } $ {
+        public
+        depth 128
+    }
+
+    skip_qualifiers(change store: Store::Table) = bool {
+        for _ in 1..16, reduce is_fixed: bool = false {
+            token = Reading::now(store)
+
+            is_qualifier = when (token.kind, token.word) {
+                (NameToken, ^CWords::word_const) -> true
+                (NameToken, ^CWords::word_volatile) -> true
+                (NameToken, ^CWords::word_restrict) -> true
+                (NameToken, ^CWords::word_restrict_again) -> true
+                _ -> false
+            }
+
+            when is_qualifier {
+                true -> Reading::step(store)
+                false -> ret is_fixed
+            }
+
+            is_fixed or token.word == CWords::word_const
+        }
+    }
+
+    read_declarator(change store: Store::Table, base: u32, keeps_target: bool) = Declared {
+        var c_type: u32 = base
+        var is_fixed: bool = keeps_target
+
+        for _ in 1..16 {
+            when Reading::accept(store, Star) {
+                true -> {
+                    c_type = CTypes::pointer_to(store, c_type, is_fixed)
+                    is_fixed = skip_qualifiers(store)
+                }
+                false -> none
+            }
+        }
+
+        when Reading::accept_word(store, CWords::word_attribute) {
+            true -> Reading::skip_group(store)
+            false -> none
+        }
+
+        second = Reading::after(store, 1)
+
+        is_nested = (Reading::stands(store, OpenRound) and
+            (Reading::is_mark(second, Star) or Reading::is_mark(second, OpenRound)))
+
+        when is_nested {
+            true -> {
+                inner = store.at +| 1
+                Reading::skip_group(store)
+                outer = read_suffix(store, c_type)
+                end = store.at
+                store.at = inner
+                var found: Declared = read_declarator(store, outer, false)
+                store.at = end
+                found.is_fixed = false
+
+                ret found
+            }
+            false -> none
+        }
+
+        token = Reading::now(store)
+        place = store.at
+
+        word = when token.kind {
+            NameToken -> {
+                Reading::step(store)
+                token.word
+            }
+            _ -> 0
+        }
+
+        whole = read_suffix(store, c_type)
+
+        when Reading::accept_word(store, CWords::word_attribute) {
+            true -> Reading::skip_group(store)
+            false -> none
+        }
+
+        Declared { word = word, token = place, c_type = whole, is_fixed = is_fixed }
+    } $ {
+        public
+        depth 64
+    }
+
+    read_suffix(change store: Store::Table, base: u32) = u32 {
+        when Reading::accept(store, OpenSquare) {
+            true -> ret read_list_suffix(store, base)
+            false -> none
+        }
+
+        when Reading::accept(store, OpenRound) {
+            true -> read_parameters(store, base)
+            false -> base
+        }
+    } $ {
+        depth 64
+    }
+
+    read_list_suffix(change store: Store::Table, base: u32) = u32 {
+        when Reading::accept(store, CloseSquare) {
+            true -> {
+                item = read_suffix(store, base)
+
+                ret CTypes::list_of(store, item, 0, 0, true)
+            }
+            false -> none
+        }
+
+        node = ExpressionReader::read_choice(store)
+        Reading::need(store, CloseSquare)
+        held = Nodes::evaluate(store, node)
+        count: u32 = clamp(held.value, u32)
+
+        symbol = when store.nodes[node].kind {
+            NameNode -> store.nodes[node].symbol
+            _ -> 0
+        }
+
+        when held.is_good {
+            true -> none
+            false -> Reading::fail(store, "the size of this list is not known when it is built")
+        }
+
+        item = read_suffix(store, base)
+
+        CTypes::list_of(store, item, count, symbol, false)
+    }
+
+    read_parameters(change store: Store::Table, base: u32) = u32 {
+        var held: Store::CType = CTypes::plain
+        held.kind = FunctionType
+        held.item = base
+
+        is_empty = (Reading::is_word(Reading::now(store), CWords::word_void) and
+            Reading::is_mark(Reading::after(store, 1), CloseRound))
+
+        when is_empty {
+            true -> Reading::step(store)
+            false -> none
+        }
+
+        when Reading::accept(store, CloseRound) {
+            true -> ret CTypes::add(store, held)
+            false -> none
+        }
+
+        _ = for _ in store.at..store.end, reduce last: u32 = 0 {
+            when Reading::accept(store, Dots) {
+                true -> {
+                    held.is_open = true
+                    Reading::need(store, CloseRound)
+
+                    ret CTypes::add(store, held)
+                }
+                false -> none
+            }
+
+            parameter = read_parameter(store)
+
+            when last {
+                0 -> held.first_parameter = parameter
+                _ -> store.parameters[last].next = parameter
+            }
+
+            when Reading::accept(store, Comma) and not store.has_failed {
+                true -> none
+                false -> {
+                    Reading::need(store, CloseRound)
+
+                    ret CTypes::add(store, held)
+                }
+            }
+
+            parameter
+        }
+
+        CTypes::add(store, held)
+    }
+
+    read_parameter(change store: Store::Table) = u32 {
+        specified = read_specifiers(store)
+
+        when specified.is_begun {
+            true -> none
+            false -> Reading::fail_type(store)
+        }
+
+        declared = read_declarator(store, specified.c_type, specified.is_fixed)
+        held = store.types[declared.c_type]
+
+        c_type = when held.kind {
+            ListType -> CTypes::pointer_to(store, held.item, declared.is_fixed)
+            FunctionType -> CTypes::pointer_to(store, declared.c_type, false)
+            _ -> declared.c_type
+        }
+
+        number: u32 = length(store.parameters)
+
+        when number < 131_072 {
+            true -> Bounded::append(
+                store.parameters,
+                Store::Parameter {
+                    word = declared.word,
+                    c_type = c_type,
+                    token = declared.token,
+                    next = 0,
+                    is_fixed = declared.is_fixed,
+                },
+            )
+            false -> {
+                store.is_full = true
+                store.has_failed = true
+
+                ret 0
+            }
+        }
+
+        number
+    }
+
+    read_place(change store: Store::Table) = u32 {
+        token = store.at
+
+        when Reading::accept(store, Dot) {
+            true -> {
+                number = Nodes::add(store, PlaceNode, token)
+                store.nodes[number].word = Reading::now(store).word
+                Reading::step(store)
+                number
+            }
+            false -> when Reading::accept(store, OpenSquare) {
+                true -> {
+                    index = ExpressionReader::read_choice(store)
+                    Reading::need(store, CloseSquare)
+                    number = Nodes::add(store, PlaceNode, token)
+                    store.nodes[number].is_behind = true
+                    store.nodes[number].value = Nodes::evaluate(store, index).value
+                    number
+                }
+                false -> 0
+            }
+        }
+    }
+
+    read_first_value(change store: Store::Table) = u32 {
+        when Reading::stands(store, OpenCurly) {
+            true -> read_series(store)
+            false -> ExpressionReader::read_assignment(store)
+        }
+    } $ {
+        public
+    }
+
+    read_series(change store: Store::Table) = u32 {
+        number = Nodes::add(store, SeriesNode, store.at)
+        Reading::need(store, OpenCurly)
+
+        _ = for _ in store.at..store.end, reduce last: u32 = 0 {
+            when Reading::accept(store, CloseCurly) or store.has_failed {
+                true -> ret number
+                false -> none
+            }
+
+            place = read_place(store)
+
+            when place {
+                0 -> none
+                _ -> Reading::need(store, Assign)
+            }
+
+            value = read_first_value(store)
+
+            item = when place {
+                0 -> value
+                _ -> {
+                    store.nodes[place].first = value
+                    place
+                }
+            }
+
+            when last {
+                0 -> store.nodes[number].first = item
+                _ -> Nodes::link(store, last, item)
+            }
+
+            _ = Reading::accept(store, Comma)
+            item
+        }
+
+        number
+    } $ {
+        public
+        depth 64
+    }
+}

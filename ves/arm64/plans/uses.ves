@@ -1,0 +1,309 @@
+module Arm64::Plans::Uses {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::State
+    use Base::Wide
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    reads(work: Work::Tables, operand: u32, bits: u32) = bool {
+        first = work.shape.first
+
+        when operand < first or operand -% first >= work.shape.count {
+            true -> ret false
+            false -> none
+        }
+
+        value = Shape::source(work, operand)
+        kind = work.program.operations[value].kind
+        is_fixed = kind == Constant or kind == StaticAddress or kind == FrameAddress
+
+        is_fixed or work.arm64.needs[Shape::index_of(work, value)].bits >= min([bits, 64])
+    } $ {
+        public
+    }
+
+    need(change work: Work::Tables, operand: u32, bits: u32) = u32 {
+        when reads(work, operand, bits) {
+            true -> none
+            false -> work.arm64.failed = true
+        }
+
+        Shape::source(work, operand)
+    } $ {
+        public
+    }
+
+    need_whole(change work: Work::Tables, operand: u32) = none {
+        _ = need(work, operand, 64)
+    } $ {
+        public
+    }
+
+    change_count(change work: Work::Tables, operand: u32, step: u32) = none {
+        index = Shape::index_of(work, Shape::source(work, operand))
+        work.shape.values[index].use_count = work.shape.values[index].use_count +% step
+    }
+
+    need_inside(change work: Work::Tables, operand: u32, bits: u32) = u32 {
+        change_count(work, operand, 1)
+
+        need(work, operand, bits)
+    } $ {
+        public
+    }
+
+    may_drop(kind: Program::OperationKind) = bool {
+        when kind {
+            Add -> true
+            Subtract -> true
+            Multiply -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            ShiftLeft -> true
+            ShiftRight -> true
+            ShiftRightSigned -> true
+            ExtendSign -> true
+            TurnBytes -> true
+            _ -> false
+        }
+    }
+
+    drop(change work: Work::Tables, value: u32) = none {
+        held = work.program.operations[value]
+        work.shape.values[Shape::index_of(work, value)].role = Dropped
+        absorb(work, held.first)
+
+        when held.kind {
+            ExtendSign -> none
+            TurnBytes -> none
+            _ -> absorb(work, held.second)
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    absorb(change work: Work::Tables, operand: u32) = none {
+        value = Shape::source(work, operand)
+        change_count(work, value, 0 -% 1)
+        held = work.shape.values[Shape::index_of(work, value)]
+        is_dead = held.use_count == 0 and held.role == Plain
+
+        when is_dead and may_drop(work.program.operations[value].kind) {
+            true -> drop(work, value)
+            false -> none
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    is_single(work: Work::Tables, operand: u32) = bool {
+        held = work.shape.values[Shape::index_of(work, Shape::source(work, operand))]
+
+        held.role == Plain and held.use_count == 1
+    } $ {
+        public
+    }
+
+    is_near(work: Work::Tables, operand: u32, user: u32) = bool {
+        held = work.shape.values[Shape::index_of(work, Shape::source(work, operand))]
+
+        held.home == work.shape.values[Shape::index_of(work, user)].home
+    } $ {
+        public
+    }
+
+    may_absorb(work: Work::Tables, operand: u32, user: u32) = bool {
+        kind = work.program.operations[Shape::source(work, operand)].kind
+
+        may_drop(kind) and is_single(work, operand) and is_near(work, operand, user)
+    } $ {
+        public
+    }
+
+    needed_bits(work: Work::Tables, number: u32) = u32 {
+        when work.arm64.needs[Shape::index_of(work, number)].bits {
+            0 -> 64
+            bits -> bits
+        }
+    } $ {
+        public
+    }
+
+    fits_low(held: Program::Operation) = bool {
+        not held.negative and held.high <= 0xFFFF_FFFF
+    } $ {
+        public
+    }
+
+    fits_low_signed(held: Program::Operation) = bool {
+        when held.negative {
+            true -> held.low >= 0xFFFF_FFFF_8000_0000 and wrap(held.high, i64) <= 0x7FFF_FFFF
+            false -> held.high <= 0x7FFF_FFFF
+        }
+    } $ {
+        public
+    }
+
+    drops_bits(work: Work::Tables, operation: Program::Operation) = bool {
+        value = work.program.operations[operation.first]
+        by = work.program.operations[operation.second]
+        factor = Wide::power_of_two(clamp(by.high, u32))
+        most = Wide::multiply(Program::high_of(value), factor)
+        least = Wide::multiply(Program::low_of(value), factor)
+
+        fits = (Wide::is_at_most(most, Program::high_of(operation)) and
+            Wide::is_at_most(Program::low_of(operation), least))
+
+        not fits
+    }
+
+    is_inside(value: Program::Operation, whole: Program::Operation) = bool {
+        (Wide::is_at_most(Program::low_of(whole), Program::low_of(value)) and
+            Wide::is_at_most(Program::high_of(value), Program::high_of(whole)))
+    }
+
+    mixes_signs(work: Work::Tables, operation: Program::Operation) = bool {
+        left = work.program.operations[operation.first]
+        right = work.program.operations[operation.second]
+        one_inside = is_inside(left, operation)
+        two_inside = is_inside(right, operation)
+
+        when operation.kind == AndBits and not operation.negative {
+            true -> not (one_inside or two_inside)
+            false -> not (one_inside and two_inside)
+        }
+    }
+
+    is_cut(work: Work::Tables, operation: Program::Operation) = bool {
+        when operation.width {
+            8 -> ret false
+            _ -> none
+        }
+
+        when operation.kind {
+            Add -> operation.third == 1
+            Subtract -> operation.third == 1
+            Multiply -> operation.third == 1
+            ShiftLeft -> drops_bits(work, operation)
+            AndBits -> mixes_signs(work, operation)
+            OrBits -> mixes_signs(work, operation)
+            XorBits -> mixes_signs(work, operation)
+            _ -> false
+        }
+    }
+
+    exact_bits(work: Work::Tables, operation: Program::Operation) = u32 {
+        when is_cut(work, operation) {
+            true -> operation.width * 8
+            false -> 64
+        }
+    } $ {
+        public
+    }
+
+    type Outcome: record {
+        need: u32
+        exact: u32
+        inner: u32
+        is_wide: bool
+        after: u32
+    } $ {
+        public
+    }
+
+    cut_code(bits: u32, negative: bool) = u32 {
+        Encoder::lift_field(negative, 0, bits, negative)
+    } $ {
+        public
+    }
+
+    outcome(work: Work::Tables, number: u32, operation: Program::Operation) = Outcome {
+        bits = needed_bits(work, number)
+        exact = exact_bits(work, operation)
+        is_low = bits <= 32 or exact <= 32 or fits_low(operation)
+        is_done_by_word = exact == 32 and not operation.negative
+
+        after = when bits > exact and not is_done_by_word {
+            true -> cut_code(exact, operation.negative)
+            false -> 0
+        }
+
+        most: u32 = when is_low {
+            true -> 32
+            false -> 64
+        }
+
+        Outcome {
+            need = bits,
+            exact = exact,
+            inner = min([bits, exact, most]),
+            is_wide = not is_low,
+            after = after,
+        }
+    } $ {
+        public
+    }
+
+    set_plan(change work: Work::Tables, number: u32, plan: State::Plan) = none {
+        work.arm64.plans[Shape::index_of(work, number)] = plan
+    } $ {
+        public
+    }
+
+    count_again(change work: Work::Tables, operand: u32) = none {
+        change_count(work, operand, 1)
+    } $ {
+        public
+    }
+
+    pass_to(change work: Work::Tables, number: u32, inner: u32, value: u32) = bool {
+        source = Shape::source(work, value)
+
+        when reads(work, source, needed_bits(work, number)) {
+            true -> none
+            false -> ret false
+        }
+
+        amount = work.shape.values[Shape::index_of(work, number)].use_count
+        change_count(work, source, amount)
+        absorb(work, inner)
+        follow(work, number, source)
+
+        true
+    } $ {
+        public
+    }
+
+    follow(change work: Work::Tables, number: u32, value: u32) = none {
+        work.shape.values[Shape::index_of(work, number)].role = Dropped
+        work.program.operations[number].kind = Known
+        work.program.operations[number].second = value
+        work.program.operations[number].first = value
+        work.program.operations[number].third = 0
+        work.program.operations[number].constant = 0
+    } $ {
+        public
+    }
+
+    become(change work: Work::Tables, number: u32, value: u32) = bool {
+        source = Shape::source(work, value)
+        index = Shape::index_of(work, number)
+
+        when reads(work, source, needed_bits(work, number)) {
+            true -> none
+            false -> ret false
+        }
+
+        amount = work.shape.values[index].use_count
+        change_count(work, source, amount -% 1)
+        follow(work, number, source)
+
+        true
+    } $ {
+        public
+    }
+}

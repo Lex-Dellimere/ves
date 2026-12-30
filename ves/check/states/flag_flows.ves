@@ -1,0 +1,929 @@
+module Check::States::FlagFlows {
+    use Check::Ownership::Faulting
+    use Check::States::FlagReach
+    use Check::States::FlagStates
+    use Check::States::FlagSteps
+    use Check::States::FlagValues
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    type Summary: record {
+        view: FlagValues::View
+        first_exit: u32
+        exit_count: u32
+        first_pair: u32
+        pair_count: u32
+        has_result: bool
+        result: FlagSteps::Old
+    } $ {
+        public
+    }
+
+    type Pair: record {
+        state: FlagStates::State
+        first_end: u32
+        end_count: u32
+        fault: u32
+    } $ {
+        public
+    }
+
+    type Stop: record {
+        item: FlagSteps::Item
+        before: FlagStates::State
+        pair: u32
+        fault: u32
+    } $ {
+        public
+    }
+
+    type Seen: record {
+        state: FlagStates::State
+        loops: FlagValues::Loops
+        olds: u32
+        earlier: u32
+    } $ {
+        public
+    }
+
+    type Finding: record {
+        set: u32
+        fault: u32
+        clear: u32
+    } $ {
+        public
+    }
+
+    type Table: record {
+        summaries: Bounded<Summary, 65_536>
+        results: Bounded<FlagStates::State, 1_048_576>
+        pairs: Bounded<Pair, 262_144>
+        given: Bounded<FlagValues::Given, 1_048_576>
+        touched: Bounded<bool, 65_536>
+        open: Bounded<FlagValues::View, 4096>
+        items: Bounded<FlagSteps::Item, 262_144>
+        stops: Bounded<Stop, 262_144>
+        seen: Bounded<Seen, 1_048_576>
+        heads: Bounded<u32, 1_048_576>
+        olds: Bounded<FlagSteps::Old, 262_144>
+        ends: Bounded<FlagStates::State, 262_144>
+        made: Bounded<Pair, 262_144>
+        open_bits: u64
+        steps: u32
+        is_full: bool
+        is_coarse: bool
+        found: Finding
+    } $ {
+        public
+    }
+
+    nothing_found: Finding = Finding { set = 0, fault = 0, clear = 0 }
+
+    quiet: u32 = 0
+
+    only_faults: u32 = 1
+
+    most_states: u32 = 100
+
+    most_steps: u32 = 2_000_000
+
+    begin(change work: Work::Tables, number: u32, open_bits: u64, is_coarse: bool) = none {
+        Bounded::clear(work.flags.summaries)
+        Bounded::clear(work.flags.results)
+        Bounded::clear(work.flags.pairs)
+        Bounded::clear(work.flags.given)
+        Bounded::clear(work.flags.open)
+        Bounded::clear(work.flags.items)
+        Bounded::clear(work.flags.stops)
+        Bounded::clear(work.flags.seen)
+        Bounded::clear(work.flags.heads)
+        Bounded::clear(work.flags.olds)
+        Bounded::clear(work.flags.ends)
+        Bounded::clear(work.flags.made)
+        work.flags.open_bits = open_bits
+        work.flags.is_coarse = is_coarse
+        work.flags.is_full = false
+        work.flags.steps = 0
+        work.flags.found = nothing_found
+        view = FlagSteps::whole_view(work, 0, number)
+        same = FlagStates::untouched(view.all)
+        Bounded::append(work.flags.results, same)
+        pair = Pair { state = same, first_end = 0, end_count = 1, fault = 0 }
+        Bounded::append(work.flags.pairs, pair)
+
+        for count in 0..1 {
+            Bounded::append(
+                work.flags.summaries,
+                Summary {
+                    view = view,
+                    first_exit = 0,
+                    exit_count = 1,
+                    first_pair = 0,
+                    pair_count = wrap(count, u32),
+                    has_result = false,
+                    result = no_result(same),
+                },
+            )
+        }
+    } $ {
+        public
+    }
+
+    no_result(state: FlagStates::State) = FlagSteps::Old {
+        FlagSteps::Old {
+            operation = 0,
+            earlier = 0,
+            has_state = false,
+            state = state,
+            answer = FlagSteps::no_answer,
+        }
+    }
+
+    summary_of(change work: Work::Tables, view: FlagValues::View) = u32 {
+        is_done = work.program.functions[view.function].is_done
+        is_followed = is_done and (view.parameter != 0 or work.flags.touched[view.function])
+
+        when is_followed {
+            true -> none
+            false -> ret when Faulting::can_fault(work, view.function) {
+                true -> only_faults
+                false -> quiet
+            }
+        }
+
+        work.flags.steps = work.flags.steps +% (length(work.flags.summaries) / 8 as u32)
+
+        for index in 2..(length(work.flags.summaries) - 1) {
+            when is_same_view(work, work.flags.summaries[index].view, view) {
+                true -> ret index as u32
+                false -> none
+            }
+        }
+
+        when any(work.flags.open, (held) -> is_same_view(work, held, view)) {
+            true -> ret quiet
+            false -> none
+        }
+
+        Bounded::append(work.flags.open, view)
+        summary = explore(work, view)
+        Bounded::shorten(work.flags.open, length(work.flags.open) -| 1)
+        Bounded::append(work.flags.summaries, summary)
+
+        (length(work.flags.summaries) -| 1) as u32
+    } $ {
+        public
+        depth 4096
+    }
+
+    is_same_view(work: Work::Tables, one: FlagValues::View, two: FlagValues::View) = bool {
+        is_same = (one.function == two.function and one.parameter == two.parameter and
+            one.frame_count == two.frame_count)
+
+        when is_same {
+            true -> none
+            false -> ret false
+        }
+
+        not any(
+            1..two.frame_count,
+            (index) -> (work.flags.given[one.frame +% wrap(index, u32) -% 1] !=
+                work.flags.given[two.frame +% wrap(index, u32) -% 1]),
+        )
+    }
+
+    explore(change work: Work::Tables, view: FlagValues::View) = Summary {
+        held = work.program.functions[view.function]
+        first_stop: u32 = length(work.flags.stops)
+        first_old: u32 = length(work.flags.olds)
+        first_made: u32 = length(work.flags.made)
+        var summary: Summary = work.flags.summaries[quiet]
+        summary.view = view
+
+        start = FlagSteps::Item {
+            at = work.program.blocks[held.first_block].first,
+            block = held.first_block,
+            state = FlagStates::untouched(view.all),
+            loops = loops_of(work, view),
+            olds = 0,
+        }
+
+        (first_exit, exit_count) = flow(work, view, start, summary)
+        summary.first_exit = first_exit
+        summary.exit_count = exit_count
+
+        for index in first_stop..(length(work.flags.stops) - 1) {
+            stop = work.flags.stops[index]
+            (first_end, end_count) = ends_behind(work, view, stop, summary)
+
+            pair = Pair {
+                state = stop.item.state,
+                first_end = first_end,
+                end_count = end_count,
+                fault = stop.fault,
+            }
+
+            Bounded::append(work.flags.made, pair)
+        }
+
+        summary.first_pair = length(work.flags.pairs)
+
+        when length(work.flags.pairs) + length(work.flags.made) < 260_000 {
+            true -> none
+            false -> {
+                work.flags.is_full = true
+                Bounded::shorten(work.flags.made, first_made)
+            }
+        }
+
+        for index in first_made..(length(work.flags.made) - 1) {
+            Bounded::append(work.flags.pairs, work.flags.made[index])
+        }
+
+        summary.pair_count = length(work.flags.made) as u32 -% first_made
+        Bounded::shorten(work.flags.stops, first_stop)
+        Bounded::shorten(work.flags.olds, first_old)
+        Bounded::shorten(work.flags.made, first_made)
+
+        summary
+    } $ {
+        depth 4096
+    }
+
+    loops_of(work: Work::Tables, view: FlagValues::View) = FlagValues::Loops {
+        held = work.program.functions[view.function]
+        var loops: FlagValues::Loops = FlagValues::no_loops
+
+        when work.flags.is_coarse {
+            true -> ret loops
+            false -> none
+        }
+
+        for index in 1..held.operation_count {
+            operation = work.program.operations[held.first_operation +% index -% 1]
+
+            is_write = (operation.kind == Store or operation.kind == AtomicSwap or
+                operation.kind == AtomicAdd)
+
+            when is_write and FlagValues::names(work, operation.first, view) {
+                true -> FlagValues::note_loops(work, operation.second, loops, 0)
+                false -> none
+            }
+
+            called = Program::called_by(operation)
+
+            when called != 0 and FlagReach::follows(work, operation, called, view) {
+                true -> for place in 1..operation.second {
+                    given = work.program.operands[operation.first +% place -% 1]
+                    FlagValues::note_loops(work, given, loops, 0)
+                }
+                false -> none
+            }
+        }
+
+        loops
+    }
+
+    flow(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        start: FlagSteps::Item,
+        change summary: Summary,
+    ) = (u32, u32) {
+        bottom: u32 = length(work.flags.items)
+        Bounded::append(work.flags.items, start)
+
+        run_items(work, view, bottom, true, summary)
+    } $ {
+        depth 4096
+    }
+
+    run_items(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        bottom: u32,
+        is_whole: bool,
+        change summary: Summary,
+    ) = (u32, u32) {
+        first_seen: u32 = length(work.flags.seen)
+        first_head: u32 = length(work.flags.heads)
+        first_end: u32 = length(work.flags.ends)
+        count = work.program.functions[view.function].block_count
+        each(1..count, (_) -> Bounded::append(work.flags.heads, 0))
+
+        for _ in 1..10_000_000 {
+            above: u32 = length(work.flags.items)
+            check_room(work)
+
+            when above > bottom and not work.flags.is_full {
+                true -> {
+                    item = work.flags.items[above - 1]
+                    Bounded::shorten(work.flags.items, above -| 1)
+                    run_item(work, view, item, is_whole, first_head, summary)
+                }
+                false -> {
+                    Bounded::shorten(work.flags.items, bottom)
+                    Bounded::shorten(work.flags.seen, first_seen)
+                    Bounded::shorten(work.flags.heads, first_head)
+
+                    ret keep_ends(work, first_end)
+                }
+            }
+        }
+
+        (0, 0)
+    } $ {
+        depth 4096
+    }
+
+    check_room(change work: Work::Tables) = none {
+        is_free = (work.flags.steps < most_steps and length(work.flags.items) < 200_000 and
+            length(work.flags.stops) < 200_000 and length(work.flags.seen) < 1_000_000 and
+            length(work.flags.heads) < 900_000 and length(work.flags.olds) < 4096 and
+            length(work.flags.ends) < 200_000 and length(work.flags.results) < 800_000 and
+            length(work.flags.pairs) < 200_000 and length(work.flags.given) < 1_000_000 and
+            length(work.flags.summaries) < 60_000 and length(work.flags.open) < 4000)
+
+        when is_free {
+            true -> none
+            false -> work.flags.is_full = true
+        }
+    }
+
+    keep_ends(change work: Work::Tables, first_end: u32) = (u32, u32) {
+        first: u32 = length(work.flags.results)
+
+        for index in first_end..(length(work.flags.ends) - 1) {
+            state = work.flags.ends[index]
+
+            is_known = any(
+                first..(length(work.flags.results) - 1),
+                (at) -> FlagStates::is_same(work.flags.results[at], state),
+            )
+
+            when is_known {
+                true -> none
+                false -> Bounded::append(work.flags.results, state)
+            }
+        }
+
+        Bounded::shorten(work.flags.ends, first_end)
+
+        (first, length(work.flags.results) as u32 -% first)
+    }
+
+    ends_behind(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        stop: Stop,
+        change summary: Summary,
+    ) = (u32, u32) {
+        bottom: u32 = length(work.flags.items)
+        var item: FlagSteps::Item = stop.item
+        item.at = work.program.operations[stop.item.at].next
+
+        when stop.pair {
+            0 -> Bounded::append(work.flags.items, item)
+            number -> {
+                pair = work.flags.pairs[number -% 1]
+                var before: FlagSteps::Item = stop.item
+                before.state = stop.before
+
+                for index in 1..pair.end_count {
+                    later = work.flags.results[pair.first_end +% index -% 1]
+                    item.state = FlagSteps::behind_call(work, view, before, later, stop.item.at)
+
+                    item.state.last = when later.last {
+                        0 -> item.state.last
+                        last -> last
+                    }
+
+                    when later.is_exit {
+                        true -> Bounded::append(work.flags.ends, FlagStates::at_exit(item.state))
+                        false -> Bounded::append(work.flags.items, item)
+                    }
+                }
+            }
+        }
+
+        run_items(work, view, bottom, false, summary)
+    } $ {
+        depth 4096
+    }
+
+    run_item(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        item: FlagSteps::Item,
+        is_whole: bool,
+        first_head: u32,
+        change summary: Summary,
+    ) = none {
+        var now: FlagSteps::Item = item
+        var is_noted: bool = false
+
+        for _ in 1..10_000_000 {
+            at = now.at
+
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            work.flags.steps = work.flags.steps +% 1
+
+            when held.kind {
+                Jump -> ret go(work, view, now, held.first, first_head, is_whole)
+                Branch -> ret choose(work, view, now, held, first_head, is_whole)
+                Return -> ret leave(work, view, now, held, summary)
+                Unreachable -> ret Bounded::append(work.flags.ends, FlagStates::at_exit(now.state))
+                FaultWhen -> {
+                    chance = chance_of(work, view, now, held)
+                    is_open = is_whole and not is_noted and chance != no_chance
+
+                    when is_open {
+                        true -> {
+                            note_stop(work, now, now.state, 0, at)
+                            is_noted = true
+                        }
+                        false -> none
+                    }
+
+                    when chance == sure {
+                        true -> ret
+                        false -> none
+                    }
+                }
+                Store -> when FlagValues::names(work, held.first, view) {
+                    true -> {
+                        now.state = FlagSteps::after_write(work, view, now, held)
+                        is_noted = false
+                    }
+                    false -> none
+                }
+                AtomicSwap -> when FlagValues::names(work, held.first, view) {
+                    true -> {
+                        now.olds = FlagSteps::keep_state(work, now)
+                        now.state = FlagSteps::after_write(work, view, now, held)
+                        is_noted = false
+                    }
+                    false -> none
+                }
+                AtomicAdd -> when FlagValues::names(work, held.first, view) {
+                    true -> {
+                        now.olds = FlagSteps::keep_state(work, now)
+                        now.state = FlagSteps::after_change(work, view, now, held)
+                        is_noted = false
+                    }
+                    false -> none
+                }
+                Load -> when FlagValues::names(work, held.first, view) {
+                    true -> now.olds = FlagSteps::keep_state(work, now)
+                    false -> none
+                }
+                _ -> when Program::called_by(held) {
+                    0 -> none
+                    _ -> {
+                        frame: u32 = length(work.flags.given)
+                        inner = called_view(work, view, now, held)
+                        number = summary_of(work, inner)
+
+                        when work.flags.summaries[number].view.frame == frame {
+                            true -> none
+                            false -> Bounded::shorten(work.flags.given, frame)
+                        }
+
+                        when work.flags.is_full {
+                            true -> ret
+                            false -> none
+                        }
+
+                        when is_whole and not (is_noted and number == only_faults) {
+                            true -> note_stops(work, view, now, number)
+                            false -> none
+                        }
+
+                        is_noted = is_noted or number == only_faults
+                        called = work.flags.summaries[number]
+                        now.olds = keep_result(work, view, now, called)
+                        before = now
+
+                        when number > only_faults {
+                            true -> is_noted = false
+                            false -> none
+                        }
+
+                        var is_open: bool = false
+
+                        for index in 1..called.exit_count {
+                            next = work.flags.results[called.first_exit +% index -% 1]
+                            state = FlagSteps::behind_call(work, view, before, next, at)
+                            var other: FlagSteps::Item = now
+                            other.at = held.next
+                            other.state = state
+
+                            when (next.is_exit, is_open) {
+                                (true, _) -> Bounded::append(
+                                    work.flags.ends,
+                                    FlagStates::at_exit(state),
+                                )
+                                (false, true) -> Bounded::append(work.flags.items, other)
+                                (false, false) -> {
+                                    now.state = state
+                                    is_open = true
+                                }
+                            }
+                        }
+
+                        when is_open {
+                            true -> none
+                            false -> ret
+                        }
+                    }
+                }
+            }
+
+            now.at = held.next
+        }
+    } $ {
+        depth 4096
+    }
+
+    keep_result(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        called: Summary,
+    ) = u32 {
+        is_first = now.state.kept == view.all
+        var old: FlagSteps::Old = called.result
+        old.operation = now.at
+
+        old.answer = when is_first {
+            true -> old.answer
+            false -> FlagSteps::no_answer
+        }
+
+        old.state = FlagSteps::behind_call(work, view, now, old.state, now.at)
+
+        when old.has_state or old.answer.is_known {
+            true -> FlagSteps::keep_old(work, now.olds, old)
+            false -> now.olds
+        }
+    }
+
+    called_view(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        held: Program::Operation,
+    ) = FlagValues::View {
+        called = Program::called_by(held)
+        place = FlagReach::named_place(work, held, view)
+        frame: u32 = length(work.flags.given)
+
+        is_followed = (work.program.functions[called].is_done and
+            (place != 0 or work.flags.touched[called]))
+
+        count: u32 = when is_followed {
+            true -> held.second
+            false -> 0
+        }
+
+        for index in 1..count {
+            given = work.program.operands[held.first +% index -% 1]
+
+            value = when FlagValues::find(work, given, view, now.loops, 0) {
+                Some(number) -> FlagValues::Given { is_known = true, value = number }
+                Nothing -> FlagValues::Given { is_known = false, value = 0 }
+            }
+
+            Bounded::append(work.flags.given, value)
+        }
+
+        var inner: FlagValues::View = view
+        inner.function = called
+        inner.parameter = place
+        inner.frame = frame
+        inner.frame_count = count
+
+        inner
+    }
+
+    no_chance: u32 = 0
+
+    some_chance: u32 = 1
+
+    sure: u32 = 2
+
+    chance_of(
+        work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        held: Program::Operation,
+    ) = u32 {
+        when FlagValues::find(work, held.first, view, now.loops, 0) {
+            Some(value) -> ret when value {
+                0 -> no_chance
+                _ -> sure
+            }
+            Nothing -> none
+        }
+
+        when Faulting::never_fails(work, held) {
+            true -> no_chance
+            false -> some_chance
+        }
+    }
+
+    note_stop(
+        change work: Work::Tables,
+        now: FlagSteps::Item,
+        state: FlagStates::State,
+        pair: u32,
+        fault: u32,
+    ) = none {
+        var item: FlagSteps::Item = now
+        item.state = state
+
+        Bounded::append(
+            work.flags.stops,
+            Stop { item = item, before = now.state, pair = pair, fault = fault },
+        )
+    }
+
+    note_stops(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        number: u32,
+    ) = none {
+        summary = work.flags.summaries[number]
+
+        when length(work.flags.stops) + summary.pair_count < 200_000 {
+            true -> none
+            false -> {
+                work.flags.is_full = true
+
+                ret
+            }
+        }
+
+        for index in 1..summary.pair_count {
+            place = summary.first_pair +% index -% 1
+            pair = work.flags.pairs[place]
+            node = pair.state.node
+            state = FlagSteps::behind_call(work, view, now, pair.state, node)
+
+            fault = when pair.fault {
+                0 -> now.at
+                inner -> inner
+            }
+
+            note_stop(work, now, state, place +% 1, fault)
+        }
+    }
+
+    choose(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        held: Program::Operation,
+        first_head: u32,
+        is_whole: bool,
+    ) = none {
+        when FlagValues::find(work, held.first, view, now.loops, 0) {
+            Some(value) -> {
+                target = when value {
+                    0 -> held.third
+                    _ -> held.second
+                }
+
+                go(work, view, now, target, first_head, is_whole)
+            }
+            Nothing -> {
+                (second_way, third_way) = ways_of(work, view, now, held.first)
+                var next: FlagSteps::Item = now
+                next.state.way = second_way
+                go(work, view, next, held.second, first_head, is_whole)
+                next.state.way = third_way
+                go(work, view, next, held.third, first_head, is_whole)
+            }
+        }
+    }
+
+    ways_of(
+        work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        condition: u32,
+    ) = (u8, u8) {
+        when now.state.way {
+            ^FlagStates::any_way -> none
+            way -> ret (way, way)
+        }
+
+        value = when FlagSteps::value_at_rest(work, view, now, condition, 0) {
+            Some(value) -> value
+            Nothing -> ret (FlagStates::any_way, FlagStates::any_way)
+        }
+
+        held = work.program.operations[Builder::source_of(work, condition)]
+
+        is_first = when held.kind {
+            Compare -> when held.condition {
+                Equal -> value != 0
+                NotEqual -> value == 0
+                _ -> false
+            }
+            _ -> value == 0
+        }
+
+        taken = when is_first {
+            true -> FlagStates::at_rest
+            false -> FlagStates::any_way
+        }
+
+        when value {
+            0 -> (FlagStates::away, taken)
+            _ -> (taken, FlagStates::away)
+        }
+    }
+
+    go(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        block: u32,
+        first_head: u32,
+        is_whole: bool,
+    ) = none {
+        loops = FlagValues::enter(work, view, now.loops, now.block, block)
+        head = first_head +% (block -% work.program.functions[view.function].block_start)
+        count = count_seen(work, head, now, loops)
+
+        when count {
+            ^seen_before -> ret
+            ^most_states -> {
+                is_first = is_whole and length(work.flags.open) == 1
+                work.flags.is_full = work.flags.is_full or not is_first
+
+                ret
+            }
+            _ -> none
+        }
+
+        Bounded::append(
+            work.flags.seen,
+            Seen {
+                state = now.state,
+                loops = loops,
+                olds = now.olds,
+                earlier = work.flags.heads[head],
+            },
+        )
+
+        work.flags.heads[head] = length(work.flags.seen)
+
+        Bounded::append(
+            work.flags.items,
+            FlagSteps::Item {
+                at = work.program.blocks[block].first,
+                block = block,
+                state = now.state,
+                loops = loops,
+                olds = now.olds,
+            },
+        )
+    }
+
+    seen_before: u32 = 0xFFFF_FFFF
+
+    count_seen(
+        work: Work::Tables,
+        head: u32,
+        now: FlagSteps::Item,
+        loops: FlagValues::Loops,
+    ) = u32 {
+        _ = for count in 0..(most_states - 1), reduce at: u32 = work.flags.heads[head] {
+            when at {
+                0 -> ret count as u32
+                _ -> none
+            }
+
+            earlier = work.flags.seen[at -% 1]
+            is_same_path = earlier.loops == loops and earlier.olds == now.olds
+
+            when is_same_path and FlagStates::is_same(earlier.state, now.state) {
+                true -> ret seen_before
+                false -> earlier.earlier
+            }
+        }
+
+        most_states
+    }
+
+    leave(
+        change work: Work::Tables,
+        view: FlagValues::View,
+        now: FlagSteps::Item,
+        held: Program::Operation,
+        change summary: Summary,
+    ) = none {
+        Bounded::append(work.flags.ends, now.state)
+
+        when held.first {
+            0 -> ret
+            _ -> none
+        }
+
+        var result: FlagSteps::Old = when FlagSteps::find_old(work, now.olds, held.first) {
+            Some(old) -> old
+            Nothing -> no_result(now.state)
+        }
+
+        result.answer = when FlagSteps::value_at_rest(work, view, now, held.first, 0) {
+            Some(value) -> FlagValues::Given { is_known = true, value = value }
+            Nothing -> FlagSteps::no_answer
+        }
+
+        summary.result = when summary.has_result {
+            true -> joined(summary.result, result, now.state.way == FlagStates::away)
+            false -> result
+        }
+
+        summary.has_result = true
+    }
+
+    joined(one: FlagSteps::Old, two: FlagSteps::Old, is_away: bool) = FlagSteps::Old {
+        var both: FlagSteps::Old = one
+        is_same = FlagStates::is_same(one.state, two.state)
+        both.has_state = one.has_state and two.has_state and is_same
+
+        both.answer = when one.answer == two.answer or is_away {
+            true -> one.answer
+            false -> FlagSteps::no_answer
+        }
+
+        both
+    }
+
+    judge_all(change work: Work::Tables, view: FlagValues::View, number: u32) = none {
+        summary = work.flags.summaries[number]
+
+        for index in 1..summary.pair_count {
+            pair = work.flags.pairs[summary.first_pair +% index -% 1]
+            judge(work, view, pair)
+        }
+    } $ {
+        public
+    }
+
+    judge(change work: Work::Tables, view: FlagValues::View, pair: Pair) = none {
+        rests = FlagStates::resting(pair.state, view.first)
+        held = (rests ^ view.all) & view.all & work.flags.open_bits
+
+        when held == 0 or work.flags.found.fault != 0 {
+            true -> ret
+            false -> none
+        }
+
+        var back: u64 = 0
+        var same: u64 = 0
+        var clear: u32 = 0
+
+        for index in 1..pair.end_count {
+            end = work.flags.results[pair.first_end +% index -% 1]
+
+            when end.way == FlagStates::away and pair.state.way != FlagStates::away {
+                true -> none
+                false -> {
+                    returned = FlagStates::put_back(end, view.first, view.all) & held
+
+                    clear = when returned {
+                        0 -> clear
+                        _ -> end.last
+                    }
+
+                    back = back | returned
+
+                    same = when end.is_exit {
+                        true -> same
+                        false -> same | FlagStates::alike(pair.state, end, view.all)
+                    }
+                }
+            }
+        }
+
+        when back & (same ^ view.all) {
+            0 -> none
+            _ -> work.flags.found = Finding {
+                set = pair.state.node,
+                fault = pair.fault,
+                clear = clear,
+            }
+        }
+    }
+}

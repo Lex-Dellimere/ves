@@ -1,0 +1,225 @@
+@module """
+Writes a region of flash in pages of 256 bytes, such as a new program that has come over a line. The
+region is one that build.ves names, so a program writes only what it owns. The region from which the
+program runs is refused.
+
+A page must be erased before it is written, and an erase takes a whole sector of many pages. After a
+loss of power erase the sector again, since a page that was cut off can read as an empty one.
+
+The processor waits meanwhile, and on some chips no interrupt runs: up to 2 ms for a page and 240 ms
+for a sector on a Pico 2. So let the sender of the bytes wait for an answer after each page.
+"""
+module FlashPages {
+    @doc """
+    The bytes of a page, the most that one write covers.
+    """
+    page_size: usize = 256 $ {
+        public
+    }
+
+    words: usize = 64
+
+    @type """
+    A sector of the flash.
+    """
+    type Sector: record {
+        start: usize
+        size: usize
+    } $ {
+        public
+    }
+
+    @function """
+    How many pages a region has.
+    """
+    count(region: Region) = usize {
+        region.size / page_size
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a sector of a region, counted from 0, or Nothing when the region ends before it or does
+    not begin with a sector.
+    """
+    sector(region: Region, number: usize) = Maybe<Sector> {
+        find(Flash::runs, Flash::start, region.start, region.size, number)
+    } $ {
+        public
+    }
+
+    @function """
+    Finds the sector with a number in a stretch of flash. runs are the sectors of the whole flash,
+    which begins at first.
+    """
+    find(
+        runs: [Flash::Run; ..16],
+        first: usize,
+        start: usize,
+        length: usize,
+        number: usize,
+    ) = Maybe<Sector> {
+        var base: usize = first
+        var place: usize = start
+        var left: usize = number
+
+        for run in runs {
+            size: usize = max([run.size, 1])
+            end = base +% (run.count *% size)
+
+            when place >= base and place < end {
+                true -> {
+                    when (place -% base) % size {
+                        0 -> none
+                        _ -> ret Nothing
+                    }
+
+                    held: usize = (end -% place) / size
+
+                    when left < held {
+                        true -> ret within(start, length, place +% (left *% size), size)
+                        false -> none
+                    }
+
+                    left = left -| held
+                    place = end
+                }
+                false -> none
+            }
+
+            base = end
+        }
+
+        Nothing
+    }
+
+    within(start: usize, length: usize, place: usize, size: usize) = Maybe<Sector> {
+        when (place -% start) +| size <= length {
+            true -> Some(Sector { start = place, size = size })
+            false -> Nothing
+        }
+    }
+
+    check is_sector(0xC000, 0x5_4000, 0, 0xC000, 0x4000)
+    check is_sector(0xC000, 0x5_4000, 1, 0x1_0000, 0x1_0000)
+    check is_sector(0xC000, 0x5_4000, 2, 0x2_0000, 0x2_0000)
+    check is_sector(0xC000, 0x5_4000, 3, 0x4_0000, 0x2_0000)
+    check not is_sector(0xC000, 0x5_4000, 4, 0x6_0000, 0x2_0000)
+    check not is_sector(0xC000, 0x5_3FFF, 3, 0x4_0000, 0x2_0000)
+    check not is_sector(0xC100, 0x5_4000, 0, 0xC100, 0x4000)
+    check not is_sector(0x10_0000, 0x4000, 0, 0x10_0000, 0x4000)
+
+    @function """
+    Tells whether find gives this sector in the flash of an STM32F405, whose sectors have three
+    sizes.
+    """
+    is_sector(start: usize, length: usize, number: usize, wanted: usize, size: usize) = bool {
+        runs: [Flash::Run; 3] = [
+            Flash::Run { count = 4, size = 16KiB, longest_erase = 0 },
+            Flash::Run { count = 1, size = 64KiB, longest_erase = 0 },
+            Flash::Run { count = 7, size = 128KiB, longest_erase = 0 },
+        ]
+
+        when find(runs, 0, start, length, number) {
+            Some(found) -> found.start == wanted and found.size == size
+            Nothing -> false
+        }
+    }
+
+    @function """
+    Erases a sector of a region, counted from 0. Gives true when every byte of it reads 0xFF.
+    """
+    erase_sector(change region: Region, number: usize) = bool {
+        found = when sector(region, number) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        when Flash::may_change(region, found.start, found.size) {
+            true -> none
+            false -> ret false
+        }
+
+        when Flash::erase(found.start) {
+            true -> none
+            false -> ret false
+        }
+
+        blank: u32 = 0xFFFF_FFFF
+
+        all(1..(found.size / 4), (word) -> Flash::read(found.start +% ((word -% 1) *% 4)) == blank)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a page of a region, counted from 0. Gives true when the page reads the same afterwards.
+    """
+    program_page(change region: Region, number: usize, bytes: [u8; page_size]) = bool {
+        when number < count(region) and region.start % page_size == 0 {
+            true -> none
+            false -> ret false
+        }
+
+        start = region.start +% (number *% page_size)
+
+        when Flash::may_change(region, start, page_size) {
+            true -> none
+            false -> ret false
+        }
+
+        page: [u32; words] = map(0..(words - 1), (index) -> word_of(bytes, index))
+
+        when Flash::program_page(start, page) {
+            true -> none
+            false -> ret false
+        }
+
+        all(0..(words - 1), (index) -> Flash::read(start +% (index *% 4)) == page[index])
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a few words of a region and leaves the rest of its page as it is, such as a mark that a
+    program has started. place counts bytes from the start of the region and is a multiple of
+    Flash::unit, the bytes that the flash writes at once. The words fill whole units, and their
+    place must be erased. Gives true when they read the same afterwards.
+    """
+    program_words(change region: Region, place: usize, list: [u32; ..64]) = bool {
+        size: usize = length(list) * 4
+
+        is_whole = place % Flash::unit == 0 and size % Flash::unit == 0
+
+        when is_whole and size > 0 {
+            true -> none
+            false -> ret false
+        }
+
+        start = region.start +% place
+
+        when place < region.size and Flash::may_change(region, start, size) {
+            true -> none
+            false -> ret false
+        }
+
+        for number in 1..(size / Flash::unit) {
+            done = (number -% 1) *% Flash::unit
+
+            when Flash::program(start +% done, list, done / 4) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        all(0..(length(list) - 1), (index) -> Flash::read(start +% (index *% 4)) == list[index])
+    } $ {
+        public
+    }
+
+    word_of(bytes: [u8; page_size], index: usize) = u32 {
+        for at in 0..3, reduce whole: u32 = 0 {
+            whole | ((bytes[((index *% 4) +% at) % page_size] as u32) << (at * 8))
+        }
+    }
+}

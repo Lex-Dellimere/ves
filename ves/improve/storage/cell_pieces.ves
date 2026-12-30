@@ -1,0 +1,200 @@
+module Improve::Storage::CellPieces {
+    use Base::Wide
+    use Improve::Arithmetic::Folding
+    use Improve::Rounds::Settling
+    use Improve::Flow::State
+    use Improve::Arithmetic::Values
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Backend
+    use Work
+
+    type Piece: record {
+        distance: u64
+        size: u64
+        bit: u32
+    }
+
+    even_part(distance: u64) = u64 {
+        when distance & 7 {
+            0 -> 8
+            4 -> 4
+            2 -> 2
+            6 -> 2
+            _ -> 1
+        }
+    }
+
+    piece_size(work: Work::Tables, copying: Program::Operation, size: u64, distance: u64) = u64 {
+        word: u64 = work.settings.address_bits / 8
+        unit: u64 = min([max([copying.width, 1]), even_part(distance)])
+        is_loose = Backend::keeps_to_alignment(work) and unit < min([size, word])
+
+        when is_loose {
+            true -> unit
+            false -> size
+        }
+    }
+
+    piece_at(distance: u64, size: u64, index: u64) = Piece {
+        before = index *% size
+
+        Piece { distance = distance +% before, size = size, bit = clamp(before *% 8, u32) }
+    }
+
+    most_below(bits: u32) = Wide::Wide -> Wide::subtract(Wide::power_of_two(bits), Wide::one)
+
+    put(change work: Work::Tables, operation: Program::Operation) = u32 {
+        var made: Program::Operation = operation
+        made.node = work.building.node
+        number = Folding::float(work, made)
+        Settling::link(work, work.building.block, number)
+
+        number
+    }
+
+    load(
+        change work: Work::Tables,
+        copying: Program::Operation,
+        cell: State::Cell,
+        distance: u64,
+    ) = u32 {
+        size = piece_size(work, copying, cell.size, distance)
+        _ = size < cell.size or ret load_whole(work, copying, cell, distance)
+
+        joined = for index in 1..(cell.size / max([size, 1])), reduce joined: u32 = 0 {
+            piece = piece_at(distance, size, index -% 1)
+            raised = load_piece(work, copying, cell, piece)
+
+            when joined {
+                0 -> raised
+                _ -> join(work, cell, (joined, raised), piece)
+            }
+        }
+
+        Values::as_shape(work, joined, Values::shape_of(cell))
+    } $ {
+        public
+    }
+
+    load_whole(
+        change work: Work::Tables,
+        copying: Program::Operation,
+        cell: State::Cell,
+        distance: u64,
+    ) = u32 {
+        (low, high) = Values::whole_range(Values::shape_of(cell))
+        var made: Program::Operation = Builder::ranged(Load, low, high)
+        made.first = copying.second
+        made.second = clamp(cell.size, u32)
+        made.constant = distance
+        made.is_secret = cell.is_secret
+
+        put(work, made)
+    }
+
+    top_bit(piece: Piece) = u32 -> piece.bit +% clamp(piece.size *% 8, u32)
+
+    load_piece(
+        change work: Work::Tables,
+        copying: Program::Operation,
+        cell: State::Cell,
+        piece: Piece,
+    ) = u32 {
+        most = most_below(clamp(piece.size *% 8, u32))
+        var made: Program::Operation = Builder::ranged(Load, Wide::zero, most)
+        made.first = copying.second
+        made.second = clamp(piece.size, u32)
+        made.constant = piece.distance
+        made.is_secret = cell.is_secret
+        loaded = put(work, made)
+        _ = piece.bit != 0 or ret loaded
+
+        raise(work, cell, piece, loaded)
+    }
+
+    raise(change work: Work::Tables, cell: State::Cell, piece: Piece, value: u32) = u32 {
+        top = Wide::power_of_two(top_bit(piece))
+        most = Wide::subtract(top, Wide::power_of_two(piece.bit))
+        var made: Program::Operation = Builder::ranged(ShiftLeft, Wide::zero, most)
+        made.first = value
+        made.second = Folding::number(work, piece.bit, false)
+        made.is_secret = cell.is_secret
+
+        put(work, made)
+    }
+
+    join(change work: Work::Tables, cell: State::Cell, halves: (u32, u32), piece: Piece) = u32 {
+        (low, high) = halves
+        most = most_below(top_bit(piece))
+        var made: Program::Operation = Builder::ranged(OrBits, Wide::zero, most)
+        made.first = low
+        made.second = high
+        made.is_secret = cell.is_secret
+
+        put(work, made)
+    }
+
+    store(
+        change work: Work::Tables,
+        copying: Program::Operation,
+        cell: State::Cell,
+        distance: u64,
+        value: u32,
+    ) = none {
+        size = piece_size(work, copying, cell.size, distance)
+        whole = Piece { distance = distance, size = cell.size, bit = 0 }
+        _ = size < cell.size or ret store_piece(work, copying, whole, value)
+        bits = Values::as_shape(work, value, unsigned(cell.size))
+
+        for index in 1..(cell.size / max([size, 1])) {
+            piece = piece_at(distance, size, index -% 1)
+            lowered = lower(work, cell, piece, bits)
+            store_piece(work, copying, piece, cut(work, cell, lowered, size))
+        }
+    } $ {
+        public
+    }
+
+    cut(change work: Work::Tables, cell: State::Cell, value: u32, size: u64) = u32 {
+        when cell.size <= work.settings.address_bits / 8 {
+            true -> value
+            false -> Values::as_shape(work, value, unsigned(size))
+        }
+    }
+
+    unsigned(size: u64) = Program::Operation {
+        var shape: Program::Operation = Program::empty
+        shape.width = clamp(size, u8)
+        shape.high = Wide::to_bits(most_below(clamp(size *% 8, u32)))
+
+        shape
+    }
+
+    lower(change work: Work::Tables, cell: State::Cell, piece: Piece, value: u32) = u32 {
+        _ = piece.bit != 0 or ret value
+        bits: u32 = clamp(cell.size *% 8, u32) -| piece.bit
+        var made: Program::Operation = Builder::ranged(ShiftRight, Wide::zero, most_below(bits))
+        made.first = value
+        made.second = Folding::number(work, piece.bit, false)
+        made.is_secret = cell.is_secret
+
+        put(work, made)
+    }
+
+    store_piece(
+        change work: Work::Tables,
+        copying: Program::Operation,
+        piece: Piece,
+        value: u32,
+    ) = none {
+        var made: Program::Operation = Program::empty
+        made.kind = Store
+        made.first = copying.first
+        made.second = value
+        made.constant = piece.distance
+        made.width = clamp(piece.size, u8)
+
+        _ = put(work, made)
+    }
+}

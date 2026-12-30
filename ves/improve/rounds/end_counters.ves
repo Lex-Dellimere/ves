@@ -1,0 +1,458 @@
+module Improve::Rounds::EndCounters {
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Flow::Lines
+    use Improve::Flow::State
+    use Improve::Rounds::Threading
+    use Improve::WordWalks::WalkParts
+    use Improve::WordWalks::WalkUses
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Backend
+    use Work
+
+    most_places: usize = 3
+    most_held: usize = 8
+    most_gathered: u32 = 4
+
+    run(change work: Work::Tables, counter: WalkUses::Counter) = bool {
+        _ = Backend::counts_to_zero(work) or ret false
+        Bounded::clear(work.improve.walks)
+        each(work.improve.order, (block) -> gather(work, counter, block))
+        places = length(work.improve.walks)
+        _ = (places > 0 and places <= most_places and has_one_scale(work)) or ret false
+        _ = not may_have_lanes(work, counter) or ret false
+        test = WalkUses::only_test(work, counter)
+        _ = test != 0 or ret false
+        held = work.program.operations[test]
+        tests_next = Folding::plain_source(work, held.first) == counter.step
+        _ = (tests_next and fits_step(work, counter)) or ret false
+        _ = most_size(work, counter, held.second) <= Lines::address_end(work) or ret false
+        find_held(work, counter)
+        _ = length(work.improve.pending) + places <= most_held or ret false
+        Bounded::clear(work.improve.end_uses)
+        each(work.improve.order, (block) -> note_uses(work, counter, block))
+        _ = length(work.improve.end_uses) < 64 or ret false
+        count_up(work, counter, test, held.second)
+
+        true
+    } $ {
+        public
+    }
+
+    gather(change work: Work::Tables, counter: WalkUses::Counter, block: u32) = none {
+        _ = WalkUses::is_ours(work, counter, block) or ret
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            held = work.program.operations[at]
+
+            when WalkUses::place_of(work, counter, held) {
+                Some((base, line)) -> note(work, base, line)
+                Nothing -> none
+            }
+
+            held.next
+        }
+    }
+
+    index_of(work: Work::Tables, base: u32, line: Lines::Line) = Maybe<u32> {
+        for (index, walk) in enumerate(work.improve.walks) {
+            is_same = (WalkUses::is_same_walk(work, walk, base, line) and
+                walk.line.offset == line.offset)
+
+            when is_same {
+                true -> ret Some(index as u32)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    note(change work: Work::Tables, base: u32, line: Lines::Line) = none {
+        when index_of(work, base, line) {
+            Some(_) -> none
+            Nothing -> when length(work.improve.walks) <= most_places {
+                true -> Bounded::append(
+                    work.improve.walks,
+                    State::Walk { base = base, line = line, sum = 0, place = 0, next = 0 },
+                )
+                false -> none
+            }
+        }
+    }
+
+    note_use(change work: Work::Tables, at: u32, walk: u32) = none {
+        when length(work.improve.end_uses) < 64 {
+            true -> Bounded::append(work.improve.end_uses, State::EndUse { at = at, walk = walk })
+            false -> none
+        }
+    }
+
+    has_one_scale(work: Work::Tables) = bool {
+        scale = work.improve.walks[0].line.scale
+
+        all(work.improve.walks, (walk) -> walk.line.scale == scale)
+    }
+
+    may_have_lanes(work: Work::Tables, counter: WalkUses::Counter) = bool {
+        fits = Backend::lanes_take(work, work.improve.walks[0].line.scale)
+        _ = (fits and has_plain_totals(work, counter)) or ret false
+        size = step_size(work, counter)
+
+        all(
+            work.improve.order,
+            (block) -> (not WalkUses::is_ours(work, counter, block) or
+                has_items_of(work, counter, block, size)),
+        )
+    }
+
+    has_items_of(work: Work::Tables, counter: WalkUses::Counter, block: u32, size: u64) = bool {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret true
+            held = work.program.operations[at]
+            is_access = held.kind == Load or held.kind == Store
+            _ = not is_access or is_beside(work, counter, held, size) or ret false
+
+            held.next
+        }
+
+        true
+    }
+
+    is_beside(
+        work: Work::Tables,
+        counter: WalkUses::Counter,
+        held: Program::Operation,
+        size: u64,
+    ) = bool {
+        address = work.program.operations[Folding::plain_source(work, held.first)]
+
+        item: u64 = when held.kind {
+            Load -> held.second
+            _ -> held.width
+        }
+
+        when WalkUses::place_of(work, counter, address) {
+            Some(_) -> item == size
+            Nothing -> true
+        }
+    }
+
+    has_plain_totals(work: Work::Tables, counter: WalkUses::Counter) = bool {
+        _ = for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[counter.header].first {
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Merge) or ret true
+            next = Threading::way_value(work, held, counter.latch)
+            is_total = at == counter.value or gathers(work, next, at, most_gathered)
+            _ = is_total or ret false
+
+            held.next
+        }
+
+        true
+    }
+
+    is_same_family(outer: Program::OperationKind, inner: Program::OperationKind) = bool {
+        is_sum = outer == Add or outer == Subtract
+
+        inner == outer or inner == Select or (is_sum and (inner == Add or inner == Subtract))
+    }
+
+    gathers(work: Work::Tables, value: u32, total: u32, depth: u32) = bool {
+        at = Folding::plain_source(work, value)
+        _ = at != total or ret true
+        made = work.program.operations[at]
+
+        when made.kind {
+            Select -> true
+            Merge -> all_gather(work, made, total, depth)
+            Add -> leads_to(work, made, total, depth)
+            Subtract -> leads_to(work, made, total, depth)
+            AndBits -> leads_to(work, made, total, depth)
+            OrBits -> leads_to(work, made, total, depth)
+            XorBits -> leads_to(work, made, total, depth)
+            _ -> false
+        }
+    } $ {
+        depth 8
+    }
+
+    all_gather(work: Work::Tables, made: Program::Operation, total: u32, depth: u32) = bool {
+        _ = depth > 0 or ret false
+
+        for way in 1..made.second {
+            place = made.first +% ((way -% 1) *% 2)
+            value = work.program.operands[place +% 1]
+            _ = gathers(work, value, total, depth -| 1) or ret false
+        }
+
+        true
+    } $ {
+        depth 8
+    }
+
+    leads_to(work: Work::Tables, made: Program::Operation, total: u32, depth: u32) = bool {
+        _ = depth > 0 or ret false
+
+        (is_link(work, made, made.first, total, depth) or
+            is_link(work, made, made.second, total, depth))
+    } $ {
+        depth 8
+    }
+
+    is_link(
+        work: Work::Tables,
+        made: Program::Operation,
+        operand: u32,
+        total: u32,
+        depth: u32,
+    ) = bool {
+        at = Folding::plain_source(work, operand)
+        _ = at != total or ret true
+        inner = work.program.operations[at].kind
+
+        is_same_family(made.kind, inner) and gathers(work, at, total, depth -| 1)
+    } $ {
+        depth 8
+    }
+
+    step_size(work: Work::Tables, counter: WalkUses::Counter) = u64 {
+        by = Folding::bits_of(work, work.program.operations[counter.step].second)
+
+        by *% work.improve.walks[0].line.scale
+    }
+
+    fits_step(work: Work::Tables, counter: WalkUses::Counter) = bool {
+        size = step_size(work, counter)
+
+        size > 0 and size < 256
+    }
+
+    is_floating(kind: Program::OperationKind) = bool {
+        kind == Constant or kind == StaticAddress or kind == FrameAddress
+    }
+
+    hold(change work: Work::Tables, counter: WalkUses::Counter, value: u32) = none {
+        source = Folding::plain_source(work, value)
+        _ = source != 0 or ret
+        is_fixed = is_floating(work.program.operations[source].kind)
+        is_carried = work.program.operations[source].kind == Merge
+
+        is_counted = is_carried or not Lines::is_inside(work, source, counter.header)
+
+        _ = (is_counted and not is_fixed and source != counter.value) or ret
+        is_known = any(work.improve.pending, (known) -> known == source)
+
+        when is_known or length(work.improve.pending) > most_held {
+            true -> none
+            false -> Bounded::append(work.improve.pending, source)
+        }
+    }
+
+    hold_operands(change work: Work::Tables, counter: WalkUses::Counter, at: u32) = none {
+        held = work.program.operations[at]
+        reads = Reading::reads(held.kind)
+
+        when held.kind {
+            Merge -> hold(work, counter, at)
+            _ -> none
+        }
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                hold(work, counter, work.program.operands[held.first +% index -% 1])
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> hold(work, counter, held.first)
+            false -> none
+        }
+
+        when reads.second {
+            true -> hold(work, counter, held.second)
+            false -> none
+        }
+
+        when reads.third {
+            true -> hold(work, counter, held.third)
+            false -> none
+        }
+    }
+
+    find_held(change work: Work::Tables, counter: WalkUses::Counter) = none {
+        Bounded::clear(work.improve.pending)
+
+        for block in work.improve.order {
+            when WalkUses::is_ours(work, counter, block) {
+                true -> hold_block(work, counter, block)
+                false -> none
+            }
+        }
+    }
+
+    hold_block(change work: Work::Tables, counter: WalkUses::Counter, block: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+
+            when WalkUses::place_of(work, counter, work.program.operations[at]) {
+                Some(_) -> none
+                Nothing -> hold_operands(work, counter, at)
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    first_count(change work: Work::Tables, counter: WalkUses::Counter, limit: u32) = u32 {
+        scale = work.improve.walks[0].line.scale
+        merge = work.program.operations[counter.value]
+        first = Folding::plain_source(work, Threading::way_value(work, merge, counter.front))
+        starts_fixed = Folding::is_number(work, first)
+
+        when starts_fixed and Folding::is_number(work, limit) {
+            true -> {
+                steps = Folding::bits_of(work, first) -% Folding::bits_of(work, limit)
+
+                ret WalkParts::distance(work, steps *% scale)
+            }
+            false -> none
+        }
+
+        from = when starts_fixed {
+            true -> WalkParts::distance(work, Folding::bits_of(work, first) *% scale)
+            false -> WalkParts::scaled(work, counter, first, scale)
+        }
+
+        whole = WalkParts::scaled(work, counter, limit, scale)
+
+        WalkParts::put_in_front(work, counter, Subtract, (from, whole))
+    }
+
+    count_up(
+        change work: Work::Tables,
+        counter: WalkUses::Counter,
+        test: u32,
+        given_limit: u32,
+    ) = none {
+        limit = Folding::plain_source(work, given_limit)
+
+        for index in 0..(length(work.improve.walks) - 1) {
+            open_end(work, counter, index as u32, limit)
+        }
+
+        size = most_size(work, counter, given_limit)
+        step = step_size(work, counter)
+        start = first_count(work, counter, limit)
+        place = WalkParts::open_merge(work, counter)
+        far = WalkParts::distance(work, step)
+        next = WalkParts::put(work, Graph::home_of(work, test), test, Add, (place, far))
+
+        when Folding::is_number(work, start) {
+            true -> none
+            false -> set_range(work, start, size, step)
+        }
+
+        set_range(work, place, size, step)
+        set_range(work, next, size -| step, 0)
+        ways = work.program.operations[place].first
+        work.program.operands[ways] = counter.front
+        work.program.operands[ways +% 1] = start
+        work.program.operands[ways +% 2] = counter.latch
+        work.program.operands[ways +% 3] = next
+        each(work.improve.end_uses, (spot) -> move_to_end(work, spot, place))
+        nothing = WalkParts::distance(work, 0)
+        work.program.operations[test].first = next
+        work.program.operations[test].second = nothing
+    }
+
+    signed_ends(held: Program::Operation) = (i64, i64) {
+        when (held.is_float, held.negative) {
+            (true, _) -> (i64::low, i64::high)
+            (false, true) -> (wrap(held.low, i64), wrap(held.high, i64))
+            (false, false) -> (clamp(held.low, i64), clamp(held.high, i64))
+        }
+    }
+
+    ends_of(work: Work::Tables, value: u32) = (i64, i64) {
+        (_, ends) = for _ in 1..64, reduce state: (u32, (i64, i64)) = (
+            value,
+            (i64::low, i64::high),
+        ) {
+            (at, (low, high)) = state
+            held = work.program.operations[at]
+            (own_low, own_high) = signed_ends(held)
+            nearest = (max([low, own_low]), min([high, own_high]))
+
+            when held.kind {
+                Known -> (held.first, nearest)
+                _ -> ret nearest
+            }
+        }
+
+        ends
+    }
+
+    gap(low: i64, high: i64) = u64 {
+        when high > low {
+            true -> wrap(high, u64) -% wrap(low, u64)
+            false -> 0
+        }
+    }
+
+    most_way(work: Work::Tables, counter: WalkUses::Counter, limit: u32) = u64 {
+        merge = work.program.operations[counter.value]
+        (first_low, first_high) = ends_of(work, Threading::way_value(work, merge, counter.front))
+        (limit_low, limit_high) = ends_of(work, limit)
+        by = wrap(Folding::bits_of(work, work.program.operations[counter.step].second), i64)
+
+        when by > 0 {
+            true -> gap(first_low, limit_high)
+            false -> gap(limit_low, first_high)
+        }
+    }
+
+    most_size(work: Work::Tables, counter: WalkUses::Counter, limit: u32) = u64 {
+        most_way(work, counter, limit) *| WalkUses::magnitude(work.improve.walks[0].line.scale)
+    }
+
+    set_range(change work: Work::Tables, number: u32, least: u64, most: u64) = none {
+        farthest = min([least, 0x8000_0000_0000_0000])
+        work.program.operations[number].negative = farthest != 0
+        work.program.operations[number].low = 0 -% farthest
+        work.program.operations[number].high = 0 -% most
+    }
+
+    open_end(change work: Work::Tables, counter: WalkUses::Counter, index: u32, limit: u32) = none {
+        var walk: State::Walk = work.improve.walks[index]
+        walk.sum = WalkParts::sum_for(work, counter, walk)
+        work.improve.walks[index].place = WalkParts::place_at(work, counter, walk, limit)
+    }
+
+    move_to_end(change work: Work::Tables, spot: State::EndUse, place: u32) = none {
+        work.program.operations[spot.at].first = work.improve.walks[spot.walk].place
+        work.program.operations[spot.at].second = place
+    }
+
+    note_uses(change work: Work::Tables, counter: WalkUses::Counter, block: u32) = none {
+        _ = WalkUses::is_ours(work, counter, block) or ret
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            held = work.program.operations[at]
+
+            when WalkUses::place_of(work, counter, held) {
+                Some((base, line)) -> when index_of(work, base, line) {
+                    Some(index) -> note_use(work, at, index)
+                    Nothing -> none
+                }
+                Nothing -> none
+            }
+
+            held.next
+        }
+    }
+}

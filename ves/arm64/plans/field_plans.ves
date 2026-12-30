@@ -1,0 +1,657 @@
+module Arm64::Plans::FieldPlans {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Immediates
+    use Arm64::Selection::Operands
+    use Arm64::Plans::SecondOperands
+    use Arm64::Selection::State
+    use Arm64::Plans::Uses
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    plan(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        result: Uses::Outcome,
+    ) = bool {
+        when result.after {
+            0 -> none
+            _ -> ret false
+        }
+
+        when plan_reversed(work, number, operation, result) {
+            true -> ret true
+            false -> none
+        }
+
+        when plan_turn(work, number, operation, result) {
+            true -> ret true
+            false -> none
+        }
+
+        when plan_insert(work, number, operation.first, operation.second, result) {
+            true -> true
+            false -> plan_insert(work, number, operation.second, operation.first, result)
+        }
+    } $ {
+        public
+    }
+
+    type Turn: record {
+        high: u32
+        low: u32
+        by: u32
+        amount: u32
+        width: u32
+    }
+
+    adds_up(work: Work::Tables, one: u32, two: u32, width: u32) = bool {
+        rest = Operands::operation(work, two)
+
+        whole = when Operands::number_of(work, rest.first) {
+            Some(found) -> found
+            Nothing -> 0
+        }
+
+        same = Shape::source(work, rest.second) == Shape::source(work, one)
+
+        rest.kind == Subtract and whole == width and same
+    }
+
+    turn_of(work: Work::Tables, held: Program::Operation, need: u32) = Maybe<Turn> {
+        first = Shape::source(work, held.first)
+        second = Shape::source(work, held.second)
+
+        when work.program.operations[first].kind {
+            ShiftLeft -> turn_between(work, held, first, second, need)
+            Multiply -> turn_between(work, held, first, second, need)
+            ShiftRight -> turn_between(work, held, second, first, need)
+            _ -> Nothing
+        }
+    }
+
+    turn_between(
+        work: Work::Tables,
+        held: Program::Operation,
+        left: u32,
+        right: u32,
+        need: u32,
+    ) = Maybe<Turn> {
+        one = work.program.operations[left]
+        two = work.program.operations[right]
+        is_shift = one.kind == ShiftLeft or SecondOperands::left_step(work, one) != 0
+
+        when is_shift and two.kind == ShiftRight {
+            true -> none
+            false -> ret Nothing
+        }
+
+        source = work.program.operations[two.first]
+        is_word = Uses::fits_low(source) and (Uses::fits_low(held) or need <= 32)
+        is_long = need > 32 or not Uses::fits_low(held)
+        both_single = Uses::is_single(work, left) and Uses::is_single(work, right)
+
+        when both_single and not source.negative {
+            true -> none
+            false -> ret Nothing
+        }
+
+        width: u32 = when is_word {
+            true -> 32
+            false -> 64
+        }
+
+        when (is_word or is_long) and Uses::exact_bits(work, one) >= width {
+            true -> none
+            false -> ret Nothing
+        }
+
+        up = SecondOperands::left_step(work, one)
+
+        when Operands::number_of(work, two.second) {
+            Some(down) -> {
+                fits = up > 0 and down > 0 and down +| up == width
+
+                ret when fits {
+                    true -> Some(Turn {
+                        high = one.first,
+                        low = two.first,
+                        by = wrap(down, u32),
+                        amount = 0,
+                        width = width,
+                    })
+                    false -> Nothing
+                }
+            }
+            Nothing -> none
+        }
+
+        is_same = Shape::source(work, one.first) == Shape::source(work, two.first)
+
+        is_rest = (adds_up(work, one.second, two.second, width) or
+            adds_up(work, two.second, one.second, width))
+
+        when is_same and one.kind == ShiftLeft and is_rest {
+            true -> Some(Turn {
+                high = one.first,
+                low = two.first,
+                by = 0,
+                amount = two.second,
+                width = width,
+            })
+            false -> Nothing
+        }
+    }
+
+    plan_turn(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        result: Uses::Outcome,
+    ) = bool {
+        turn = when turn_of(work, operation, result.inner) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        has_all = (Uses::reads(work, turn.high, turn.width) and
+            Uses::reads(work, turn.low, turn.width))
+
+        when has_all {
+            true -> none
+            false -> ret false
+        }
+
+        is_wide = turn.width == 64
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+
+        when turn.amount {
+            0 -> {
+                plan.code = Encoder::field(ExtractBits, is_wide, 0, turn.by)
+                plan.first = Uses::need_inside(work, turn.high, turn.width)
+                plan.second = Uses::need_inside(work, turn.low, turn.width)
+            }
+            _ -> {
+                plan.code = Encoder::code(TurnRight, is_wide)
+                plan.first = Uses::need_inside(work, turn.low, turn.width)
+                plan.second = Uses::need_inside(work, turn.amount, 6)
+            }
+        }
+
+        Uses::absorb(work, operation.first)
+        Uses::absorb(work, operation.second)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    turned(
+        work: Work::Tables,
+        operand: u32,
+        user: u32,
+        inner: u32,
+    ) = Maybe<SecondOperands::Second> {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when held.kind == OrBits and Uses::may_absorb(work, value, user) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        turn = when turn_of(work, held, inner) {
+            Some(found) -> found
+            Nothing -> ret Nothing
+        }
+
+        is_same = Shape::source(work, turn.high) == Shape::source(work, turn.low)
+        fits_width = (turn.width == 32) == (inner <= 32)
+        has_all = Uses::reads(work, turn.low, turn.width)
+
+        when is_same and fits_width and turn.amount == 0 and has_all {
+            true -> Some(SecondOperands::Second {
+                value = turn.low,
+                bits = turn.width,
+                extra = Encoder::shifted(TurnShift, turn.by),
+                is_extended = false,
+            })
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    type Field: record {
+        value: u32
+        place: u32
+        size: u32
+        from: u32
+        may_grow: bool
+    }
+
+    masked_field(work: Work::Tables, operand: u32) = Maybe<Field> {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when held.kind == AndBits and Uses::is_single(work, value) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        size = when Operands::number_of(work, held.second) {
+            Some(mask) -> Immediates::low_ones(mask)
+            Nothing -> 0
+        }
+
+        when size {
+            1..63 -> none
+            _ -> ret Nothing
+        }
+
+        inside = Shape::source(work, held.first)
+        shift = work.program.operations[inside]
+
+        from: u64 = when Operands::number_of(work, shift.second) {
+            Some(by) -> by
+            Nothing -> 64
+        }
+
+        is_lifted = shift.kind == ShiftRight and Uses::is_single(work, inside) and from <= 63
+
+        when is_lifted and from +% size <= 64 {
+            true -> Some(Field {
+                value = shift.first,
+                place = 0,
+                size = size,
+                from = wrap(from, u32),
+                may_grow = false,
+            })
+            false -> Some(Field {
+                value = held.first,
+                place = 0,
+                size = size,
+                from = 0,
+                may_grow = false,
+            })
+        }
+    }
+
+    field_in(work: Work::Tables, operand: u32) = Maybe<Field> {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        step = SecondOperands::left_step(work, held)
+
+        when step {
+            0 -> ret masked_field(work, value)
+            _ -> none
+        }
+
+        when Uses::is_single(work, value) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when masked_field(work, held.first) {
+            Some(found) -> {
+                var placed: Field = found
+                placed.place = step
+
+                when found.from {
+                    0 -> Some(placed)
+                    _ -> Nothing
+                }
+            }
+            Nothing -> {
+                size = possible_size(work.program.operations[held.first])
+
+                when size {
+                    1..32 -> Some(Field {
+                        value = held.first,
+                        place = step,
+                        size = size,
+                        from = 0,
+                        may_grow = true,
+                    })
+                    _ -> Nothing
+                }
+            }
+        }
+    }
+
+    possible_size(held: Program::Operation) = u32 {
+        when held.negative {
+            true -> ret 64
+            false -> none
+        }
+
+        for size in 1..63 {
+            when held.high >> size {
+                0 -> ret size
+                _ -> none
+            }
+        }
+
+        64
+    }
+
+    grown(given: Field, hole: u64) = Field {
+        room = Immediates::low_ones(hole >> clamp(given.place, Immediates::Place))
+        var found: Field = given
+
+        when given.may_grow and room > given.size {
+            true -> found.size = room
+            false -> none
+        }
+
+        found
+    }
+
+    plan_insert(
+        change work: Work::Tables,
+        number: u32,
+        word: u32,
+        field: u32,
+        result: Uses::Outcome,
+    ) = bool {
+        cleared = Shape::source(work, word)
+        held = work.program.operations[cleared]
+
+        when held.kind == AndBits and Uses::may_absorb(work, cleared, number) {
+            true -> none
+            false -> ret false
+        }
+
+        mask = when Operands::number_of(work, held.second) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        width = Encoder::width_of(result.is_wide)
+
+        found = when field_in(work, field) {
+            Some(given) -> grown(given, (mask ^ Immediates::all_ones) & Immediates::ones(width))
+            Nothing -> ret false
+        }
+
+        hole = Immediates::ones(found.size) << clamp(found.place, Immediates::Place)
+        kept = (hole ^ Immediates::all_ones) & Immediates::ones(width)
+        given_bits = Uses::exact_bits(work, work.program.operations[Shape::source(work, field)])
+
+        fits = (found.place + found.size <= min([width, given_bits]) and
+            found.from + found.size <= width)
+
+        has_all = (Uses::reads(work, held.first, result.inner) and
+            Uses::reads(work, found.value, found.from +% found.size))
+
+        when fits and has_all and (mask & Immediates::ones(width)) == kept {
+            true -> none
+            false -> ret false
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = InsertInto
+
+        plan.code = when found.from {
+            0 -> Encoder::lower_field(InsertField, result.is_wide, found.place, found.size)
+            _ -> Encoder::field(
+                InsertField,
+                result.is_wide,
+                found.from,
+                (found.from +% found.size) -% 1,
+            )
+        }
+
+        plan.first = Uses::need_inside(work, held.first, result.inner)
+        plan.second = Uses::need_inside(work, found.value, found.from +% found.size)
+        Uses::absorb(work, word)
+        Uses::absorb(work, field)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+
+    type Bytes: record {
+        root: u32
+        from: [u8; 8]
+        good: bool
+    }
+
+    plain_bytes(value: u32, held: Program::Operation) = Bytes {
+        size = possible_size(held)
+
+        var whole: Bytes = Bytes {
+            root = value,
+            from = [1, 2, 3, 4, 5, 6, 7, 8],
+            good = not held.negative,
+        }
+
+        for index in 0..7 {
+            when index * 8 >= size {
+                true -> whole.from[index] = 0
+                false -> none
+            }
+        }
+
+        whole
+    }
+
+    longest_chain: u32 = 20
+
+    bytes_of(work: Work::Tables, operand: u32, level: u32) = Bytes {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        is_read = level < longest_chain and Uses::is_single(work, value)
+
+        when level == 0 or is_read {
+            true -> none
+            false -> ret plain_bytes(value, held)
+        }
+
+        found = when Operands::number_of(work, held.second) {
+            Some(mask) -> mask
+            Nothing -> 1
+        }
+
+        step = SecondOperands::left_step(work, held)
+
+        when (held.kind, step % 8 == 0 and step > 0, found % 8 == 0) {
+            (OrBits, _, _) -> joined_bytes(work, held, level +| 1)
+            (AndBits, _, _) -> masked_bytes(work, held, found, value, level +| 1)
+            (ShiftLeft, true, _) -> lifted_bytes(work, held, step / 8, level +| 1)
+            (Multiply, true, _) -> lifted_bytes(work, held, step / 8, level +| 1)
+            (ShiftRight, _, true) -> {
+                moved_bytes(bytes_of(work, held.first, level +| 1), wrap(found / 8, u32), false)
+            }
+            _ -> plain_bytes(value, held)
+        }
+    } $ {
+        depth 24
+    }
+
+    lifted_bytes(work: Work::Tables, held: Program::Operation, by: u32, level: u32) = Bytes {
+        var moved: Bytes = moved_bytes(bytes_of(work, held.first, level), by, true)
+
+        when Uses::exact_bits(work, held) {
+            64 -> none
+            bits -> for index in 0..7 {
+                when index * 8 >= bits {
+                    true -> moved.from[index] = 0
+                    false -> none
+                }
+            }
+        }
+
+        moved
+    } $ {
+        depth 24
+    }
+
+    joined_bytes(work: Work::Tables, held: Program::Operation, level: u32) = Bytes {
+        one = bytes_of(work, held.first, level)
+        two = bytes_of(work, held.second, level)
+        var whole: Bytes = one
+
+        when one.good and two.good and one.root == two.root {
+            true -> none
+            false -> {
+                whole.good = false
+
+                ret whole
+            }
+        }
+
+        for index in 0..7 {
+            given = two.from[index]
+
+            when (one.from[index] == 0, given == 0) {
+                (_, true) -> none
+                (true, false) -> whole.from[index] = given
+                (false, false) -> whole.good = false
+            }
+        }
+
+        whole
+    } $ {
+        depth 24
+    }
+
+    masked_bytes(
+        work: Work::Tables,
+        held: Program::Operation,
+        mask: u64,
+        value: u32,
+        level: u32,
+    ) = Bytes {
+        var kept: Bytes = bytes_of(work, held.first, level)
+
+        for index in 0..7 {
+            when (mask >> (index * 8)) & 0xFF {
+                0 -> kept.from[index] = 0
+                0xFF -> none
+                _ -> ret plain_bytes(value, held)
+            }
+        }
+
+        kept
+    } $ {
+        depth 24
+    }
+
+    moved_bytes(given: Bytes, by: u32, is_left: bool) = Bytes {
+        var moved: Bytes = given
+
+        for index in 0..7 {
+            place: u32 = index as u32
+
+            source = when is_left {
+                true -> place -% by
+                false -> place +% by
+            }
+
+            moved.from[index] = when source {
+                0..7 -> given.from[source]
+                _ -> 0
+            }
+        }
+
+        moved
+    }
+
+    is_reversed(found: Bytes, size: u32) = bool {
+        when found.good {
+            true -> none
+            false -> ret false
+        }
+
+        for index in 0..7 {
+            wanted = when index < size {
+                true -> size -% index
+                false -> 0
+            }
+
+            when found.from[index] == wanted {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    plan_turned(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        size: u32 = wrap(operation.constant, u32)
+        root = work.program.operations[operation.first]
+        is_clean = size != 2 or possible_size(root) <= 16
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+
+        plan.code = when size {
+            2 -> Encoder::code(ReverseHalves, false)
+            4 -> Encoder::code(ReverseWords, false)
+            _ -> Encoder::long_code(ReverseLong)
+        }
+
+        plan.after = when is_clean {
+            true -> 0
+            false -> Uses::cut_code(16, false)
+        }
+
+        plan.first = Uses::need(work, operation.first, size *% 8)
+        Uses::set_plan(work, number, plan)
+    } $ {
+        public
+    }
+
+    plan_reversed(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        result: Uses::Outcome,
+    ) = bool {
+        when operation.width {
+            1 -> ret false
+            _ -> none
+        }
+
+        found = bytes_of(work, number, 0)
+
+        size: u32 = when (is_reversed(found, 2), is_reversed(found, 4), is_reversed(found, 8)) {
+            (true, _, _) -> 2
+            (false, true, _) -> 4
+            (false, false, true) -> 8
+            _ -> ret false
+        }
+
+        when Uses::reads(work, found.root, size *% 8) {
+            true -> none
+            false -> ret false
+        }
+
+        root = work.program.operations[found.root]
+
+        code = when size {
+            2 -> Encoder::code(ReverseHalves, false)
+            4 -> Encoder::code(ReverseWords, false)
+            _ -> Encoder::long_code(ReverseLong)
+        }
+
+        is_clean = size != 2 or possible_size(root) <= 16 or result.need <= 16
+        var plan: State::Plan = State::empty_plan
+        plan.form = Calculate
+        plan.code = code
+
+        plan.after = when is_clean {
+            true -> 0
+            false -> Uses::cut_code(16, false)
+        }
+
+        plan.first = Uses::need_inside(work, found.root, size *% 8)
+        Uses::absorb(work, operation.first)
+        Uses::absorb(work, operation.second)
+        Uses::set_plan(work, number, plan)
+
+        true
+    }
+}

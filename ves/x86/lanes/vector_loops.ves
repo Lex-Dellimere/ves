@@ -1,0 +1,718 @@
+module X86::Lanes::VectorLoops {
+    use Diagnostics::Report
+    use IR::Program
+    use Machine::Halves::NeededBits
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorSteps
+    use Work
+    use X86::Selection::Calculations
+    use X86::Selection::Encoder
+    use X86::Calls::Frame
+    use X86::Lanes::LaneCrossing
+    use X86::Lanes::LaneMemory
+    use X86::Lanes::LaneOperations
+    use X86::Lanes::LaneSteps
+    use X86::Lanes::LaneTotals
+    use X86::Selection::Operands
+    use X86::Lanes::VectorCodes
+    use X86::Lanes::VectorState
+
+    try(change work: Work::Tables, loop_number: u32, items: u32) = bool {
+        code: u32 = length(work.image.code)
+        fixups: u32 = length(work.image.fixups)
+        work.vector_frame.is_trial = true
+        work.vector_frame.operand_count = length(work.vectors.operands)
+        good = write_cheaper(work, loop_number, items, 0)
+        Bounded::shorten(work.image.code, code)
+        Bounded::shorten(work.image.fixups, fixups)
+        work.vector_frame.is_trial = false
+
+        good
+    } $ {
+        public
+    }
+
+    write_cheaper(change work: Work::Tables, loop_number: u32, items: u32, operands: u32) = bool {
+        work.vector_frame.crosses = false
+        plain = write_twice(work, loop_number, items, operands)
+        inside = work.vector_frame.inside
+        outside = work.vector_frame.outside
+
+        when work.settings.lanes {
+            128 -> ret plain
+            _ -> none
+        }
+
+        work.vector_frame.crosses = true
+        crossed = write_twice(work, loop_number, items, operands)
+
+        when crossed and (work.vector_frame.inside < inside or not plain) {
+            true -> ret true
+            false -> none
+        }
+
+        work.vector_frame.crosses = false
+        work.vector_frame.inside = inside
+        work.vector_frame.outside = outside
+
+        plain
+    }
+
+    write_known(change work: Work::Tables, loop_number: u32, items: u32, operands: u32) = bool {
+        code: u32 = length(work.image.code)
+        fixups: u32 = length(work.image.fixups)
+        work.vector_frame.is_trial = true
+        _ = write_cheaper(work, loop_number, items, operands)
+        work.vector_frame.is_trial = false
+        Bounded::shorten(work.image.code, code)
+        Bounded::shorten(work.image.fixups, fixups)
+
+        write_twice(work, loop_number, items, operands)
+    }
+
+    write_twice(change work: Work::Tables, loop_number: u32, items: u32, operands: u32) = bool {
+        code: u32 = length(work.image.code)
+        fixups: u32 = length(work.image.fixups)
+        Bounded::clear(work.vector_frame.numbers)
+        work.vector_frame.operands = operands
+        work.vector_frame.lacks_registers = false
+
+        for _ in 1..6 {
+            known = length(work.vector_frame.numbers)
+            Bounded::shorten(work.image.code, code)
+            Bounded::shorten(work.image.fixups, fixups)
+            work.vector_frame.failed = false
+            write_once(work, loop_number, items)
+            is_settled = known == length(work.vector_frame.numbers)
+
+            when work.vector_frame.failed or is_settled {
+                true -> ret not work.vector_frame.failed
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    write(change work: Work::Tables, operation: Program::Operation) = none {
+        number: u32 = wrap(operation.constant, u32)
+        items = work.vectors.loops[number].items
+        work.vector_frame.operand_count = operation.second
+        good = write_known(work, number, items, operation.first)
+
+        when good {
+            true -> none
+            false -> {
+                held = work.program.functions[work.shape.function]
+                reason = " can't be written for this processor"
+                work.messages.quiet = false
+                Report::named(work, 9002, held.node, held.word, reason)
+            }
+        }
+    } $ {
+        public
+    }
+
+    prepare(change work: Work::Tables, held: VectorSteps::Loop, items: u32) = none {
+        work.vector_frame.items = items
+        work.vector_frame.bytes = work.settings.lanes / 8
+        work.vector_frame.first_step = held.first_step
+        work.vector_frame.instructions = 0
+        work.vector_frame.is_single = held.is_single and not work.vector_frame.is_trial
+        work.vector_frame.is_once = held.is_once and not work.vector_frame.is_trial
+        work.vector_frame.busy = 0
+        work.vector_frame.step = 0
+        Bounded::clear(work.vector_frame.homes)
+
+        for _ in 0..held.step_count {
+            Bounded::append(work.vector_frame.homes, VectorState::empty_home)
+        }
+
+        for index in 0..7 {
+            work.vector_frame.totals[index] = VectorState::empty_home
+        }
+
+        work.vector_frame.begin = known_begin(work)
+        Bounded::clear(work.vector_frame.places)
+
+        for _ in 1..work.vector_frame.operand_count {
+            Bounded::append(work.vector_frame.places, Encoder::in_memory(Encoder::rdi, 0))
+        }
+    }
+
+    write_once(change work: Work::Tables, loop_number: u32, items: u32) = none {
+        held = work.vectors.loops[loop_number]
+        prepare(work, held, items)
+
+        when has_room(work, held) and has_places(work, held) {
+            true -> none
+            false -> {
+                work.vector_frame.lacks_registers = true
+                VectorState::fail(work)
+
+                ret
+            }
+        }
+
+        LaneCrossing::find(work, held.step_count)
+        load_numbers(work)
+        write_outside(work, held)
+        pushed = prepare_places(work, held)
+
+        when work.vector_frame.is_single {
+            true -> none
+            false -> load_begin(work)
+        }
+
+        before = work.vector_frame.instructions
+        start: u32 = length(work.image.code)
+
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+            work.vector_frame.step = number
+
+            when VectorSteps::is_outside(step.kind) or work.vector_frame.failed {
+                true -> none
+                false -> LaneSteps::write(work, number)
+            }
+        }
+
+        work.vector_frame.step = 0
+        advance_counts(work, held)
+        inside = work.vector_frame.instructions -% before
+
+        when work.vector_frame.is_once or work.vector_frame.is_single {
+            true -> none
+            false -> go_round(work, items, start)
+        }
+
+        restore(work, pushed)
+        fold_totals(work, held)
+
+        when work.settings.lanes {
+            128 -> none
+            _ -> {
+                Encoder::byte(work, 0xC5)
+                Encoder::byte(work, 0xF8)
+                Encoder::byte(work, 0x77)
+            }
+        }
+
+        work.vector_frame.inside = inside +% 3
+        work.vector_frame.outside = (work.vector_frame.instructions -% inside) +% 4
+    }
+
+    known_begin(work: Work::Tables) = u32 {
+        when work.vector_frame.is_trial {
+            true -> ret 0
+            false -> none
+        }
+
+        value = Shape::source(work, work.program.operands[work.vector_frame.operands +% 1])
+        held = work.program.operations[value]
+
+        when held.kind {
+            Constant -> wrap(held.constant, u32)
+            _ -> 0
+        }
+    }
+
+    load_begin(change work: Work::Tables) = none {
+        when work.vector_frame.is_trial {
+            true -> Encoder::load_number(work, Encoder::rax, 0)
+            false -> {
+                value = work.program.operands[work.vector_frame.operands +% 1]
+                Calculations::load(work, value, Encoder::rax)
+            }
+        }
+    }
+
+    has_room(work: Work::Tables, held: VectorSteps::Loop) = bool {
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+            widest = max([step.width, step.from])
+            is_shared = step.kind == FillLanes
+
+            when VectorState::parts_of(work, widest) > 8 and not is_shared {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    load_numbers(change work: Work::Tables) = none {
+        for index in 1..length(work.vector_frame.numbers) {
+            register = VectorState::new_register(work)
+            work.vector_frame.numbers[index - 1].register = register
+            LaneMemory::load_pattern(work, register, work.vector_frame.numbers[index - 1].pattern)
+        }
+    }
+
+    write_outside(change work: Work::Tables, held: VectorSteps::Loop) = none {
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+
+            when step.kind {
+                FillLanes -> fill(work, number, step)
+                CountLanes -> count_lanes(work, number, step)
+                _ -> when VectorSteps::is_total(step.kind) {
+                    true -> open_total(work, step)
+                    false -> none
+                }
+            }
+        }
+    }
+
+    general(change work: Work::Tables, operand: u32, spare: u8) = u8 {
+        when work.vector_frame.is_trial {
+            true -> ret Encoder::rdi
+            false -> none
+        }
+
+        value = work.program.operands[work.vector_frame.operands +% operand]
+
+        Operands::in_register(work, value, spare)
+    }
+
+    fill(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        register = when step.is_constant {
+            true -> LaneOperations::splat(work, step.constant, step.width)
+            false -> {
+                made = VectorState::new_register(work)
+                from = general(work, step.operand, Encoder::rax)
+                LaneMemory::from_general(work, made, from, step.width == 8)
+                LaneMemory::spread(work, made, step.width)
+                made
+            }
+        }
+
+        VectorState::set_part(work, number, 0, register)
+        work.vector_frame.homes[number].is_shared = true
+    }
+
+    count_lanes(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        start = when work.vector_frame.is_trial {
+            true -> Program::empty
+            false -> {
+                value = work.program.operands[work.vector_frame.operands +% step.operand]
+                work.program.operations[Shape::source(work, value)]
+            }
+        }
+
+        size = VectorState::size_of(work, step.width)
+        lanes: u32 = size / max([step.width, 1])
+
+        for part in 1..VectorState::parts_of(work, step.width) {
+            register = VectorState::new_register(work)
+            VectorState::set_part(work, number, part - 1, register)
+            first: u64 = ((part - 1) *% lanes) as u64
+
+            begins = when start.kind {
+                Constant -> first +% start.constant
+                _ -> first
+            }
+
+            LaneMemory::load_series(work, register, begins, step.width, size)
+        }
+
+        when start.kind {
+            Constant -> none
+            Empty -> {
+                spare = VectorState::new_register(work)
+                VectorState::free(work, spare)
+            }
+            _ -> add_start(work, number, step, size)
+        }
+    }
+
+    add_start(change work: Work::Tables, number: u32, step: VectorSteps::Step, size: u32) = none {
+        spare = VectorState::new_register(work)
+        from = general(work, step.operand, Encoder::rax)
+        LaneMemory::from_general(work, spare, from, step.width == 8)
+        LaneMemory::spread(work, spare, step.width)
+        code = LaneOperations::code_for(step.width, LaneOperations::sum_codes)
+
+        for part in 1..VectorState::parts_of(work, step.width) {
+            register = VectorState::part(work, number, part - 1)
+            LaneOperations::three(work, code, size, register, register, spare, true)
+        }
+
+        VectorState::free(work, spare)
+    }
+
+    advance_counts(change work: Work::Tables, held: VectorSteps::Loop) = none {
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+
+            when step.kind {
+                CountLanes -> {
+                    items: u64 = work.vector_frame.items
+                    by = LaneOperations::splat(work, items, step.width)
+                    size = VectorState::size_of(work, step.width)
+                    code = LaneOperations::code_for(step.width, LaneOperations::sum_codes)
+
+                    for part in 1..VectorState::parts_of(work, step.width) {
+                        register = VectorState::part(work, number, part - 1)
+                        LaneOperations::three(work, code, size, register, register, by, true)
+                    }
+                }
+                _ -> none
+            }
+        }
+    }
+
+    open_total(change work: Work::Tables, step: VectorSteps::Step) = none {
+        total = step.constant & 7
+        parts = LaneTotals::parts_for(work, step)
+        known: u32 = work.vector_frame.totals[total].count
+
+        for part in (known +% 1)..parts {
+            register = VectorState::new_register(work)
+            work.vector_frame.totals[total].registers[(part -% 1) & 7] = register
+            work.vector_frame.totals[total].count = clamp(part, u8)
+            open_part(work, step, register, part == 1)
+        }
+    }
+
+    open_part(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        register: u8,
+        is_first: bool,
+    ) = none {
+        spreads = when step.kind {
+            TotalAnd -> true
+            TotalLeast -> true
+            TotalMost -> true
+            _ -> false
+        }
+
+        when spreads or is_first {
+            true -> none
+            false -> {
+                LaneMemory::clear(work, register)
+
+                ret
+            }
+        }
+
+        from = general(work, step.operand, Encoder::rax)
+
+        when spreads {
+            true -> {
+                LaneMemory::from_general(work, register, from, step.width == 8)
+                LaneMemory::spread(work, register, step.width)
+            }
+            false -> {
+                when step.width {
+                    1..2 -> {
+                        code: u32 = when step.width {
+                            1 -> 0x0FB6
+                            _ -> 0x0FB7
+                        }
+
+                        held = Encoder::in_register(from)
+                        is_byte = step.width == 1
+                        Encoder::instruction(work, code, false, Encoder::rax, held, is_byte)
+                        LaneMemory::from_general(work, register, Encoder::rax, false)
+                    }
+                    _ -> LaneMemory::from_general(work, register, from, step.width == 8)
+                }
+            }
+        }
+    }
+
+    is_place(step: VectorSteps::Step) = bool -> step.kind == LoadLanes or step.kind == StoreLanes
+
+    kept_registers: [u8; 6] = [3, 5, 12, 13, 14, 15]
+    end_and_begin: u32 = 2
+
+    has_spares(needed: u32, used: u32) = bool {
+        needed <= 2 +| (clamp(length(kept_registers), u32) -| used)
+    }
+
+    has_places(work: Work::Tables, held: VectorSteps::Loop) = bool {
+        places = for number in 1..held.step_count, reduce total: u32 = 0 {
+            step = VectorState::step_of(work, number)
+
+            when is_place(step) and first_use(work, held, number, step.operand) {
+                true -> total +| 1
+                false -> total
+            }
+        }
+
+        all(0..places, (spilled) -> has_spares(spilled, (places -| spilled) +| end_and_begin))
+    }
+
+    is_needed_inside(work: Work::Tables, held: VectorSteps::Loop, operand: u32) = bool {
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+
+            when is_place(step) and step.operand == operand {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        operand < end_and_begin
+    }
+
+    prepare_places(change work: Work::Tables, held: VectorSteps::Loop) = u32 {
+        when work.vector_frame.is_trial {
+            true -> ret 0
+            false -> none
+        }
+
+        needed = count_spilled(work, held)
+        used = used_registers(work, held)
+        var spares: [u8; 8] = [1, 2, 0, 0, 0, 0, 0, 0]
+        var pushed: u32 = 0
+        var count: u32 = 2
+
+        for register in kept_registers {
+            is_free = ((used >> register) & 1) == 0
+
+            when count < needed and is_free {
+                true -> {
+                    Encoder::push(work, register)
+                    work.frame.pushed = work.frame.pushed +% 8
+                    pushed = pushed | ((1 as u32) << register)
+                    spares[count & 7] = register
+                    count = count +% 1
+                }
+                false -> none
+            }
+        }
+
+        when count < needed {
+            true -> VectorState::fail(work)
+            false -> none
+        }
+
+        place_all(work, held, spares)
+
+        pushed
+    }
+
+    is_spilled(work: Work::Tables, operand: u32) = bool {
+        value = Shape::source(work, work.program.operands[work.vector_frame.operands +% operand])
+
+        when Shape::role_of(work, value) {
+            Plain -> Frame::location(work, value).is_memory
+            _ -> when work.program.operations[value].kind {
+                FrameAddress -> false
+                StaticAddress -> false
+                _ -> true
+            }
+        }
+    }
+
+    first_use(work: Work::Tables, held: VectorSteps::Loop, number: u32, operand: u32) = bool {
+        for earlier in 1..(number -| 1) {
+            step = VectorState::step_of(work, earlier)
+
+            when is_place(step) and step.operand == operand {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        number <= held.step_count
+    }
+
+    count_spilled(work: Work::Tables, held: VectorSteps::Loop) = u32 {
+        for number in 1..held.step_count, reduce total: u32 = 0 {
+            step = VectorState::step_of(work, number)
+            is_new = is_place(step) and first_use(work, held, number, step.operand)
+
+            when is_new and is_spilled(work, step.operand) {
+                true -> total +| 1
+                false -> total
+            }
+        }
+    }
+
+    used_registers(work: Work::Tables, held: VectorSteps::Loop) = u32 {
+        for index in 1..work.vector_frame.operand_count, reduce used: u32 = 0 {
+            operand: u32 = wrap(index -% 1, u32)
+            place = work.vector_frame.operands +% operand
+            value = Shape::source(work, work.program.operands[place])
+            is_plain = Shape::role_of(work, value) == Plain
+
+            when is_plain and is_needed_inside(work, held, operand) {
+                true -> {
+                    home = Frame::location(work, value)
+
+                    when home.is_memory {
+                        true -> used
+                        false -> used | ((1 as u32) << (home.register & 31))
+                    }
+                }
+                false -> used
+            }
+        }
+    }
+
+    place_all(change work: Work::Tables, held: VectorSteps::Loop, spares: [u8; 8]) = none {
+        var taken: u32 = 0
+
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+            is_new = is_place(step) and first_use(work, held, number, step.operand)
+
+            when is_new {
+                true -> {
+                    spare = spares[taken & 7]
+
+                    when is_spilled(work, step.operand) {
+                        true -> taken = taken +% 1
+                        false -> none
+                    }
+
+                    value = work.program.operands[work.vector_frame.operands +% step.operand]
+                    place = Operands::base_place(work, value, spare)
+                    work.vector_frame.places[step.operand] = place
+                }
+                false -> none
+            }
+        }
+    }
+
+    restore(change work: Work::Tables, pushed: u32) = none {
+        for back in 0..15 {
+            register: u32 = 15 - back
+
+            when (pushed >> register) & 1 {
+                1 -> {
+                    Encoder::pop(work, wrap(register, u8))
+                    work.frame.pushed = work.frame.pushed -% 8
+                }
+                _ -> none
+            }
+        }
+    }
+
+    go_round(change work: Work::Tables, items: u32, start: u32) = none {
+        counter = Encoder::in_register(Encoder::rax)
+        Encoder::with_number(work, 0, true, counter, items)
+
+        when work.vector_frame.is_trial {
+            true -> none
+            false -> compare_end(work, counter)
+        }
+
+        here: u32 = length(work.image.code)
+        near = start -% (here +% 2)
+
+        when near >= 0xFFFF_FF80 {
+            true -> {
+                Encoder::byte(work, 0x75)
+                Encoder::byte(work, wrap(near, u8))
+            }
+            false -> {
+                Encoder::byte(work, 0x0F)
+                Encoder::byte(work, 0x85)
+                Encoder::word_32(work, start -% (here +% 6))
+            }
+        }
+    }
+
+    compare_end(change work: Work::Tables, counter: Encoder::Operand) = none {
+        end = work.program.operands[work.vector_frame.operands]
+
+        when Operands::number_of(work, end, true) {
+            Some(number) -> Encoder::with_number(work, 7, true, counter, number)
+            Nothing -> {
+                place = Frame::location(work, Shape::source(work, end))
+                Encoder::instruction(work, 0x3B, true, Encoder::rax, place, false)
+            }
+        }
+    }
+
+    fold_totals(change work: Work::Tables, held: VectorSteps::Loop) = none {
+        free_all(work)
+
+        for total in 0..7 {
+            parts: u32 = work.vector_frame.totals[total].count
+
+            when parts {
+                0 -> none
+                _ -> fold_total(work, held, total, parts)
+            }
+        }
+    }
+
+    free_all(change work: Work::Tables) = none {
+        work.vector_frame.busy = 0
+
+        for total in 0..7 {
+            home = work.vector_frame.totals[total]
+
+            for index in 0..7 {
+                when index < home.count {
+                    true -> hold(work, home.registers[index])
+                    false -> none
+                }
+            }
+        }
+
+        each(work.vector_frame.numbers, (number) -> hold(work, number.register))
+    }
+
+    hold(change work: Work::Tables, register: u8) = none {
+        work.vector_frame.busy = work.vector_frame.busy | ((1 as u32) << (register & 31))
+    }
+
+    fold_total(change work: Work::Tables, held: VectorSteps::Loop, total: u64, parts: u32) = none {
+        for number in 1..held.step_count {
+            step = VectorState::step_of(work, number)
+
+            when VectorSteps::is_total(step.kind) and step.constant == total {
+                true -> {
+                    bytes = widest_part(work, held, total)
+                    LaneTotals::fold(work, step, parts, bytes)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    widest_part(work: Work::Tables, held: VectorSteps::Loop, total: u64) = u32 {
+        for number in 1..held.step_count, reduce widest: u32 = 1 {
+            step = VectorState::step_of(work, number)
+
+            when VectorSteps::is_total(step.kind) and step.constant == total {
+                true -> max([widest, VectorState::bytes_of(work, step.from)])
+                false -> widest
+            }
+        }
+    }
+
+    write_total(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        register = LaneTotals::register_of(work, operation.constant, 0)
+        width: u8 = clamp(operation.second, u8)
+
+        code: u32 = when width {
+            8 -> 0x3_117E
+            _ -> 0x117E
+        }
+
+        work.vector_frame.memory_size = 16
+        to = Calculations::target(work, number)
+        held = Encoder::in_register(to)
+        VectorCodes::write(work, code, 16, register, VectorCodes::unused, held)
+
+        when NeededBits::reads_only(work, number, min([width, 4])) {
+            true -> none
+            false -> Calculations::cut(work, to, width, operation.negative)
+        }
+
+        Calculations::keep(work, number, to)
+    } $ {
+        public
+    }
+}

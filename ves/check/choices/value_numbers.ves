@@ -1,0 +1,309 @@
+module Check::Choices::ValueNumbers {
+    use Base::Float
+    use Base::Wide
+    use Check::Typing::AnyBits
+    use Check::Evaluation::Expressions
+    use Check::Typing::Fitting
+    use Check::Typing::FloatConversions
+    use Check::Evaluation::FloatTerms
+    use Check::Evaluation::Operators
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeNames
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use IR::Builder
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Span: record {
+        low: Wide::Wide
+        high: Wide::Wide
+    }
+
+    refuse(change work: Work::Tables, node: u32, kind: u32) = none {
+        Report::start(work, 510, node)
+        TypeNames::add(work, kind)
+
+        Report::add(
+            work,
+            " has no number of its own, since it has parts or a rule that is no range",
+        )
+
+        Report::finish(work)
+    }
+
+    has_number(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            BoolForm -> true
+            IntegerForm -> not AnyBits::has_rule(work, kind)
+            FractionForm -> not AnyBits::has_rule(work, kind)
+            FloatForm -> not AnyBits::has_rule(work, kind)
+            ChoiceForm -> entry.scalar and entry.member_count > 0 and not entry.ranged
+            _ -> false
+        }
+    }
+
+    span_of(work: Work::Tables, kind: u32) = Span {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            BoolForm -> Span { low = Wide::zero, high = Wide::one }
+            ChoiceForm -> cases_of(work, kind)
+            _ -> Span { low = entry.low, high = entry.high }
+        }
+    }
+
+    cases_of(work: Work::Tables, kind: u32) = Span {
+        first = Types::member(work.types, kind, 0).value
+        last_member = work.types.list[kind].member_count -| 1
+
+        (lowest, highest) = for index in 0..last_member, reduce ends: (u64, u64) = (first, first) {
+            (low, high) = ends
+            value = Types::member(work.types, kind, index).value
+            (min([low, value]), max([high, value]))
+        }
+
+        Span { low = Wide::from_unsigned(lowest), high = Wide::from_unsigned(highest) }
+    }
+
+    number_of(change work: Work::Tables, node: u32, given_node: u32) = Terms::Term {
+        given = Fitting::loaded(work, Expressions::value(work, given_node, 0))
+
+        when given.form {
+            ValueTerm -> none
+            _ -> ret given
+        }
+
+        when has_number(work, given.kind) {
+            true -> none
+            false -> {
+                refuse(work, given_node, given.kind)
+
+                ret Terms::broken
+            }
+        }
+
+        entry = work.types.list[given.kind]
+        marks = entry.marks & 3
+        kind = Types::with_marks(work.types, Types::unsigned_64, marks)
+
+        when entry.form {
+            FloatForm -> ret pattern_of(work, node, given, kind)
+            _ -> none
+        }
+
+        span = span_of(work, given.kind)
+        lowest = Builder::constant(work, span.low)
+        distance = Wide::subtract(span.high, span.low)
+        number = Builder::binary(work, Subtract, given.value, lowest, Wide::zero, distance)
+
+        Terms::value_of(kind, number)
+    } $ {
+        public
+    }
+
+    pattern_of(change work: Work::Tables, node: u32, given: Terms::Term, kind: u32) = Terms::Term {
+        whole = when work.types.list[given.kind].size {
+            4 -> Types::unsigned_32
+            _ -> Types::unsigned_64
+        }
+
+        pattern = FloatConversions::bits_as(work, given, whole, node)
+
+        Terms::value_of(kind, pattern.value)
+    }
+
+    is_case(change work: Work::Tables, number: u32, kind: u32, lowest: u64) = u32 {
+        last_member = work.types.list[kind].member_count -| 1
+        nothing = Builder::number(work, 0)
+
+        for index in 0..last_member, reduce found: u32 = nothing {
+            value = Types::member(work.types, kind, index).value
+            wanted = Builder::number(work, value -| lowest)
+            is_same = Builder::compare(work, Equal, number, wanted)
+            Builder::binary(work, OrBits, found, is_same, Wide::zero, Wide::one)
+        }
+    }
+
+    is_float(change work: Work::Tables, number: u32, kind: u32) = u32 {
+        entry = work.types.list[kind]
+        bytes = Types::float_bytes(entry.scale)
+        infinity = Builder::number(work, Float::format_of(bytes).infinity)
+        most_bits = Wide::from_unsigned(Float::format_of(bytes).infinity)
+        power = Builder::binary(work, AndBits, number, infinity, Wide::zero, most_bits)
+        is_finite = Builder::compare(work, NotEqual, power, infinity)
+        value = FloatConversions::from_bits(work, number, bytes)
+        least = FloatTerms::constant(work, entry.low, entry.scale)
+        most = FloatTerms::constant(work, entry.high, entry.scale)
+        is_above = Operators::compare(work, Words::mark_greater_equal, value, least)
+        is_below = Operators::compare(work, Words::mark_less_equal, value, most)
+        is_inside = Builder::binary(work, AndBits, is_above, is_below, Wide::zero, Wide::one)
+
+        Builder::binary(work, AndBits, is_finite, is_inside, Wide::zero, Wide::one)
+    }
+
+    distance_of(work: Work::Tables, kind: u32) = Wide::Wide {
+        entry = work.types.list[kind]
+
+        bytes: u8 = when entry.form {
+            FloatForm -> Types::float_bytes(entry.scale)
+            _ -> 0
+        }
+
+        when bytes {
+            0 -> {
+                span = span_of(work, kind)
+                Wide::subtract(span.high, span.low)
+            }
+            4 -> Wide::from_unsigned(0xFFFF_FFFF)
+            _ -> Wide::from_unsigned(u64::high)
+        }
+    }
+
+    test(change work: Work::Tables, number: u32, kind: u32) = u32 {
+        limit = Builder::constant(work, distance_of(work, kind))
+        is_near = Builder::compare(work, BelowOrEqual, number, limit)
+
+        is_right = when work.types.list[kind].form {
+            FloatForm -> is_float(work, number, kind)
+            ChoiceForm -> is_case(work, number, kind, span_of(work, kind).low.low)
+            _ -> ret is_near
+        }
+
+        Builder::binary(work, AndBits, is_near, is_right, Wide::zero, Wide::one)
+    }
+
+    kind_beside(change work: Work::Tables, item: Tree::Node, place: u32) = u32 {
+        like_node = Tree::child(work.tree, item, place)
+        like = Expressions::value(work, like_node, 0)
+
+        when like.form == BrokenTerm or has_number(work, like.kind) {
+            true -> none
+            false -> {
+                refuse(work, like_node, like.kind)
+
+                ret 0
+            }
+        }
+
+        like.kind
+    }
+
+    value_kind(change work: Work::Tables, item: Tree::Node) = Terms::Term {
+        kind = kind_beside(work, item, 0)
+
+        when kind {
+            0 -> ret Terms::broken
+            _ -> none
+        }
+
+        number: u64 = when work.types.list[kind].form {
+            FractionForm -> 1
+            BoolForm -> 2
+            ChoiceForm -> 3
+            FloatForm -> 4
+            _ -> 0
+        }
+
+        Terms::value_of(Types::unsigned_8, Builder::number(work, number))
+    } $ {
+        public
+    }
+
+    lowest_of(change work: Work::Tables, item: Tree::Node) = Terms::Term {
+        kind = kind_beside(work, item, 0)
+
+        when kind {
+            0 -> ret Terms::broken
+            _ -> none
+        }
+
+        lowest = when work.types.list[kind].form {
+            FloatForm -> Wide::zero
+            _ -> span_of(work, kind).low
+        }
+
+        Terms::value_of(Types::signed_64, Builder::constant(work, lowest))
+    } $ {
+        public
+    }
+
+    steps_of(change work: Work::Tables, item: Tree::Node) = Terms::Term {
+        kind = kind_beside(work, item, 0)
+
+        when kind {
+            0 -> ret Terms::broken
+            _ -> none
+        }
+
+        entry = work.types.list[kind]
+
+        steps: u64 = when entry.form {
+            FractionForm -> entry.scale
+            _ -> 0
+        }
+
+        Terms::value_of(Types::unsigned_8, Builder::number(work, steps))
+    } $ {
+        public
+    }
+
+    has_value(change work: Work::Tables, item: Tree::Node) = Terms::Term {
+        number = Expressions::fitted(work, Tree::child(work.tree, item, 0), Types::unsigned_64)
+        kind = kind_beside(work, item, 1)
+
+        when number.form == ValueTerm and kind != 0 {
+            true -> Terms::value_of(Types::truth, test(work, number.value, kind))
+            false -> Terms::broken
+        }
+    } $ {
+        public
+    }
+
+    value_of(change work: Work::Tables, item: Tree::Node) = Terms::Term {
+        given = Expressions::fitted(work, Tree::child(work.tree, item, 0), Types::unsigned_64)
+        kind = kind_beside(work, item, 1)
+
+        when given.form == ValueTerm and kind != 0 {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        is_wrong = Builder::opposite(work, test(work, given.value, kind))
+        Builder::fault_when(work, is_wrong, 906)
+        entry = work.types.list[kind]
+
+        when entry.form {
+            FloatForm -> {
+                bytes = Types::float_bytes(entry.scale)
+                pattern = FloatConversions::from_bits(work, given.value, bytes)
+                value = Builder::narrowed(work, pattern, entry.low, entry.high)
+
+                ret with_scale(kind, value, entry.scale)
+            }
+            _ -> none
+        }
+
+        span = span_of(work, kind)
+        number = Builder::narrowed(work, given.value, Wide::zero, distance_of(work, kind))
+        lowest = Builder::constant(work, span.low)
+
+        with_scale(
+            kind,
+            Builder::binary(work, Add, number, lowest, span.low, span.high),
+            entry.scale,
+        )
+    } $ {
+        public
+    }
+
+    with_scale(kind: u32, value: u32, scale: u8) = Terms::Term {
+        var term: Terms::Term = Terms::value_of(kind, value)
+        term.scale = scale
+
+        term
+    }
+}

@@ -1,0 +1,398 @@
+@module """
+Makes an empty volume on all of a device, which FAT::mount takes then. All files on it are lost. The
+first block is emptied first and written last, so a loss of power in between leaves no volume.
+"""
+module FAT::Formatting {
+    use FAT
+    use FAT::Bytes
+    use FAT::Mounting
+    use FAT::Shape
+    use FAT::Stage
+    use FAT::Stamp
+
+    @doc """
+    FAT32 keeps a copy of its first block and of its notes here.
+    """
+    start_copy: u32 = 6
+
+    notes_copy: u32 = 7
+
+    @type """
+    The form of a new volume. BySize takes FAT16 up to 512 MB and FAT32 above. As32 needs 34 MB, for
+    a partition that UEFI starts from.
+    """
+    type Form: choice -> u8 {
+        BySize
+        As16
+        As32
+    } $ {
+        public
+    }
+
+    @doc """
+    What volume.growth.step says while a volume is made.
+    """
+    in_the_middle: u32 = 0
+
+    at_the_start: u32 = 1
+
+    all_written: u32 = 2
+
+    @function """
+    Begins to make a volume on a device with a number of blocks. It ends with NoRoom when the form
+    does not fit the size, which is 2.2 MB at least.
+    """
+    begin(change volume: FAT::Volume, blocks: u32, form: Form) = none {
+        _ = Stage::begin(volume, Mounting) or ret
+        volume.blocks = blocks
+        volume.file.mode = Closed
+        volume.file.is_changed = false
+        volume.search.is_listing = false
+        volume.buffer.is_held = false
+        volume.buffer.is_changed = false
+
+        volume.job.want = when plan(blocks, form) {
+            Some(shape) -> {
+                volume.shape = shape
+                go(volume, in_the_middle, Renew(0))
+            }
+            Nothing -> end(volume, NoRoom)
+        }
+    } $ {
+        public
+    }
+
+    go(change volume: FAT::Volume, step: u32, want: Stage::Want) = Stage::Want {
+        volume.growth.step = step
+
+        want
+    }
+
+    @function """
+    Leaves a volume that is not mounted.
+    """
+    end(change volume: FAT::Volume, answer: FAT::Answer) = Stage::Want {
+        volume.shape.kind = NoKind
+
+        Finish(answer)
+    }
+
+    @function """
+    Gives the next step, as FAT::take_step does for all other jobs.
+    """
+    take_step(change volume: FAT::Volume, was_done: bool) = FAT::Step {
+        when was_done {
+            true -> Stage::note_done(volume)
+            false -> {
+                volume.shape.kind = NoKind
+
+                ret Stage::end_job(volume, Failed)
+            }
+        }
+
+        for _ in 1..10 {
+            when Stage::meet_want(volume) {
+                Some(step) -> ret step
+                Nothing -> volume.job.want = run_stage(volume)
+            }
+        }
+
+        Stage::end_job(volume, Damaged)
+    } $ {
+        public
+    }
+
+    @function """
+    Reading another block brings the first one to the device.
+    """
+    run_stage(change volume: FAT::Volume) = Stage::Want {
+        when volume.growth.step {
+            0 -> fill(volume)
+            1 -> {
+                make_start(volume.block, volume.shape, volume.blocks, volume.now)
+                go(volume, all_written, Load(volume.shape.first_table))
+            }
+            _ -> end(volume, Finished)
+        }
+    }
+
+    @function """
+    Fills the block that was emptied, and goes on to the next one.
+    """
+    fill(change volume: FAT::Volume) = Stage::Want {
+        number = volume.buffer.number
+        fill_block(volume, number)
+
+        when find_next(volume.shape, number) {
+            Some(next) -> go(volume, in_the_middle, Renew(next))
+            Nothing -> go(volume, at_the_start, Renew(0))
+        }
+    }
+
+    fill_block(change volume: FAT::Volume, number: u32) = none {
+        when number == volume.shape.first_table {
+            true -> ret mark_first_entries(volume)
+            false -> none
+        }
+
+        when volume.shape.notes > 0 {
+            true -> when number {
+                1 -> make_notes(volume.block, volume.shape)
+                6 -> make_start(volume.block, volume.shape, volume.blocks, volume.now)
+                7 -> make_notes(volume.block, volume.shape)
+                _ -> none
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    The first two entries belong to no cluster, and the third of FAT32 is its outermost folder.
+    """
+    mark_first_entries(change volume: FAT::Volume) = none {
+        when volume.shape.kind {
+            FAT32 -> {
+                Bytes::write_u32(volume.block, 0, 0x0FFF_FFF8)
+                Bytes::write_u32(volume.block, 4, 0x0FFF_FFFF)
+                Bytes::write_u32(volume.block, 8, 0x0FFF_FFFF)
+            }
+            _ -> Bytes::write_u32(volume.block, 0, 0xFFFF_FFF8)
+        }
+    }
+
+    @function """
+    Goes from the start over the table and the outermost folder to the notes and the copies.
+    """
+    find_next(shape: Shape::Shape, number: u32) = Maybe<u32> {
+        last_of_table = shape.first_table +| (shape.table_blocks -| 1)
+
+        folder_blocks: u32 = when shape.kind {
+            FAT32 -> Shape::count_blocks(shape)
+            _ -> shape.root_blocks
+        }
+
+        folder = when shape.kind {
+            FAT32 -> shape.first_data
+            _ -> shape.root
+        }
+
+        last_of_folder = folder +| (folder_blocks -| 1)
+
+        _ = number != 0 or ret Some(shape.first_table)
+        _ = number != last_of_table or ret Some(folder)
+
+        when shape.notes {
+            0 -> when number == last_of_folder {
+                true -> Nothing
+                false -> Some(number +| 1)
+            }
+            _ -> when number == last_of_folder {
+                true -> Some(shape.notes)
+                false -> find_next_note(number)
+            }
+        }
+    }
+
+    find_next_note(number: u32) = Maybe<u32> {
+        when number {
+            1 -> Some(start_copy)
+            6 -> Some(notes_copy)
+            7 -> Nothing
+            _ -> Some(number +| 1)
+        }
+    }
+
+    @function """
+    Lays out a volume whose clusters begin at a multiple of 32 KB, as flash likes. Other computers
+    tell the forms apart by the number of clusters alone, so a plan keeps away from the limits.
+    """
+    plan(blocks: u32, form: Form) = Maybe<Shape::Shape> {
+        is_fat32 = when form {
+            BySize -> blocks > 1_048_576
+            As16 -> false
+            As32 -> true
+        }
+
+        shift = when is_fat32 {
+            true -> choose_shift_32(blocks)
+            false -> choose_shift_16(blocks)
+        }
+
+        (least, root_blocks, entries) = when is_fat32 {
+            true -> (32 as u32, 0 as u32, 128 as u64)
+            false -> (1 as u32, 32 as u32, 256 as u64)
+        }
+
+        room: u64 = (blocks as u64) + ((2 as u64) << shift)
+        table_blocks = clamp(room / ((entries << shift) +| 2) + 1, u32)
+        rest = least +| (table_blocks *| 2) +| root_blocks
+        reserved = least +| (64 - (rest % 64)) % 64
+        before = reserved +| (table_blocks *| 2) +| root_blocks
+        clusters = (blocks -| before) >> shift
+
+        is_fit = when is_fat32 {
+            true -> clusters >= 65_541 and clusters <= 0x0FFF_FFE0
+            false -> clusters >= 4_101 and clusters <= 65_508
+        }
+
+        when is_fit {
+            true -> Some(Shape::Shape {
+                kind = when is_fat32 {
+                    true -> FAT32
+                    false -> FAT16
+                },
+                shift = shift,
+                tables = 2,
+                first_table = reserved,
+                table_blocks = table_blocks,
+                root = when is_fat32 {
+                    true -> 2
+                    false -> reserved +| (table_blocks *| 2)
+                },
+                root_blocks = root_blocks,
+                first_data = before,
+                last_cluster = clusters +| 1,
+                notes = when is_fat32 {
+                    true -> 1
+                    false -> 0
+                },
+            })
+            false -> Nothing
+        }
+    }
+
+    choose_shift_16(blocks: u32) = Shape::Shift {
+        when blocks {
+            0..8_400 -> 0
+            8_401..32_680 -> 1
+            32_681..262_144 -> 2
+            262_145..524_288 -> 3
+            524_289..1_048_576 -> 4
+            1_048_577..2_097_152 -> 5
+            _ -> 6
+        }
+    }
+
+    choose_shift_32(blocks: u32) = Shape::Shift {
+        when blocks {
+            0..532_480 -> 0
+            532_481..16_777_216 -> 3
+            16_777_217..33_554_432 -> 4
+            33_554_433..67_108_864 -> 5
+            _ -> 6
+        }
+    }
+
+    put(change block: [u8; 512], place: usize, bytes: [u8; ..16]) = none ? place <= 496 {
+        for (index, byte) in enumerate(bytes) {
+            block[place + index] = byte
+        }
+    }
+
+    @function """
+    Fills an empty block as the first one. A computer that starts from it stands still.
+    """
+    make_start(
+        change block: [u8; 512],
+        shape: Shape::Shape,
+        blocks: u32,
+        now: Stamp::Stamp,
+    ) = none {
+        put(block, 3, "VES     ")
+        Bytes::write_u16(block, 11, 512)
+        block[13] = wrap(Shape::count_blocks(shape), u8)
+        Bytes::write_u16(block, 14, clamp(shape.first_table, u16))
+        block[16] = shape.tables
+        block[21] = 0xF8
+        Bytes::write_u16(block, 24, 63)
+        Bytes::write_u16(block, 26, 255)
+        Bytes::write_u32(block, 32, blocks)
+        Bytes::write_u16(block, 510, 0xAA55)
+        name = (((now.date as u32) << 16) | now.time) ^ blocks
+
+        when shape.kind {
+            FAT32 -> {
+                put(block, 0, [0xEB, 0x58, 0x90])
+                Bytes::write_u32(block, 36, shape.table_blocks)
+                Bytes::write_u32(block, 44, shape.root)
+                Bytes::write_u16(block, 48, clamp(shape.notes, u16))
+                Bytes::write_u16(block, 50, clamp(start_copy, u16))
+                name_volume(block, 64, name, "FAT32   ")
+            }
+            _ -> {
+                put(block, 0, [0xEB, 0x3C, 0x90])
+                Bytes::write_u16(block, 17, 512)
+                Bytes::write_u16(block, 22, clamp(shape.table_blocks, u16))
+                name_volume(block, 36, name, "FAT16   ")
+            }
+        }
+    }
+
+    @function """
+    Writes the number and the names of a volume, and a loop of three bytes that halts an x86.
+    """
+    name_volume(
+        change block: [u8; 512],
+        place: usize,
+        name: u32,
+        form: [u8; ..8],
+    ) = none ? place <= 64 {
+        put(block, place, [0x80, 0, 0x29])
+        Bytes::write_u32(block, place + 3, name)
+        put(block, place + 7, "NO NAME    ")
+        put(block, place + 18, form)
+        put(block, place + 26, [0xF4, 0xEB, 0xFD])
+    }
+
+    make_notes(change block: [u8; 512], shape: Shape::Shape) = none {
+        Bytes::write_u32(block, 0, Mounting::first_mark)
+        Bytes::write_u32(block, 484, Mounting::second_mark)
+        Bytes::write_u32(block, 488, shape.last_cluster -| 2)
+        Bytes::write_u32(block, 492, 3)
+        Bytes::write_u16(block, 510, 0xAA55)
+    }
+
+    @type """
+    Devices from 2.2 MB up to 1.1 TB, each twice as large as the one before.
+    """
+    type Doubling: u32 ? 0..19
+
+    check for every doubling: Doubling { is_sound((4_300 as u32) << doubling, BySize) }
+    check is_sound(8_401, BySize)
+    check is_sound(32_681, BySize)
+    check is_sound(1_048_576, BySize)
+    check is_sound(1_048_577, BySize)
+    check is_sound(16_777_217, BySize)
+    check is_sound(33_554_433, BySize)
+    check is_sound(67_108_865, BySize)
+    check is_sound(4_294_967_295, BySize)
+    check is_sound(68_000, As32)
+    check not is_sound(4_000, BySize)
+    check not is_sound(66_000, As32)
+    check not is_sound(8_400_000, As16)
+
+    @function """
+    Tells whether mounting finds the plan again in its first block, and the table has an entry for
+    each cluster.
+    """
+    is_sound(blocks: u32, form: Form) = bool {
+        shape = when plan(blocks, form) {
+            Some(shape) -> shape
+            Nothing -> ret false
+        }
+
+        entries: u64 = when shape.kind {
+            FAT32 -> 128
+            _ -> 256
+        }
+
+        var start: [u8; 512] = map(0..511, (_) -> 0)
+        make_start(start, shape, blocks, Stamp::Stamp { date = 1, time = 1 })
+        has_entries = (shape.table_blocks as u64) * entries > shape.last_cluster
+
+        when Shape::read(start, 0, blocks) {
+            Some(found) -> found == shape and has_entries and shape.first_data % 64 == 0
+            Nothing -> false
+        }
+    }
+}

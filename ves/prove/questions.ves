@@ -1,0 +1,334 @@
+module Prove::Questions {
+    use Base::Wide
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Program
+    use Prove::Equals
+    use Prove::Facts
+    use Prove::Forms
+    use Prove::SameTruths
+    use Prove::Solver
+    use Work
+
+    most_nested: u32 = 505
+    most_doubled: u32 = 8
+    most_looked: usize = 32
+
+    proves(change work: Work::Tables, condition: u32, holds: bool) = bool {
+        when work.nests.questions >= most_nested {
+            true -> ret proves_known(work, condition, holds)
+            false -> none
+        }
+
+        is_first = work.nests.questions == 0
+
+        when is_first {
+            true -> work.forms.asked_from = length(work.forms.facts)
+            false -> none
+        }
+
+        work.nests.questions = work.nests.questions +% 1
+
+        answer = (proves_parts(work, condition, holds) or
+            (is_first and not work.forms.is_trial and proves_by_rest(work, condition, holds)))
+
+        work.nests.questions = work.nests.questions -| 1
+
+        when is_first {
+            true -> work.forms.asked_from = Forms::nothing_asked
+            false -> none
+        }
+
+        answer
+    } $ {
+        public
+        depth 512
+    }
+
+    proves_by_rest(change work: Work::Tables, condition: u32, holds: bool) = bool {
+        count = length(work.forms.facts)
+
+        for back in 1..min([count, most_looked]) {
+            fact = work.forms.facts[count - back]
+            either = SameTruths::joined_in(work, fact, true)
+            neither = SameTruths::joined_in(work, fact, false)
+
+            answer = when (either, neither) {
+                (0, 0) -> false
+                (0, 1..0xFFFF_FFFF) -> proves_from(work, (neither, false), condition, holds)
+                _ -> proves_from(work, (either, true), condition, holds)
+            }
+
+            when answer {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 512
+    }
+
+    proves_from(change work: Work::Tables, fact: (u32, bool), condition: u32, holds: bool) = bool {
+        (joined, truth) = fact
+        held = work.program.operations[joined]
+        is_choice = (held.constant == Facts::joined_or) == truth
+        _ = (held.constant != 0 and is_choice) or ret false
+        (left, right) = Facts::sides(work, held)
+
+        rest = when proves(work, right, not truth) {
+            true -> left
+            false -> when proves(work, left, not truth) {
+                true -> right
+                false -> ret false
+            }
+        }
+
+        facts: u32 = length(work.forms.facts)
+        work.forms.is_trial = true
+        work.forms.trial = rest
+        work.forms.trial_holds = truth
+        Facts::assume(work, rest, truth)
+        answer = proves(work, condition, holds)
+        work.forms.is_trial = false
+        work.forms.trial = 0
+        Bounded::shorten(work.forms.facts, facts)
+
+        answer
+    } $ {
+        depth 512
+    }
+
+    proves_parts(change work: Work::Tables, condition: u32, holds: bool) = bool {
+        held = work.program.operations[condition]
+
+        when held.kind {
+            Constant -> (held.constant == 1) == holds
+            Known -> proves(work, held.first, holds)
+            FloatCompare -> proves_compare(work, held, holds)
+            Compare -> when Facts::turns_truth(work, held) {
+                true -> proves(work, held.first, not holds)
+                false -> is_tried(work, condition, holds) or proves_compare(work, held, holds)
+            }
+            AndBits -> when (Facts::joins_truths(work, held), holds) {
+                (true, true) -> proves_both(work, held, true)
+                (true, false) -> {
+                    proves_known(work, condition, holds) or proves_either(work, held, false)
+                }
+                (false, _) -> proves_known(work, condition, holds)
+            }
+            OrBits -> when (Facts::joins_truths(work, held), holds) {
+                (true, false) -> proves_both(work, held, false)
+                (true, true) -> {
+                    proves_known(work, condition, holds) or proves_either(work, held, true)
+                }
+                (false, _) -> proves_known(work, condition, holds)
+            }
+            Merge -> when (held.constant, holds) {
+                (1, true) -> proves_both(work, held, true)
+                (2, false) -> proves_both(work, held, false)
+                (1, false) -> {
+                    SameTruths::is_known(work, condition, false) or proves_either(work, held, false)
+                }
+                (2, true) -> {
+                    SameTruths::is_known(work, condition, true) or proves_either(work, held, true)
+                }
+                _ -> proves_known(work, condition, holds)
+            }
+            _ -> proves_known(work, condition, holds)
+        }
+    } $ {
+        depth 512
+    }
+
+    is_tried(work: Work::Tables, condition: u32, holds: bool) = bool {
+        (work.forms.trial != 0 and work.forms.trial_holds == holds and
+            SameTruths::same(work, work.forms.trial, condition, 0))
+    }
+
+    proves_known(change work: Work::Tables, condition: u32, holds: bool) = bool {
+        parts: u32 = length(work.forms.parts)
+
+        limit = when holds {
+            true -> Wide::one
+            false -> Wide::zero
+        }
+
+        form = Forms::bound(work, condition, limit, holds)
+        answer = Solver::holds(work, form)
+        Bounded::shorten(work.forms.parts, parts)
+
+        answer
+    }
+
+    holds_already(change work: Work::Tables, condition: u32, holds: bool) = bool {
+        var waiting: Bounded<(u32, bool), 16> = Bounded()
+        Bounded::append(waiting, (condition, holds))
+
+        for _ in 0..31 {
+            when length(waiting) {
+                0 -> ret true
+                _ -> none
+            }
+
+            (next, wanted) = Bounded::take_last(waiting)
+            held = work.program.operations[next]
+
+            joined: u64 = when wanted {
+                true -> 1
+                false -> 2
+            }
+
+            when length(waiting) < 15 {
+                true -> none
+                false -> ret false
+            }
+
+            turned = held.kind == Compare and Facts::turns_truth(work, held)
+
+            both = when held.kind {
+                Merge -> held.constant == joined
+                AndBits -> wanted and Facts::joins_truths(work, held)
+                OrBits -> not wanted and Facts::joins_truths(work, held)
+                _ -> false
+            }
+
+            when (held.kind == Known, turned, both) {
+                (true, _, _) -> Bounded::append(waiting, (held.first, wanted))
+                (false, true, _) -> Bounded::append(waiting, (held.first, not wanted))
+                (false, false, true) -> {
+                    (left, right) = Facts::sides(work, held)
+                    Bounded::append(waiting, (left, wanted))
+                    Bounded::append(waiting, (right, wanted))
+                }
+                _ -> when proves_known(work, next, wanted) {
+                    true -> none
+                    false -> ret false
+                }
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    proves_both(change work: Work::Tables, held: Program::Operation, holds: bool) = bool {
+        (left, right) = Facts::sides(work, held)
+        first = proves(work, left, holds)
+
+        first and proves_after(work, left, right, holds)
+    }
+
+    proves_after(change work: Work::Tables, left: u32, right: u32, holds: bool) = bool {
+        facts: u32 = length(work.forms.facts)
+        Facts::assume(work, left, holds)
+        answer = proves(work, right, holds)
+        Bounded::shorten(work.forms.facts, facts)
+
+        answer
+    }
+
+    proves_either(change work: Work::Tables, held: Program::Operation, holds: bool) = bool {
+        (left, right) = Facts::sides(work, held)
+        tries_plain = work.nests.questions < most_doubled
+        first = proves(work, left, holds) or (tries_plain and proves(work, right, holds))
+
+        (first or proves_beside(work, (left, right), holds) or
+            (tries_plain and proves_beside(work, (right, left), holds)))
+    }
+
+    proves_beside(change work: Work::Tables, sides: (u32, u32), holds: bool) = bool {
+        (other, asked) = sides
+        facts: u32 = length(work.forms.facts)
+        is_trial = work.forms.is_trial
+        work.forms.is_trial = true
+        Facts::assume(work, other, not holds)
+        answer = proves(work, asked, holds)
+        work.forms.is_trial = is_trial
+        Bounded::shorten(work.forms.facts, facts)
+
+        answer
+    }
+
+    proves_compare(change work: Work::Tables, held: Program::Operation, holds: bool) = bool {
+        condition = when holds {
+            true -> held.condition
+            false -> Arithmetic::opposite(held.condition)
+        }
+
+        when condition {
+            Equal -> Equals::is_same(work, held, 0)
+            NotEqual -> {
+                above = holds_order(work, held, 1, false)
+                above or holds_order(work, held, 1, true) or never_equal(work, held)
+            }
+            Below -> holds_order(work, held, 1, true)
+            Less -> holds_order(work, held, 1, true)
+            BelowOrEqual -> holds_order(work, held, 0, true)
+            LessOrEqual -> holds_order(work, held, 0, true)
+            Above -> holds_order(work, held, 1, false)
+            Greater -> holds_order(work, held, 1, false)
+            _ -> holds_order(work, held, 0, false)
+        }
+    }
+
+    never_equal(change work: Work::Tables, held: Program::Operation) = bool {
+        parts: u32 = length(work.forms.parts)
+        one = Forms::difference(work, held.first, held.second, 0)
+        two = Forms::difference(work, held.second, held.first, 0)
+        answer = Solver::refutes_both(work, one, two)
+        Bounded::shorten(work.forms.parts, parts)
+
+        answer
+    }
+
+    holds_order(
+        change work: Work::Tables,
+        held: Program::Operation,
+        gap: u64,
+        turned: bool,
+    ) = bool {
+        parts: u32 = length(work.forms.parts)
+
+        form = when turned {
+            true -> Forms::difference(work, held.second, held.first, gap)
+            false -> Forms::difference(work, held.first, held.second, gap)
+        }
+
+        answer = Solver::holds(work, form)
+        Bounded::shorten(work.forms.parts, parts)
+
+        answer
+    } $ {
+        public
+    }
+
+    is_below(change work: Work::Tables, number: u32, limit: u32) = bool {
+        starts_inside = not Builder::low(work, number).negative
+        ends_inside = Wide::is_less(Builder::high(work, number), Builder::low(work, limit))
+
+        when starts_inside and ends_inside {
+            true -> ret true
+            false -> none
+        }
+
+        when Builder::low(work, number).negative {
+            true -> {
+                nothing = Builder::number(work, 0)
+                form = Forms::difference(work, number, nothing, 0)
+
+                when Solver::holds(work, form) {
+                    true -> none
+                    false -> ret false
+                }
+            }
+            false -> none
+        }
+
+        Solver::holds(work, Forms::difference(work, limit, number, 1))
+    } $ {
+        public
+    }
+}

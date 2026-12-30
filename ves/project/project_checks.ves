@@ -1,0 +1,230 @@
+module Project::ProjectChecks {
+    use Diagnostics::Report
+    use Project::FieldChecks
+    use Project::ProjectReader
+    use Project::Settings
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    check_all(change work: Work::Tables, file: u16) = none {
+        when work.settings.is_moved {
+            true -> ret
+            false -> none
+        }
+
+        check_regions(work)
+        var allocators: u32 = 0
+        root = work.tree.nodes[work.files.list[file].tree]
+
+        for index in 0..(root.count - 1) {
+            node = Tree::child(work.tree, root, index)
+            item = work.tree.nodes[node]
+            value = work.tree.nodes[item.second]
+
+            when item.kind == ValueItem and value.kind == RecordNode {
+                true -> {
+                    FieldChecks::inspect_memory(work, node, value)
+                    inspect_record(work, node, value)
+
+                    when value.word == Words::name_allocator {
+                        true -> allocators = allocators +% 1
+                        false -> none
+                    }
+
+                    when allocators > 1 and value.word == Words::name_allocator {
+                        true -> Report::simple(
+                            work,
+                            1605,
+                            node,
+                            "a project has one Allocator, and this is a second",
+                        )
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        when work.messages.errors {
+            0 -> check_places(work)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    inspect_record(change work: Work::Tables, node: u32, value: Tree::Node) = none {
+        when value.word {
+            ^Words::name_allocator -> check_allocator(work, node, value)
+            ^Words::name_project -> check_project(work, node, value)
+            _ -> none
+        }
+    }
+
+    check_places(change work: Work::Tables) = none {
+        last: u64 = when work.settings.address_bits {
+            32 -> 0xFFFF_FFFF
+            _ -> 0xFFFF_FFFF_FFFF_FFFF
+        }
+
+        for region in work.settings.regions {
+            is_past = region.start > last or region.size -| 1 > last -| region.start
+
+            when (region.size == 0, is_past, region.start % 8 == 0) {
+                (true, _, _) -> refuse_place(work, region, " has the size 0, so it holds nothing")
+                (false, true, _) -> {
+                    refuse_place(work, region, " ends after the last address of this target")
+                }
+                (false, false, false) -> {
+                    refuse_place(work, region, " must start at a multiple of 8")
+                }
+                (false, false, true) -> none
+            }
+        }
+    }
+
+    refuse_place(
+        change work: Work::Tables,
+        region: Settings::RegionEntry,
+        reason: [u8; ..100],
+    ) = none {
+        Report::named(work, 1605, region.node, region.word, reason)
+    }
+
+    check_regions(change work: Work::Tables) = none {
+        for later in 1..(length(work.settings.regions) - 1) {
+            region = work.settings.regions[later]
+
+            for earlier in 0..(later - 1) {
+                other = work.settings.regions[earlier]
+
+                apart = (region.start +% region.size <= other.start or
+                    other.start +% other.size <= region.start)
+
+                when apart {
+                    true -> none
+                    false -> {
+                        Report::start(work, 1601, region.node)
+                        Report::word(work, region.word)
+                        Report::add(work, " overlaps ")
+                        Report::word(work, other.word)
+                        Report::finish(work)
+                    }
+                }
+            }
+        }
+    }
+
+    field_of(work: Work::Tables, record_node: Tree::Node, word: u32) = u32 {
+        for index in 0..(record_node.count - 1) {
+            node = Tree::child(work.tree, record_node, index)
+
+            when work.tree.nodes[node].word == word {
+                true -> ret node
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    check_allocator(change work: Work::Tables, node: u32, value: Tree::Node) = none {
+        region_node = work.tree.nodes[field_of(work, value, Words::word_region)]
+        size_node = work.tree.nodes[field_of(work, value, Words::word_size)]
+        size = ProjectReader::number_in(work, size_node.first)
+
+        when size == 0 and work.messages.errors == 0 {
+            true -> {
+                reason = " has the size 0, so it gives no memory"
+                Report::named(work, 1605, node, work.tree.nodes[node].word, reason)
+            }
+            false -> none
+        }
+
+        word = work.tree.nodes[region_node.first].word
+
+        for region in work.settings.regions {
+            when region.word == word and size > region.size {
+                true -> {
+                    Report::start(work, 1603, node)
+                    Report::word(work, work.tree.nodes[node].word)
+                    Report::add(work, " takes ")
+                    Report::number(work, size)
+                    Report::add(work, " bytes, and ")
+                    Report::word(work, word)
+                    Report::add(work, " holds ")
+                    Report::number(work, region.size)
+                    Report::finish(work)
+                }
+                false -> none
+            }
+        }
+    }
+
+    need_field(change work: Work::Tables, node: u32, value: Tree::Node, word: u32) = none {
+        when field_of(work, value, word) {
+            0 -> {
+                Report::start(work, 210, node)
+                Report::add(work, "this Project has no field ")
+                Report::word(work, word)
+                Report::finish(work)
+            }
+            _ -> none
+        }
+    }
+
+    check_repeated(change work: Work::Tables, value: Tree::Node) = none {
+        for later in 1..(value.count - 1) {
+            node = Tree::child(work.tree, value, later)
+            word = work.tree.nodes[node].word
+
+            is_repeat = any(
+                0..(later - 1),
+                (at) -> work.tree.nodes[Tree::child(work.tree, value, at as u32)].word == word,
+            )
+
+            when is_repeat {
+                true -> Report::named(work, 210, node, word, " is given twice")
+                false -> none
+            }
+        }
+    }
+
+    check_project(change work: Work::Tables, node: u32, value: Tree::Node) = none {
+        check_repeated(work, value)
+        FieldChecks::inspect(work, value)
+        need_field(work, node, value, Words::word_entry)
+        need_field(work, node, value, Words::word_proof)
+        target = field_of(work, value, Words::word_target)
+        board = field_of(work, value, Words::word_board)
+
+        when (target != 0, board != 0) {
+            (false, false) -> Report::simple(
+                work,
+                210,
+                node,
+                "this Project names no board and no target",
+            )
+            (true, true) -> Report::simple(
+                work,
+                1605,
+                board,
+                "a project names a board or a target, and this one names both",
+            )
+            _ -> none
+        }
+
+        is_timed = Settings::needs(work.settings, TimingLevel)
+
+        when is_timed and work.settings.ground == LinuxGround {
+            true -> Report::simple(
+                work,
+                1604,
+                work.settings.proof_node,
+                "Timing can't be proven on Linux, whose kernel may stop a process at any time",
+            )
+            false -> none
+        }
+    }
+}

@@ -1,0 +1,577 @@
+module Source::Lexer {
+    use Source::Files
+    use Source::Tokens
+    use Source::Words
+
+    type Reader: record {
+        file: u16
+        first: u32
+        last: u32
+        at: u32
+        line: u32
+        at_line_start: bool
+    }
+
+    is_digit(byte: u8) = bool -> byte >= 0x30 and byte <= 0x39
+
+    is_letter(byte: u8) = bool {
+        when byte {
+            0x41..0x5A -> true
+            0x61..0x7A -> true
+            0x5F -> true
+            _ -> false
+        }
+    }
+
+    is_hex(byte: u8) = bool {
+        when byte {
+            0x30..0x39 -> true
+            0x41..0x46 -> true
+            0x61..0x66 -> true
+            _ -> false
+        }
+    }
+
+    hex_value(byte: u8) = u8 {
+        when byte {
+            0x30..0x39 -> byte - 0x30
+            0x41..0x46 -> byte - 0x37
+            0x61..0x66 -> byte - 0x57
+            _ -> 0
+        }
+    }
+
+    byte_at(files: Files::Table, reader: Reader, at: u32) = u8 {
+        when at < reader.last {
+            true -> files.bytes[at]
+            false -> 0
+        }
+    }
+
+    name_end(files: Files::Table, reader: Reader, from: u32) = u32 {
+        for at in from..reader.last {
+            byte = byte_at(files, reader, at)
+
+            when is_letter(byte) or is_digit(byte) {
+                true -> none
+                false -> ret at
+            }
+        }
+
+        reader.last
+    }
+
+    spaces_end(files: Files::Table, reader: Reader, from: u32) = u32 {
+        for at in from..reader.last {
+            when byte_at(files, reader, at) {
+                0x20 -> none
+                0x09 -> none
+                0x0D -> none
+                _ -> ret at
+            }
+        }
+
+        reader.last
+    }
+
+    put(
+        change tokens: Tokens::Table,
+        change reader: Reader,
+        kind: Tokens::TokenKind,
+        end: u32,
+        word: u32,
+        value: u64,
+        scale: u8,
+    ) = none {
+        Bounded::append(
+            tokens.list,
+            Tokens::Token {
+                kind = kind,
+                scale = scale,
+                file = reader.file,
+                line = reader.line,
+                start = reader.at,
+                count = (end - reader.at) as u32,
+                word = word,
+                value = value,
+            },
+        )
+
+        reader.at = end
+        reader.at_line_start = false
+    }
+
+    type Digits: record {
+        end: u32
+        value: u64
+        count: u32
+        good: bool
+        fits: bool
+    }
+
+    long_decimal: u8 = 255 $ {
+        public
+    }
+
+    most_digits: u32 = 300
+
+    digits_from(files: Files::Table, reader: Reader, from: u32, base: u64) = Digits {
+        empty = Digits { end = from, value = 0, count = 0, good = true, fits = true }
+
+        for at in from..reader.last, reduce so_far: Digits = empty {
+            byte = byte_at(files, reader, at)
+            is_part = (base == 16 and is_hex(byte)) or (base == 10 and is_digit(byte))
+
+            when byte == 0x5F {
+                true -> {
+                    next = byte_at(files, reader, at +% 1)
+                    joined = so_far.count > 0 and is_hex(next)
+
+                    Digits {
+                        end = at +% 1,
+                        value = so_far.value,
+                        count = so_far.count,
+                        good = so_far.good and joined,
+                        fits = so_far.fits,
+                    }
+                }
+                false -> when is_part {
+                    true -> {
+                        digit = hex_value(byte)
+                        wide_enough = so_far.value <= (u64::high - digit) / base
+
+                        Digits {
+                            end = at +% 1,
+                            value = (so_far.value *% base) +% digit,
+                            count = so_far.count +% 1,
+                            good = so_far.good,
+                            fits = so_far.fits and wide_enough,
+                        }
+                    }
+                    false -> ret so_far
+                }
+            }
+        }
+    }
+
+    suffix_size(word: u32) = u64 {
+        when word {
+            ^Words::word_s -> 1_000_000_000
+            ^Words::word_ms -> 1_000_000
+            ^Words::word_us -> 1_000
+            ^Words::word_kib -> 1_024
+            ^Words::word_mib -> 1_048_576
+            ^Words::word_uj -> 1_000_000
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    read_number(
+        change words: Words::Table,
+        files: Files::Table,
+        change tokens: Tokens::Table,
+        change reader: Reader,
+    ) = none {
+        start = reader.at
+        second = byte_at(files, reader, start +% 1)
+        is_hex_number = files.bytes[start] == 0x30 and second == 0x78
+
+        whole = when is_hex_number {
+            true -> digits_from(files, reader, start +% 2, 16)
+            false -> digits_from(files, reader, start, 10)
+        }
+
+        point = byte_at(files, reader, whole.end)
+        after_point = byte_at(files, reader, whole.end +% 1)
+        has_part = not is_hex_number and point == 0x2E and is_digit(after_point)
+
+        part = when has_part {
+            true -> digits_from(files, reader, whole.end +% 1, 10)
+            false -> Digits { end = whole.end, value = 0, count = 0, good = true, fits = true }
+        }
+
+        tail = when is_hex_number {
+            true -> part.end
+            false -> power_end(files, reader, part.end)
+        }
+
+        end = name_end(files, reader, tail)
+        has_zero_first = not is_hex_number and files.bytes[start] == 0x30 and whole.count > 1
+        good = whole.good and part.good and whole.count > 0 and not has_zero_first
+        is_decimal = has_part or tail != part.end
+
+        when (good and end == tail, is_decimal) {
+            (true, true) -> put_decimal(tokens, reader, tail, whole, part)
+            (true, false) if whole.fits -> put(tokens, reader, Number, end, 0, whole.value, 0)
+            (false, _) if good and not is_hex_number and tail == part.end -> {
+                put_quantity(words, files, tokens, reader, end, whole, part)
+            }
+            _ -> put(tokens, reader, BadNumber, end, 0, 0, 0)
+        }
+    }
+
+    power_end(files: Files::Table, reader: Reader, from: u32) = u32 {
+        first = when byte_at(files, reader, from +% 1) {
+            0x2D -> from +% 2
+            _ -> from +% 1
+        }
+
+        is_power = byte_at(files, reader, from) == 0x65
+
+        when is_power and is_digit(byte_at(files, reader, first)) {
+            true -> digits_from(files, reader, first, 10).end
+            false -> from
+        }
+    }
+
+    joined_value(whole: Digits, part: Digits) = Maybe<u64> {
+        power: u64 = reduce(1..part.count, 1, (product, _) -> product *| 10)
+
+        fits = (whole.fits and part.fits and part.count <= 18 and
+            whole.value <= (u64::high - part.value) / power)
+
+        when fits {
+            true -> Some((whole.value *% power) +% part.value)
+            false -> Nothing
+        }
+    }
+
+    put_decimal(
+        change tokens: Tokens::Table,
+        change reader: Reader,
+        tail: u32,
+        whole: Digits,
+        part: Digits,
+    ) = none {
+        scale: u8 = clamp(part.count, u8)
+        has_power = tail != part.end
+
+        when joined_value(whole, part) {
+            Some(value) if not has_power -> {
+                put(tokens, reader, Decimal, tail, 0, value, scale)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when whole.count + part.count <= most_digits {
+            true -> put(tokens, reader, Decimal, tail, 0, 0, long_decimal)
+            false -> put(tokens, reader, BadNumber, tail, 0, 0, 0)
+        }
+    }
+
+    put_quantity(
+        change words: Words::Table,
+        files: Files::Table,
+        change tokens: Tokens::Table,
+        change reader: Reader,
+        end: u32,
+        whole: Digits,
+        part: Digits,
+    ) = none {
+        word = Words::add(words, files.bytes, part.end, (end - part.end) as u32)
+        size = suffix_size(word)
+        scale: u8 = clamp(part.count, u8)
+        power: u64 = reduce(1..part.count, 1, (product, _) -> product *| 10)
+
+        when joined_value(whole, part) {
+            Some(value) if fits_quantity(value, size, power) -> {
+                put(tokens, reader, Quantity, end, word, value *% size, scale)
+            }
+            _ -> put(tokens, reader, BadNumber, end, 0, 0, 0)
+        }
+    }
+
+    fits_quantity(value: u64, size: u64, power: u64) = bool {
+        size > 0 and value <= u64::high / (size +| 1) and (value *% size) % max([power, 1]) == 0
+    }
+
+    text_end(files: Files::Table, reader: Reader, from: u32) = Maybe<u32> {
+        _ = for at in from..reader.last, reduce escaped: bool = false {
+            when byte_at(files, reader, at) {
+                0x0A -> ret Nothing
+                0x00 -> ret Nothing
+                0x5C -> not escaped
+                0x22 -> when escaped {
+                    true -> false
+                    false -> ret Some(at)
+                }
+                _ -> false
+            }
+        }
+
+        Nothing
+    }
+
+    read_text(
+        change words: Words::Table,
+        files: Files::Table,
+        change tokens: Tokens::Table,
+        change reader: Reader,
+    ) = none {
+        first = reader.at +% 1
+
+        when text_end(files, reader, first) {
+            Some(end) -> {
+                word = Words::add(words, files.bytes, first, (end - first) as u32)
+                put(tokens, reader, Quoted, end +% 1, word, 0, 0)
+            }
+            Nothing -> put(tokens, reader, BadText, line_end(files, reader), 0, 0, 0)
+        }
+    }
+
+    line_end(files: Files::Table, reader: Reader) = u32 {
+        for at in reader.at..reader.last {
+            when byte_at(files, reader, at) == 0x0A {
+                true -> ret at
+                false -> none
+            }
+        }
+
+        reader.last
+    }
+
+    is_triple(files: Files::Table, reader: Reader, at: u32) = bool {
+        (byte_at(files, reader, at) == 0x22 and byte_at(files, reader, at +% 1) == 0x22 and
+            byte_at(files, reader, at +% 2) == 0x22)
+    }
+
+    doc_end(files: Files::Table, reader: Reader) = Maybe<u32> {
+        for at in (reader.at +% 3)..reader.last {
+            when is_triple(files, reader, at) {
+                true -> ret Some(at)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    read_doc(files: Files::Table, change tokens: Tokens::Table, change reader: Reader) = none {
+        when doc_end(files, reader) {
+            Nothing -> put(tokens, reader, BadText, line_end(files, reader), 0, 0, 0)
+            Some(end) -> {
+                start = reader.at
+                put(tokens, reader, Doc, end +% 3, 0, 0, 0)
+
+                for at in start..end {
+                    when files.bytes[at] == 0x0A {
+                        true -> reader.line = reader.line +% 1
+                        false -> none
+                    }
+                }
+            }
+        }
+    }
+
+    mark_size(first: u8, second: u8) = u32 {
+        when (first, second) {
+            (0x3A, 0x3A) -> 2
+            (0x2D, 0x3E) -> 2
+            (0x2E, 0x2E) -> 2
+            (0x2B, 0x25) -> 2
+            (0x2D, 0x25) -> 2
+            (0x2A, 0x25) -> 2
+            (0x2B, 0x7C) -> 2
+            (0x2D, 0x7C) -> 2
+            (0x2A, 0x7C) -> 2
+            (0x3C, 0x3C) -> 2
+            (0x3E, 0x3E) -> 2
+            (0x3D, 0x3D) -> 2
+            (0x21, 0x3D) -> 2
+            (0x3C, 0x3D) -> 2
+            (0x3E, 0x3D) -> 2
+            _ -> when first {
+                0x21 -> 1
+                0x24..0x26 -> 1
+                0x28..0x2F -> 1
+                0x3A..0x40 -> 1
+                0x5B -> 1
+                0x5D..0x5E -> 1
+                0x7B..0x7E -> 1
+                _ -> 0
+            }
+        }
+    }
+
+    partner(opener: u8) = u8 {
+        when opener {
+            0x28 -> 0x29
+            _ -> opener +% 2
+        }
+    }
+
+    close_bracket(files: Files::Table, change tokens: Tokens::Table, first: u8) = none {
+        here = length(tokens.list) -| 1
+        depth = length(tokens.open)
+
+        for back in 1..depth {
+            opened = tokens.open[depth - back]
+
+            when partner(files.bytes[tokens.list[opened].start]) == first {
+                true -> {
+                    Bounded::shorten(tokens.open, depth - back)
+                    tokens.list[opened].value = here
+                    tokens.list[here].value = opened
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    open_bracket(change tokens: Tokens::Table) = none {
+        when length(tokens.open) < 4096 {
+            true -> Bounded::append(tokens.open, (length(tokens.list) -| 1) as u32)
+            false -> none
+        }
+    }
+
+    letter_end(files: Files::Table, reader: Reader) = u32 {
+        for more in 1..3 {
+            at = reader.at +% more
+
+            when byte_at(files, reader, at) & 0xC0 {
+                0x80 -> none
+                _ -> ret at
+            }
+        }
+
+        reader.at +% 4
+    }
+
+    read_mark(
+        change words: Words::Table,
+        files: Files::Table,
+        change tokens: Tokens::Table,
+        change reader: Reader,
+    ) = none {
+        first = files.bytes[reader.at]
+        size = mark_size(first, byte_at(files, reader, reader.at +% 1))
+
+        when size {
+            0 -> put(tokens, reader, BadCharacter, letter_end(files, reader), 0, first, 0)
+            _ -> {
+                word = Words::add(words, files.bytes, reader.at, size)
+                put(tokens, reader, Mark, reader.at +% size, word, 0, 0)
+
+                when first {
+                    0x28 -> open_bracket(tokens)
+                    0x5B -> open_bracket(tokens)
+                    0x7B -> open_bracket(tokens)
+                    0x29 -> close_bracket(files, tokens, first)
+                    0x5D -> close_bracket(files, tokens, first)
+                    0x7D -> close_bracket(files, tokens, first)
+                    _ -> none
+                }
+            }
+        }
+    }
+
+    end_line(change tokens: Tokens::Table, change reader: Reader, end: u32) = none {
+        when reader.at_line_start {
+            true -> reader.at = end
+            false -> put(tokens, reader, EndOfLine, end, 0, 0, 0)
+        }
+
+        reader.line = reader.line +% 1
+        reader.at_line_start = true
+    }
+
+    end_file(change tokens: Tokens::Table, change reader: Reader) = none {
+        when reader.at_line_start {
+            true -> none
+            false -> end_line(tokens, reader, reader.last)
+        }
+
+        put(tokens, reader, EndOfFile, reader.last, 0, 0, 0)
+    }
+
+    read_token(
+        change words: Words::Table,
+        files: Files::Table,
+        change tokens: Tokens::Table,
+        change reader: Reader,
+    ) = none {
+        byte = byte_at(files, reader, reader.at)
+
+        when byte == 0x22 and is_triple(files, reader, reader.at) {
+            true -> {
+                read_doc(files, tokens, reader)
+
+                ret
+            }
+            false -> none
+        }
+
+        when byte {
+            0x0A -> end_line(tokens, reader, reader.at +% 1)
+            0x22 -> read_text(words, files, tokens, reader)
+            0x30..0x39 -> read_number(words, files, tokens, reader)
+            _ -> when is_letter(byte) {
+                true -> {
+                    end = name_end(files, reader, reader.at)
+                    word = Words::add(words, files.bytes, reader.at, (end - reader.at) as u32)
+                    put(tokens, reader, Word, end, word, 0, 0)
+                }
+                false -> read_mark(words, files, tokens, reader)
+            }
+        }
+    }
+
+    has_byte_order_mark(files: Files::Table, reader: Reader) = bool {
+        (byte_at(files, reader, reader.at) == 0xEF and
+            byte_at(files, reader, reader.at +% 1) == 0xBB and
+            byte_at(files, reader, reader.at +% 2) == 0xBF)
+    }
+
+    read_file(
+        change words: Words::Table,
+        files: Files::Table,
+        change tokens: Tokens::Table,
+        file: u16,
+    ) = u32 {
+        source = files.list[file]
+        first_token: u32 = length(tokens.list)
+
+        var reader: Reader = Reader {
+            file = file,
+            first = source.start,
+            last = source.start +% source.count,
+            at = source.start,
+            line = 1,
+            at_line_start = true,
+        }
+
+        when has_byte_order_mark(files, reader) {
+            true -> reader.at = reader.at +% 3
+            false -> none
+        }
+
+        Bounded::clear(tokens.open)
+
+        for _ in 0..source.count {
+            reader.at = spaces_end(files, reader, reader.at)
+            is_full = words.is_full or length(tokens.list) >= Tokens::most_tokens
+
+            when reader.at >= reader.last or is_full {
+                true -> {
+                    end_file(tokens, reader)
+
+                    ret first_token
+                }
+                false -> read_token(words, files, tokens, reader)
+            }
+        }
+
+        end_file(tokens, reader)
+
+        first_token
+    } $ {
+        public
+    }
+}

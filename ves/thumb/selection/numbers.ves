@@ -1,0 +1,290 @@
+module Thumb::Selection::Numbers {
+    use Image::Image
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Immediates
+    use Thumb::Encoding::Patching
+    use Thumb::Calls::Sites
+    use Thumb::Calls::State
+    use Thumb::Encoding::UnitCodes
+    use Work
+
+    load(change work: Work::Tables, to: u8, value: u32) = none {
+        is_short = value <= 0xFF and Encoder::is_low(to)
+        sets_none = Encoder::may_set_flags(work) or work.thumb.in_choice
+
+        when is_short and sets_none {
+            true -> {
+                Encoder::half(work, 0x2000 | ((to as u32) *% 256) | value)
+
+                ret
+            }
+            false -> none
+        }
+
+        when Immediates::encode(value) {
+            Some(field) -> {
+                Encoder::logic_number(work, OrLogic, false, to, 15, field)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when Immediates::encode(Immediates::opposite(value)) {
+            Some(field) -> Encoder::logic_number(work, OrNotLogic, false, to, 15, field)
+            Nothing -> when value <= 0xFFFF {
+                true -> Encoder::word_number(work, 0xF240, to, value)
+                false -> load_literal(
+                    work,
+                    to,
+                    State::Literal { number = value, static_number = 0 },
+                )
+            }
+        }
+    } $ {
+        public
+    }
+
+    load_static(change work: Work::Tables, to: u8, static_number: u32, distance: u32) = none {
+        load_literal(work, to, State::Literal { number = distance, static_number = static_number })
+    } $ {
+        public
+    }
+
+    address_of(static_number: u32) = State::Literal {
+        State::Literal { number = 0, static_number = static_number }
+    } $ {
+        public
+    }
+
+    is_same(one: State::Literal, two: State::Literal) = bool {
+        one.number == two.number and one.static_number == two.static_number
+    }
+
+    old_place(work: Work::Tables, wanted: State::Literal) = Maybe<u32> {
+        for index in 1..length(work.thumb.old_literals) {
+            when is_same(work.thumb.old_literals[index -% 1], wanted) {
+                true -> ret Some(work.thumb.old_pool +% wrap((index -% 1) *% 4, u32))
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    find(change work: Work::Tables, wanted: State::Literal) = u32 {
+        count: u32 = length(work.thumb.literals)
+
+        for index in 1..count {
+            when is_same(work.thumb.literals[index -% 1], wanted) {
+                true -> ret index -% 1
+                false -> none
+            }
+        }
+
+        Bounded::append(work.thumb.literals, wanted)
+
+        count
+    }
+
+    load_literal(change work: Work::Tables, to: u8, wanted: State::Literal) = none {
+        site = Sites::next(work)
+
+        distance = when old_place(work, wanted) {
+            Some(place) -> Sites::distance(work, site, place)
+            Nothing -> Sites::far
+        }
+
+        is_high = not Encoder::is_low(to)
+        shares = is_shared(work, wanted)
+        is_far = distance > 4000 or (is_high and not shares)
+
+        when is_far {
+            true -> {
+                when work.thumb.pass {
+                    0 -> {
+                        _ = find(work, wanted)
+                    }
+                    _ -> none
+                }
+
+                load_whole(work, to, wanted)
+
+                ret
+            }
+            false -> none
+        }
+
+        literal = find(work, wanted)
+        is_short = distance <= 1000 and not is_high
+
+        add_use(
+            work,
+            literal,
+            when is_short {
+                true -> ShortLiteral
+                false -> LongLiteral
+            },
+        )
+
+        when is_short {
+            true -> Encoder::half(work, 0x4800 | ((to as u32) *% 256))
+            false -> Encoder::pair(work, 0xF8DF, (to as u32) *% 4096)
+        }
+    }
+
+    add_use(change work: Work::Tables, literal: u32, form: State::LiteralForm) = none {
+        Bounded::append(
+            work.thumb.literal_uses,
+            State::LiteralUse { at = length(work.image.code), literal = literal, form = form },
+        )
+    }
+
+    takes_place(value: u32) = bool {
+        when (Immediates::encode(value), Immediates::encode(Immediates::opposite(value))) {
+            (Nothing, Nothing) -> value > 0xFFFF
+            _ -> false
+        }
+    }
+
+    load_unit(change work: Work::Tables, to: u8, value: u32) = bool {
+        when UnitCodes::load_short(work, to, value) {
+            true -> ret true
+            false -> none
+        }
+
+        wanted = State::Literal { number = value, static_number = 0 }
+        site = Sites::next(work)
+
+        distance = when old_place(work, wanted) {
+            Some(place) -> Sites::distance(work, site, place)
+            Nothing -> Sites::far
+        }
+
+        when distance > 1000 {
+            true -> {
+                when work.thumb.pass {
+                    0 -> {
+                        _ = find(work, wanted)
+                    }
+                    _ -> none
+                }
+
+                ret false
+            }
+            false -> none
+        }
+
+        when takes_place(value) {
+            true -> {
+                _ = Sites::next(work)
+            }
+            false -> none
+        }
+
+        add_use(work, find(work, wanted), UnitLiteral)
+        UnitCodes::memory(work, true, to, 15, 0)
+
+        true
+    } $ {
+        public
+    }
+
+    is_shared(work: Work::Tables, wanted: State::Literal) = bool {
+        any(work.thumb.literals, (held) -> is_same(held, wanted))
+    }
+
+    load_whole(change work: Work::Tables, to: u8, wanted: State::Literal) = none {
+        when wanted.static_number {
+            0 -> none
+            _ -> {
+                add_fixup(work, wanted, Patching::halves_form)
+                Encoder::word_number(work, 0xF240, to, 0)
+                Encoder::word_number(work, 0xF2C0, to, 0)
+
+                ret
+            }
+        }
+
+        Encoder::word_number(work, 0xF240, to, wanted.number & 0xFFFF)
+        Encoder::word_number(work, 0xF2C0, to, wanted.number >> 16)
+    } $ {
+        public
+    }
+
+    add_fixup(change work: Work::Tables, wanted: State::Literal, form: u8) = none {
+        Bounded::append(
+            work.image.fixups,
+            Image::Fixup {
+                at = length(work.image.code),
+                target = wanted.static_number,
+                distance = wanted.number,
+                kind = StaticFixup,
+                form = form,
+            },
+        )
+    } $ {
+        public
+    }
+
+    write_pool(change work: Work::Tables) = none {
+        count = length(work.thumb.literals)
+
+        when count {
+            0 -> {
+                work.thumb.old_pool = length(work.image.code)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when length(work.image.code) % 4 {
+            0 -> none
+            _ -> Encoder::half(work, 0xBF00)
+        }
+
+        pool: u32 = length(work.image.code)
+
+        for held in 1..count {
+            literal = work.thumb.literals[held -% 1]
+
+            when literal.static_number {
+                0 -> Encoder::pair(work, literal.number & 0xFFFF, literal.number >> 16)
+                _ -> {
+                    add_fixup(work, literal, Patching::word_form)
+                    Encoder::pair(work, 0, 0)
+                }
+            }
+        }
+
+        for index in 1..length(work.thumb.literal_uses) {
+            held = work.thumb.literal_uses[index -% 1]
+            settle(work, held, pool)
+        }
+
+        work.thumb.old_pool = pool
+    } $ {
+        public
+    }
+
+    settle(change work: Work::Tables, held: State::LiteralUse, pool: u32) = none {
+        base = (held.at +% 4) & 0xFFFF_FFFC
+        distance = (pool +% (held.literal *% 4)) -% base
+
+        when held.form {
+            ShortLiteral -> {
+                Sites::demand(work, distance <= 1020)
+                Sites::add_bits(work, held.at, distance / 4)
+            }
+            LongLiteral -> {
+                Sites::demand(work, distance <= 4095)
+                Sites::add_bits(work, held.at +% 2, distance)
+            }
+            UnitLiteral -> {
+                Sites::demand(work, distance <= 1020)
+                Sites::add_bits(work, held.at +% 2, distance / 4)
+            }
+        }
+    }
+}

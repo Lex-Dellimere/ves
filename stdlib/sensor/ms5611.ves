@@ -1,0 +1,247 @@
+@module """
+The MS5611, a barometer that takes commands over I2C or SPI and measures 45 times a second.
+"""
+module Sensor::MS5611 {
+    use Sensor::Air
+    use Sensor::MS5611::Numbers
+    use Sensor::Order
+    use Time
+
+    @doc """
+    The address while the pin CSB is high, as on most boards.
+    """
+    usual_address: u8 = 0x77 $ {
+        public
+    }
+
+    @doc """
+    The address while CSB is low.
+    """
+    other_address: u8 = 0x76 $ {
+        public
+    }
+
+    @type """
+    NoAnswer stands for a wire, the supply, or the other address. Damaged means that the sum over
+    the numbers from the factory is wrong, and Impossible that the last value was one which no air
+    has. The chip has no name that a program could ask for.
+    """
+    type Trouble: choice -> u8 {
+        NoAnswer
+        Damaged
+        Impossible
+    } $ {
+        public
+    }
+
+    type Stage: choice -> u8 {
+        Asleep
+        Learning
+        BeginningWarmth
+        ReadingWarmth
+        BeginningPressure
+        ReadingPressure
+    }
+
+    @type """
+    since is the moment in which the stage began. trouble says why no measurement comes.
+    """
+    type Sensor: record {
+        stage: Stage
+        since: Time::Moment
+        place: Numbers::WordNumber
+        numbers: Numbers::Numbers
+        warmth: Numbers::Raw
+        trouble: Maybe<Trouble>
+    } $ {
+        public
+    }
+
+    restart: u8 = 0x1E
+
+    first_number: u8 = 0xA0
+
+    @doc """
+    The mean of 4096 measurements each, which takes 9 milliseconds.
+    """
+    measure_pressure: u8 = 0x48
+
+    measure_warmth: u8 = 0x58
+
+    result: Order::Place = Order::Place { first = 0x00, count = 3 }
+
+    resting_time: Time::Span = 100
+
+    restart_time: Time::Span = 4
+
+    measuring_time: Time::Span = 10
+
+    @function """
+    Gives a sensor that sleeps and has given no answer yet.
+    """
+    make_sensor() = Sensor {
+        Sensor {
+            stage = Asleep,
+            since = 0,
+            place = 0,
+            numbers = Numbers::unknown,
+            warmth = 0,
+            trouble = Some(NoAnswer),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says what to do on the bus. Give the answer to hear.
+    """
+    find_order(sensor: Sensor, now: Time::Moment) = Order::Order {
+        when sensor.stage {
+            Asleep -> order_after(sensor, now, resting_time, Tell(restart))
+            Learning -> order_after(sensor, now, restart_time, ask_number(sensor.place))
+            BeginningWarmth -> Tell(measure_warmth)
+            ReadingWarmth -> order_after(sensor, now, measuring_time, Ask(result))
+            BeginningPressure -> Tell(measure_pressure)
+            ReadingPressure -> order_after(sensor, now, measuring_time, Ask(result))
+        }
+    } $ {
+        public
+    }
+
+    ask_number(place: Numbers::WordNumber) = Order::Order {
+        Ask(Order::Place { first = first_number + (place as u8) * 2, count = 2 })
+    }
+
+    order_after(
+        sensor: Sensor,
+        now: Time::Moment,
+        span: Time::Span,
+        order: Order::Order,
+    ) = Order::Order {
+        when Time::is_over(sensor.since, now, span) {
+            true -> order
+            false -> Wait
+        }
+    }
+
+    @function """
+    Takes the answer to the last order, and gives each measurement once. Call both every millisecond
+    or two.
+    """
+    hear(change sensor: Sensor, answer: Order::Answer, now: Time::Moment) = Maybe<Air::Air> {
+        when answer {
+            Unasked -> Nothing
+            Silent -> {
+                fail(sensor, NoAnswer, now)
+
+                Nothing
+            }
+            Taken -> {
+                go_on(sensor, now)
+
+                Nothing
+            }
+            Heard(bytes) -> take_bytes(sensor, bytes, now)
+        }
+    } $ {
+        public
+    }
+
+    fail(change sensor: Sensor, trouble: Trouble, now: Time::Moment) = none {
+        sensor.trouble = Some(trouble)
+        go_to(sensor, Asleep, now)
+    }
+
+    go_to(change sensor: Sensor, stage: Stage, now: Time::Moment) = none {
+        sensor.stage = stage
+        sensor.since = now
+    }
+
+    go_on(change sensor: Sensor, now: Time::Moment) = none {
+        when sensor.stage {
+            Asleep -> {
+                sensor.place = 0
+                go_to(sensor, Learning, now)
+            }
+            BeginningWarmth -> go_to(sensor, ReadingWarmth, now)
+            BeginningPressure -> go_to(sensor, ReadingPressure, now)
+            _ -> none
+        }
+    }
+
+    take_bytes(change sensor: Sensor, bytes: Order::Bytes, now: Time::Moment) = Maybe<Air::Air> {
+        when sensor.stage {
+            Learning -> {
+                learn(sensor, (bytes[0] as u16 << 8) | bytes[1], now)
+
+                Nothing
+            }
+            ReadingWarmth -> {
+                take_warmth(sensor, Numbers::join_bytes(bytes[0], bytes[1], bytes[2]), now)
+
+                Nothing
+            }
+            ReadingPressure -> {
+                take_pressure(sensor, Numbers::join_bytes(bytes[0], bytes[1], bytes[2]), now)
+            }
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    After the last of the eight words, their sum has to be right.
+    """
+    learn(change sensor: Sensor, word: u16, now: Time::Moment) = none {
+        sensor.numbers[sensor.place] = word
+
+        when sensor.place < 7 {
+            true -> {
+                sensor.place = min([sensor.place, 6]) + 1
+
+                ret
+            }
+            false -> none
+        }
+
+        when (Numbers::is_empty(sensor.numbers), Numbers::is_whole(sensor.numbers)) {
+            (true, _) -> fail(sensor, NoAnswer, now)
+            (false, false) -> fail(sensor, Damaged, now)
+            (false, true) -> go_to(sensor, BeginningWarmth, now)
+        }
+    }
+
+    @function """
+    The chip gives 0 when it has not measured, as after a loss of power, and an open wire ones.
+    """
+    is_result(raw: Numbers::Raw) = bool -> raw != 0 and raw != Numbers::Raw::high
+
+    take_warmth(change sensor: Sensor, raw: Numbers::Raw, now: Time::Moment) = none {
+        when is_result(raw) {
+            true -> {
+                sensor.warmth = raw
+                go_to(sensor, BeginningPressure, now)
+            }
+            false -> fail(sensor, NoAnswer, now)
+        }
+    }
+
+    take_pressure(change sensor: Sensor, raw: Numbers::Raw, now: Time::Moment) = Maybe<Air::Air> {
+        when is_result(raw) {
+            true -> go_to(sensor, BeginningWarmth, now)
+            false -> {
+                fail(sensor, NoAnswer, now)
+
+                ret Nothing
+            }
+        }
+
+        air = Numbers::convert(sensor.numbers, raw, sensor.warmth)
+
+        sensor.trouble = when air {
+            Some(_) -> Nothing
+            Nothing -> Some(Impossible)
+        }
+
+        air
+    }
+}

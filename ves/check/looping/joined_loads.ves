@@ -1,0 +1,278 @@
+module Check::Looping::JoinedLoads {
+    use Base::Wide
+    use Check::Looping::Places
+    use Check::Naming::Scope
+    use Check::Naming::Shadows
+    use IR::Builder
+    use Work
+
+    append(change work: Work::Tables, load: Scope::KnownLoad) = none {
+        var kept: Scope::KnownLoad = load
+        kept.earlier = earlier_of(work, load)
+        Bounded::append(work.loads, kept)
+    } $ {
+        public
+    }
+
+    may_join(load: Scope::KnownLoad) = bool {
+        load.under == 0 and not load.fixed and load.address != Shadows::marker
+    }
+
+    earlier_of(work: Work::Tables, load: Scope::KnownLoad) = u32 {
+        when may_join(load) {
+            true -> none
+            false -> ret 0
+        }
+
+        count: u32 = length(work.loads)
+
+        for back in 1..min([count, Places::most_loads_read]) {
+            held = work.loads[count - back]
+
+            when is_same_place(held, load) and may_join(held) {
+                true -> ret (count - back) + 1
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    carry_back(change work: Work::Tables, first: u32) = none {
+        count: u32 = length(work.loads)
+
+        for back in 1..count {
+            index: u32 = count - back
+            value = work.saved[first + index]
+
+            when work.loads[index].earlier {
+                0 -> none
+                earlier -> when value != 0 and work.saved[first + earlier - 1] == 0 {
+                    true -> work.saved[first + earlier - 1] = value
+                    false -> none
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    most_found: u32 = 32
+
+    found_size: u32 = 7
+
+    save_found(change work: Work::Tables, base: u32, mark: u32) = none {
+        first = work.saved[base + 1]
+        count: u32 = length(work.loads)
+        var found: u32 = 0
+        Bounded::append(work.saved, 0)
+
+        for back in 1..(count -| first) {
+            index: u32 = count - back
+            load = work.loads[index]
+            value = Scope::saved_load(work, mark, index)
+            is_found = may_join(load) and load.earlier == 0 and value != 0
+
+            when is_found and found < most_found {
+                true -> {
+                    found = found + 1
+                    Bounded::append(work.saved, load.address)
+                    Bounded::append(work.saved, load.root)
+                    Bounded::append(work.saved, load.kind)
+                    Bounded::append(work.saved, wrap(load.size, u32))
+                    Bounded::append(work.saved, wrap(load.offset, u32))
+                    Bounded::append(work.saved, wrap(load.offset >> 32, u32))
+                    Bounded::append(work.saved, value)
+                }
+                false -> none
+            }
+        }
+
+        work.saved[Scope::saved_found(work, mark)] = found
+    } $ {
+        public
+    }
+
+    count_of(work: Work::Tables, end: u32) = u32 {
+        when Scope::saved_found(work, end) {
+            0 -> 0
+            at -> work.saved[at]
+        }
+    }
+
+    found_at(work: Work::Tables, end: u32, number: u32) = Scope::KnownLoad {
+        at: u32 = Scope::saved_found(work, end) +% 1 +% (number *% found_size)
+
+        Scope::KnownLoad {
+            address = work.saved[at],
+            value = work.saved[at + 6],
+            offset = work.saved[at + 4] | (work.saved[at + 5] as u64 << 32),
+            size = work.saved[at + 3],
+            root = work.saved[at + 1],
+            kind = work.saved[at + 2],
+            fixed = false,
+            under = 0,
+            under_holds = true,
+            earlier = 0,
+            is_covered = false,
+        }
+    }
+
+    bring_found(change work: Work::Tables, end: u32) = none {
+        each(0..(count_of(work, end) - 1), (number) -> append(work, found_at(work, end, number)))
+    } $ {
+        public
+    }
+
+    is_same_place(one: Scope::KnownLoad, two: Scope::KnownLoad) = bool {
+        (one.address == two.address and one.offset == two.offset and one.kind == two.kind and
+            one.root == two.root)
+    }
+
+    found_value(work: Work::Tables, end: u32, wanted: Scope::KnownLoad) = u32 {
+        for number in 0..(count_of(work, end) - 1) {
+            load = found_at(work, end, number)
+
+            when is_same_place(load, wanted) {
+                true -> ret load.value
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    join_found(change work: Work::Tables, ends: u32, count: u32) = none {
+        for number in 0..(count_of(work, work.ends[ends]) - 1) {
+            var load: Scope::KnownLoad = found_at(work, work.ends[ends], number)
+            mark: u32 = length(work.kinds)
+
+            for path in 0..(count - 1) {
+                value = found_value(work, work.ends[ends + path], load)
+                Bounded::append(work.kinds, value)
+            }
+
+            is_everywhere = (all(0..(count - 1), (path) -> work.kinds[mark + path] != 0) and
+                may_merge(work, mark, count, load.kind))
+
+            when is_everywhere {
+                true -> {
+                    load.value = Scope::merge(work, ends, count, mark)
+                    append(work, load)
+                }
+                false -> none
+            }
+
+            Bounded::shorten(work.kinds, mark)
+        }
+    }
+
+    join(change work: Work::Tables, base: u32, ends: u32, count: u32) = none {
+        loads = work.saved[base + 1]
+        note_covered(work, loads)
+
+        for index in 0..(loads - 1) {
+            work.loads[index].value = join_load(work, base, ends, count, index)
+        }
+
+        join_found(work, ends, count)
+        each(0..(loads - 1), (index) -> narrow_load(work, base, ends, count, index))
+    } $ {
+        public
+    }
+
+    note_covered(change work: Work::Tables, loads: u32) = none {
+        for index in 0..(loads - 1) {
+            work.loads[index].is_covered = false
+        }
+
+        for index in 0..(loads - 1) {
+            when work.loads[index].earlier {
+                0 -> none
+                earlier -> work.loads[earlier - 1].is_covered = true
+            }
+        }
+    }
+
+    join_load(change work: Work::Tables, base: u32, ends: u32, count: u32, index: u32) = u32 {
+        load = work.loads[index]
+        source = Builder::source_of(work, Scope::saved_load(work, base, index))
+
+        stays = all(
+            0..(count - 1),
+            (path) -> is_source(work, work.ends[ends + path], index, source),
+        )
+
+        is_known = all(
+            0..(count - 1),
+            (path) -> Scope::saved_load(work, work.ends[ends + path], index) != 0,
+        )
+
+        joins = is_known and may_join(load) and not load.is_covered
+
+        when (stays, joins) {
+            (true, _) -> ret load.value
+            (false, true) -> none
+            (false, false) -> ret 0
+        }
+
+        mark: u32 = length(work.kinds)
+
+        for path in 0..(count - 1) {
+            Bounded::append(work.kinds, Scope::saved_load(work, work.ends[ends + path], index))
+        }
+
+        merged: u32 = when may_merge(work, mark, count, load.kind) {
+            true -> Scope::merge(work, ends, count, mark)
+            false -> 0
+        }
+
+        Bounded::shorten(work.kinds, mark)
+
+        merged
+    }
+
+    may_merge(work: Work::Tables, mark: u32, count: u32, kind: u32) = bool {
+        unused = count(0..(count - 1), (path) -> Builder::is_unused(work, work.kinds[mark + path]))
+        (low, high) = Places::range_of(work, kind)
+        holds_nothing = low.negative or Wide::is_zero(low)
+        reaches_nothing = not high.negative
+
+        unused == 0 or (unused < count and holds_nothing and reaches_nothing)
+    }
+
+    is_source(work: Work::Tables, mark: u32, index: u32, source: u32) = bool {
+        value = Scope::saved_load(work, mark, index)
+
+        value != 0 and Builder::source_of(work, value) == source
+    }
+
+    narrow_load(change work: Work::Tables, base: u32, ends: u32, count: u32, index: u32) = none {
+        load = work.loads[index]
+        is_kept = load.value != 0 and load.value == Scope::saved_load(work, base, index)
+        is_plain = load.under == 0 and load.address != Shadows::marker
+
+        when is_kept and is_plain {
+            true -> none
+            false -> ret
+        }
+
+        first = Scope::saved_load(work, work.ends[ends], index)
+
+        when first == load.value {
+            true -> ret
+            false -> none
+        }
+
+        var low: Wide::Wide = Builder::low(work, first)
+        var high: Wide::Wide = Builder::high(work, first)
+
+        for path in 1..(count - 1) {
+            value = Scope::saved_load(work, work.ends[ends + path], index)
+            low = Wide::smaller(low, Builder::low(work, value))
+            high = Wide::larger(high, Builder::high(work, value))
+        }
+
+        work.loads[index].value = Builder::bounded(work, load.value, low, high)
+    }
+}

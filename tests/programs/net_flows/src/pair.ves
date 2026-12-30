@@ -1,0 +1,275 @@
+@module """
+A table of the library and a plain list that has to say the same.
+"""
+module Pair {
+    use Dice
+    use Ends
+    use Known
+    use Net::Router::Flows
+
+    @type """
+    shared counts the conversations that show the port of another one with the same inner end.
+    """
+    type Pair<count: Flows::Size>: record {
+        table: Flows::Table<count>
+        known: [Known::Known; count]
+        shared: u32
+        now: u32
+        wrong: u32
+        begun: u32
+        declined: u32
+    } $ {
+        public
+    }
+
+    expect(change pair: Pair<count>, is_right: bool) = none {
+        when is_right {
+            true -> none
+            false -> pair.wrong = pair.wrong +% 1
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The place in the list of a living conversation with these inner ends, or count.
+    """
+    look_up(pair: Pair<count>, ends: Flows::Ends) = usize {
+        for index in 0..(count - 1) {
+            known = pair.known[index]
+
+            when known.ends == ends and Known::is_alive(known, pair.now) {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        count
+    }
+
+    @function """
+    The place in the list of the living conversation that shows a port to this packet, or count.
+    """
+    look_up_shown(pair: Pair<count>, packet: Flows::Ends) = usize {
+        for index in 0..(count - 1) {
+            known = pair.known[index]
+
+            when Known::is_shown_to(known, packet) and Known::is_alive(known, pair.now) {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        count
+    }
+
+    @function """
+    Compares what the table has found with a place of the list.
+    """
+    compare(change pair: Pair<count>, found: Maybe<Flows::Place<count>>, expected: usize) = none {
+        is_right = when found {
+            Nothing -> expected == count
+            Some(place) -> when expected < count {
+                true -> is_same(pair.table.flows[place], pair.known[expected % count])
+                false -> false
+            }
+        }
+
+        expect(pair, is_right)
+    } $ {
+        public
+    }
+
+    is_same(flow: Flows::Flow, known: Known::Known) = bool {
+        is_inner = flow.inner == known.ends.from and flow.inner_port == known.ends.from_port
+        is_outer = flow.outer == known.ends.to and flow.outer_port == known.ends.to_port
+
+        is_inner and is_outer and flow.shown == known.shown
+    }
+
+    @function """
+    A packet from an inner end: its conversation is found, or a new one begins when there is room.
+    """
+    go_out(change pair: Pair<count>, change dice: Dice::Source) = none {
+        ends = Ends::draw(dice)
+        expected = look_up(pair, ends)
+        found = Flows::find_going_out(pair.table, ends, pair.now)
+        compare(pair, found, expected)
+
+        when found {
+            Some(place) -> note(pair, dice, place, expected % count)
+            Nothing -> begin(pair, dice, ends)
+        }
+    } $ {
+        public
+    }
+
+    note(
+        change pair: Pair<count>,
+        change dice: Dice::Source,
+        place: Flows::Place<count>,
+        index: Flows::Place<count>,
+    ) = none {
+        is_answer = Dice::take_below(dice, 2) == 0
+
+        end: Known::End = when Dice::take_below(dice, 12) {
+            0..2 -> OneEnd
+            3 -> Reset
+            _ -> NoEnd
+        }
+
+        when Dice::take_below(dice, 8) {
+            0 -> {
+                Flows::begin_again(pair.table, place)
+                Known::begin_again(pair.known[index])
+            }
+            _ -> none
+        }
+
+        Flows::note(pair.table, place, is_answer, end == OneEnd, pair.now)
+
+        when end {
+            Reset -> Flows::cut(pair.table, place)
+            _ -> none
+        }
+
+        Known::note(pair.known[index], is_answer, end, pair.now)
+    }
+
+    @function """
+    A place of the list whose conversation is over, or count.
+    """
+    free_in(pair: Pair<count>) = usize {
+        for index in 0..(count - 1) {
+            when Known::is_alive(pair.known[index], pair.now) {
+                true -> none
+                false -> ret index
+            }
+        }
+
+        count
+    }
+
+    begin(change pair: Pair<count>, change dice: Dice::Source, ends: Flows::Ends) = none {
+        free = free_in(pair)
+        is_hidden = Dice::take_below(dice, 3) > 0
+
+        when Flows::begin(pair.table, ends, 0, is_hidden, pair.now) {
+            Nothing -> {
+                pair.declined = pair.declined +% 1
+                expect(pair, free == count)
+            }
+            Some(place) -> {
+                shown = pair.table.flows[place].shown
+                expect(pair, free < count and is_good_port(pair, ends, shown, is_hidden))
+                pair.begun = pair.begun +% 1
+                pair.known[free % count] = Known::begin_known(ends, shown, pair.now)
+            }
+        }
+    }
+
+    @function """
+    A hidden conversation shows the port of all others with its inner end, and nobody else's.
+    """
+    is_good_port(change pair: Pair<count>, ends: Flows::Ends, shown: u16, is_hidden: bool) = bool {
+        when is_hidden {
+            true -> none
+            false -> ret shown == 0
+        }
+
+        for index in 0..(count - 1) {
+            known = pair.known[index]
+            is_same_protocol = known.ends.protocol == ends.protocol
+            is_living = known.shown > 0 and is_same_protocol and Known::is_alive(known, pair.now)
+
+            is_inner = known.ends.from == ends.from and known.ends.from_port == ends.from_port
+
+            when (is_living, is_inner) {
+                (true, true) -> {
+                    pair.shared = pair.shared +% 1
+
+                    ret shown == known.shown
+                }
+                (true, false) -> when known.shown == shown {
+                    true -> ret false
+                    false -> none
+                }
+                (false, _) -> none
+            }
+        }
+
+        shown >= 0x8000
+    }
+
+    @function """
+    A packet from an outer end, to the inner address or to a port that the router shows.
+    """
+    bring_in(change pair: Pair<count>, change dice: Dice::Source) = none {
+        when Dice::take_below(dice, 2) {
+            0 -> {
+                ends = Ends::draw(dice)
+                packet = Ends::turn_round(ends)
+                found = Flows::find_coming_in(pair.table, packet, false, pair.now)
+                compare(pair, found, look_up(pair, ends))
+            }
+            _ -> {
+                packet = draw_answer(pair, dice)
+                found = Flows::find_coming_in(pair.table, packet, true, pair.now)
+                compare(pair, found, look_up_shown(pair, packet))
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    An answer to a conversation of the list, which has a wrong port or protocol now and then.
+    """
+    draw_answer(pair: Pair<count>, change dice: Dice::Source) = Flows::Ends {
+        known = pair.known[(Dice::take_next(dice) as usize) % count]
+        var packet: Flows::Ends = Ends::turn_round(known.ends)
+        packet.to = [10, 2, 0, 1]
+        packet.to_port = known.shown
+
+        when Dice::take_below(dice, 8) {
+            0 -> packet.to_port = known.shown +% 1
+            1 -> packet.from_port = packet.from_port +% 1
+            2 -> packet.protocol = packet.protocol +% 1
+            _ -> none
+        }
+
+        packet
+    }
+
+    @function """
+    Forgets what is over, in the table and in the list.
+    """
+    forget_old(change pair: Pair<count>) = none {
+        Flows::forget_old(pair.table, pair.now)
+
+        for index in 0..(count - 1) {
+            pair.known[index].is_used = Known::is_alive(pair.known[index], pair.now)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Looks for every living conversation of the list in the table.
+    """
+    find_all(change pair: Pair<count>) = none {
+        for index in 0..(count - 1) {
+            known = pair.known[index]
+
+            when Known::is_alive(known, pair.now) {
+                true -> {
+                    found = Flows::find_going_out(pair.table, known.ends, pair.now)
+                    compare(pair, found, index)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

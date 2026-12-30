@@ -1,0 +1,268 @@
+module Thumb::Selection::Patterns {
+    use Base::Wide
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Fields
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::Operands
+    use Work
+
+    type Shifted: record {
+        kind: Encoder::ShiftKind
+        by: u32
+        value: u32
+    } $ {
+        public
+    }
+
+    drops_bits(work: Work::Tables, operation: Program::Operation) = bool {
+        when operation.width {
+            1..2 -> none
+            _ -> ret false
+        }
+
+        value = work.program.operations[operation.first]
+        by = work.program.operations[Shape::source(work, operation.second)]
+        factor = Wide::power_of_two(clamp(by.high, u32))
+        most = Wide::multiply(Program::high_of(value), factor)
+        least = Wide::multiply(Program::low_of(value), factor)
+
+        fits = (Wide::is_at_most(most, Program::high_of(operation)) and
+            Wide::is_at_most(Program::low_of(operation), least))
+
+        not fits
+    } $ {
+        public
+    }
+
+    is_cut(operation: Program::Operation) = bool {
+        operation.third == 1 and operation.width < 4
+    } $ {
+        public
+    }
+
+    shifted(work: Work::Tables, operation: Program::Operation) = Maybe<Shifted> {
+        when Fields::rotation(work, operation) {
+            Some(turn) -> ret when turn.by {
+                0 -> Nothing
+                by -> Some(Shifted { kind = RotateShift, by = by, value = turn.value })
+            }
+            Nothing -> none
+        }
+
+        by = when Operands::number_of(work, operation.second) {
+            Some(number) -> number
+            Nothing -> ret Nothing
+        }
+
+        kind: Encoder::ShiftKind = when operation.kind {
+            ShiftRight -> RightShift
+            ShiftRightSigned -> SignedShift
+            _ -> LeftShift
+        }
+
+        count = when operation.kind {
+            Multiply -> when is_cut(operation) {
+                true -> 32
+                false -> Immediates::power_of(by)
+            }
+            ShiftLeft -> when drops_bits(work, operation) {
+                true -> 32
+                false -> by
+            }
+            ShiftRight -> by
+            ShiftRightSigned -> by
+            _ -> 32
+        }
+
+        when count {
+            1..31 -> Some(Shifted { kind = kind, by = count, value = operation.first })
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    is_turned(work: Work::Tables, held: Program::Operation) = bool {
+        when Operands::number_of(work, held.second) {
+            Some(value) -> held.kind == XorBits and value == 0xFFFF_FFFF
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    is_shifted(work: Work::Tables, operation: Program::Operation) = bool {
+        when shifted(work, operation) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    swaps(kind: Program::OperationKind) = bool {
+        when kind {
+            Add -> true
+            Multiply -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            AddCarry -> true
+            MultiplyHigh -> true
+            MultiplyHighSigned -> true
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    compared_number(work: Work::Tables, held: Program::Operation) = Maybe<u32> {
+        when Operands::number_of(work, held.second) {
+            Some(value) -> Some(value +% wrap(held.constant, u32))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    high_product(work: Work::Tables, product: u32) = u32 {
+        held = work.program.operations[product]
+        upper = work.program.operations[held.next]
+        is_high = upper.kind == MultiplyHigh or upper.kind == MultiplyHighSigned
+
+        when held.kind == Multiply and is_high and upper.third == product {
+            true -> held.next
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    has_same_factors(work: Work::Tables, one: u32, two: u32) = bool {
+        left = work.program.operations[one]
+        right = work.program.operations[two]
+
+        (Shape::source(work, left.first) == Shape::source(work, right.first) and
+            Shape::source(work, left.second) == Shape::source(work, right.second))
+    } $ {
+        public
+    }
+
+    ordered(work: Work::Tables, operation: Program::Operation) = (u32, u32) {
+        first = Shape::source(work, operation.first)
+        second = Shape::source(work, operation.second)
+        one_fixed = work.program.operations[first].kind == Constant
+        two_fixed = work.program.operations[second].kind == Constant
+        one_joined = Shape::role_of(work, first) == Joined
+        two_joined = Shape::role_of(work, second) == Joined
+        is_field = operation.kind == AndBits and two_fixed
+        is_turned = one_joined and not two_joined and not is_field
+        is_better = (one_fixed and not two_fixed) or is_turned
+
+        when is_better and swaps(operation.kind) {
+            true -> (second, first)
+            false -> (first, second)
+        }
+    } $ {
+        public
+    }
+
+    fits_logic(kind: Program::OperationKind, value: u32) = bool {
+        when kind {
+            AndBits -> {
+                fits = Immediates::fits(value) or Immediates::fits(Immediates::opposite(value))
+                fits or Immediates::low_bits(value) > 0
+            }
+            OrBits -> Immediates::fits(value) or Immediates::fits(Immediates::opposite(value))
+            _ -> Immediates::fits(value) or value == 0xFFFF_FFFF
+        }
+    } $ {
+        public
+    }
+
+    fits_second(kind: Program::OperationKind, value: u32) = bool {
+        when kind {
+            Add -> Immediates::fits_sum(value)
+            Subtract -> Immediates::fits_sum(value)
+            AndBits -> fits_logic(kind, value)
+            OrBits -> fits_logic(kind, value)
+            XorBits -> fits_logic(kind, value)
+            ShiftLeft -> true
+            ShiftRight -> true
+            ShiftRightSigned -> true
+            Compare -> Immediates::fits_compare(value)
+            AddCarry -> Immediates::fits(value)
+            SubtractBorrow -> Immediates::fits(value)
+            CompareWide -> Immediates::fits(value)
+            FloatCompare -> value == 0
+            Multiply -> Immediates::power_of(value) < 32
+            DivideUnsigned -> Immediates::power_of(value) < 32
+            RemainderUnsigned -> {
+                power = Immediates::power_of(value)
+                power < 32 and fits_logic(AndBits, value -% 1)
+            }
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    is_low_half(work: Work::Tables, number: u32) = bool {
+        next = work.program.operations[number].next
+        held = work.program.operations[next]
+        is_user = held.kind == AddCarry or held.kind == SubtractBorrow
+
+        is_user and held.third == number and Shape::role_of(work, next) == Plain
+    } $ {
+        public
+    }
+
+    mirrored(condition: Program::Condition) = Program::Condition {
+        when condition {
+            Equal -> Equal
+            NotEqual -> NotEqual
+            Below -> Above
+            BelowOrEqual -> AboveOrEqual
+            Above -> Below
+            AboveOrEqual -> BelowOrEqual
+            Less -> Greater
+            LessOrEqual -> GreaterOrEqual
+            Greater -> Less
+            GreaterOrEqual -> LessOrEqual
+        }
+    } $ {
+        public
+    }
+
+    zero_equality(work: Work::Tables, held: Program::Operation) = Maybe<bool> {
+        value = when compared_number(work, held) {
+            Some(number) -> number
+            Nothing -> ret Nothing
+        }
+
+        when (held.condition, value) {
+            (Equal, 0) -> Some(true)
+            (NotEqual, 0) -> Some(false)
+            (BelowOrEqual, 0) -> Some(true)
+            (Above, 0) -> Some(false)
+            (Below, 1) -> Some(true)
+            (AboveOrEqual, 1) -> Some(false)
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    faces_other_way(work: Work::Tables, operation: Program::Operation) = bool {
+        first = Shape::source(work, operation.first)
+        second = Shape::source(work, operation.second)
+        one = work.program.operations[first].kind == Constant
+        two = work.program.operations[second].kind == Constant
+
+        one and not two
+    } $ {
+        public
+    }
+}

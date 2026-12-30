@@ -1,0 +1,291 @@
+@module """
+Seals messages between two boards with a secret, against readers, forgers and repeats (AEAD).
+"""
+module Link::Seal {
+    use Crypto::Counters
+    use Crypto::HKDF
+    use Crypto::Random
+    use Crypto::Secrets
+    use Link
+    use Link::Seal::Envelope
+    use Link::Seal::Keys
+    use Link::Seal::Meeting
+    use Link::Seal::Opening
+    use Link::Seal::Sealing
+    use Link::Seal::Starts
+    use Time
+
+    @doc """
+    Takes another number whenever the bytes on the line change, so that two versions never share a
+    key.
+    """
+    purpose: text = "Alph seal 2"
+
+    @type """
+    What tells one start of a board from every other one. It serves one session.
+    """
+    type Start: record {
+        mark: [u8; 16]
+    } $ {
+        public
+        sealed
+        linear
+    }
+
+    @type """
+    One end of a sealed talk, with its keys. A copy would use its numbers again, so it has one
+    owner. refused counts messages that were not genuine.
+    """
+    type Session: record {
+        root: HKDF::Root
+        board: Link::Board
+        other_board: Link::Board
+        sender: Keys::Sender
+        taker: Keys::Taker
+        talk: Meeting::Talk
+        greeted_at: Time::Moment
+        refused: u32
+    } $ {
+        public
+        sealed
+        linear
+        release close
+    }
+
+    @type """
+    NotMet means that the other board could not open the message yet. NoNumber means that this start
+    has sealed 4,294,967,295 messages, and a new session has to begin.
+    """
+    type Outcome: choice -> u8 {
+        Sealed
+        NotMet
+        NoRoom
+        NoNumber
+    } $ {
+        public
+    }
+
+    @type """
+    Message and Update leave the message without its seal. Refused means that it was false, damaged
+    or old, and leaves it empty.
+    """
+    type Content: choice -> u8 {
+        Message
+        Update
+        Greeting
+        Refused
+    } $ {
+        public
+    }
+
+    @doc """
+    The milliseconds before a board asks again when they have not met or a message was refused. So
+    many false messages bring one greeting.
+    """
+    patience: Time::Span = 10_000 $ {
+        public
+    }
+
+    @function """
+    Draws the mark of a start. Gives Nothing when the source needs a new seed first.
+    """
+    draw(change source: Random::Source) = Maybe<Start> {
+        when Starts::draw_mark(source) {
+            Some(mark) -> Some(Start { mark = mark })
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Draws a mark from random bytes and a stored counter together. It repeats only when the noise
+    repeats and the counter is lost as well.
+    """
+    draw_counted(change source: Random::Source, take number: Counters::Number) = Maybe<Start> {
+        when Starts::draw_counted_mark(source, Counters::spend(number)) {
+            Some(mark) -> Some(Start { mark = mark })
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a mark from a stored counter, on a board with no source of random bytes. A spare board, or
+    one that lost its counter, needs another secret, because it would use the old numbers again.
+    """
+    count(take number: Counters::Number) = Start {
+        Start { mark = Starts::make_counted_mark(Counters::spend(number)) }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a start and gives its mark, for a talk between more than two boards.
+    """
+    find_mark(take start: Start) = [u8; 16] {
+        Start { mark } = start
+
+        mark
+    } $ {
+        public
+    }
+
+    @function """
+    Call it in on start, which runs again after a fault, with a new start each time. Gives Nothing
+    when both boards have one number.
+    """
+    begin(
+        root: HKDF::Root,
+        board: Link::Board,
+        other_board: Link::Board,
+        take start: Start,
+        now: Time::Moment,
+    ) = Maybe<Session> {
+        mark = find_mark(start)
+
+        when board == other_board {
+            true -> ret Nothing
+            false -> none
+        }
+
+        var bytes: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        HKDF::expand(root, purpose, bytes.items)
+        own_root = HKDF::make_root(bytes.items)
+        own_key = Keys::make_key(own_root, board, other_board, mark)
+        nobodys_key = Keys::make_key(own_root, other_board, board, Meeting::nobody.mark)
+
+        Some(Session {
+            root = own_root,
+            board = board,
+            other_board = other_board,
+            sender = Keys::make_sender(own_key, mark),
+            taker = Keys::make_taker(nobodys_key),
+            talk = Meeting::no_talk,
+            greeted_at = now,
+            refused = 0,
+        })
+    } $ {
+        public
+    }
+
+    @function """
+    Erases the keys of a session that is over.
+    """
+    close(take session: Session) = none {
+        HKDF::forget(session.root)
+        Keys::forget_sender(session.sender)
+
+        Keys::forget_taker(session.taker)
+    } $ {
+        public
+    }
+
+    @function """
+    Call it each time the link has opened. Messages that were sealed before are refused.
+    """
+    renew(change session: Session) = none {
+        Meeting::renew(session.talk)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether messages can be sealed for the other board. They are refused when an attacker has
+    played an old question, until the boards have greeted again.
+    """
+    is_met(session: Session) = bool {
+        Meeting::may_seal(session.talk)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether greet has something to do.
+    """
+    needs_greeting(session: Session, now: Time::Moment) = bool {
+        is_unsure = session.talk.was_refused or not session.talk.is_met
+        is_time = Time::is_over(session.greeted_at, now, patience)
+
+        session.talk.owes_greeting or (is_unsure and is_time)
+    } $ {
+        public
+    }
+
+    @function """
+    How long needs_greeting stays false when no message comes.
+    """
+    find_sleep_time(session: Session, now: Time::Moment) = Time::Span {
+        when (session.talk.owes_greeting, session.talk.is_met and not session.talk.was_refused) {
+            (true, _) -> 0
+            (false, false) -> Time::count_left(session.greeted_at, now, patience)
+            (false, true) -> Time::Span::high
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    The rooms that hold a greeting.
+    """
+    type Room: usize ? Envelope::greeting_size..0x4000_0000
+
+    accept_room(room: Room) = none -> none
+
+    @function """
+    Makes a message the greeting of this board, for Link::send. The build stops when the message has
+    less room than 41 bytes.
+    """
+    greet(change session: Session, now: Time::Moment, change message: Bounded<u8, room>) = Outcome {
+        accept_room(room)
+        session.greeted_at = now
+
+        Sealing::seal_greeting(session.sender, session.talk, message)
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a message in place for Link::send, and makes it 21 bytes longer. Send the messages in the
+    order of sealing.
+    """
+    seal(change session: Session, change message: Bounded<u8, room>) = Outcome {
+        kind: Envelope::Kind = IsMessage
+
+        Sealing::seal_message(session.sender, session.talk, message, kind)
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a message in place for Link::update, and makes it 21 bytes longer.
+    """
+    seal_update(change session: Session, change message: Bounded<u8, room>) = Outcome {
+        kind: Envelope::Kind = IsUpdate
+
+        Sealing::seal_message(session.sender, session.talk, message, kind)
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a sealed message in place and says what it was.
+    """
+    open(change session: Session, change message: Bounded<u8, room>) = Content {
+        content = Opening::open(session, message)
+
+        when content {
+            Refused -> {
+                session.refused = session.refused +| 1
+                session.talk.was_refused = true
+                Bounded::clear(message)
+            }
+            _ -> none
+        }
+
+        content
+    } $ {
+        public
+    }
+}

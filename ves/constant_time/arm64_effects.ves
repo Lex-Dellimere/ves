@@ -1,0 +1,314 @@
+module ConstantTime::Arm64Effects {
+    use ConstantTime::Arm64Lanes
+    use ConstantTime::Effects
+    use Figures::Counting::Steps
+    use Work
+
+    stack: u32 = 31
+
+    link: u32 = 30
+
+    bit(register: u32) = u64 {
+        when register {
+            31 -> 0
+            _ -> Effects::bit(register)
+        }
+    }
+
+    stack_or(register: u32) = u64 -> Effects::bit(register)
+
+    signed(value: u32, sign: u32) = u32 -> (value ^ sign) -% sign
+
+    read(work: Work::Tables, at: u32) = Effects::Effect {
+        code = Steps::word_at(work, at)
+
+        when (code >> 25) & 15 {
+            8..9 -> with_number(code)
+            10..11 -> jump(code)
+            4 -> memory(code)
+            6 -> memory(code)
+            12 -> memory(code)
+            14 -> memory(code)
+            5 -> between(code)
+            13 -> between(code)
+            7 -> vectors(code)
+            15 -> vectors(code)
+            _ -> Effects::unread()
+        }
+    } $ {
+        public
+    }
+
+    flags_if(code: u32) = u64 {
+        when code & 0x2000_0000 {
+            0 -> 0
+            _ -> Effects::flags
+        }
+    }
+
+    with_number(code: u32) = Effects::Effect {
+        to = code & 31
+        from = (code >> 5) & 31
+        action = (code >> 29) & 3
+
+        when (code >> 23) & 7 {
+            0..1 -> Effects::gives_fixed(bit(to))
+            2..3 -> {
+                flags_too = flags_if(code)
+
+                gives = when flags_too {
+                    0 -> stack_or(to)
+                    _ -> bit(to) | flags_too
+                }
+
+                Effects::moves(stack_or(from), gives)
+            }
+            4 -> when action {
+                3 -> Effects::moves(bit(from), bit(to) | Effects::flags)
+                _ -> Effects::moves(bit(from), stack_or(to))
+            }
+            5 -> when action {
+                3 -> Effects::moves(bit(to), bit(to))
+                _ -> Effects::gives_fixed(bit(to))
+            }
+            6 -> when action {
+                1 -> Effects::moves(bit(from) | bit(to), bit(to))
+                _ -> Effects::moves(bit(from), bit(to))
+            }
+            _ -> Effects::moves(bit(from) | bit((code >> 16) & 31), bit(to))
+        }
+    }
+
+    jump(code: u32) = Effects::Effect {
+        when code >> 24 {
+            0x54 -> Effects::tests(Effects::flags)
+            0x34..0x37 -> Effects::tests(bit(code & 31))
+            0xB4..0xB7 -> Effects::tests(bit(code & 31))
+            0x14..0x17 -> Effects::nothing
+            0x94..0x97 -> Effects::gives_fixed(bit(link))
+            0xD6 -> {
+                var effect: Effects::Effect = Effects::nothing
+                effect.address = bit((code >> 5) & 31)
+                effect
+            }
+            0xD4 -> Effects::nothing
+            0xD5 -> when code & 0x20_0000 {
+                0 -> Effects::nothing
+                _ -> Effects::gives_fixed(bit(code & 31))
+            }
+            _ -> Effects::unread()
+        }
+    }
+
+    memory(code: u32) = Effects::Effect {
+        when (code >> 27) & 7 {
+            1 -> alone(code)
+            3 -> Effects::gives_fixed(bit(code & 31))
+            5 -> pair(code)
+            7 -> one(code)
+            _ -> Effects::unread()
+        }
+    }
+
+    alone(code: u32) = Effects::Effect {
+        is_load = (code & 0x40_0000) != 0
+        held = bit(code & 31)
+        state = bit((code >> 16) & 31)
+
+        var effect: Effects::Effect = when is_load {
+            true -> Effects::moves(0, held)
+            false -> Effects::moves(held, state)
+        }
+
+        effect.address = stack_or((code >> 5) & 31)
+
+        effect.access = when is_load {
+            true -> Loads
+            false -> Stores
+        }
+
+        effect
+    }
+
+    pair(code: u32) = Effects::Effect {
+        one = code & 31
+        other = (code >> 10) & 31
+        base = (code >> 5) & 31
+        is_vector = (code & 0x400_0000) != 0
+        is_load = (code & 0x40_0000) != 0
+
+        size: u32 = when (is_vector, code >> 30) {
+            (true, 2) -> 16
+            (true, 1) -> 8
+            (false, 2) -> 8
+            _ -> 4
+        }
+
+        goes_after = ((code >> 23) & 3) == 1
+
+        distance: u32 = when goes_after {
+            true -> 0
+            false -> signed((code >> 15) & 127, 64) *% size
+        }
+
+        var effect: Effects::Effect = Effects::reaches(is_load, 0, base, distance, size)
+
+        (first_half, second_half) = when is_vector {
+            true -> (Arm64Lanes::vector(one), Arm64Lanes::vector(other))
+            false -> (bit(one), bit(other))
+        }
+
+        when is_load {
+            true -> effect.writes = first_half | second_half
+            false -> effect.reads = first_half | second_half
+        }
+
+        effect.first_half = first_half
+        effect.second_half = second_half
+        effect.is_pair = true
+
+        effect
+    }
+
+    one(code: u32) = Effects::Effect {
+        register = code & 31
+        base = (code >> 5) & 31
+        is_vector = (code & 0x400_0000) != 0
+        kind = (code >> 22) & 3
+        size = code >> 30
+
+        shift: u32 = when is_vector and kind >= 2 {
+            true -> 4
+            false -> size
+        }
+
+        is_load = when is_vector {
+            true -> (kind & 1) != 0
+            false -> kind != 0
+        }
+
+        width: u32 = 1 << shift as Shift
+        has_number = (code & 0x100_0000) != 0
+        has_register = (code & 0x20_0000) != 0
+        goes_after = ((code >> 10) & 3) == 1
+
+        distance: u32 = when (has_number, goes_after) {
+            (true, _) -> ((code >> 10) & 0xFFF) *% width
+            (false, true) -> 0
+            (false, false) -> signed((code >> 12) & 0x1FF, 0x100)
+        }
+
+        var effect: Effects::Effect = Effects::reaches(is_load, 0, base, distance, width)
+
+        named = when is_vector {
+            true -> Arm64Lanes::vector(register)
+            false -> bit(register)
+        }
+
+        when is_load {
+            true -> effect.writes = named
+            false -> effect.reads = named
+        }
+
+        when has_register and not has_number {
+            true -> {
+                effect.address = effect.address | bit((code >> 16) & 31)
+                effect.is_exact = false
+            }
+            false -> none
+        }
+
+        effect
+    }
+
+    type Shift: u32 ? 0..4
+
+    between(code: u32) = Effects::Effect {
+        to = bit(code & 31)
+        first = bit((code >> 5) & 31)
+        second = bit((code >> 16) & 31)
+        both = first | second
+
+        when (code >> 24) & 31 {
+            10 -> logic(code, to, first, second)
+            11 -> {
+                cancels = first == second and (code & 0x4000_0000) != 0 and (code & 0xFC00) == 0
+
+                when cancels {
+                    true -> Effects::gives_fixed(to | flags_if(code))
+                    false -> sum(code, to, both)
+                }
+            }
+            26 -> choose_or_divide(code, to, first, second)
+            27 -> Effects::moves(both | bit((code >> 10) & 31), to)
+            _ -> Effects::unread()
+        }
+    }
+
+    sum(code: u32, to: u64, both: u64) = Effects::Effect {
+        is_extended = (code & 0x20_0000) != 0
+
+        from_stack: u64 = when is_extended {
+            true -> stack_or((code >> 5) & 31)
+            false -> 0
+        }
+
+        flags_too = flags_if(code)
+
+        gives = when is_extended and flags_too == 0 {
+            true -> stack_or(code & 31)
+            false -> to | flags_too
+        }
+
+        Effects::moves(both | from_stack, gives)
+    }
+
+    logic(code: u32, to: u64, first: u64, second: u64) = Effects::Effect {
+        action = (code >> 29) & 3
+        cancels = action == 2 and first == second and (code & 0x20_FC00) == 0
+
+        when (action, cancels) {
+            (2, true) -> Effects::gives_fixed(to)
+            (3, _) -> Effects::moves(first | second, to | Effects::flags)
+            _ -> Effects::moves(first | second, to)
+        }
+    }
+
+    choose_or_divide(code: u32, to: u64, first: u64, second: u64) = Effects::Effect {
+        when (code >> 21) & 7 {
+            0 -> Effects::moves(first | second | Effects::flags, to | flags_if(code))
+            2 -> {
+                tested = when code & 0x800 {
+                    0 -> first | second
+                    _ -> first
+                }
+
+                Effects::moves(tested | Effects::flags, Effects::flags)
+            }
+            4 -> Effects::moves(first | second | Effects::flags, to)
+            6 -> when (code >> 30) & 1 {
+                0 -> when (code >> 10) & 63 {
+                    2..3 -> Effects::works(Divides, first | second, to)
+                    _ -> Effects::moves(first | second, to)
+                }
+                _ -> Effects::moves(first, to)
+            }
+            _ -> Effects::unread()
+        }
+    }
+
+    vectors(code: u32) = Effects::Effect {
+        when Arm64Lanes::knows(code) {
+            true -> ret Arm64Lanes::read(code)
+            false -> none
+        }
+
+        to = code & 31
+        from = (code >> 5) & 31
+        second = Arm64Lanes::vector((code >> 16) & 31)
+        reads = Arm64Lanes::vector(from) | bit(from) | second
+        gives = Arm64Lanes::vector(to) | bit(to) | Effects::flags
+
+        Effects::works(CountsInFloats, reads | Arm64Lanes::vector(to), gives)
+    }
+}

@@ -1,0 +1,692 @@
+module Check::Typing::Fitting {
+    use Base::Wide
+    use Check::Memory::Ages
+    use Check::Memory::Buffers
+    use Check::Layouts::ChipAddresses
+    use Check::Evaluation::Constants
+    use Check::Reactions::Elapsed
+    use Check::Ownership::Endings
+    use Check::Evaluation::FloatTerms
+    use Check::Helps::MemoryHelps
+    use Check::Typing::Mismatches
+    use Check::Looping::Places
+    use Check::Memory::Regions
+    use Check::Contracts::Rules
+    use Check::Naming::Sealing
+    use Check::States::States
+    use Check::Evaluation::Terms
+    use Check::Typing::TooLarge
+    use Check::Typing::TypeNames
+    use Check::Typing::Types
+    use Check::Typing::Units
+    use Check::Layouts::WholeRegisters
+    use Diagnostics::Fixes
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Prove::Facts
+    use Prove::Forms
+    use Prove::Solver
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    register_address(change work: Work::Tables, term: Terms::Term) = Terms::Term {
+        address = Places::address_of(work, term)
+        var given: Terms::Term = Terms::value_of(term.kind, address)
+        given.node = term.node
+        given.local = Endings::held_part(work, term)
+        given.is_item = term.is_item
+
+        given
+    }
+
+    loaded(change work: Work::Tables, term: Terms::Term) = Terms::Term {
+        entry = work.types.list[term.kind]
+
+        when WholeRegisters::is_register(work, term) {
+            true -> ret register_address(work, term)
+            false -> none
+        }
+
+        is_kept = term.form == PlaceTerm or term.form == FieldTerm
+
+        when is_kept and entry.scalar {
+            true -> {
+                outer = work.building.node
+
+                work.building.node = when term.node {
+                    0 -> outer
+                    _ -> term.node
+                }
+
+                value = Places::load(work, term)
+                work.building.node = outer
+                var number: Terms::Term = Terms::value_of(term.kind, value)
+                number.scale = entry.scale
+                number.node = term.node
+                number.local = Endings::held_part(work, term)
+                number.is_item = term.is_item
+                number
+            }
+            false -> term
+        }
+    } $ {
+        public
+    }
+
+    lies_in(change work: Work::Tables, value: u32, low: Wide::Wide, high: Wide::Wide) = bool {
+        above = Wide::is_at_most(low, Builder::low(work, value))
+        below = Wide::is_at_most(Builder::high(work, value), high)
+
+        when (above, below) {
+            (true, true) -> true
+            (true, false) -> proves(work, value, high, false)
+            (false, true) -> proves(work, value, low, true)
+            (false, false) -> {
+                over = proves(work, value, low, true)
+                over and proves(work, value, high, false)
+            }
+        }
+    } $ {
+        public
+    }
+
+    proves(change work: Work::Tables, value: u32, limit: Wide::Wide, is_low: bool) = bool {
+        form = Forms::bound(work, value, limit, is_low)
+
+        Solver::holds(work, form)
+    } $ {
+        public
+    }
+
+    fit(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        when given.form == BrokenTerm or kind == Types::broken or given.form == NeverTerm {
+            true -> ret given
+            false -> none
+        }
+
+        wanted = work.types.list[kind]
+
+        when kind == Types::nothing {
+            true -> ret Terms::nothing
+            false -> none
+        }
+
+        when wanted.fresh != 0 and not Ages::is_fresh(work, given, wanted.fresh) {
+            true -> {
+                Ages::refuse(work, node, wanted.fresh)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        when wanted.fresh != 0 and given.form == ValueTerm {
+            true -> {
+                spent = work.types.list[given.kind].fresh
+                Elapsed::note_use(work, given.value, spent, wanted.fresh, node)
+            }
+            false -> none
+        }
+
+        when wanted.form == ViewForm {
+            true -> ret fit_view(work, Buffers::opened(work, given), kind, node)
+            false -> none
+        }
+
+        earlier = work.building.node
+
+        work.building.node = when node {
+            0 -> earlier
+            _ -> node
+        }
+
+        term = loaded(work, given)
+        work.building.node = earlier
+        have = work.types.list[term.kind]
+        is_raw = wanted.form == AddressForm and have.form == ExactForm
+
+        when is_raw and Builder::is_constant(work, term.value) {
+            true -> ret raw_address(work, term, kind, node)
+            false -> none
+        }
+
+        when Types::is_number(work.types, kind) and Types::is_number(work.types, term.kind) {
+            true -> ret fit_number(work, term, kind, node)
+            false -> none
+        }
+
+        when not Units::agree(work, term.kind, kind, node) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        same_token = wanted.form != HandleForm or wanted.unit == 0 or wanted.unit == have.unit
+        same_kind = have.plain == wanted.plain or Types::is_built_on(work.types, term.kind, kind)
+        same = same_kind and same_token
+
+        when same and marks_fit(have.marks, wanted.marks) {
+            true -> {
+                when wanted.is_device {
+                    true -> States::keep(work, term, kind, node)
+                    false -> none
+                }
+
+                var result: Terms::Term = term
+                result.kind = kind
+                result
+            }
+            false -> {
+                wrong_type(work, term.kind, kind, node)
+                Terms::broken
+            }
+        }
+    } $ {
+        public
+    }
+
+    flow_marks(work: Work::Tables, kind: u32) = u8 {
+        entry = work.types.list[kind]
+
+        inner: u8 = when Types::is_list(work.types, kind) {
+            true -> work.types.list[entry.item].marks
+            false -> 0
+        }
+
+        (entry.marks | inner) & 3
+    } $ {
+        public
+    }
+
+    marks_fit(have: u8, wanted: u8) = bool {
+        flow: u8 = have & 3
+
+        (flow & (wanted & 3)) == flow
+    }
+
+    wrong_type(change work: Work::Tables, have: u32, wanted: u32, node: u32) = none {
+        Mismatches::wrong_type(work, have, wanted, node)
+    } $ {
+        public
+    }
+
+    raw_address(change work: Work::Tables, term: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        address = work.program.operations[term.value].constant
+
+        when Regions::holds(work, address) {
+            true -> none
+            false -> {
+                Report::start(work, 906, node)
+                Report::source(work, node)
+                Report::add(work, " lies in no region of build.ves and in no device of the target")
+
+                when ChipAddresses::explain(work, address) {
+                    true -> none
+                    false -> MemoryHelps::help_inside(work)
+                }
+
+                Report::finish(work)
+            }
+        }
+
+        Terms::value_of(kind, term.value)
+    }
+
+    fit_view(change work: Work::Tables, given: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        wanted = work.types.list[kind]
+        have = work.types.list[given.kind]
+        same_items = work.types.list[have.item].plain == work.types.list[wanted.item].plain
+        is_marked_right = marks_fit(flow_marks(work, given.kind), flow_marks(work, kind))
+
+        when same_items and not Units::agree(work, given.kind, kind, node) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        when same_items and not is_marked_right {
+            true -> {
+                _ = Mismatches::refuse_flow(work, given.kind, kind, node)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        when Types::is_list(work.types, given.kind) and same_items and have.count <= wanted.count {
+            true -> none
+            false -> {
+                wrong_type(work, given.kind, kind, node)
+
+                ret Terms::broken
+            }
+        }
+
+        view = when have.form {
+            ViewForm -> {
+                var same: Terms::Term = given
+                same.kind = kind
+                same
+            }
+            BoundedForm -> {
+                first = Types::items_offset(work.types, given.kind)
+                address = Builder::moved(work, given.value, given.offset +% first)
+                count = count_of(work, given)
+                Terms::viewed(kind, address, count, given)
+            }
+            _ -> {
+                address = Places::address_of(work, given)
+                count = Builder::number(work, have.count)
+                Terms::viewed(kind, address, count, given)
+            }
+        }
+
+        when wanted.rule {
+            0 -> none
+            _ -> Rules::test_term(work, view, kind, node)
+        }
+
+        view
+    }
+
+    count_of(change work: Work::Tables, list: Terms::Term) = u32 {
+        entry = work.types.list[list.kind]
+
+        when entry.form {
+            ViewForm -> list.count
+            BoundedForm -> {
+                count = Places::load(work, Places::part(list, Types::size_type, 0))
+                most = Wide::from_unsigned(entry.count)
+                narrow = Builder::narrowed(work, count, Wide::zero, most)
+                remember(work, count, narrow)
+                narrow
+            }
+            _ -> Builder::number(work, entry.count)
+        }
+    } $ {
+        public
+    }
+
+    remember(change work: Work::Tables, value: u32, narrow: u32) = none {
+        for index in 0..(length(work.loads) - 1) {
+            when work.loads[index].value == value {
+                true -> work.loads[index].value = narrow
+                false -> none
+            }
+        }
+    }
+
+    shown_kind(work: Work::Tables, term: Terms::Term) = u32 {
+        is_open = work.types.list[term.kind].form == ExactForm
+
+        when is_open and FloatTerms::is_float(term) {
+            true -> Types::float_kind(term.scale)
+            false -> term.kind
+        }
+    }
+
+    fit_number(change work: Work::Tables, term: Terms::Term, kind: u32, node: u32) = Terms::Term {
+        wanted = work.types.list[kind]
+        have = work.types.list[term.kind]
+
+        when term.kind == kind {
+            true -> ret term
+            false -> none
+        }
+
+        when marks_fit(have.marks, wanted.marks) and units_fit(work, term, have, wanted) {
+            true -> none
+            false -> {
+                wrong_type(work, shown_kind(work, term), kind, node)
+
+                ret Terms::broken
+            }
+        }
+
+        when wanted.form == ExactForm {
+            true -> ret term
+            false -> none
+        }
+
+        when wanted.is_sealed and have.plain != wanted.plain {
+            true -> when Sealing::may_build(work, kind, node) {
+                true -> none
+                false -> ret Terms::broken
+            }
+            false -> none
+        }
+
+        when wraps_early(work, term, wanted, node) {
+            true -> {
+                refuse_early_wrap(work, term, kind, node)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        when float_fits(work, term, wanted) {
+            true -> none
+            false -> {
+                wrong_type(work, shown_kind(work, term), kind, node)
+
+                ret Terms::broken
+            }
+        }
+
+        when term.scale > wanted.scale {
+            true -> {
+                loses_digits(work, term, kind, node)
+
+                ret Terms::broken
+            }
+            false -> none
+        }
+
+        value = rescale(work, term.value, term.scale, wanted.scale)
+
+        when lies_in(work, value, wanted.low, wanted.high) {
+            true -> {
+                narrow = Builder::narrowed(work, value, wanted.low, wanted.high)
+                keep_rule(work, narrow, kind, node)
+                var result: Terms::Term = Terms::value_of(kind, narrow)
+                result.scale = wanted.scale
+                result.local = term.local
+                result
+            }
+            false -> {
+                var scaled: Terms::Term = term
+                scaled.value = value
+                scaled.scale = wanted.scale
+                may_not_fit(work, scaled, kind, node)
+                Terms::broken
+            }
+        }
+    }
+
+    bare_node(work: Work::Tables, node: u32) = u32 {
+        for _ in 1..64, reduce at: u32 = node {
+            item = work.tree.nodes[at]
+
+            when item.kind {
+                GroupNode -> item.first
+                _ -> ret at
+            }
+        }
+    } $ {
+        public
+    }
+
+    wraps_early(work: Work::Tables, term: Terms::Term, wanted: Types::Entry, node: u32) = bool {
+        have = work.types.list[term.kind]
+        item = work.tree.nodes[bare_node(work, node)]
+        is_whole = have.form == IntegerForm and wanted.form == IntegerForm
+
+        has_more_room = (wanted.bits > have.bits or
+            (not Types::fills_its_bits(have) and Wide::is_less(have.high, wanted.high)))
+
+        item.kind == BinaryNode and term.wraps and is_whole and has_more_room
+    }
+
+    add_wrap_end(change work: Work::Tables, kind: u32) = none {
+        entry = work.types.list[kind]
+
+        when Types::fills_its_bits(entry) {
+            true -> {
+                Report::add(work, "at ")
+                Report::number(work, entry.bits)
+                Report::add(work, " bits")
+            }
+            false -> {
+                Report::add(work, "at the end of ")
+                TypeNames::add(work, kind)
+            }
+        }
+    } $ {
+        public
+    }
+
+    leftmost(work: Work::Tables, node: u32) = u32 {
+        for _ in 1..64, reduce at: u32 = node {
+            when work.tree.nodes[at].kind {
+                BinaryNode -> work.tree.nodes[at].first
+                _ -> ret at
+            }
+        }
+    }
+
+    full_mark(work: Work::Tables, item: Tree::Node) = u32 {
+        when work.tree.nodes[bare_node(work, item.first)].kind == BinaryNode {
+            true -> ret 0
+            false -> none
+        }
+
+        when item.word {
+            ^Words::mark_wrap_plus -> Words::mark_plus
+            ^Words::mark_wrap_star -> Words::mark_star
+            _ -> 0
+        }
+    }
+
+    help_late_wrap(change work: Work::Tables, kind: u32, node: u32, item: Tree::Node) = none {
+        first = leftmost(work, item.first)
+        Report::add(work, "help: the result wraps at the end of ")
+        TypeNames::add_with_article(work, kind)
+        Helps::next_line(work, 0)
+        Report::add(work, "(")
+        Report::source(work, first)
+        Report::add(work, " as ")
+        TypeNames::add_in_code(work, kind)
+        Report::add(work, ")")
+        Report::behind_part(work, bare_node(work, node), first)
+        Helps::close(work)
+    }
+
+    help_full(change work: Work::Tables, item: Tree::Node, word: u32) = none {
+        Helps::show(work, "nothing wraps, and every bit stays")
+        Report::whole_source(work, item.first)
+        Report::add(work, " ")
+        Report::word(work, word)
+        Report::add(work, " ")
+        Report::whole_source(work, item.second)
+        Helps::close(work)
+    }
+
+    help_narrow(change work: Work::Tables, kind: u32, node: u32, wrapped: u32) = none {
+        Report::add(work, "help: the wrap stays ")
+        add_wrap_end(work, wrapped)
+        Report::add(work, ", and the result is ")
+        TypeNames::add_with_article(work, kind)
+        Helps::next_line(work, 0)
+        Report::in_parentheses(work, node)
+        Report::add(work, " as ")
+        TypeNames::add_in_code(work, kind)
+        Helps::close(work)
+    }
+
+    refuse_early_wrap(change work: Work::Tables, term: Terms::Term, kind: u32, node: u32) = none {
+        item = work.tree.nodes[bare_node(work, node)]
+        Report::start(work, 507, node)
+        Report::source(work, node)
+        Report::add(work, " wraps ")
+        add_wrap_end(work, term.kind)
+        Report::add(work, " before it goes into ")
+        TypeNames::add(work, kind)
+        Report::end_title(work)
+        help_narrow(work, kind, node, term.kind)
+
+        when full_mark(work, item) {
+            0 -> help_late_wrap(work, kind, node, item)
+            mark -> help_full(work, item, mark)
+        }
+
+        Report::finish(work)
+    }
+
+    float_fits(work: Work::Tables, term: Terms::Term, wanted: Types::Entry) = bool {
+        when (FloatTerms::is_float(term), wanted.form == FloatForm) {
+            (true, true) -> term.scale <= wanted.scale
+            (true, false) -> false
+            (false, true) -> FloatTerms::is_known_whole(work, term)
+            (false, false) -> true
+        }
+    }
+
+    units_fit(
+        work: Work::Tables,
+        term: Terms::Term,
+        have: Types::Entry,
+        wanted: Types::Entry,
+    ) = bool {
+        same = have.unit == wanted.unit and have.state == wanted.state
+        is_literal = have.unit == 0 and have.state == 0 and Builder::is_constant(work, term.value)
+
+        same or is_literal
+    }
+
+    rescale(change work: Work::Tables, value: u32, from: u8, to: u8) = u32 {
+        when from == to {
+            true -> ret value
+            false -> none
+        }
+
+        when from > to {
+            true -> {
+                Report::simple(
+                    work,
+                    9002,
+                    work.building.node,
+                    "the compiler would drop digits of this number without a word",
+                )
+
+                ret value
+            }
+            false -> none
+        }
+
+        when Types::is_float_scale(to) {
+            true -> ret FloatTerms::rescale(work, value, from, to)
+            false -> none
+        }
+
+        is_nothing = (Wide::is_zero(Builder::low(work, value)) and
+            Wide::is_zero(Builder::high(work, value)))
+
+        when is_nothing {
+            true -> ret value
+            false -> none
+        }
+
+        factor = Wide::power_of_two((to - from) as u32)
+        low = Wide::multiply(Builder::low(work, value), factor)
+        high = Wide::multiply(Builder::high(work, value), factor)
+        times = Builder::constant(work, factor)
+
+        when Program::fits(low, high) {
+            true -> Builder::binary(work, Multiply, value, times, low, high)
+            false -> {
+                node = work.building.node
+                Report::simple(work, 501, node, "this needs more than 64 bits once it is scaled")
+                value
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep_rule(change work: Work::Tables, value: u32, kind: u32, node: u32) = none {
+        _ = for _ in 1..1_000_000, reduce at: u32 = kind {
+            entry = work.types.list[at]
+
+            when entry.rule {
+                0 -> none
+                _ -> Rules::test_value(work, value, at, node)
+            }
+
+            when entry.base == at {
+                true -> ret
+                false -> entry.base
+            }
+        }
+    } $ {
+        public
+    }
+
+    may_not_fit(change work: Work::Tables, term: Terms::Term, kind: u32, node: u32) = none {
+        TooLarge::refuse(work, term, kind, node)
+    } $ {
+        public
+    }
+
+    loses_digits(change work: Work::Tables, term: Terms::Term, kind: u32, node: u32) = none {
+        entry = work.types.list[kind]
+        Report::start(work, 501, node)
+        Report::source(work, node)
+        Report::add(work, " has ")
+        Report::number(work, term.scale)
+        Report::add(work, " digits after the point in base 2, and ")
+        TypeNames::add(work, kind)
+        Report::add(work, " keeps ")
+        Report::number(work, entry.scale)
+        Report::end_title(work)
+
+        when TypeNames::is_unnamed_range(work, kind) {
+            true -> TooLarge::help_name(work, kind, node, false)
+            false -> help_round(work, kind, node)
+        }
+
+        Report::finish(work)
+    }
+
+    help_round(change work: Work::Tables, kind: u32, node: u32) = none {
+        Report::add(work, "help: the nearest value that ")
+        TypeNames::add_with_article(work, kind)
+        Report::add(work, " has")
+        Helps::next_line(work, 0)
+        Report::add(work, "clamp(")
+        Report::whole_source(work, node)
+        Report::add(work, ", ")
+        TypeNames::add_code(work, kind)
+        Report::add(work, ")")
+        Helps::close(work)
+    }
+
+    add_clamp(change work: Work::Tables, node: u32, inner: u32, kind: u32) = none {
+        when TypeNames::is_unnamed_range(work, kind) {
+            true -> ret TooLarge::help_name(work, kind, inner, false)
+            false -> none
+        }
+
+        Report::add(work, "help: ")
+        Report::source(work, inner)
+        Report::add(work, " stops at the ends of ")
+        TypeNames::add_with_article(work, kind)
+        Helps::next_line(work, 0)
+        Fixes::start(work, Replaces, node)
+        Report::add(work, "clamp(")
+        Report::whole_source(work, inner)
+        Report::add(work, ", ")
+        TypeNames::add_in_code(work, kind)
+        Report::add(work, ")")
+        Fixes::finish(work)
+        Helps::close(work)
+    } $ {
+        public
+    }
+
+    first_number(work: Work::Tables, kind: u32) = Types::Entry {
+        _ = for _ in 1..1_000_000, reduce at: u32 = kind {
+            base = work.types.list[at].base
+
+            when base == at {
+                true -> ret work.types.list[at]
+                false -> base
+            }
+        }
+
+        work.types.list[kind]
+    } $ {
+        public
+    }
+}

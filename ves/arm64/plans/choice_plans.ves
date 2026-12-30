@@ -1,0 +1,170 @@
+module Arm64::Plans::ChoicePlans {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Immediates
+    use Arm64::Selection::Numbers
+    use Arm64::Selection::Operands
+    use Arm64::Plans::SecondOperands
+    use Arm64::Selection::State
+    use Arm64::Plans::TestPlans
+    use Arm64::Plans::Uses
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    type Changed: record {
+        kind: Encoder::Code
+        value: u32
+    }
+
+    plan(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        bits = Uses::needed_bits(work, number)
+        is_wide = bits > 32 and not Uses::fits_low(operation)
+        var plan: State::Plan = State::empty_plan
+        plan.form = ChooseOne
+        plan.is_wide = is_wide
+        plan.first = Shape::source(work, operation.first)
+        TestPlans::absorb(work, operation.first)
+
+        when between_numbers(work, operation, is_wide) {
+            Some(found) -> {
+                (code, second, third, swaps) = found
+                plan.code = Encoder::code(code, is_wide)
+                plan.condition = condition_of(swaps)
+                plan.second = Uses::need(work, second, 64)
+                plan.third = Uses::need(work, third, 64)
+                Uses::set_plan(work, number, plan)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        inner = min([bits, Encoder::width_of(is_wide)])
+
+        when changed_from(work, operation.third, number, inner) {
+            Some(found) -> {
+                finish_changed(work, number, plan, operation.second, operation.third, found, inner)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when changed_from(work, operation.second, number, inner) {
+            Some(found) -> {
+                plan.condition = TestPlans::not_equal
+                finish_changed(work, number, plan, operation.third, operation.second, found, inner)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        plan.code = Encoder::code(Choose, is_wide)
+        plan.second = Uses::need(work, operation.second, inner)
+        plan.third = Uses::need(work, operation.third, inner)
+        Uses::set_plan(work, number, plan)
+    } $ {
+        public
+    }
+
+    condition_of(swaps: bool) = u8 {
+        when swaps {
+            true -> TestPlans::not_equal
+            false -> TestPlans::equal
+        }
+    }
+
+    finish_changed(
+        change work: Work::Tables,
+        number: u32,
+        given: State::Plan,
+        kept: u32,
+        outer: u32,
+        found: Changed,
+        inner: u32,
+    ) = none {
+        var plan: State::Plan = given
+        plan.code = Encoder::code(found.kind, given.is_wide)
+        plan.third = Uses::need_inside(work, found.value, inner)
+        plan.second = Uses::need(work, kept, inner)
+        Uses::absorb(work, outer)
+        Uses::set_plan(work, number, plan)
+    }
+
+    changed_from(work: Work::Tables, operand: u32, user: u32, inner: u32) = Maybe<Changed> {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+
+        when Uses::may_absorb(work, value, user) and Uses::exact_bits(work, held) >= inner {
+            true -> none
+            false -> ret Nothing
+        }
+
+        (first, second) = SecondOperands::in_order(work, held)
+        mask = Immediates::ones(inner)
+        has_all = Uses::reads(work, first, inner) and Uses::reads(work, second, inner)
+
+        when has_all {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when (held.kind, Operands::number_of(work, second)) {
+            (Add, Some(number)) -> when number & mask {
+                1 -> Some(Changed { kind = ChooseNext, value = first })
+                _ -> Nothing
+            }
+            (XorBits, Some(number)) -> when (number & mask) == mask {
+                true -> Some(Changed { kind = ChooseNot, value = first })
+                false -> Nothing
+            }
+            (Subtract, _) -> when Operands::is_zero(work, held.first) {
+                true -> Some(Changed { kind = ChooseMinus, value = held.second })
+                false -> Nothing
+            }
+            _ -> Nothing
+        }
+    }
+
+    between_numbers(
+        work: Work::Tables,
+        operation: Program::Operation,
+        is_wide: bool,
+    ) = Maybe<(Encoder::Code, u32, u32, bool)> {
+        mask = Immediates::ones(Encoder::width_of(is_wide))
+
+        one = when Operands::number_of(work, operation.second) {
+            Some(number) -> number & mask
+            Nothing -> ret Nothing
+        }
+
+        two = when Operands::number_of(work, operation.third) {
+            Some(number) -> number & mask
+            Nothing -> ret Nothing
+        }
+
+        when relation(one, two, mask) {
+            Some(kind) -> ret Some((kind, operation.second, operation.second, false))
+            Nothing -> none
+        }
+
+        when relation(two, one, mask) {
+            Some(kind) -> Some((kind, operation.third, operation.third, true))
+            Nothing -> Nothing
+        }
+    }
+
+    relation(kept: u64, other: u64, mask: u64) = Maybe<Encoder::Code> {
+        is_next = ((kept +% 1) & mask) == other
+        is_opposite = (kept ^ mask) == other
+        is_minus = ((0 -% kept) & mask) == other
+
+        when (is_next, is_opposite, is_minus) {
+            (true, _, _) -> Some(ChooseNext)
+            (false, true, _) -> Some(ChooseNot)
+            (false, false, true) -> Some(ChooseMinus)
+            _ -> Nothing
+        }
+    }
+}

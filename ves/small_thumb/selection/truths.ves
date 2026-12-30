@@ -1,0 +1,345 @@
+module SmallThumb::Selection::Truths {
+    use IR::Builder
+    use IR::Program
+    use SmallThumb::Selection::Skips
+    use SmallThumb::Selection::Codes
+    use SmallThumb::Selection::Fits
+    use SmallThumb::Selection::Spares
+    use SmallThumb::Selection::Flags
+    use SmallThumb::Selection::Values
+    use Thumb::Selection::Patterns
+    use Work
+
+    type Sides: record {
+        first: u32
+        second: u32
+        condition: Program::Condition
+        has_number: bool
+        number: u32
+    }
+
+    sides_of(work: Work::Tables, held: Program::Operation) = Sides {
+        is_swapped = Patterns::faces_other_way(work, held)
+
+        var sides: Sides = when is_swapped {
+            true -> Sides {
+                first = held.second,
+                second = held.first,
+                condition = Patterns::mirrored(held.condition),
+                has_number = false,
+                number = 0,
+            }
+            false -> Sides {
+                first = held.first,
+                second = held.second,
+                condition = held.condition,
+                has_number = false,
+                number = 0,
+            }
+        }
+
+        when Values::number_of(work, sides.second) {
+            Some(number) -> {
+                value = number +% wrap(held.constant, u32)
+                (settled, settled_number) = Flags::settle_known(sides.condition, value)
+                sides.condition = settled
+                sides.number = settled_number
+                sides.has_number = true
+            }
+            Nothing -> none
+        }
+
+        sides
+    }
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.kind {
+            CompareWide -> write_wide(work, number, held)
+            _ -> write_word(work, number, held)
+        }
+    } $ {
+        public
+    }
+
+    write_word(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        sides = sides_of(work, held)
+
+        when sides.condition {
+            Equal -> write_equality(work, number, sides)
+            NotEqual -> write_equality(work, number, sides)
+            Below -> write_carry(work, number, sides, false)
+            AboveOrEqual -> write_carry(work, number, sides, true)
+            Above -> write_turned_carry(work, number, sides, false)
+            BelowOrEqual -> write_turned_carry(work, number, sides, true)
+            _ -> write_signed(work, number, held, sides)
+        }
+    }
+
+    difference(change work: Work::Tables, to: u8, sides: Sides) = none {
+        when sides.has_number and sides.number == 0 {
+            true -> {
+                Values::into(work, sides.first, to)
+
+                ret
+            }
+            false -> none
+        }
+
+        when sides.has_number and Fits::is_step(sides.number) {
+            true -> {
+                Values::into(work, sides.first, to)
+
+                when Fits::is_byte(sides.number) {
+                    true -> Codes::lower(work, to, sides.number)
+                    false -> Codes::raise(work, to, 0 -% sides.number)
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        one = Values::low(work, sides.first)
+        two = low_second(work, sides)
+        Codes::subtract(work, to, one, two)
+    }
+
+    write_equality(change work: Work::Tables, number: u32, sides: Sides) = none {
+        to = Values::target(work, number)
+        rest = Spares::next(work)
+        difference(work, to, sides)
+
+        when sides.condition {
+            Equal -> {
+                Codes::logic(work, Codes::negate_logic, rest, to)
+                Codes::logic(work, Codes::add_carry, to, rest)
+            }
+            _ -> {
+                Codes::subtract_few(work, rest, to, 1)
+                Codes::logic(work, Codes::subtract_carry, to, rest)
+            }
+        }
+
+        Values::keep(work, number, to)
+    }
+
+    from_carry(change work: Work::Tables, number: u32, is_turned: bool) = none {
+        to = Values::target(work, number)
+        Codes::logic(work, Codes::subtract_carry, to, to)
+
+        when is_turned {
+            true -> Codes::raise(work, to, 1)
+            false -> Codes::logic(work, Codes::negate_logic, to, to)
+        }
+
+        Values::keep(work, number, to)
+    }
+
+    low_second(change work: Work::Tables, sides: Sides) = u8 {
+        when sides.has_number {
+            true -> Flags::low_number(work, sides.second, sides.number)
+            false -> Values::low(work, sides.second)
+        }
+    }
+
+    write_carry(change work: Work::Tables, number: u32, sides: Sides, is_set: bool) = none {
+        compare_sides(work, sides, false)
+        from_carry(work, number, is_set)
+    }
+
+    compare_sides(change work: Work::Tables, sides: Sides, is_turned: bool) = none {
+        when sides.has_number and not is_turned {
+            true -> {
+                Flags::compare_number(work, (sides.first, sides.second), sides.number)
+
+                ret
+            }
+            false -> none
+        }
+
+        one = Values::any_register(work, sides.first)
+        two = second_register(work, sides)
+
+        when is_turned {
+            true -> Codes::compare(work, two, one)
+            false -> Codes::compare(work, one, two)
+        }
+    }
+
+    second_register(change work: Work::Tables, sides: Sides) = u8 {
+        when sides.has_number {
+            true -> Flags::compared_register(work, sides.second, sides.number)
+            false -> Values::low(work, sides.second)
+        }
+    }
+
+    write_turned_carry(change work: Work::Tables, number: u32, sides: Sides, is_set: bool) = none {
+        when sides.has_number and sides.number != 0xFFFF_FFFF {
+            true -> {
+                var next: Sides = sides
+                next.number = sides.number +% 1
+                compare_sides(work, next, false)
+                from_carry(work, number, not is_set)
+            }
+            false -> {
+                compare_sides(work, sides, true)
+                from_carry(work, number, is_set)
+            }
+        }
+    }
+
+    is_secret(work: Work::Tables, number: u32) = bool -> Builder::is_secret(work, number)
+
+    write_signed(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        sides: Sides,
+    ) = none {
+        is_nothing = sides.has_number and sides.number == 0
+
+        when (is_nothing, sides.condition) {
+            (true, Less) -> {
+                write_sign(work, number, sides, false)
+
+                ret
+            }
+            (true, GreaterOrEqual) -> {
+                write_sign(work, number, sides, true)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when is_secret(work, number) {
+            true -> write_evenly(work, number, sides)
+            false -> write_by_branch(work, number, held)
+        }
+    }
+
+    write_sign(change work: Work::Tables, number: u32, sides: Sides, is_turned: bool) = none {
+        from = Values::low(work, sides.first)
+        to = Values::target(work, number)
+
+        when is_turned {
+            true -> {
+                Codes::logic(work, Codes::not_logic, to, from)
+                Codes::shift(work, RightShift, to, to, 31)
+            }
+            false -> Codes::shift(work, RightShift, to, from, 31)
+        }
+
+        Values::keep(work, number, to)
+    }
+
+    write_by_branch(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        to = Spares::next(work)
+        Codes::set(work, to, 1)
+
+        code = when held.kind {
+            CompareWide -> Flags::compare_wide(work, held)
+            _ -> Flags::compare(work, held)
+        }
+
+        skip = Skips::open_skip(work, code)
+        Codes::set(work, to, 0)
+        Skips::close_skip(work, skip)
+        Values::keep(work, number, to)
+    }
+
+    write_evenly(change work: Work::Tables, number: u32, sides: Sides) = none {
+        left = Values::low(work, sides.first)
+        right = low_second(work, sides)
+
+        (one, two, is_turned) = when sides.condition {
+            GreaterOrEqual -> (left, right, false)
+            LessOrEqual -> (right, left, false)
+            Less -> (left, right, true)
+            _ -> (right, left, true)
+        }
+
+        sum = Spares::next(work)
+        more = Spares::next(work)
+        Codes::shift(work, SignedShift, sum, one, 31)
+        Codes::shift(work, RightShift, more, two, 31)
+        Codes::compare(work, one, two)
+        Codes::logic(work, Codes::add_carry, sum, more)
+
+        when is_turned {
+            true -> {
+                Codes::set(work, more, 1)
+                Codes::logic(work, Codes::xor_logic, sum, more)
+            }
+            false -> none
+        }
+
+        Values::keep(work, number, sum)
+    }
+
+    write_wide(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.condition {
+            Below -> {
+                _ = Flags::compare_wide(work, held)
+                from_carry(work, number, false)
+            }
+            AboveOrEqual -> {
+                _ = Flags::compare_wide(work, held)
+                from_carry(work, number, true)
+            }
+            Equal -> write_wide_equality(work, number, held)
+            NotEqual -> write_wide_equality(work, number, held)
+            _ -> when is_secret(work, number) {
+                true -> write_wide_evenly(work, number, held)
+                false -> write_by_branch(work, number, held)
+            }
+        }
+    }
+
+    write_wide_equality(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        rest = Flags::difference_wide(work, held)
+        more = Spares::next(work)
+
+        when held.condition {
+            Equal -> {
+                Codes::logic(work, Codes::negate_logic, more, rest)
+                Codes::logic(work, Codes::add_carry, rest, more)
+            }
+            _ -> {
+                Codes::subtract_few(work, more, rest, 1)
+                Codes::logic(work, Codes::subtract_carry, rest, more)
+            }
+        }
+
+        Values::keep(work, number, rest)
+    }
+
+    write_wide_evenly(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        is_set = when held.condition {
+            GreaterOrEqual -> true
+            Less -> false
+            _ -> {
+                work.thumb.failed = true
+                false
+            }
+        }
+
+        lower = work.program.operations[held.third]
+        rest = Spares::next(work)
+        high_second = Spares::next(work)
+        low_first = Values::any_register(work, lower.first)
+        low_second = Values::any_register(work, lower.second)
+        turn_sign(work, held.second, high_second)
+        turn_sign(work, held.first, rest)
+        Codes::compare(work, low_first, low_second)
+        Codes::logic(work, Codes::subtract_carry, rest, high_second)
+        from_carry(work, number, is_set)
+    }
+
+    turn_sign(change work: Work::Tables, operand: u32, to: u8) = none {
+        from = Values::low(work, operand)
+        Codes::set(work, to, 0x80)
+        Codes::shift(work, LeftShift, to, to, 24)
+        Codes::add(work, to, to, from)
+    }
+}

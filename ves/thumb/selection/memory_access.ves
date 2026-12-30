@@ -1,0 +1,336 @@
+module Thumb::Selection::MemoryAccess {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Frame
+    use Thumb::Selection::Numbers
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Thumb::Encoding::Registers
+    use Thumb::Selection::Sums
+    use Thumb::Encoding::UnitCodes
+    use Work
+
+    type Address: record {
+        base: u8
+        index: u8
+        scale: u32
+        distance: u32
+        has_index: bool
+    } $ {
+        public
+    }
+
+    type Place: record {
+        base: u8
+        distance: u32
+    } $ {
+        public
+    }
+
+    type Access: record {
+        width: u8
+        is_signed: bool
+        is_load: bool
+    } $ {
+        public
+    }
+
+    near(base: u8, distance: u32) = Address {
+        Address { base = base, index = 0, scale = 0, distance = distance, has_index = false }
+    } $ {
+        public
+    }
+
+    room_for_pushes: u32 = 64
+
+    place_of(change work: Work::Tables, operand: u32, distance: u32, size: u32) = Place {
+        held = Operands::inner(work, operand)
+
+        when held.kind {
+            FrameAddress -> {
+                slot = Frame::slot_distance(work, held.constant)
+                in_frame(work, slot +% distance, size)
+            }
+            _ -> Place { base = Operands::in_register(work, operand), distance = distance }
+        }
+    } $ {
+        public
+    }
+
+    in_frame(change work: Work::Tables, distance: u32, size: u32) = Place {
+        when distance +% size +% room_for_pushes <= 4096 {
+            true -> Place { base = Encoder::stack, distance = distance }
+            false -> {
+                register = Registers::spare(work)
+                Sums::add_number(work, register, Encoder::stack, distance +% work.thumb.pushed)
+                Place { base = register, distance = 0 }
+            }
+        }
+    }
+
+    based(change work: Work::Tables, operand: u32, distance: u32) = Address {
+        place = place_of(work, operand, distance, 4)
+
+        far_checked(work, place.base, place.distance)
+    }
+
+    is_just_below(base: u8, distance: u32) = bool -> 0 -% distance < 256 and base != Encoder::stack
+
+    far_checked(change work: Work::Tables, base: u8, distance: u32) = Address {
+        when distance < 4096 or is_just_below(base, distance) {
+            true -> near(base, distance)
+            false -> {
+                index = Registers::spare(work)
+                Numbers::load(work, index, distance)
+                Address { base = base, index = index, scale = 0, distance = 0, has_index = true }
+            }
+        }
+    }
+
+    address(change work: Work::Tables, operand: u32, distance: u32) = Address {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> none
+            _ -> ret based(work, value, distance)
+        }
+
+        sum = work.program.operations[value]
+
+        when Operands::number_of(work, sum.second) {
+            Some(more) -> ret based(work, sum.first, distance +% more)
+            Nothing -> none
+        }
+
+        base = Operands::in_register(work, sum.first)
+        right = Shape::source(work, sum.second)
+
+        (index_value, scale) = when Shape::role_of(work, right) {
+            Joined -> when Patterns::shifted(work, work.program.operations[right]) {
+                Some(shift) -> (shift.value, shift.by)
+                Nothing -> (right, 0)
+            }
+            _ -> (right, 0)
+        }
+
+        index = Operands::in_register(work, index_value)
+
+        when distance {
+            0 -> none
+            _ -> work.thumb.failed = true
+        }
+
+        Address { base = base, index = index, scale = scale, distance = 0, has_index = true }
+    } $ {
+        public
+    }
+
+    load(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        place = address(work, held.first, wrap(held.constant, u32))
+        spot = Frame::spot(work, number)
+        is_whole = held.second == 4 and not held.device
+
+        when is_whole and not spot.is_memory and moves_unit(work, true, spot.register, place) {
+            true -> ret
+            false -> none
+        }
+
+        to = Operands::target(work, number)
+
+        access = Access {
+            width = clamp(held.second, u8),
+            is_signed = held.negative,
+            is_load = true,
+        }
+
+        write(work, access, to, place)
+        Operands::keep(work, number, to)
+    } $ {
+        public
+    }
+
+    moves_unit(change work: Work::Tables, is_load: bool, register: u8, place: Address) = bool {
+        distance = when place.base == Encoder::stack {
+            true -> place.distance +% work.thumb.pushed
+            false -> place.distance
+        }
+
+        is_near = not place.has_index and UnitCodes::reaches(distance)
+
+        when is_near and UnitCodes::is_unit(register) {
+            true -> UnitCodes::memory(work, is_load, register, place.base, distance)
+            false -> ret false
+        }
+
+        true
+    }
+
+    store_from_unit(change work: Work::Tables, held: Program::Operation) = bool {
+        register = Operands::held_register(work, held.second)
+        is_whole = held.width == 4 and not held.device and register != Operands::nowhere
+
+        when is_whole and UnitCodes::is_unit(register) {
+            true -> none
+            false -> ret false
+        }
+
+        place = address(work, held.first, wrap(held.constant, u32))
+
+        when moves_unit(work, false, register, place) {
+            true -> ret true
+            false -> none
+        }
+
+        value = Operands::in_register(work, held.second)
+        access = Access { width = held.width, is_signed = false, is_load = false }
+        write(work, access, value, place)
+
+        true
+    }
+
+    store(change work: Work::Tables, held: Program::Operation) = none {
+        when store_from_unit(work, held) {
+            true -> ret
+            false -> none
+        }
+
+        value = Operands::in_register(work, held.second)
+        place = address(work, held.first, wrap(held.constant, u32))
+        access = Access { width = held.width, is_signed = false, is_load = false }
+        write(work, access, value, place)
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, access: Access, register: u8, place: Address) = none {
+        when place.has_index {
+            true -> write_indexed(work, access, register, place)
+            false -> {
+                near_place = Place { base = place.base, distance = place.distance }
+                write_near(work, access, register, near_place)
+            }
+        }
+    } $ {
+        public
+    }
+
+    long_start(access: Access) = u32 {
+        size: u32 = when access.width {
+            1 -> 0
+            2 -> 0x20
+            _ -> 0x40
+        }
+
+        load_bit: u32 = when access.is_load {
+            true -> 0x10
+            false -> 0
+        }
+
+        sign_bit: u32 = when access.is_signed and access.width < 4 {
+            true -> 0x100
+            false -> 0
+        }
+
+        0xF800 | size | load_bit | sign_bit
+    }
+
+    write_near(change work: Work::Tables, access: Access, register: u8, place: Place) = none {
+        load_bit: u32 = when access.is_load {
+            true -> 0x800
+            false -> 0
+        }
+
+        needs_sign = access.is_signed and access.width < 4
+
+        distance = when place.base == Encoder::stack {
+            true -> place.distance +% work.thumb.pushed
+            false -> place.distance
+        }
+
+        registers: u32 = ((place.base as u32) *% 8) | register
+        all_low = Encoder::is_low(register) and Encoder::is_low(place.base)
+
+        when access.width == 4 and place.base == Encoder::stack {
+            true -> {
+                when access.is_load {
+                    true -> Operands::load_stack(work, register, place.distance)
+                    false -> Operands::store_stack(work, register, place.distance)
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        when (all_low and not needs_sign, access.width) {
+            (true, 1) -> when distance < 32 {
+                true -> {
+                    Encoder::half(work, 0x7000 | load_bit | (distance *% 64) | registers)
+
+                    ret
+                }
+                false -> none
+            }
+            (true, 2) -> when distance < 64 and distance % 2 == 0 {
+                true -> {
+                    Encoder::half(work, 0x8000 | load_bit | (distance *% 32) | registers)
+
+                    ret
+                }
+                false -> none
+            }
+            (true, 4) -> when distance < 128 and distance % 4 == 0 {
+                true -> {
+                    Encoder::half(work, 0x6000 | load_bit | (distance *% 16) | registers)
+
+                    ret
+                }
+                false -> none
+            }
+            _ -> none
+        }
+
+        when is_just_below(place.base, distance) and distance > 4096 {
+            true -> {
+                second = ((register as u32) *% 4096) | 0xC00 | (0 -% distance)
+                Encoder::pair(work, long_start(access) | place.base, second)
+
+                ret
+            }
+            false -> none
+        }
+
+        first = long_start(access) | 0x80 | place.base
+        Encoder::pair(work, first, ((register as u32) *% 4096) | distance)
+    } $ {
+        public
+    }
+
+    write_indexed(change work: Work::Tables, access: Access, register: u8, place: Address) = none {
+        all_low = (Encoder::is_low(register) and Encoder::is_low(place.base) and
+            Encoder::is_low(place.index))
+
+        when all_low and place.scale == 0 {
+            true -> {
+                code: u32 = when (access.is_load, access.width, access.is_signed) {
+                    (false, 4, _) -> 0
+                    (false, 2, _) -> 1
+                    (false, 1, _) -> 2
+                    (true, 1, true) -> 3
+                    (true, 4, _) -> 4
+                    (true, 2, false) -> 5
+                    (true, 1, false) -> 6
+                    _ -> 7
+                }
+
+                fields = ((place.index as u32) *% 64) | ((place.base as u32) *% 8)
+                Encoder::half(work, 0x5000 | (code *% 512) | fields | register)
+            }
+            false -> {
+                second = ((register as u32) *% 4096) | (place.scale *% 16) | place.index
+                Encoder::pair(work, long_start(access) | place.base, second)
+            }
+        }
+    }
+}

@@ -1,0 +1,447 @@
+use Dice
+use Net::Ethernet
+use Net::IP
+use Net::IP::Header
+use Net::IP::SLIP
+use Net::UDP
+
+var reader_memory: SLIP::Reader<300> $ {
+    zeroed
+}
+
+var port_memory: Ethernet::Port<2> $ {
+    zeroed
+}
+
+@doc """
+Packets that Python has put together from the standards: a ping to 10.7.0.2, the answer to it, and
+the message hello from port 9 of 10.7.0.2 to port 7 of 10.7.0.1.
+"""
+ping: [u8; 35] = [
+    0x45, 0x00, 0x00, 0x23, 0x00, 0x09, 0x40, 0x00, 0x40, 0x01, 0x26, 0xC1, 0x0A, 0x07, 0x00, 0x01,
+    0x0A, 0x07, 0x00, 0x02, 0x08, 0x00, 0x0D, 0x1E, 0x12, 0x34, 0x00, 0x03, 0x77, 0x61, 0x72, 0x6D,
+    0xC0, 0xDB, 0x2E,
+]
+
+pong: [u8; 35] = [
+    0x45, 0x00, 0x00, 0x23, 0x00, 0x01, 0x40, 0x00, 0x40, 0x01, 0x26, 0xC9, 0x0A, 0x07, 0x00, 0x02,
+    0x0A, 0x07, 0x00, 0x01, 0x00, 0x00, 0x15, 0x1E, 0x12, 0x34, 0x00, 0x03, 0x77, 0x61, 0x72, 0x6D,
+    0xC0, 0xDB, 0x2E,
+]
+
+greeting: [u8; 33] = [
+    0x45, 0x00, 0x00, 0x21, 0x00, 0x01, 0x40, 0x00, 0x40, 0x11, 0x26, 0xBB, 0x0A, 0x07, 0x00, 0x02,
+    0x0A, 0x07, 0x00, 0x01, 0x00, 0x09, 0x00, 0x07, 0x00, 0x0D, 0xA7, 0xE1, 0x68, 0x65, 0x6C, 0x6C,
+    0x6F,
+]
+
+@doc """
+What 10.7.0.1 says to the greeting when nobody there serves port 7.
+"""
+refusal: [u8; 56] = [
+    0x45, 0x00, 0x00, 0x38, 0x00, 0x01, 0x40, 0x00, 0x40, 0x01, 0x26, 0xB4, 0x0A, 0x07, 0x00, 0x01,
+    0x0A, 0x07, 0x00, 0x02, 0x03, 0x03, 0x54, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x45, 0x00, 0x00, 0x21,
+    0x00, 0x01, 0x40, 0x00, 0x40, 0x11, 0x26, 0xBB, 0x0A, 0x07, 0x00, 0x02, 0x0A, 0x07, 0x00, 0x01,
+    0x00, 0x09, 0x00, 0x07, 0x00, 0x0D, 0xA7, 0xE1,
+]
+
+is_equal(left: [u8; ..300], right: [u8; ..300]) = bool {
+    is_long = length(left) == length(right)
+
+    is_long and all(enumerate(left), ((index, byte)) -> byte == Header::read_byte(right, index))
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+try_ping(change out: Stdout, change host: IP::Host) = none {
+    var answer: Bounded<u8, 300> = Bounded()
+
+    is_answer = when IP::receive(host, ping, answer) {
+        Answer -> true
+        _ -> false
+    }
+
+    say(out, "a ping is answered as Python says ", is_answer and is_equal(answer, pong))
+    var wrong: u32 = 0
+
+    for place in 0..(length(ping) - 1) {
+        var packet = ping
+        packet[place] = packet[place] ^ 1
+
+        wrong = (wrong +|
+            when IP::receive(host, packet, answer) {
+                NoNews -> 0
+                _ -> 1
+            })
+    }
+
+    say(out, "no damaged one is ", wrong == 0)
+    var small: Bounded<u8, 30> = Bounded()
+
+    is_quiet = when IP::receive(host, ping, small) {
+        NoNews -> true
+        _ -> false
+    }
+
+    say(out, "nor one that is too long ", is_quiet)
+}
+
+@function """
+A message to one computer is refused. One to everybody, one from a computer without an address and
+a damaged one are left, and so is each packet that carries something else.
+"""
+try_refusal(change out: Stdout) = none {
+    var host: IP::Host = IP::Host { address = [10, 7, 0, 1], number = 0 }
+    var answer: Bounded<u8, 300> = Bounded()
+    is_refused = refuse(host, greeting, answer) and is_equal(answer, refusal)
+    say(out, "a port that nobody serves is refused ", is_refused)
+
+    var sender: IP::Host = IP::Host { address = IP::nobody, number = 0 }
+    var packet: Bounded<u8, 300> = Bounded()
+    _ = UDP::write(sender, packet, host.address, 7, 9, "hello")
+    is_from_nobody = refuse(host, packet, answer)
+    sender.address = [10, 7, 0, 2]
+    _ = UDP::write(sender, packet, IP::everybody, 7, 9, "hello")
+    is_for_all = refuse(host, packet, answer)
+    var damaged = greeting
+    damaged[32] = 0
+    is_damaged = refuse(host, damaged, answer) or refuse(host, ping, answer)
+    var small: Bounded<u8, 55> = Bounded()
+    is_small = refuse(host, greeting, small)
+
+    say(out, "nobody else gets such an answer ", not is_from_nobody and not is_for_all)
+    say(out, "and no damaged one or a small list ", not is_damaged and not is_small)
+}
+
+refuse(change host: IP::Host, packet: [u8; ..300], change answer: Bounded<u8, room>) = bool {
+    when Header::read(packet) {
+        Some(part) -> UDP::refuse(host, packet, part, answer)
+        Nothing -> false
+    }
+}
+
+@function """
+Tells whether a message with one changed byte is left, and the same one without a sum is read.
+"""
+are_sums_kept(host: IP::Host, message: [u8; count]) = bool ? count > 30 and count <= 300 {
+    var changed = message
+    changed[count - 1] = changed[count - 1] ^ 1
+    is_left = not is_read_by(host, changed)
+    changed[26] = 0
+    changed[27] = 0
+
+    is_left and is_read_by(host, changed)
+}
+
+is_read_by(host: IP::Host, packet: [u8; ..300]) = bool {
+    var reader: IP::Host = host
+    var answer: Bounded<u8, 300> = Bounded()
+
+    when IP::receive(reader, packet, answer) {
+        Came(part) -> when UDP::read(packet, part) {
+            Some(_) -> true
+            Nothing -> false
+        }
+        _ -> false
+    }
+}
+
+try_message(change out: Stdout, change host: IP::Host) = none {
+    var packet: Bounded<u8, 300> = Bounded()
+    host.number = 0
+    is_sent = UDP::write(host, packet, [10, 7, 0, 1], 7, 9, "hello")
+    say(out, "a message is written as Python says ", is_sent and is_equal(packet, greeting))
+    var other: IP::Host = IP::Host { address = [10, 7, 0, 1], number = 0 }
+    var answer: Bounded<u8, 300> = Bounded()
+
+    is_read = when IP::receive(other, greeting, answer) {
+        Came(part) -> when UDP::read(greeting, part) {
+            Some(message) -> {
+                is_from = message.from == host.address and message.from_port == 9
+                is_from and message.to_port == 7 and message.first == 28 and message.count == 5
+            }
+            Nothing -> false
+        }
+        _ -> false
+    }
+
+    say(out, "and read ", is_read)
+    say(out, "a damaged one is left, and one without a sum read ", are_sums_kept(other, greeting))
+    long: [u8; 280] = map(0..279, (_) -> 0)
+
+    say(out, "a long one has no room ", not UDP::write(host, packet, [10, 7, 0, 1], 7, 9, long))
+}
+
+@function """
+Adds pairs of bytes one at a time, as RFC 1071 describes it. A last single byte is a high one.
+"""
+add_plainly(bytes: [u8; 60], first: usize, count: usize) = u32 {
+    for index in 1..count, reduce total: u32 = 9 {
+        byte = Header::read_byte(bytes, first +| index -| 1)
+
+        when index & 1 {
+            0 -> total +% byte
+            _ -> total +% ((byte as u32) << 8)
+        }
+    }
+}
+
+@function """
+Compares the sum of the library with the plain one for each start and each count, also past the end.
+"""
+try_sums(change out: Stdout, change dice: Dice::Source) = none {
+    bytes: [u8; 60] = map(0..59, (_) -> wrap(Dice::take_next(dice), u8))
+    var is_same: bool = true
+
+    for first in 0..62 {
+        for count in 0..64 {
+            held: usize = min([count, 60 -| first])
+            sum = Header::add_up(bytes, first, count, 9)
+            is_same = is_same and sum == add_plainly(bytes, first, held)
+        }
+    }
+
+    ones: [u8; 1500] = map(0..1499, (_) -> 0xFF as u8)
+    is_full = Header::finish(Header::add_up(ones, 0, 1500, 0)) == 0
+
+    say(out, "every sum is that of RFC 1071 ", is_same and is_full)
+}
+
+@function """
+Sends packets of random bytes through the marks of a line, some of them with a byte lost.
+"""
+try_line(change out: Stdout, change reader: SLIP::Reader<300>, change dice: Dice::Source) = none {
+    var right: u32 = 0
+    var wrong: u32 = 0
+
+    for round in 1..2000 {
+        var packet: Bounded<u8, 300> = Bounded()
+
+        for _ in 1..(Dice::take_below(dice, 300) +| 1) {
+            byte = when Dice::take_below(dice, 4) {
+                0 -> 0xC0
+                1 -> 0xDB
+                _ -> wrap(Dice::take_next(dice), u8)
+            }
+
+            when length(packet) < 300 {
+                true -> Bounded::append(packet, byte)
+                false -> none
+            }
+        }
+
+        var line: Bounded<u8, 602> = Bounded()
+        SLIP::write(line, packet)
+        is_cut = round % 5 == 0
+        gone = Dice::take_below(dice, wrap(length(line), u32)) as usize
+
+        for (index, byte) in enumerate(line) {
+            when is_cut and index == gone {
+                true -> none
+                false -> when SLIP::receive(reader, byte) {
+                    true -> when is_equal(reader.packet, packet) {
+                        true -> right = right +| 1
+                        false -> wrong = (wrong +|
+                            when is_cut {
+                                true -> 0
+                                false -> 1
+                            })
+                    }
+                    false -> none
+                }
+            }
+        }
+    }
+
+    say(out, "packets come through the marks of a line ", right >= 1600 and wrong <= 400)
+}
+
+try_bytes(change out: Stdout, change reader: SLIP::Reader<300>) = none {
+    SLIP::clear(reader)
+    var is_early: bool = false
+
+    for _ in 1..400 {
+        is_early = is_early or SLIP::receive(reader, 0x41)
+    }
+
+    is_long = SLIP::receive(reader, 0xC0)
+    _ = SLIP::receive(reader, 0xDB)
+    _ = SLIP::receive(reader, 0x41)
+    is_odd = SLIP::receive(reader, 0xC0)
+    is_empty = SLIP::receive(reader, 0xC0)
+
+    say(
+        out,
+        "long, odd and empty ones are left out ",
+        not (is_early or is_long or is_odd or is_empty),
+    )
+}
+
+@function """
+A ping from an address, and whether the board answers it.
+"""
+is_answered(change host: IP::Host, from: IP::Address) = bool {
+    var packet = ping
+    each(0..3, (index) -> set_byte(packet, 12 + index, from[index]))
+    var list: Bounded<u8, 300> = Bounded()
+    each(packet, (byte) -> put(list, byte))
+    Header::set_sum(list, 10, 0)
+    Header::set_sum(list, 10, Header::finish(Header::add_up(list, 0, 20, 0)))
+    var answer: Bounded<u8, 300> = Bounded()
+
+    when IP::receive(host, list, answer) {
+        Answer -> true
+        _ -> false
+    }
+}
+
+set_byte(change packet: [u8; 35], place: usize, byte: u8) = none {
+    packet[place % 35] = byte
+}
+
+put(change list: Bounded<u8, 300>, byte: u8) = none {
+    when length(list) < 300 {
+        true -> Bounded::append(list, byte)
+        false -> none
+    }
+}
+
+try_senders(change out: Stdout, change host: IP::Host) = none {
+    is_right = is_answered(host, [10, 7, 0, 9]) and is_answered(host, [223, 1, 1, 1])
+    is_group = is_answered(host, [255, 255, 255, 255]) or is_answered(host, [224, 0, 0, 1])
+    is_nobody = is_answered(host, [0, 0, 0, 0]) or is_answered(host, [127, 0, 0, 1])
+
+    say(
+        out,
+        "only a ping of one computer is answered ",
+        is_right and not is_group and not is_nobody,
+    )
+
+    var packet: Bounded<u8, 300> = Bounded()
+    var answer: Bounded<u8, 300> = Bounded()
+    var nobody: IP::Host = IP::Host { address = [0, 0, 0, 0], number = 0 }
+    _ = UDP::write(nobody, packet, IP::everybody, 67, 68, "who am I")
+
+    is_heard = when IP::receive(host, packet, answer) {
+        Came(_) -> true
+        _ -> false
+    }
+
+    say(out, "a message of one without an address is ", is_heard)
+}
+
+@function """
+A question of ARP from this card and address reaches the port. Gives whether it is answered.
+"""
+hear_question(
+    change port: Ethernet::Port<2>,
+    card: Ethernet::Card,
+    address: IP::Address,
+    now: u32,
+) = bool {
+    var other: Ethernet::Port<2> = port
+    Ethernet::open(other, card, address)
+    var question: Bounded<u8, 28> = Bounded()
+    var front: Ethernet::Front = Ethernet::ask(other, question, port.address)
+    var back: Ethernet::Front = front
+    var answer: Bounded<u8, 28> = Bounded()
+    front[6] = 2
+
+    Ethernet::receive(port, front, question, now, back, answer) == Answer
+}
+
+@function """
+Tells whether the port answers a question of ARP about this address.
+"""
+is_answered_for(change port: Ethernet::Port<2>, address: IP::Address) = bool {
+    var other: Ethernet::Port<2> = port
+    Ethernet::open(other, [2, 0, 0, 0, 0, 5], [10, 7, 0, 5])
+    var question: Bounded<u8, 28> = Bounded()
+    var front: Ethernet::Front = Ethernet::ask(other, question, address)
+    var back: Ethernet::Front = front
+    var answer: Bounded<u8, 28> = Bounded()
+    front[6] = 2
+
+    Ethernet::receive(port, front, question, 1000, back, answer) == Answer
+}
+
+is_near(port: Ethernet::Port<2>, address: IP::Address, now: u32) = bool {
+    when Ethernet::find_front(port, address, now) {
+        Some(_) -> true
+        Nothing -> false
+    }
+}
+
+try_neighbors(change out: Stdout, change port: Ethernet::Port<2>) = none {
+    first: IP::Address = [10, 7, 0, 8]
+    second: IP::Address = [10, 7, 0, 9]
+    Ethernet::open(port, [2, 0, 0, 0, 0, 1], [10, 7, 0, 2])
+    is_asked = hear_question(port, [2, 0, 0, 0, 0, 8], first, 1000)
+    is_both = is_asked and hear_question(port, [2, 0, 0, 0, 0, 9], second, 1000)
+    is_known = is_near(port, first, 1000) and is_near(port, second, 1000)
+    say(out, "who asks is a neighbor ", is_both and is_known)
+
+    say(
+        out,
+        "a question about somebody else has no answer ",
+        not is_answered_for(port, [10, 7, 0, 3]),
+    )
+
+    is_nobody = hear_question(port, [2, 0, 0, 0, 0, 7], [0, 0, 0, 0], 2000)
+    is_own = hear_question(port, [2, 0, 0, 0, 0, 7], [10, 7, 0, 2], 2000)
+    is_kept = is_near(port, first, 2000) and is_near(port, second, 2000)
+    say(out, "one without an address takes no place ", is_nobody and is_own and is_kept)
+    Ethernet::open(port, [2, 0, 0, 0, 0, 1], [10, 7, 0, 2])
+    _ = hear_question(port, Ethernet::everybody, first, 3000)
+    say(out, "a card that means many is none ", not is_near(port, first, 3000))
+    var question: Bounded<u8, 28> = Bounded()
+    var narrow: Bounded<u8, 27> = Bounded()
+    front = Ethernet::ask(port, question, [10, 7, 0, 2])
+    var from_other = front
+    from_other[11] = 8
+    var back: Ethernet::Front = front
+    is_silent = Ethernet::receive(port, from_other, question, 3000, back, narrow) == NoNews
+    say(out, "an answer to a question needs room ", is_silent)
+    way_back: Ethernet::Front = [2, 0, 0, 0, 0, 8, 2, 0, 0, 0, 0, 1, 8, 0]
+
+    say(
+        out,
+        "an answer goes back to the card that asked ",
+        Ethernet::make_answer_front(port, from_other) == way_back,
+    )
+
+    _ = hear_question(port, [2, 0, 0, 0, 0, 8], first, 4000)
+    is_fresh = is_near(port, first, 4000 + 59_999)
+    is_quiet = not is_near(port, first, 4000 + 60_000)
+    _ = hear_question(port, [2, 0, 0, 0, 0, 9], second, 4000 + 2_160_000_000)
+    is_old = not is_near(port, first, 4000 -% 1) and not is_near(port, first, 4000)
+
+    say(out, "a quiet one is asked for, also after 49 days ", is_fresh and is_quiet and is_old)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns reader: SLIP::Reader<300> = reader_memory
+    owns port: Ethernet::Port<2> = port_memory
+    var host: IP::Host = IP::Host { address = [10, 7, 0, 2], number = 0 }
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 99 }
+        SLIP::clear(reader)
+        try_ping(out, host)
+        try_message(out, host)
+        try_refusal(out)
+        try_senders(out, host)
+        try_neighbors(out, port)
+        try_sums(out, dice)
+        try_line(out, reader, dice)
+        try_bytes(out, reader)
+
+        Linux::exit(0)
+    }
+}

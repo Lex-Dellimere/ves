@@ -1,0 +1,550 @@
+module Machine::Registers::Allocation {
+    use IR::Program
+    use IR::Verify
+    use Machine::Registers::Families
+    use Machine::Registers::MoveRings
+    use Machine::Registers::Shape
+    use Work
+
+    type Registers: record {
+        kept: u32
+        changed: u32
+        units: u32
+        used: u32
+        spill_count: u32
+        holders: [u32; 32]
+        occupied: u32
+        heads: Bounded<u32, 8_000_000>
+        nexts: Bounded<u32, 2_000_000>
+        spill_ends: Bounded<u32, 500_000>
+        families: Bounded<u32, 2_000_000>
+        family_places: Bounded<u32, 2_000_000>
+        family_crossings: Bounded<bool, 2_000_000>
+    } $ {
+        public
+    }
+
+    first_spill: u32 = 0x1000 $ {
+        public
+    }
+
+    register_hint: u32 = 0x8000_0000 $ {
+        public
+    }
+
+    find(change work: Work::Tables, kept: u32, changed: u32) = none {
+        work.registers.kept = kept & (work.settings.reserved ^ 0xFFFF_FFFF)
+        work.registers.changed = changed
+        work.registers.used = 0
+        work.registers.spill_count = 0
+        Bounded::clear(work.registers.spill_ends)
+
+        for register in 0..31 {
+            work.registers.holders[register] = 0
+        }
+
+        sort_starts(work)
+        pass_wishes(work)
+        mark_crossings(work)
+
+        for index in 1..length(work.shape.order) {
+            settle_block(work, work.shape.order[index -% 1], index == 1)
+        }
+
+        confirm(work)
+    } $ {
+        public
+    }
+
+    forget(change work: Work::Tables) = none {
+        for index in 1..length(work.shape.values) {
+            work.shape.values[index -% 1].location = 0
+        }
+
+        for index in 1..length(work.registers.family_places) {
+            work.registers.family_places[index -% 1] = 0
+            work.registers.family_crossings[index -% 1] = false
+        }
+    } $ {
+        public
+    }
+
+    confirm(change work: Work::Tables) = none {
+        for block in work.shape.order {
+            when confirm_block(work, block) {
+                true -> none
+                false -> {
+                    held = work.program.functions[work.shape.function]
+                    Verify::complain(work, held, held.node, "two values share one register")
+
+                    ret
+                }
+            }
+        }
+    }
+
+    confirm_block(change work: Work::Tables, block: u32) = bool {
+        for register in 0..31 {
+            work.registers.holders[register] = 0
+        }
+
+        place = work.shape.places[Shape::block_index(work, block)]
+        first = work.program.blocks[block].first
+
+        confirm_arrivals(work, place.arrivals) and confirm_operations(work, first)
+    }
+
+    confirm_arrivals(change work: Work::Tables, first: u32) = bool {
+        _ = for _ in 0..16_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret true
+                _ -> none
+            }
+
+            link = work.shape.links[at]
+            is_plain = work.shape.values[link.value].role == Plain
+
+            when not is_plain or hold_alone(work, link.value) {
+                true -> link.next
+                false -> ret false
+            }
+        }
+
+        false
+    }
+
+    confirm_operations(change work: Work::Tables, first: u32) = bool {
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret true
+                _ -> none
+            }
+
+            index = Shape::index_of(work, at)
+            value = work.shape.values[index]
+
+            when value.role {
+                Plain -> let_go(work, work.shape.deaths[value.place / 2])
+                _ -> none
+            }
+
+            is_held = value.role == Plain and value.uses != 0
+
+            when is_held and gives_value(work.program.operations[at].kind) {
+                true -> when hold_alone(work, index) {
+                    true -> none
+                    false -> ret false
+                }
+                false -> none
+            }
+
+            work.program.operations[at].next
+        }
+
+        false
+    }
+
+    hold_alone(change work: Work::Tables, index: u32) = bool {
+        location = work.shape.values[index].location
+
+        when location {
+            0 -> false
+            1..32 -> {
+                held = work.registers.holders[location -% 1]
+                work.registers.holders[location -% 1] = index +% 1
+                held == 0 or held == index +% 1
+            }
+            _ -> true
+        }
+    }
+
+    pass_wishes(change work: Work::Tables) = none {
+        for index in 1..length(work.shape.values) {
+            number: u32 = wrap(index -% 1, u32)
+            wish = work.shape.values[number].hint
+
+            when wish >= register_hint {
+                true -> {
+                    first = Families::first_of(work, number)
+
+                    when work.registers.family_places[first] {
+                        0 -> work.registers.family_places[first] = wish
+                        _ -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    mark_crossings(change work: Work::Tables) = none {
+        for index in 0..(length(work.shape.values) - 1) {
+            value = work.shape.values[index]
+            is_far = value.role == Plain and value.crosses_call and not value.in_unit
+
+            when is_far and value.uses != 0 {
+                true -> {
+                    family = Families::first_of(work, index as u32)
+                    work.registers.family_crossings[family] = true
+                }
+                false -> none
+            }
+        }
+    }
+
+    follow_family(change work: Work::Tables, index: u32, family: u32) = bool {
+        value = work.shape.values[index]
+        kind = work.program.operations[work.shape.first +% index].kind
+        is_near = not value.in_unit and not value.crosses_call and kind != Parameter
+        _ = (is_near and work.registers.family_crossings[family]) or ret false
+        wished = hinted_register(work, work.registers.family_places[family])
+
+        when try_kept(work, index, wished) {
+            true -> ret true
+            false -> none
+        }
+
+        try_kept(work, index, free_one(work, work.registers.kept))
+    }
+
+    try_kept(change work: Work::Tables, index: u32, register: u32) = bool {
+        kept = work.registers.kept
+        _ = (register < 32 and has(kept, register)) or ret false
+        all_places = kept | work.registers.changed
+
+        try_register(work, index, out_of_rings(work, index, register, all_places), all_places)
+    }
+
+    settle_block(change work: Work::Tables, block: u32, is_first: bool) = none {
+        for register in 0..31 {
+            work.registers.holders[register] = 0
+        }
+
+        hold_arrivals(work, work.shape.places[Shape::block_index(work, block)].arrivals)
+
+        when is_first {
+            true -> settle_parameters(work)
+            false -> none
+        }
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            when Shape::role_of(work, at) {
+                Plain -> settle_operation(work, at)
+                _ -> none
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    hold_arrivals(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 0..2_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            link = work.shape.links[at]
+
+            when work.shape.values[link.value].location {
+                1..32 -> {
+                    register = work.shape.values[link.value].location -% 1
+                    work.registers.holders[register] = link.value +% 1
+                }
+                _ -> none
+            }
+
+            link.next
+        }
+    }
+
+    settle_parameters(change work: Work::Tables) = none {
+        for index in 1..length(work.shape.values) {
+            number: u32 = wrap(index -% 1, u32)
+            value = work.shape.values[number]
+            kind = work.program.operations[work.shape.first +% number].kind
+
+            when kind == Parameter and value.role == Plain and value.uses != 0 {
+                true -> settle(work, number)
+                false -> none
+            }
+        }
+    }
+
+    settle_operation(change work: Work::Tables, number: u32) = none {
+        index = Shape::index_of(work, number)
+        value = work.shape.values[index]
+        let_go(work, work.shape.deaths[value.place / 2])
+        kind = work.program.operations[number].kind
+
+        when kind == Parameter or not gives_value(kind) {
+            true -> ret
+            false -> none
+        }
+
+        settle(work, index)
+
+        when value.uses {
+            0 -> release(work, index)
+            _ -> none
+        }
+    }
+
+    gives_value(kind: Program::OperationKind) = bool {
+        when kind {
+            Store -> false
+            CopyMemory -> false
+            ClearMemory -> false
+            FaultWhen -> false
+            Jump -> false
+            Branch -> false
+            Return -> false
+            Unreachable -> false
+            _ -> true
+        }
+    }
+
+    release(change work: Work::Tables, index: u32) = none {
+        location = work.shape.values[index].location
+
+        when location {
+            1..32 -> when work.registers.holders[location -% 1] == index +% 1 {
+                true -> work.registers.holders[location -% 1] = 0
+                false -> none
+            }
+            _ -> none
+        }
+    }
+
+    let_go(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 0..2_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            link = work.shape.links[at]
+            release(work, link.value)
+            link.next
+        }
+    }
+
+    sort_starts(change work: Work::Tables) = none {
+        Bounded::clear(work.registers.heads)
+        Bounded::clear(work.registers.nexts)
+        each(0..((work.shape.count * 2) + 3), (_) -> Bounded::append(work.registers.heads, 0))
+        count = length(work.shape.values)
+        each(1..count, (_) -> Bounded::append(work.registers.nexts, 0))
+
+        for back in 1..count {
+            index = count -| back
+            value = work.shape.values[index]
+
+            when value.role {
+                Plain -> {
+                    work.registers.nexts[index] = work.registers.heads[value.start]
+                    work.registers.heads[value.start] = wrap(index +% 1, u32)
+                }
+                _ -> none
+            }
+        }
+    }
+
+    is_free(work: Work::Tables, register: u32) = bool -> work.registers.holders[register] == 0
+
+    has(registers: u32, register: u32) = bool {
+        ((registers >> clamp(register, Place)) & 1) == 1
+    } $ {
+        public
+    }
+
+    type Place: u32 ? 0..31 $ {
+        public
+    }
+
+    try_register(change work: Work::Tables, index: u32, register: u32, allowed: u32) = bool {
+        good = register < 32 and has(allowed, register) and is_free(work, register)
+
+        when good {
+            true -> give(work, index, register)
+            false -> none
+        }
+
+        good
+    }
+
+    settle(change work: Work::Tables, index: u32) = none {
+        value = work.shape.values[index]
+
+        allowed: u32 = when (value.in_unit, value.crosses_call) {
+            (true, _) -> work.registers.units
+            (false, true) -> work.registers.kept
+            (false, false) -> work.registers.kept | work.registers.changed
+        }
+
+        family = Families::first_of(work, index)
+
+        when follow_family(work, index, family) {
+            true -> ret
+            false -> none
+        }
+
+        wished = hinted_register(work, work.registers.family_places[family])
+        hinted = hinted_register(work, value.hint)
+        near = out_of_rings(work, index, wished, allowed)
+
+        when try_register(work, index, near, allowed) {
+            true -> ret
+            false -> none
+        }
+
+        when try_register(work, index, hinted, allowed) {
+            true -> ret
+            false -> none
+        }
+
+        first = when value.crosses_call {
+            true -> 32
+            false -> free_one(work, work.registers.changed & allowed)
+        }
+
+        chosen = when first {
+            32 -> free_one(work, allowed)
+            _ -> first
+        }
+
+        when chosen {
+            32 -> make_room(work, index, allowed)
+            _ -> give(work, index, out_of_rings(work, index, chosen, allowed))
+        }
+    }
+
+    out_of_rings(work: Work::Tables, index: u32, chosen: u32, allowed: u32) = u32 {
+        closes = chosen < 32 and is_free(work, chosen) and MoveRings::closes(work, index, chosen)
+        _ = closes or ret chosen
+        others = MoveRings::taken_by_merges(work, index) ^ 0xFFFF_FFFF
+        ready = work.registers.changed | work.registers.used
+
+        when free_one(work, allowed & ready & others) {
+            32 -> chosen
+            other -> other
+        }
+    }
+
+    free_one(work: Work::Tables, registers: u32) = u32 {
+        for register in 0..31 {
+            is_used = has(work.registers.used, register)
+
+            when is_used and has(registers, register) and is_free(work, register) {
+                true -> ret register
+                false -> none
+            }
+        }
+
+        for register in 0..31 {
+            when has(registers, register) and is_free(work, register) {
+                true -> ret register
+                false -> none
+            }
+        }
+
+        32
+    }
+
+    hinted_register(work: Work::Tables, hint: u32) = u32 {
+        when hint {
+            0 -> 32
+            1..0x7FFF_FFFF -> {
+                location = work.shape.values[hint - 1].location
+
+                when location {
+                    1..32 -> location - 1
+                    _ -> 32
+                }
+            }
+            _ -> hint -% register_hint
+        }
+    }
+
+    give(change work: Work::Tables, index: u32, register: u32) = none {
+        work.registers.holders[register] = index +% 1
+        work.shape.values[index].location = register +% 1
+        family = Families::first_of(work, index)
+        work.registers.family_places[family] = register_hint +% register
+
+        when has(work.registers.kept, register) {
+            true -> {
+                bit: u32 = 1 << register as Place
+                work.registers.used = work.registers.used | bit
+            }
+            false -> none
+        }
+    }
+
+    is_cheaper(one: Shape::Value, two: Shape::Value) = bool {
+        one_size: u64 = (one.end -| one.start) + 1
+        two_size: u64 = (two.end -| two.start) + 1
+
+        one.weight * two_size < two.weight * one_size
+    }
+
+    make_room(change work: Work::Tables, index: u32, allowed: u32) = none {
+        mine = work.shape.values[index]
+
+        victim = for register in 0..31, reduce best: u32 = 32 {
+            when has(allowed, register) {
+                true -> {
+                    held = work.shape.values[work.registers.holders[register] -% 1]
+
+                    rival = when best {
+                        32 -> mine
+                        _ -> work.shape.values[work.registers.holders[best] -% 1]
+                    }
+
+                    when is_cheaper(held, rival) {
+                        true -> register
+                        false -> best
+                    }
+                }
+                false -> best
+            }
+        }
+
+        when victim {
+            32 -> work.shape.values[index].location = spill_place(work, mine)
+            _ -> {
+                loser = work.registers.holders[victim] -% 1
+                work.shape.values[loser].location = new_spill(work, work.shape.values[loser].end)
+                give(work, index, victim)
+            }
+        }
+    }
+
+    spill_place(change work: Work::Tables, value: Shape::Value) = u32 {
+        for number in 0..(length(work.registers.spill_ends) - 1) {
+            when work.registers.spill_ends[number] <= value.start {
+                true -> {
+                    work.registers.spill_ends[number] = value.end
+
+                    ret first_spill +% wrap(number, u32)
+                }
+                false -> none
+            }
+        }
+
+        new_spill(work, value.end)
+    }
+
+    new_spill(change work: Work::Tables, end: u32) = u32 {
+        number = work.registers.spill_count
+        work.registers.spill_count = number +% 1
+        Bounded::append(work.registers.spill_ends, end)
+
+        first_spill +% number
+    }
+}

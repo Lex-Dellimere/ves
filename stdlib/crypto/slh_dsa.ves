@@ -1,0 +1,426 @@
+@module """
+The check of SLH-DSA signatures of FIPS 205 with SHA2 and a context.
+"""
+module Crypto::SLHDSA {
+    use Crypto::Parts::SignatureParts
+    use Crypto::Parts::SLHDSAHashes
+    use Crypto::Secrets
+    use Crypto::SLHDSASets
+
+    type Kind: choice -> u8 {
+        ChainStep = 0
+        ChainEnds = 1
+        LayerNode = 2
+        SmallNode = 3
+        SmallRoots = 4
+    }
+
+    @type """
+    A check that is still taking the message. finish ends it.
+    """
+    type Verifier: record {
+        shape: SLHDSASets::Shape
+        seed: [u8; 32]
+        root: [u8; 32]
+        randomizer: [u8; 32]
+        fits: bool
+        hasher: SLHDSAHashes::Hasher
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    The way from the message to the root: where the signature is read next, and which tree and leaf
+    of which layer are at hand.
+    """
+    type Climb: record {
+        shape: SLHDSASets::Shape
+        place: usize
+        layer: u8
+        tree: u64
+        leaf: u32
+        nodes: SLHDSAHashes::Hasher
+        lists: SLHDSAHashes::Hasher
+    } $ {
+        linear
+        release forget_climb
+    }
+
+    @function """
+    Ends a check with no answer.
+    """
+    forget(take verifier: Verifier) = none {
+        Verifier { hasher } = verifier
+
+        SLHDSAHashes::forget(hasher)
+    } $ {
+        public
+    }
+
+    forget_climb(take climb: Climb) = none {
+        Climb { nodes, lists } = climb
+        SLHDSAHashes::forget(nodes)
+
+        SLHDSAHashes::forget(lists)
+    }
+
+    hash_or_zeros(
+        bytes: [u8; ..1_073_741_824],
+        first: usize,
+        size: usize,
+    ) = [u8; 32] ? first <= 32 and size <= 32 {
+        when SignatureParts::read_hash(bytes, first, size) {
+            Some(hash) -> hash
+            Nothing -> map(0..31, (_) -> 0)
+        }
+    }
+
+    @function """
+    Starts the check of a signature under a public key. The context is a text of at most 255 bytes
+    that both sides agree on, often empty. What has the wrong length is refused by finish.
+    """
+    start(
+        shape: SLHDSASets::Shape,
+        key: [u8; ..1_073_741_824],
+        context: [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+    ) = Verifier {
+        size = shape.size
+        good_key = length(key) == size * 2 and length(context) <= 255
+        seed = hash_or_zeros(key, 0, size)
+
+        var verifier = Verifier {
+            shape = shape,
+            seed = seed,
+            root = hash_or_zeros(key, size, size),
+            randomizer = hash_or_zeros(signature, 0, size),
+            fits = good_key and length(signature) == SLHDSASets::count_signature_bytes(shape),
+            hasher = SLHDSAHashes::start(size, seed),
+        }
+
+        SLHDSAHashes::add(verifier.hasher, verifier.randomizer[0..(size - 1)])
+        SLHDSAHashes::add(verifier.hasher, verifier.seed[0..(size - 1)])
+        SLHDSAHashes::add(verifier.hasher, verifier.root[0..(size - 1)])
+        SLHDSAHashes::add(verifier.hasher, [0, wrap(length(context), u8)])
+        SLHDSAHashes::add(verifier.hasher, context)
+
+        verifier
+    } $ {
+        public
+    }
+
+    @function """
+    Adds bytes of the message.
+    """
+    add(change verifier: Verifier, message: [u8; ..1_073_741_824]) = none {
+        SLHDSAHashes::add(verifier.hasher, message)
+    } $ {
+        public
+    }
+
+    add_digest_input(change verifier: Verifier, inner: [u8; 64], counter: u8) = [u8; 64] {
+        size = verifier.shape.size
+        SLHDSAHashes::add(verifier.hasher, verifier.randomizer[0..(size - 1)])
+        SLHDSAHashes::add(verifier.hasher, verifier.seed[0..(size - 1)])
+
+        when size {
+            16 -> SLHDSAHashes::add(verifier.hasher, inner[0..31])
+            _ -> SLHDSAHashes::add(verifier.hasher, inner)
+        }
+
+        SLHDSAHashes::add(verifier.hasher, [0, 0, 0, counter])
+
+        SLHDSAHashes::finish_whole(verifier.hasher)
+    }
+
+    finish_digest(change verifier: Verifier) = [u8; 64] {
+        inner = SLHDSAHashes::finish_whole(verifier.hasher)
+        var digest = add_digest_input(verifier, inner, 0)
+
+        when verifier.shape.size {
+            16 -> {
+                second = add_digest_input(verifier, inner, 1)
+
+                for index in 0..31 {
+                    digest[index + 32] = second[index]
+                }
+            }
+            _ -> none
+        }
+
+        digest
+    }
+
+    write_address(climb: Climb, kind: Kind, pair: u32, height: u32, index: u32) = [u8; 22] {
+        var address: [u8; 22] = map(0..21, (_) -> 0)
+        address[0] = climb.layer
+
+        for at in 0..7 {
+            address[at + 1] = wrap(climb.tree >> (56 - (at * 8)), u8)
+        }
+
+        address[9] = bits(kind, u8)
+
+        for at in 0..3 {
+            address[at + 10] = wrap(pair >> (24 - (at * 8)), u8)
+            address[at + 14] = wrap(height >> (24 - (at * 8)), u8)
+            address[at + 18] = wrap(index >> (24 - (at * 8)), u8)
+        }
+
+        address
+    }
+
+    read_number(digest: [u8; 64], first: u32, count: u32) = u64 {
+        for index in 0..63, reduce number: u64 = 0 {
+            when index >= first and index < first + count {
+                true -> (number << 8) | digest[index]
+                false -> number
+            }
+        }
+    }
+
+    take_low_bits(number: u64, count: u32) = u64 {
+        all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+        when count {
+            0 -> 0
+            1..64 -> number & (all_ones >> (64 - count))
+            _ -> number
+        }
+    }
+
+    climb_from(shape: SLHDSASets::Shape, seed: [u8; 32], digest: [u8; 64]) = Climb {
+        leaves = SLHDSASets::count_leaf_bytes(shape)
+        trees = SLHDSASets::count_tree_bytes(shape)
+        tree = read_number(digest, leaves, trees)
+        leaf = read_number(digest, leaves + trees, (shape.layer_height + 7) / 8)
+
+        Climb {
+            shape = shape,
+            place = shape.size,
+            layer = 0,
+            tree = take_low_bits(tree, SLHDSASets::count_tree_bits(shape)),
+            leaf = wrap(take_low_bits(leaf, shape.layer_height), u32),
+            nodes = SLHDSAHashes::start(shape.size, seed),
+            lists = SLHDSAHashes::start(shape.size, seed),
+        }
+    }
+
+    read_next_hash(change climb: Climb, signature: [u8; ..1_073_741_824]) = Maybe<[u8; 32]> {
+        first = climb.place
+
+        when first < length(signature) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        climb.place = first + climb.shape.size
+
+        SignatureParts::read_hash(signature, first, climb.shape.size)
+    }
+
+    climb_path(
+        change climb: Climb,
+        signature: [u8; ..1_073_741_824],
+        kind: Kind,
+        pair: u32,
+        start: u32,
+        levels: u32,
+        first: [u8; 32],
+    ) = Maybe<[u8; 32]> ? levels <= 25 {
+        var node = first
+
+        for level in 0..(levels - 1) {
+            beside = when read_next_hash(climb, signature) {
+                Some(hash) -> hash
+                Nothing -> ret Nothing
+            }
+
+            address = write_address(climb, kind, pair, level + 1, start >> (level + 1))
+
+            node = when (start >> level) & 1 {
+                0 -> SLHDSAHashes::hash_two(climb.nodes, address, node, beside)
+                _ -> SLHDSAHashes::hash_two(climb.nodes, address, beside, node)
+            }
+        }
+
+        Some(node)
+    }
+
+    add_node(change climb: Climb, node: [u8; 32]) = none {
+        SLHDSAHashes::add(climb.lists, node[0..(climb.shape.size - 1)])
+    }
+
+    climb_small_trees(
+        change climb: Climb,
+        digest: [u8; 64],
+        signature: [u8; ..1_073_741_824],
+    ) = Maybe<[u8; 32]> {
+        shape = climb.shape
+        leaf = climb.leaf
+        SLHDSAHashes::begin(climb.lists, write_address(climb, SmallRoots, leaf, 0, 0))
+
+        for number in 0..(shape.trees - 1) {
+            chosen = SignatureParts::read_bits(
+                digest,
+                number * shape.tree_height,
+                shape.tree_height,
+            )
+
+            place = (number << shape.tree_height) | chosen
+
+            opened = when read_next_hash(climb, signature) {
+                Some(hash) -> hash
+                Nothing -> ret Nothing
+            }
+
+            address = write_address(climb, SmallNode, leaf, 0, place)
+            start = SLHDSAHashes::hash_one(climb.nodes, address, opened)
+            path = climb_path(climb, signature, SmallNode, leaf, place, shape.tree_height, start)
+
+            when path {
+                Some(root) -> add_node(climb, root)
+                Nothing -> ret Nothing
+            }
+        }
+
+        Some(SLHDSAHashes::finish_short(climb.lists))
+    }
+
+    run_chain(change climb: Climb, chain: u32, digit: u32, given: [u8; 32]) = [u8; 32] {
+        var node = given
+
+        for step in digit..(SLHDSASets::find_largest_digit(climb.shape) - 1) {
+            address = write_address(climb, ChainStep, climb.leaf, chain, step)
+            node = SLHDSAHashes::hash_one(climb.nodes, address, node)
+        }
+
+        node
+    }
+
+    find_checksum(shape: SLHDSASets::Shape, node: [u8; 32]) = u32 {
+        largest = SLHDSASets::find_largest_digit(shape)
+
+        for chain in 0..(SLHDSASets::count_hash_digits(shape) - 1), reduce total: u32 = 0 {
+            total +% (largest -% SignatureParts::read_bits(node, chain * shape.width, shape.width))
+        }
+    }
+
+    find_one_time_key(
+        change climb: Climb,
+        node: [u8; 32],
+        signature: [u8; ..1_073_741_824],
+    ) = Maybe<[u8; 32]> {
+        shape = climb.shape
+        digits = SLHDSASets::count_hash_digits(shape)
+        checks = SLHDSASets::count_check_digits(shape)
+        checksum = find_checksum(shape, node)
+        address = write_address(climb, ChainEnds, climb.leaf, 0, 0)
+        SLHDSAHashes::begin(climb.lists, address)
+
+        for chain in 0..(digits + checks - 1) {
+            digit = when chain < digits {
+                true -> SignatureParts::read_bits(node, chain * shape.width, shape.width)
+                false -> {
+                    later: u32 = digits + checks - 1 - chain
+                    (checksum >> (later * shape.width)) & SLHDSASets::find_largest_digit(shape)
+                }
+            }
+
+            when read_next_hash(climb, signature) {
+                Some(hash) -> add_node(climb, run_chain(climb, chain, digit, hash))
+                Nothing -> ret Nothing
+            }
+        }
+
+        Some(SLHDSAHashes::finish_short(climb.lists))
+    }
+
+    find_layer_root(
+        change climb: Climb,
+        node: [u8; 32],
+        signature: [u8; ..1_073_741_824],
+    ) = Maybe<[u8; 32]> {
+        when find_one_time_key(climb, node, signature) {
+            Some(key) -> {
+                height = climb.shape.layer_height
+                climb_path(climb, signature, LayerNode, 0, climb.leaf, height, key)
+            }
+            Nothing -> Nothing
+        }
+    }
+
+    find_root(
+        change climb: Climb,
+        digest: [u8; 64],
+        signature: [u8; ..1_073_741_824],
+    ) = Maybe<[u8; 32]> {
+        var node: [u8; 32] = when climb_small_trees(climb, digest, signature) {
+            Some(key) -> key
+            Nothing -> ret Nothing
+        }
+
+        height = climb.shape.layer_height
+
+        for layer in 0..(climb.shape.layers - 1) {
+            climb.layer = wrap(layer, u8)
+
+            node = when find_layer_root(climb, node, signature) {
+                Some(root) -> root
+                Nothing -> ret Nothing
+            }
+
+            climb.leaf = wrap(take_low_bits(climb.tree, height), u32)
+            climb.tree = climb.tree >> height
+        }
+
+        Some(node)
+    }
+
+    @function """
+    Ends a check. Gives true only when the signature is right for the key, the context and the
+    message.
+    """
+    finish(take verifier: Verifier, signature: [u8; ..1_073_741_824]) = bool {
+        shape = verifier.shape
+
+        when verifier.fits and length(signature) == SLHDSASets::count_signature_bytes(shape) {
+            true -> none
+            false -> ret false
+        }
+
+        digest = finish_digest(verifier)
+        var climb = climb_from(shape, verifier.seed, digest)
+
+        when find_root(climb, digest, signature) {
+            Some(root) -> {
+                last: usize = shape.size - 1
+                Secrets::is_equal(root[0..last], verifier.root[0..last])
+            }
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Checks the signature of a whole message.
+    """
+    verify(
+        shape: SLHDSASets::Shape,
+        key: [u8; ..1_073_741_824],
+        message: [u8; ..1_073_741_824],
+        context: [u8; ..1_073_741_824],
+        signature: [u8; ..1_073_741_824],
+    ) = bool {
+        var verifier = start(shape, key, context, signature)
+        add(verifier, message)
+
+        finish(verifier, signature)
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,742 @@
+module Check::Typing::Inference {
+    use Base::Wide
+    use Check::Contracts::Causes
+    use Check::Typing::Fitting
+    use Check::Helps::NeededHelps
+    use Check::Looping::Places
+    use Check::Evaluation::Terms
+    use Diagnostics::Report
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Program
+    use Project::Settings
+    use Prove::Facts
+    use Prove::Forms
+    use Prove::Questions
+    use Prove::Solver
+    use Source::ItemParser
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Aspect: choice -> u8 {
+        WholeNumber
+        ItemCount
+        ObjectAddress
+    } $ {
+        public
+    }
+
+    type Given: record {
+        operation: u32
+        number: u32
+        aspect: Aspect
+    } $ {
+        public
+    }
+
+    type Leaf: record {
+        number: u32
+        aspect: Aspect
+        distance: u64
+        kind: u32
+        factor: Wide::Wide
+    } $ {
+        public
+    }
+
+    type Rule: record {
+        signature: u32
+        first: u32
+        count: u32
+        constant: Wide::Wide
+        node: u32
+        guards: u32
+        guard_count: u32
+    } $ {
+        public
+    }
+
+    type Guard: record {
+        first: u32
+        count: u32
+        constant: Wide::Wide
+        opens_either: bool
+    } $ {
+        public
+    }
+
+    most_guards: u32 = 24
+
+    type Table: record {
+        given: Bounded<Given, 4096>
+        leaves: Bounded<Leaf, 262_144>
+        rules: Bounded<Rule, 65_536>
+        guards: Bounded<Guard, 65_536>
+        signature: u32
+    } $ {
+        public
+    }
+
+    start(change work: Work::Tables, signature: u32) = none {
+        Bounded::clear(work.inference.given)
+        work.inference.signature = signature
+    } $ {
+        public
+    }
+
+    give(change work: Work::Tables, operation: u32, number: u32, aspect: Aspect) = none {
+        Bounded::append(
+            work.inference.given,
+            Given { operation = operation, number = number, aspect = aspect },
+        )
+    } $ {
+        public
+    }
+
+    find_given(work: Work::Tables, operation: u32) = Maybe<Given> {
+        for given in work.inference.given {
+            when given.operation == operation {
+                true -> ret Some(given)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    leaf_of(work: Work::Tables, value: u32, factor: Wide::Wide) = Maybe<Leaf> {
+        source = Builder::source_of(work, value)
+
+        when find_given(work, source) {
+            Some(given) -> ret when given.aspect {
+                ObjectAddress -> Nothing
+                _ -> Some(Leaf {
+                    number = given.number,
+                    aspect = given.aspect,
+                    distance = 0,
+                    kind = 0,
+                    factor = factor,
+                })
+            }
+            Nothing -> none
+        }
+
+        operation = work.program.operations[source]
+
+        when operation.kind == Load {
+            true -> none
+            false -> ret Nothing
+        }
+
+        base = Builder::source_of(work, operation.first)
+
+        when find_given(work, base) {
+            Some(given) -> when given.aspect {
+                ObjectAddress -> Some(Leaf {
+                    number = given.number,
+                    aspect = ObjectAddress,
+                    distance = operation.constant,
+                    kind = operation.shown_type,
+                    factor = factor,
+                })
+                _ -> Nothing
+            }
+            Nothing -> Nothing
+        }
+    }
+
+    ask(change work: Work::Tables, node: u32, form: Forms::Form) = bool {
+        index = work.inference.signature
+        held = work.signatures.list[index]
+
+        when index == 0 or held.is_called_early or form.count == 0 {
+            true -> ret false
+            false -> none
+        }
+
+        first: u32 = length(work.inference.leaves)
+
+        when add_leaves(work, form) {
+            true -> none
+            false -> ret false
+        }
+
+        when is_public(work, held.declaration) {
+            true -> {
+                refuse_public(work, held.declaration, node)
+
+                ret true
+            }
+            false -> none
+        }
+
+        guards: u32 = length(work.inference.guards)
+        note_guards(work, guards)
+
+        Bounded::append(
+            work.inference.rules,
+            Rule {
+                signature = index,
+                first = first,
+                count = form.count,
+                constant = form.constant,
+                node = node,
+                guards = guards,
+                guard_count = wrap(length(work.inference.guards) -| guards, u32),
+            },
+        )
+
+        Bounded::append(work.forms.facts, form)
+
+        true
+    } $ {
+        public
+    }
+
+    add_leaves(change work: Work::Tables, form: Forms::Form) = bool {
+        first: u32 = length(work.inference.leaves)
+
+        for place in 0..(form.count - 1) {
+            part = work.forms.parts[form.first + place]
+
+            when leaf_of(work, part.value, part.factor) {
+                Some(leaf) -> Bounded::append(work.inference.leaves, leaf)
+                Nothing -> {
+                    Bounded::shorten(work.inference.leaves, first)
+
+                    ret false
+                }
+            }
+        }
+
+        true
+    }
+
+    note_guards(change work: Work::Tables, first: u32) = none {
+        for number in 1..(length(work.forms.facts) - 1) {
+            fact = work.forms.facts[number]
+
+            has_room = (length(work.inference.guards) - first < most_guards and
+                length(work.inference.guards) < 60_000 and length(work.inference.leaves) < 200_000)
+
+            when fact.is_reach and fact.alone and has_room {
+                true -> when fact.other {
+                    0 -> {
+                        _ = note_guard(work, fact, false)
+                    }
+                    other -> {
+                        one = work.forms.facts[other]
+                        note_either(work, one, fact)
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    note_either(change work: Work::Tables, one: Forms::Form, two: Forms::Form) = none {
+        guards: u32 = length(work.inference.guards)
+        first = note_guard(work, one, true)
+
+        when first and note_guard(work, two, false) {
+            true -> none
+            false -> Bounded::shorten(work.inference.guards, guards)
+        }
+    }
+
+    note_guard(change work: Work::Tables, form: Forms::Form, opens_either: bool) = bool {
+        leaves: u32 = length(work.inference.leaves)
+
+        when form.count > 0 and not form.is_cut and add_leaves(work, form) {
+            true -> {
+                Bounded::append(
+                    work.inference.guards,
+                    Guard {
+                        first = leaves,
+                        count = form.count,
+                        constant = form.constant,
+                        opens_either = opens_either,
+                    },
+                )
+
+                true
+            }
+            false -> false
+        }
+    }
+
+    is_public(work: Work::Tables, number: u32) = bool -> work.names.list[number].is_public
+
+    refuse_public(change work: Work::Tables, number: u32, node: u32) = none {
+        declaration = work.names.list[number]
+        Report::start(work, 414, declaration.node)
+        Report::word(work, declaration.word)
+        Report::add(work, " is public, so it must write the rule that line ")
+        Report::line_of(work, node)
+        Report::add(work, " needs of its callers: ")
+        Report::source(work, node)
+        Report::finish(work)
+    }
+
+    ask_condition(change work: Work::Tables, node: u32, condition: u32) = bool {
+        held = work.program.operations[Builder::source_of(work, condition)]
+
+        when held.kind == Compare and Facts::is_order(held.condition) {
+            true -> {
+                form = Facts::order_form(work, held.condition, (held.first, held.second))
+                ask(work, node, form)
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    value_of(change work: Work::Tables, leaf: Leaf, mark: u32) = u32 {
+        term = work.terms[mark + leaf.number]
+
+        when leaf.aspect {
+            WholeNumber -> Fitting::loaded(work, term).value
+            ItemCount -> Fitting::count_of(work, term)
+            ObjectAddress -> Places::load(work, Places::part(term, leaf.kind, leaf.distance))
+        }
+    }
+
+    keep(change work: Work::Tables, node: u32, index: u32, mark: u32) = none {
+        when Settings::reaches(work.settings, ErrorsLevel) {
+            true -> none
+            false -> ret
+        }
+
+        for number in 0..(length(work.inference.rules) - 1) {
+            when work.inference.rules[number].signature == index {
+                true -> keep_rule(work, node, number as u32, mark)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    total_of(change work: Work::Tables, form: Forms::Form) = Maybe<u32> {
+        when Program::fits(form.constant, form.constant) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        var total: u32 = Builder::constant(work, form.constant)
+
+        for index in 0..(form.count - 1) {
+            part = work.forms.parts[form.first + index]
+            low = Wide::multiply(Builder::low(work, part.value), part.factor)
+            high = Wide::multiply(Builder::high(work, part.value), part.factor)
+            least = Wide::smaller(low, high)
+            most = Wide::larger(low, high)
+            sum_low = Wide::add(Builder::low(work, total), least)
+            sum_high = Wide::add(Builder::high(work, total), most)
+
+            when Program::fits(least, most) and Program::fits(sum_low, sum_high) {
+                true -> none
+                false -> ret Nothing
+            }
+
+            factor = Builder::constant(work, part.factor)
+            scaled = Builder::binary(work, Multiply, part.value, factor, least, most)
+            total = Builder::binary(work, Add, total, scaled, sum_low, sum_high)
+        }
+
+        Some(total)
+    }
+
+    not_negative(change work: Work::Tables, form: Forms::Form) = Maybe<u32> {
+        when form.count {
+            0 -> ret Some(Builder::truth(work, not form.constant.negative))
+            _ -> none
+        }
+
+        total = when total_of(work, form) {
+            Some(value) -> value
+            Nothing -> ret Nothing
+        }
+
+        value = when Builder::low(work, total).negative {
+            true -> Builder::compare(work, GreaterOrEqual, total, Builder::number(work, 0))
+            false -> Builder::number(work, 1)
+        }
+
+        Some(value)
+    }
+
+    test_form(change work: Work::Tables, form: Forms::Form, guards: u32) = bool {
+        holds = when not_negative(work, form) {
+            Some(value) -> value
+            Nothing -> ret false
+        }
+
+        var breaks: u32 = Builder::opposite(work, holds)
+        var either: u32 = 0
+
+        for number in guards..(length(work.forms.facts) - 1) {
+            guard = work.forms.facts[number]
+
+            when guard.is_reach {
+                false -> none
+                true -> {
+                    met = when not_negative(work, guard) {
+                        Some(value) -> value
+                        Nothing -> ret false
+                    }
+
+                    when guard.alone {
+                        false -> either = met
+                        true -> {
+                            one_of = when either {
+                                0 -> met
+                                other -> joined(work, OrBits, other, met)
+                            }
+
+                            breaks = joined(work, AndBits, breaks, one_of)
+                            either = 0
+                        }
+                    }
+                }
+            }
+        }
+
+        Builder::fault_when(work, breaks, 410)
+
+        true
+    }
+
+    joined(change work: Work::Tables, kind: Program::OperationKind, first: u32, second: u32) = u32 {
+        Builder::binary(work, kind, first, second, Wide::zero, Wide::one)
+    }
+
+    form_of(
+        change work: Work::Tables,
+        first: u32,
+        count: u32,
+        constant: Wide::Wide,
+        mark: u32,
+    ) = Forms::Form {
+        for place in 0..(count - 1) {
+            leaf = work.inference.leaves[first + place]
+            value = value_of(work, leaf, mark)
+            Bounded::append(work.kinds, value)
+        }
+
+        kinds: u32 = (length(work.kinds) -| count) as u32
+        var form: Forms::Form = Forms::start(work)
+
+        for place in 0..(count - 1) {
+            factor = work.inference.leaves[first + place].factor
+            value = work.kinds[kinds + place]
+            Forms::add_value(work, form, value, factor)
+        }
+
+        form.constant = Wide::add(form.constant, constant)
+        Bounded::shorten(work.kinds, kinds)
+
+        form
+    }
+
+    truth_of(work: Work::Tables, form: Forms::Form) = (u32, bool) {
+        nothing: (u32, bool) = (0, false)
+
+        when form.count == 1 {
+            true -> none
+            false -> ret nothing
+        }
+
+        part = work.forms.parts[form.first]
+        holds = not part.factor.negative
+
+        wanted = when holds {
+            true -> Wide::negate(Wide::one)
+            false -> Wide::zero
+        }
+
+        is_plain = Wide::is_equal(form.constant, wanted)
+
+        when is_plain and is_test(work, part.value) {
+            true -> (part.value, holds)
+            false -> nothing
+        }
+    }
+
+    is_test(work: Work::Tables, value: u32) = bool {
+        held = work.program.operations[Builder::source_of(work, value)]
+
+        when held.kind {
+            Compare -> true
+            AndBits -> Facts::joins_truths(work, held)
+            OrBits -> Facts::joins_truths(work, held)
+            Merge -> held.constant != 0
+            _ -> false
+        }
+    }
+
+    keep_test(change work: Work::Tables, value: u32, holds: bool) = none {
+        when work.nests.facts >= Facts::most_nested {
+            true -> ret
+            false -> none
+        }
+
+        work.nests.facts = work.nests.facts +% 1
+        keep_parts(work, value, holds)
+        work.nests.facts = work.nests.facts -| 1
+    } $ {
+        depth 800
+    }
+
+    keep_parts(change work: Work::Tables, value: u32, holds: bool) = none {
+        held = work.program.operations[Builder::source_of(work, value)]
+
+        when held.kind {
+            Compare -> when Facts::turns_truth(work, held) {
+                true -> keep_test(work, held.first, not holds)
+                false -> keep_compare(work, held, holds)
+            }
+            AndBits -> when (holds, Facts::joins_truths(work, held)) {
+                (true, true) -> keep_both(work, held, true)
+                _ -> none
+            }
+            OrBits -> when (holds, Facts::joins_truths(work, held)) {
+                (false, true) -> keep_both(work, held, false)
+                _ -> none
+            }
+            Merge -> when (held.constant, holds) {
+                (1, true) -> keep_both(work, held, true)
+                (2, false) -> keep_both(work, held, false)
+                _ -> none
+            }
+            _ -> none
+        }
+    } $ {
+        depth 800
+    }
+
+    keep_both(change work: Work::Tables, held: Program::Operation, holds: bool) = none {
+        (left, right) = Facts::sides(work, held)
+        keep_test(work, left, holds)
+        keep_test(work, right, holds)
+    } $ {
+        depth 800
+    }
+
+    keep_compare(change work: Work::Tables, held: Program::Operation, holds: bool) = none {
+        condition = when holds {
+            true -> held.condition
+            false -> Arithmetic::opposite(held.condition)
+        }
+
+        when condition {
+            Equal -> {
+                keep_given(work, Forms::difference(work, held.first, held.second, 0))
+                keep_given(work, Forms::difference(work, held.second, held.first, 0))
+            }
+            NotEqual -> none
+            _ -> keep_given(work, Facts::order_form(work, condition, (held.first, held.second)))
+        }
+    }
+
+    keep_given(change work: Work::Tables, form: Forms::Form) = none {
+        var given: Forms::Form = form
+        given.is_reach = true
+        _ = Facts::keep(work, given)
+    }
+
+    is_ruled_out(change work: Work::Tables, form: Forms::Form) = bool {
+        (value, holds) = truth_of(work, form)
+        is_known_wrong = value != 0 and Questions::proves(work, value, not holds)
+
+        when is_known_wrong {
+            true -> true
+            false -> {
+                turned = Forms::opposite(work, form)
+                Solver::holds(work, turned)
+            }
+        }
+    }
+
+    assume_guards(change work: Work::Tables, rule: Rule, mark: u32) = bool {
+        var either: u32 = 0
+        var is_either_out: bool = false
+
+        for number in 0..(rule.guard_count - 1) {
+            guard = work.inference.guards[rule.guards + number]
+            var form: Forms::Form = form_of(work, guard.first, guard.count, guard.constant, mark)
+            form.is_reach = true
+            is_out = is_ruled_out(work, form)
+
+            when guard.opens_either {
+                true -> {
+                    form.alone = false
+                    either = Facts::keep(work, form)
+                    is_either_out = is_out
+                }
+                false -> {
+                    both_out = is_out and (either == 0 or is_either_out)
+
+                    when both_out {
+                        true -> ret false
+                        false -> none
+                    }
+
+                    (value, holds) = truth_of(work, form)
+
+                    when either == 0 and value != 0 {
+                        true -> keep_test(work, value, holds)
+                        false -> none
+                    }
+
+                    form.other = either
+                    _ = Facts::keep(work, form)
+                    either = 0
+                }
+            }
+        }
+
+        true
+    }
+
+    load_leaves(change work: Work::Tables, rule: Rule, mark: u32) = none {
+        for number in 0..(rule.guard_count - 1) {
+            guard = work.inference.guards[rule.guards + number]
+
+            for place in 0..(guard.count - 1) {
+                leaf = work.inference.leaves[guard.first + place]
+                _ = value_of(work, leaf, mark)
+            }
+        }
+
+        for place in 0..(rule.count - 1) {
+            leaf = work.inference.leaves[rule.first + place]
+            _ = value_of(work, leaf, mark)
+        }
+    }
+
+    need_of(work: Work::Tables, node: u32, rule: Rule, kept: u32) = NeededHelps::Need {
+        call = work.tree.nodes[node]
+
+        var need: NeededHelps::Need = NeededHelps::Need {
+            call = node,
+            rule = rule.node,
+            argument = 0,
+            value = 0,
+        }
+
+        for place in 0..(rule.count - 1) {
+            leaf = work.inference.leaves[rule.first + place]
+
+            when leaf.aspect == WholeNumber and call.kind == CallNode {
+                true -> {
+                    need.argument = Tree::child(work.tree, call, leaf.number)
+                    need.value = work.kinds[kept + place]
+                }
+                false -> none
+            }
+        }
+
+        need
+    }
+
+    keep_rule(change work: Work::Tables, node: u32, number: u32, mark: u32) = none {
+        rule = work.inference.rules[number]
+        parts: u32 = length(work.forms.parts)
+        is_guarded = rule.guard_count > 0
+
+        when is_guarded {
+            true -> load_leaves(work, rule, mark)
+            false -> none
+        }
+
+        facts: u32 = length(work.forms.facts)
+
+        when assume_guards(work, rule, mark) {
+            true -> none
+            false -> {
+                Bounded::shorten(work.forms.facts, facts)
+                Bounded::shorten(work.forms.parts, parts)
+
+                ret
+            }
+        }
+
+        form = form_of(work, rule.first, rule.count, rule.constant, mark)
+        work.forms.given_first = facts
+        work.forms.given_end = length(work.forms.facts)
+        proven = Solver::holds(work, form)
+        work.forms.given_first = 0
+        work.forms.given_end = 0
+        is_met = proven or (work.settings.is_build_time and test_form(work, form, facts))
+
+        when is_met {
+            true -> {
+                when is_guarded {
+                    true -> Bounded::shorten(work.forms.facts, facts)
+                    false -> none
+                }
+
+                Bounded::shorten(work.forms.parts, parts)
+
+                ret
+            }
+            false -> none
+        }
+
+        when form.count > 0 and ask(work, node, form) {
+            true -> {
+                when is_guarded {
+                    true -> Bounded::shorten(work.forms.facts, facts)
+                    false -> none
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        when is_guarded {
+            true -> Bounded::shorten(work.forms.facts, facts)
+            false -> none
+        }
+
+        code: u16 = when form.count {
+            0 -> 413
+            _ -> 410
+        }
+
+        kept: u32 = length(work.kinds)
+
+        for place in 0..(rule.count - 1) {
+            leaf = work.inference.leaves[rule.first + place]
+            Bounded::append(work.kinds, value_of(work, leaf, mark))
+        }
+
+        Report::start(work, code, node)
+        call = work.tree.nodes[node]
+        need = need_of(work, node, rule, kept)
+        NeededHelps::add_title(work, need, code == 413)
+
+        for place in 0..(rule.count - 1) {
+            leaf = work.inference.leaves[rule.first + place]
+            argument = Tree::child(work.tree, call, leaf.number)
+
+            when leaf.aspect == WholeNumber and call.kind == CallNode and argument != 0 {
+                true -> Causes::add_named(work, argument, work.kinds[kept + place])
+                false -> Causes::add_value(work, work.kinds[kept + place])
+            }
+        }
+
+        Bounded::shorten(work.kinds, kept)
+
+        when code {
+            410 -> NeededHelps::offer(work, need)
+            _ -> none
+        }
+
+        Report::finish(work)
+    }
+}

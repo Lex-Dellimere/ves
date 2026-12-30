@@ -1,0 +1,480 @@
+module Check::States::Guards {
+    use Base::Wide
+    use Check::Typing::AnyBits
+    use Check::States::BufferStates
+    use Check::Calling::Depths
+    use Check::Ownership::EndingsInFaults
+    use Check::Evaluation::Erasing
+    use Check::Ownership::Faulting
+    use Check::Ownership::FaultTimes
+    use Check::Calling::Functions
+    use Check::Memory::Globals
+    use Check::Looping::KeptValues
+    use Check::Calling::LibraryCalls
+    use Check::Ownership::LostBuffers
+    use Check::Calling::NativeCalls
+    use Check::Reactions::Overruns
+    use Check::Looping::Places
+    use Check::Reactions::Ports
+    use Check::Reactions::Reactors
+    use Check::Contracts::Recoveries
+    use Check::Ownership::RegainedBuffers
+    use Check::Reactions::Schedule
+    use Check::Naming::Scope
+    use Check::States::StatePlaces
+    use Check::Evaluation::Steps
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Backend
+    use Project::Pipeline
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Kept: record {
+        state: Terms::Term
+        backup: Terms::Term
+        size: u64
+    } $ {
+        public
+    }
+
+    type Start: record {
+        owner: u32
+        function: u32
+        times: u32
+        count: u32
+        time: u32
+        is_inspected: bool
+        recovery: Recoveries::Recovery
+    } $ {
+        public
+    }
+
+    type Table: record {
+        answers: Bounded<u8, 65_536>
+        starts: Bounded<Start, 4096>
+        kept: Bounded<Kept, 16_384>
+        lost: Bounded<u32, 4096>
+        regained: Bounded<u32, 4096>
+    } $ {
+        public
+    }
+
+    most_kept: u64 = 1024 $ {
+        public
+    }
+
+    make(change work: Work::Tables) = none {
+        when has_guards(work) {
+            true -> none
+            false -> ret
+        }
+
+        FaultTimes::prepare(work)
+
+        for index in 0..(length(work.reactions) - 1) {
+            when work.reactions[index].trigger == Tree::on_start {
+                true -> guard(work, index)
+                false -> none
+            }
+        }
+
+        for index in 0..(length(work.reactions) - 1) {
+            when work.reactions[index].trigger == Tree::on_start {
+                true -> none
+                false -> guard(work, index)
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_guards(work: Work::Tables) = bool {
+        work.settings.fault_limit != 0 and Backend::kept_words(work) != 0
+    } $ {
+        public
+    }
+
+    sends_at_end(work: Work::Tables, node: u32) = bool {
+        has_guards(work) and Overruns::may_end_late(work, node)
+    } $ {
+        public
+    }
+
+    guard(change work: Work::Tables, index: usize) = none {
+        reaction = work.reactions[index]
+        number = start_of(work, reaction.owner)
+        is_start = reaction.trigger == Tree::on_start
+        is_guarded = FaultTimes::is_guarded(work, reaction)
+        work.reactions[index].is_timed = Overruns::is_watched(work, reaction)
+        work.reactions[index].is_guarded = is_guarded
+
+        when FaultTimes::starts_again(work, reaction) {
+            true -> work.guards.starts[number].time = Schedule::new_time(work)
+            false -> none
+        }
+
+        function = when is_guarded {
+            true -> {
+                EndingsInFaults::inspect(work, reaction)
+
+                when work.guards.starts[number].is_inspected {
+                    true -> none
+                    false -> BufferStates::inspect(work, reaction.owner)
+                }
+
+                work.guards.starts[number].is_inspected = true
+                write_guard(work, reaction, number, is_start)
+            }
+            false -> reaction.function
+        }
+
+        work.reactions[index].function = function
+
+        when is_start {
+            true -> work.guards.starts[number].function = function
+            false -> none
+        }
+    }
+
+    start_of(change work: Work::Tables, owner: u32) = usize {
+        for index in 0..(length(work.guards.starts) - 1) {
+            when work.guards.starts[index].owner == owner {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        limit: u64 = min([work.settings.fault_limit, most_kept])
+        times = new_static(work, limit * 8, 8)
+        count = new_static(work, 4, 4)
+
+        Bounded::append(
+            work.guards.starts,
+            Start {
+                owner = owner,
+                function = 0,
+                times = times,
+                count = count,
+                time = 0,
+                is_inspected = false,
+                recovery = Recoveries::plan(work, owner),
+            },
+        )
+
+        length(work.guards.starts) -| 1
+    }
+
+    new_static(change work: Work::Tables, size: u64, align: u64) = u32 {
+        number: u32 = length(work.program.statics)
+        var held: Program::Static = Program::empty_static
+        held.size = size
+        held.align = align
+        held.zeroed = true
+        held.changes = true
+        Bounded::append(work.program.statics, held)
+
+        number
+    }
+
+    write_guard(
+        change work: Work::Tables,
+        reaction: Reactors::Reaction,
+        number: usize,
+        is_start: bool,
+    ) = u32 {
+        function: u32 = length(work.program.functions)
+        var made: Program::Function = Program::empty_function
+        made.word = work.program.functions[reaction.function].word
+        made.node = reaction.node
+        made.file = work.program.functions[reaction.function].file
+        Bounded::append(work.program.functions, made)
+        work.messages.quiet = false
+        Functions::open_function(work, function, 0)
+        top = Builder::new_block(work)
+        runs = Builder::new_block(work)
+        back = Builder::new_block(work)
+        again = Builder::new_block(work)
+        ends = Builder::new_block(work)
+        Builder::jump(work, top)
+        begin(work, top)
+        area = place_for_registers(work)
+        earlier = place_before(work)
+        kept: u32 = length(work.guards.kept)
+        find_state(work, reaction)
+
+        message = when reaction.port {
+            0 -> 0
+            port -> Ports::message_number(work, port -% 1)
+        }
+
+        RegainedBuffers::note(work, reaction.owner)
+        copy_kept(work, kept, true)
+        count = FaultTimes::note(work, reaction)
+        returned = NativeCalls::keep_here(work, area)
+        nothing = Builder::number(work, 0)
+        is_back = Builder::compare(work, NotEqual, returned, nothing)
+        Builder::branch(work, is_back, back, runs)
+        begin(work, runs)
+        _ = call_faults(work, Words::word_enter, area)
+        Ports::stop_lost(work, reaction)
+        Schedule::call(work, reaction.function)
+        Places::forget_all(work)
+        Overruns::stop_late(work, reaction)
+
+        when sends_at_end(work, reaction.node) {
+            true -> Ports::give_out(work, reaction.node)
+            false -> none
+        }
+
+        _ = call_faults(work, Words::word_leave, earlier)
+        Places::forget_all(work)
+        erase_kept(work, kept)
+        Builder::give_back(work, 0)
+        begin(work, back)
+        _ = call_faults(work, Words::word_leave, earlier)
+        recovery = work.guards.starts[number].recovery
+        Recoveries::write(work, reaction.owner, recovery)
+        Places::forget_all(work)
+        copy_kept(work, kept, false)
+        erase_kept(work, kept)
+        LostBuffers::erase(work)
+
+        when BufferStates::refill_pools(work, reaction.owner) {
+            true -> Bounded::clear(work.guards.regained)
+            false -> RegainedBuffers::give_back(work, reaction.owner)
+        }
+
+        BufferStates::restart(work, reaction.owner)
+        Depths::close_all(work, reaction.function)
+        Bounded::shorten(work.guards.kept, kept)
+        Ports::take_back(work, reaction.node)
+
+        when reaction.port {
+            0 -> none
+            port -> Ports::close_message(work, port -% 1, message)
+        }
+
+        goes_on = ask_restart(work, number, time_of(work, number, reaction, count))
+        Builder::branch(work, goes_on, again, ends)
+        begin(work, again)
+        restart(work, number, top, reaction)
+        begin(work, ends)
+        mark: u32 = length(work.terms)
+        word = Words::word_end_by_policy
+        _ = LibraryCalls::call_library(work, 0, Pipeline::platform_word(work), word, mark)
+        Builder::unreachable(work)
+        Functions::close_function(work, function)
+        work.program.functions[function].is_done = true
+
+        function
+    }
+
+    time_of(
+        change work: Work::Tables,
+        number: usize,
+        reaction: Reactors::Reaction,
+        count: u32,
+    ) = u32 {
+        kept_time = work.guards.starts[number].time
+
+        when reaction.trigger == Tree::on_start {
+            true -> ret when kept_time {
+                0 -> Builder::number(work, 0)
+                _ -> Places::load(work, Schedule::due_place(work, kept_time))
+            }
+            false -> none
+        }
+
+        time = FaultTimes::of_instant(work, reaction, count)
+
+        when kept_time {
+            0 -> none
+            _ -> Places::store(work, Schedule::due_place(work, kept_time), time)
+        }
+
+        time
+    }
+
+    begin(change work: Work::Tables, block: u32) = none {
+        Builder::start_block(work, block)
+        Bounded::clear(work.known)
+        Places::forget_all(work)
+    }
+
+    place_for_registers(change work: Work::Tables) = u32 {
+        word: u64 = work.types.address_bits / 8
+        size = Backend::kept_words(work) *% word
+        slot = Builder::new_slot(work, size, max([word, 8]), Types::size_type)
+
+        Builder::slot_address(work, slot)
+    }
+
+    place_before(change work: Work::Tables) = u32 {
+        word = Words::add_text(work.words, "kept")
+        mark: u32 = length(work.terms)
+
+        LibraryCalls::call_library(work, 0, Words::name_faults, word, mark).value
+    }
+
+    call_faults(change work: Work::Tables, word: u32, value: u32) = u32 {
+        mark: u32 = length(work.terms)
+        Bounded::append(work.terms, Terms::value_of(Types::size_type, value))
+        term = LibraryCalls::call_library(work, 0, Words::name_faults, word, mark)
+        Bounded::shorten(work.terms, mark)
+
+        term.value
+    }
+
+    restart(
+        change work: Work::Tables,
+        number: usize,
+        top: u32,
+        reaction: Reactors::Reaction,
+    ) = none {
+        when reaction.trigger == Tree::on_start {
+            true -> ret Builder::jump(work, top)
+            false -> none
+        }
+
+        when work.guards.starts[number].function {
+            0 -> none
+            function -> Schedule::call(work, function)
+        }
+
+        Overruns::forget_missed(work, reaction.owner)
+        Builder::give_back(work, 0)
+    }
+
+    find_state(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        for index in 0..(length(work.members) - 1) {
+            member = work.members[index]
+            is_state = member.owner == reaction.owner and member.declaration != 0
+
+            when is_state and not member.is_ghost {
+                true -> {
+                    state = Globals::held_place(work, member.declaration)
+                    is_scalar = work.types.list[state.kind].scalar
+
+                    when is_scalar and not Overruns::is_strict(work, reaction) {
+                        true -> none
+                        false -> keep_state(work, reaction, state)
+                    }
+                }
+                false -> none
+            }
+        }
+
+        for index in 0..(length(work.owned) - 1) {
+            when StatePlaces::owned_place(work, reaction.owner, index) {
+                Some(place) -> keep_owned(work, reaction, place)
+                Nothing -> none
+            }
+        }
+    }
+
+    keep_owned(change work: Work::Tables, reaction: Reactors::Reaction, place: Terms::Term) = none {
+        entry = work.types.list[place.kind]
+        is_pool = entry.word == Words::name_pool
+
+        is_opened = (entry.form == RecordForm and
+            not (is_pool or AnyBits::has_rule(work, place.kind)))
+
+        when (is_opened, is_pool or AnyBits::holds_rule(work, place.kind)) {
+            (true, _) -> for index in 1..entry.member_count {
+                member = Types::member(work.types, place.kind, index -% 1)
+                keep_owned(work, reaction, Places::part(place, member.kind, member.offset))
+            }
+            (false, true) -> keep_state(work, reaction, place)
+            (false, false) -> none
+        }
+    } $ {
+        depth 80
+    }
+
+    keep_state(change work: Work::Tables, reaction: Reactors::Reaction, state: Terms::Term) = none {
+        entry = work.types.list[state.kind]
+
+        is_refilled = (entry.word == Words::name_pool and
+            not BufferStates::has_port(work, reaction.owner))
+
+        is_free = is_refilled or entry.size == 0 or KeptValues::is_whole(work, state.kind)
+
+        when state.form != PlaceTerm or is_free {
+            true -> ret
+            false -> none
+        }
+
+        number = wrap(work.program.operations[state.value].constant, u32)
+
+        when Faulting::writes(work, reaction.function, number) {
+            true -> none
+            false -> ret
+        }
+
+        held = new_static(work, entry.size, max([entry.align, 1]))
+        work.program.statics[held].shown_type = state.kind
+        address = Builder::static_address(work, held)
+        backup = Terms::place_of(state.kind, address, 0, 0, true)
+        size = entry.size
+        kept = Kept { state = state, backup = backup, size = size }
+        Bounded::append(work.guards.kept, kept)
+    }
+
+    copy_kept(change work: Work::Tables, first: u32, saves: bool) = none {
+        for index in first..(length(work.guards.kept) - 1) {
+            held = work.guards.kept[index]
+
+            when saves {
+                true -> none
+                false -> KeptValues::carry_over(work, held.backup, held.state)
+            }
+
+            (to, from) = when saves {
+                true -> (held.backup, held.state)
+                false -> (held.state, held.backup)
+            }
+
+            Places::copy_into(work, to, from, held.size)
+        }
+    }
+
+    erase_kept(change work: Work::Tables, first: u32) = none {
+        for index in first..(length(work.guards.kept) - 1) {
+            held = work.guards.kept[index]
+            Erasing::erase(work, held.backup)
+        }
+    }
+
+    ask_restart(change work: Work::Tables, number: usize, now: u32) = u32 {
+        start = work.guards.starts[number]
+        limit: u64 = min([work.settings.fault_limit, most_kept])
+        mark: u32 = length(work.terms)
+        kind = Types::make_list(work.types, ViewForm, Types::unsigned_64, limit)
+        times = Builder::static_address(work, start.times)
+        items = Builder::number(work, limit)
+        var view: Terms::Term = Terms::view_of(kind, times, items, Scope::new_root(work))
+        view.changes = true
+        Bounded::append(work.terms, view)
+        count = Builder::static_address(work, start.count)
+        root = Scope::new_root(work)
+        Bounded::append(work.terms, Terms::place_of(Types::unsigned_32, count, 0, root, true))
+        Bounded::append(work.terms, Terms::value_of(Types::unsigned_64, now))
+
+        span = when Steps::are_used(work) {
+            true -> Steps::count_up_to(work, work.settings.fault_within)
+            false -> work.settings.fault_within
+        }
+
+        within = Builder::number(work, span)
+        Bounded::append(work.terms, Terms::value_of(Types::unsigned_64, within))
+        word = Words::word_may_restart
+        term = LibraryCalls::call_library(work, 0, Words::name_faults, word, mark)
+        Bounded::shorten(work.terms, mark)
+
+        term.value
+    }
+}

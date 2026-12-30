@@ -1,0 +1,207 @@
+@module """
+The pins of the chip as outputs and inputs. A pin is its number. Each change is one store, so
+neither an interrupt nor the other core can split it.
+
+    owns led: Pin = Board::led
+
+    on every 500ms {
+        GPIO::toggle(led)
+    }
+"""
+module GPIO {
+    @doc """
+    Registers of the block both cores share, for pins 0 to 31. Those for pins 32 to 47 lie 4 bytes
+    on.
+    """
+    levels: usize = Places::levels
+
+    set_high: usize = Places::outputs_high
+    set_low: usize = Places::outputs_low
+    flip: usize = Places::outputs_flip
+
+    @doc """
+    The build adds this to the number of a pin whose $ block says open_drain. Such a pin has a low
+    output for ever, and its level says whether the driver is on: the registers of the drivers lie
+    behind those of the levels.
+    """
+    open_drain: usize = 0x100
+
+    @doc """
+    The build adds this to the number of a pin whose $ block says two_way.
+    """
+    two_way: usize = 0x200
+
+    number(pin: Pin) = usize ! 0..63 -> bits(pin, usize) & 63
+
+    driver_when(pin: Pin, distance: usize) = usize -> ((bits(pin, usize) >> 8) & 1) *% distance
+
+    bank(pin: Pin) = usize -> ((bits(pin, usize) >> 5) & 1) *% 4
+
+    mask(pin: Pin) = usize {
+        one: usize = 1
+
+        one << (bits(pin, usize) & 31)
+    }
+
+    overlaps(first: usize, size: usize, start: usize, count: usize) = bool {
+        first < start +% count and first +| size > start
+    }
+
+    @function """
+    Says whether registers belong to a pin: its function, its pad, or the levels of all pins. The
+    first two appear three times more behind them, for changes of single bits.
+    """
+    shares(pin: Pin, address: usize, size: usize) = bool {
+        place = address & 0xFFFF_CFFF
+
+        (overlaps(place, size, Places::pin_controls +% number(pin) * 8, 8) or
+            overlaps(place, size, Places::pads +% 4 +% number(pin) * 4, 4) or
+            overlaps(address, size, Places::levels, Places::levels_size))
+    } $ {
+        public
+    }
+
+    @function """
+    Drives a pin high, or lets go of the line of an open_drain pin.
+    """
+    high(change pin: Pin) = none {
+        Native::store_word(
+            set_high +% driver_when(pin, clear_drivers -% set_high) +% bank(pin),
+            mask(pin),
+        )
+    } $ {
+        public
+    }
+
+    @function """
+    Drives a pin low.
+    """
+    low(change pin: Pin) = none {
+        Native::store_word(
+            set_low +% driver_when(pin, set_drivers -% set_low) +% bank(pin),
+            mask(pin),
+        )
+    } $ {
+        public
+    }
+
+    @function """
+    Drives a pin to the opposite level.
+    """
+    toggle(change pin: Pin) = none {
+        Native::store_word(flip +% driver_when(pin, flip_drivers) +% bank(pin), mask(pin))
+    } $ {
+        public
+    }
+
+    is_two_way(pin: Pin) = bool -> (bits(pin, usize) & two_way) != 0
+
+    set_drivers: usize = Places::drivers_on
+    clear_drivers: usize = Places::drivers_off
+    flip_drivers: usize = set_drivers -% set_high
+
+    @type """
+    A two_way pin that the program drives. It listens again where the value ends, or where
+    GPIO::listen takes it.
+    """
+    type Driven: record {
+        pin: Pin
+    } $ {
+        public
+        linear
+        release listen
+    }
+
+    @function """
+    Begins to drive a pin whose $ block says two_way, with this level from the first moment on. The
+    pin itself is away as long as the value lives, so nothing reads the other side meanwhile.
+    """
+    drive(take pin: Pin, is_high: bool) = Driven {
+        Native::need(is_two_way(pin), 915)
+        var driven: Driven = Driven { pin = pin }
+        set_level(driven, is_high)
+        Native::store_word(set_drivers +% bank(driven.pin), mask(driven.pin))
+
+        driven
+    } $ {
+        public
+    }
+
+    @function """
+    Sets the level of a pin that the program drives.
+    """
+    set_level(change driven: Driven, is_high: bool) = none {
+        when is_high {
+            true -> high(driven.pin)
+            false -> low(driven.pin)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Lets go of a line and gives the pin back, which listens from here on.
+    """
+    listen(take driven: Driven) = Pin {
+        Native::store_word(clear_drivers +% bank(driven.pin), mask(driven.pin))
+
+        driven.pin
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the level at a pin is high.
+    """
+    read(pin: Pin) = bool {
+        (Native::load_word(levels +% bank(pin)) & mask(pin)) != 0
+    } $ {
+        public
+    }
+
+    @doc """
+    Each pin has 4 bits in these registers: low, high, fell and rose. A 1 written to the last two
+    clears them.
+    """
+    edges_seen: usize = Places::edges_seen
+
+    edges_place(pin: Pin) = usize -> (number(pin) / 8) * 4
+
+    @doc """
+    The same bits after the edges that nobody asked for are left out, for the first core.
+    """
+    edges_waiting: usize = Places::edges_waiting
+
+    @function """
+    Gives the interrupt line of a pin. All pins share one.
+    """
+    line_of(pin: Pin) = u32 {
+        Lines::pins
+    } $ {
+        public
+    }
+
+    edges_shift(pin: Pin) = u32 -> clamp((bits(pin, usize) % 8) * 4, u32) & 31
+
+    @function """
+    Says whether an interrupt of a pin waits. Pins that share a line are told apart by it.
+    """
+    has_interrupt(pin: Pin) = bool {
+        both: usize = 12
+        waiting = Native::load_word(edges_waiting +% edges_place(pin))
+
+        (waiting & (both << edges_shift(pin))) != 0
+    } $ {
+        public
+    }
+
+    @function """
+    Clears the edges that a pin's interrupt waits with.
+    """
+    take_interrupt(pin: Pin) = none {
+        both: usize = 12
+        Native::store_word(edges_seen +% edges_place(pin), both << edges_shift(pin))
+    } $ {
+        public
+    }
+}

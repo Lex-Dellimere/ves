@@ -1,0 +1,284 @@
+module Debug::Stopping::StopCommands {
+    use Base::Text
+    use Debug::CommandWords
+    use Debug::Stopping::ConditionWords
+    use Debug::State
+    use Debug::Stopping::Stops
+    use Debug::Runs::Telling
+    use Live::Session
+    use LSP::Looking::Index
+    use Work
+
+    type Place: record {
+        statement: u32
+        line: u32
+    }
+
+    type Request: record {
+        place: Bounded<u8, 4096>
+        condition: Bounded<u8, 4096>
+        count: Bounded<u8, 4096>
+    }
+
+    split_request(given: Bounded<u8, 4096>) = Request {
+        count_start = when CommandWords::find_word(given, "after") {
+            Some(place) -> place
+            Nothing -> length(given)
+        }
+
+        before_count = CommandWords::take_part(given, 0, count_start)
+
+        condition_start = when CommandWords::find_word(before_count, "when") {
+            Some(place) -> place
+            Nothing -> count_start
+        }
+
+        Request {
+            place = CommandWords::take_trimmed(given, 0, condition_start),
+            condition = CommandWords::take_part(given, condition_start, count_start),
+            count = CommandWords::take_part(given, count_start, length(given)),
+        }
+    }
+
+    parse_count(given: Bounded<u8, 4096>, change problem: Bounded<u8, 256>) = u64 {
+        when length(given) {
+            0 -> ret 0
+            _ -> none
+        }
+
+        number = CommandWords::take_trimmed(given, 5, length(given))
+
+        when CommandWords::read_number(number, 0) {
+            Some(count) -> count
+            Nothing -> {
+                Session::say(problem, "after needs a number at the end, as after 1600")
+                0
+            }
+        }
+    }
+
+    parse_filter(request: Request, change problem: Bounded<u8, 256>) = State::Filter {
+        var filter: State::Filter = State::no_filter
+        filter.after = parse_count(request.count, problem)
+
+        when length(request.condition) {
+            0 -> ret filter
+            _ -> none
+        }
+
+        given = request.condition
+        condition = CommandWords::take_trimmed(given, 4, length(given))
+        filter.condition = ConditionWords::take_condition(condition, problem)
+
+        filter
+    }
+
+    find_function(debug: State::Table, name: Bounded<u8, 4096>) = Maybe<Place> {
+        statement = when Stops::find_function(debug.names, name) {
+            Some(found) -> found
+            Nothing -> ret Nothing
+        }
+
+        line = Stops::get_range(debug.names, statement).line
+
+        Some(Place { statement = statement, line = line })
+    }
+
+    find_file(debug: State::Table, given: Bounded<u8, 4096>) = Maybe<u32> {
+        when CommandWords::find_last_colon(given) {
+            0 -> when debug.chosen < length(debug.frames) {
+                true -> Some(debug.frames[debug.chosen].range.file)
+                false -> Nothing
+            }
+            colon -> Stops::find_file(debug.names, CommandWords::take_part(given, 0, colon))
+        }
+    }
+
+    read_line_number(given: Bounded<u8, 4096>) = Maybe<u32> {
+        when CommandWords::find_last_colon(given) {
+            0 -> CommandWords::read_number(given, 0)
+            colon -> CommandWords::read_number(given, colon +| 1)
+        }
+    }
+
+    find_place(debug: State::Table, given: Bounded<u8, 4096>) = Maybe<Place> {
+        line = when read_line_number(given) {
+            Some(number) -> number -| 1
+            Nothing -> ret find_function(debug, given)
+        }
+
+        file = when find_file(debug, given) {
+            Some(found) -> found
+            Nothing -> ret Nothing
+        }
+
+        when Stops::find(debug.names, file, line) {
+            Some(statement) -> Some(Place { statement = statement, line = line })
+            Nothing -> Nothing
+        }
+    }
+
+    write_filter(change work: Work::Tables, filter: State::Filter) = none {
+        when length(filter.condition) {
+            0 -> none
+            _ -> {
+                Text::write(work.errors, " when ")
+                Text::write(work.errors, filter.condition)
+            }
+        }
+
+        when filter.after {
+            0 -> none
+            _ -> {
+                Text::write(work.errors, " after ")
+                Text::write_number(work.errors, filter.after)
+            }
+        }
+    }
+
+    write_met(change work: Work::Tables, met: u64) = none {
+        Text::write(work.errors, ", met ")
+        Text::write_number(work.errors, met)
+
+        when met {
+            1 -> Text::write(work.errors, " time")
+            _ -> Text::write(work.errors, " times")
+        }
+    }
+
+    tell_missing(change work: Work::Tables, debug: State::Table, given: Bounded<u8, 4096>) = none {
+        when read_line_number(given) {
+            Some(_) -> none
+            Nothing -> {
+                Text::write(work.errors, "There is no function ")
+                Text::write(work.errors, given)
+
+                ret Text::write_line(work.errors, ".")
+            }
+        }
+
+        colon = CommandWords::find_last_colon(given)
+
+        is_known_file = when find_file(debug, given) {
+            Some(_) -> true
+            Nothing -> false
+        }
+
+        when colon > 0 and not is_known_file {
+            true -> {
+                Text::write(work.errors, "The program has no file ")
+                Text::write(work.errors, CommandWords::take_part(given, 0, colon))
+                Text::write_line(work.errors, ".")
+            }
+            false -> Text::write_line(work.errors, "The program has no statement there.")
+        }
+    }
+
+    tell_set(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        statement: u32,
+        filter: State::Filter,
+    ) = none {
+        range = Stops::get_range(debug.names, statement)
+        Text::write(work.errors, "Holds at ")
+        Telling::write_place(work, debug, range)
+        write_filter(work, filter)
+        Text::write_byte(work.errors, 0x0A)
+        Telling::write_source_line(work, debug, index, range)
+    }
+
+    set_stop(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        given: Bounded<u8, 4096>,
+    ) = none {
+        var problem: Bounded<u8, 256> = Bounded()
+        request = split_request(given)
+        filter = parse_filter(request, problem)
+
+        when length(problem) {
+            0 -> none
+            _ -> {
+                Text::write(work.errors, problem)
+
+                ret Text::write_line(work.errors, ".")
+            }
+        }
+
+        when find_place(debug, request.place) {
+            Some(place) -> {
+                Stops::set(debug, place.statement, place.line, filter)
+                tell_set(work, debug, index, place.statement, filter)
+            }
+            Nothing -> tell_missing(work, debug, request.place)
+        }
+    } $ {
+        public
+    }
+
+    tell_cleared(change work: Work::Tables, count: u64) = none {
+        when count {
+            0 -> Text::write_line(work.errors, "There are no stop lines.")
+            1 -> Text::write_line(work.errors, "Took one stop line away.")
+            _ -> {
+                Text::write(work.errors, "Took ")
+                Text::write_number(work.errors, count)
+                Text::write_line(work.errors, " stop lines away.")
+            }
+        }
+    }
+
+    clear_stop(
+        change work: Work::Tables,
+        change debug: State::Table,
+        given: Bounded<u8, 4096>,
+    ) = none {
+        when length(given) {
+            0 -> {
+                tell_cleared(work, length(debug.stops))
+                Bounded::clear(debug.stops)
+
+                ret
+            }
+            _ -> none
+        }
+
+        was_there = when find_place(debug, given) {
+            Some(place) -> Stops::remove(debug, place.statement)
+            Nothing -> false
+        }
+
+        when was_there {
+            true -> none
+            false -> Text::write_line(work.errors, "There is no stop line there.")
+        }
+    } $ {
+        public
+    }
+
+    tell_stops(change work: Work::Tables, change debug: State::Table) = none {
+        when length(debug.stops) {
+            0 -> Text::write_line(work.errors, "There are no stop lines.")
+            _ -> none
+        }
+
+        for number in 0..(length(debug.stops) - 1) {
+            stop = debug.stops[number]
+            Text::write(work.errors, "  ")
+            Telling::write_place(work, debug, Stops::get_range(debug.names, stop.statement))
+            write_filter(work, stop.filter)
+
+            when State::has_filter(stop.filter) {
+                true -> write_met(work, stop.met)
+                false -> none
+            }
+
+            Text::write_byte(work.errors, 0x0A)
+        }
+    } $ {
+        public
+    }
+}

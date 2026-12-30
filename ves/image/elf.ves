@@ -1,0 +1,138 @@
+module Image::ELF {
+    use Archives::Applying
+    use Archives::ShownNames
+    use Diagnostics::Report
+    use Image::BareImage
+    use Image::FaultTable
+    use Image::Headers
+    use Image::Layout
+    use Image::Linking
+    use Image::Parts
+    use Image::Writing
+    use Machine::Registers::Backend
+    use Work
+    use X86::Calls::AddressRoom
+
+    largest_piece: u64 = AddressRoom::most_in_the_file
+    first_piece: u64 = 16MiB
+
+    write(change work: Work::Tables) = none {
+        when work.settings.ground {
+            LinuxGround -> none
+            BareGround -> {
+                BareImage::write(work)
+
+                ret
+            }
+        }
+
+        work.image.base = Linking::image_start
+        work.image.data_base = Linking::image_start
+        FaultTable::write(work)
+        more_segments = more_zero_segments(work)
+        each(1..Headers::size(work, more_segments), (_) -> Writing::byte(work, 0))
+        Layout::align_code(work, Linking::image_start)
+        code_place: u32 = length(work.image.file)
+
+        for index in 0..(length(work.image.code) - 1) {
+            code = work.image.code[index]
+            Writing::byte(work, code)
+        }
+
+        Layout::place_statics(work, false)
+        text_end: u32 = length(work.image.file)
+        Writing::fill_to(work, 4096)
+        data_start: u32 = length(work.image.file)
+        Layout::place_statics(work, true)
+        data_end: u32 = length(work.image.file)
+        small_end = Layout::place_zeroed(work, Linking::image_start +% data_end, false, 16, 0)
+        zero_end = Layout::place_zeroed(work, small_end, true, 16, 0)
+        code_start = Linking::image_start +% code_place
+        code_static = work.image.code_static
+        work.program.statics[code_static].place = code_start
+        Layout::relocate_data(work)
+        Layout::link_code(work, code_place, code_start)
+        Applying::apply(work)
+        data_address = Linking::image_start +% data_start
+
+        is_mapped = work.image.room_at != 0
+
+        filled_end = Linking::image_start +% ((data_end +% 4095) & 0xFFFF_F000)
+
+        first_end = when (is_mapped, more_segments) {
+            (true, _) -> min([zero_end, max([filled_end, data_address +% first_piece])])
+            (false, 0) -> zero_end
+            _ -> min([zero_end, data_address +% largest_piece])
+        }
+
+        data_sizes: (u32, u64) = (data_end -% data_start, first_end -% data_address)
+        Headers::write_segment(work, 0, 0, Linking::image_start, (text_end, text_end), 5)
+        Headers::write_segment(work, 1, data_start, data_address, data_sizes, 6)
+        constants = code_place +% ShownNames::code_size(work, code_start)
+        constant_start = Linking::image_start +% constants
+        constant_size = text_end -| constants
+        zero_start = Linking::image_start +% data_end
+        Parts::add(work, ConstantPart, constant_start, constants, constant_size)
+        Parts::add(work, ValuePart, data_address, data_start, data_end -| data_start)
+        Parts::add(work, ZeroPart, zero_start, data_end, first_end -| zero_start)
+
+        when more_segments {
+            0 -> none
+            _ -> write_zero_segments(work, more_segments, first_end, zero_end)
+        }
+
+        when is_mapped {
+            true -> {
+                AddressRoom::fill(work, code_place, first_end, zero_end)
+                Parts::add(work, ZeroPart, first_end, 0, zero_end -| first_end)
+            }
+            false -> none
+        }
+
+        sections = Headers::write_symbols(work, code_place, code_start)
+        Headers::write(work, Backend::called_at(work, code_start), sections)
+        Headers::count_segments(work, clamp(3 +| more_segments, u16))
+        check_reach(work, zero_end)
+    } $ {
+        public
+    }
+
+    more_zero_segments(work: Work::Tables) = u32 {
+        total = Layout::zeroed_size(work)
+
+        when total > largest_piece and work.image.room_at == 0 {
+            true -> clamp(total / largest_piece, u32) +| 1
+            false -> 0
+        }
+    }
+
+    write_zero_segments(change work: Work::Tables, count: u32, first: u64, end: u64) = none {
+        _ = for index in 1..count, reduce start: u64 = first {
+            piece = min([end -| start, largest_piece])
+
+            when piece {
+                0 -> none
+                _ -> {
+                    Headers::write_segment(work, 2 +% index, 0, start, (0, piece), 6)
+                    Parts::add(work, ZeroPart, start, 0, piece)
+                }
+            }
+
+            start +% piece
+        }
+    }
+
+    check_reach(change work: Work::Tables, end: u64) = none {
+        when work.settings.address_bits == 32 and end > 0xFFFF_FFFF {
+            true -> none
+            false -> ret
+        }
+
+        work.messages.quiet = false
+        Report::start(work, 1602, work.settings.node)
+        Report::add(work, "the values of this program end at byte ")
+        Report::number(work, end)
+        Report::add(work, ", and an address of 32 bits reaches 4294967295")
+        Report::finish(work)
+    }
+}

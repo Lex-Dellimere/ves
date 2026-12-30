@@ -1,0 +1,227 @@
+module Improve::WordWalks::WalkUses {
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Flow::Lines
+    use Improve::Flow::State
+    use IR::Program
+    use IR::Reading
+    use Work
+
+    most_steps: u32 = 6 $ {
+        public
+    }
+
+    type Counter: record {
+        header: u32
+        front: u32
+        latch: u32
+        value: u32
+        step: u32
+    } $ {
+        public
+    }
+
+    place_of(
+        work: Work::Tables,
+        counter: Counter,
+        held: Program::Operation,
+    ) = Maybe<(u32, Lines::Line)> {
+        is_sum = held.kind == Add and held.third == 0 and not held.is_secret
+        _ = (is_sum and Lines::is_pointer(work, held)) or ret Nothing
+        first_moves = Lines::is_inside(work, held.first, counter.header)
+        second_moves = Lines::is_inside(work, held.second, counter.header)
+
+        (base, rest) = when (first_moves, second_moves) {
+            (false, true) -> (held.first, held.second)
+            (true, false) -> (held.second, held.first)
+            _ -> ret Nothing
+        }
+
+        line = Lines::read(work, rest, counter.header, counter.value, most_steps)
+        _ = (line.is_known and line.scale != 0) or ret Nothing
+
+        Some(settled(work, Folding::plain_source(work, base), line))
+    } $ {
+        public
+    }
+
+    settled(work: Work::Tables, base: u32, line: Lines::Line) = (u32, Lines::Line) {
+        swaps = Folding::is_number(work, base) and line.more != 0 and line.more_scale == 1
+        _ = swaps or ret (base, line)
+        var moved: Lines::Line = line
+        moved.more = 0
+        moved.more_scale = 0
+        moved.offset = line.offset +% Folding::bits_of(work, base)
+
+        (line.more, moved)
+    }
+
+    is_same_place(work: Work::Tables, one: u32, two: u32) = bool {
+        left = work.program.operations[one]
+        right = work.program.operations[two]
+        is_fixed = left.kind == StaticAddress or left.kind == FrameAddress
+
+        one == two or (is_fixed and left.kind == right.kind and left.constant == right.constant)
+    }
+
+    is_ours(work: Work::Tables, counter: Counter, block: u32) = bool {
+        work.improve.inside[Graph::index_of(work, block)] == counter.header
+    } $ {
+        public
+    }
+
+    is_same_walk(work: Work::Tables, walk: State::Walk, base: u32, line: Lines::Line) = bool {
+        (is_same_place(work, walk.base, base) and is_same_place(work, walk.line.more, line.more) and
+            walk.line.scale == line.scale and walk.line.more_scale == line.more_scale)
+    } $ {
+        public
+    }
+
+    walk_of(work: Work::Tables, base: u32, line: Lines::Line) = Maybe<u32> {
+        for (index, walk) in enumerate(work.improve.walks) {
+            when is_same_walk(work, walk, base, line) {
+                true -> ret Some(index as u32)
+                false -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    has_walk(work: Work::Tables, counter: Counter, held: Program::Operation) = bool {
+        when place_of(work, counter, held) {
+            Some((base, line)) -> when walk_of(work, base, line) {
+                Some(_) -> true
+                Nothing -> false
+            }
+            Nothing -> false
+        }
+    }
+
+    counts(work: Work::Tables, counter: Counter, value: u32) = bool {
+        source = Folding::plain_source(work, value)
+        _ = Lines::is_inside(work, source, counter.header) or ret false
+
+        when source == counter.value or source == counter.step {
+            true -> ret true
+            false -> none
+        }
+
+        line = Lines::read(work, source, counter.header, counter.value, most_steps)
+        moves = line.is_known and line.scale != 0
+
+        moves and not has_walk(work, counter, work.program.operations[source])
+    }
+
+    reads_counter(work: Work::Tables, counter: Counter, held: Program::Operation) = bool {
+        when held.kind {
+            Merge -> {
+                for way in 1..held.second {
+                    place = held.first +% ((way -% 1) *% 2)
+
+                    when counts(work, counter, work.program.operands[place +% 1]) {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+
+                ret false
+            }
+            _ -> none
+        }
+
+        reads = Reading::reads(held.kind)
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                when counts(work, counter, work.program.operands[held.first +% index -% 1]) {
+                    true -> ret true
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        ((reads.first and counts(work, counter, held.first)) or
+            (reads.second and counts(work, counter, held.second)) or
+            (reads.third and counts(work, counter, held.third)))
+    }
+
+    is_plain_known(held: Program::Operation) = bool -> held.kind == Known and held.constant == 0
+
+    is_absorbed(work: Work::Tables, counter: Counter, number: u32) = bool {
+        held = work.program.operations[number]
+
+        (number == counter.value or is_plain_known(held) or counts(work, counter, number) or
+            has_walk(work, counter, held))
+    }
+
+    only_test(work: Work::Tables, counter: Counter) = u32 {
+        for block in work.improve.order, reduce found: u32 = 0 {
+            when test_in(work, counter, block, found) {
+                Some(test) -> test
+                Nothing -> ret 0
+            }
+        }
+    } $ {
+        public
+    }
+
+    test_in(work: Work::Tables, counter: Counter, block: u32, given: u32) = Maybe<u32> {
+        first = work.program.blocks[block].first
+
+        (_, found) = for _ in 0..10_000_000, reduce state: (u32, u32) = (first, given) {
+            (at, found) = state
+
+            when at {
+                0 -> ret Some(found)
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            is_free = is_absorbed(work, counter, at) or not reads_counter(work, counter, held)
+
+            when (is_free, found == 0 and can_move(work, counter, at)) {
+                (true, _) -> (held.next, found)
+                (false, true) -> (held.next, at)
+                (false, false) -> ret Nothing
+            }
+        }
+
+        Some(found)
+    }
+
+    can_move(work: Work::Tables, counter: Counter, test: u32) = bool {
+        held = work.program.operations[test]
+        is_equality = held.condition == Equal or held.condition == NotEqual
+        _ = (held.kind == Compare and is_equality and not held.is_secret) or ret false
+        tested = Folding::plain_source(work, held.first)
+        limit = Folding::plain_source(work, held.second)
+        is_ours = tested == counter.value or tested == counter.step
+        stays = not Lines::is_inside(work, limit, counter.header)
+        runs_always = Graph::dominates(work, Graph::home_of(work, test), counter.latch)
+
+        (is_ours and stays and runs_always and Lines::fits_address(work, limit) and
+            stays_apart(work, held.first, held.second))
+    }
+
+    stays_apart(work: Work::Tables, tested: u32, limit: u32) = bool {
+        one = work.program.operations[tested]
+        two = work.program.operations[limit]
+        most = max([one.high, two.high])
+        scale = magnitude(work.improve.walks[0].line.scale)
+
+        not one.negative and not two.negative and most <= Lines::address_end(work) / max([scale, 1])
+    }
+
+    magnitude(scale: u64) = u64 {
+        when scale >> 63 {
+            0 -> scale
+            _ -> 0 -% scale
+        }
+    } $ {
+        public
+    }
+}

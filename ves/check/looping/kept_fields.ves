@@ -1,0 +1,349 @@
+module Check::Looping::KeptFields {
+    use Base::Wide
+    use Check::Looping::Changes
+    use Check::Looping::Loops
+    use Check::Looping::Places
+    use Check::Naming::Scope
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Looping::WrittenRanges
+    use IR::Builder
+    use Source::Tree
+    use Work
+
+    type Field: record {
+        place: Terms::Term
+        before: u32
+        load: u32
+        range: WrittenRanges::Range
+    } $ {
+        public
+    }
+
+    most_members: u32 = 16
+
+    stands_here(work: Work::Tables, walk: Loops::Walk) = bool {
+        when walk.given.form == FunctionTerm {
+            true -> when length(work.outer_scopes) {
+                0 -> false
+                count -> work.outer_scopes[count - 1].head == walk.given.count
+            }
+            false -> true
+        }
+    } $ {
+        public
+    }
+
+    note(change work: Work::Tables, walk: Loops::Walk, change fields: Bounded<Field, 16>) = none {
+        when walk.body == 0 or not walk.keeps_loads or not stands_here(work, walk) {
+            true -> ret
+            false -> none
+        }
+
+        for number in work.scope.first..(length(work.locals) - 1) {
+            local = work.locals[number]
+            entry = work.types.list[local.kind]
+
+            is_open = (local.form == PlaceLocal and local.changes and entry.member_count != 0 and
+                entry.member_count <= most_members)
+
+            when is_open and Loops::names_word(work, walk.body, local.word) {
+                true -> when entry.form {
+                    RecordForm -> note_members(work, walk, number as u32, fields)
+                    ChoiceForm -> when holds_one(work, local.kind) {
+                        true -> note_members(work, walk, number as u32, fields)
+                        false -> none
+                    }
+                    _ -> none
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    holds_one(work: Work::Tables, kind: u32) = bool {
+        last = work.types.list[kind].member_count -% 1
+
+        count(0..last, (index) -> Types::member(work.types, kind, index).kind != 0) == 1
+    }
+
+    note_members(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        number: u32,
+        change fields: Bounded<Field, 16>,
+    ) = none {
+        kind = work.locals[number].kind
+
+        for index in 0..(work.types.list[kind].member_count - 1) {
+            member = Types::member(work.types, kind, index)
+            entry = work.types.list[member.kind]
+            is_whole = member.kind != 0 and entry.form == IntegerForm and entry.scale == 0
+
+            when is_whole and length(fields) < 16 {
+                true -> {
+                    place = Places::part_of(
+                        work,
+                        Scope::term_of(work, number),
+                        member.kind,
+                        member.offset,
+                    )
+
+                    note_field(work, walk, (number, member.word), place, fields)
+                }
+                false -> none
+            }
+        }
+    }
+
+    note_field(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        names: (u32, u32),
+        place: Terms::Term,
+        change fields: Bounded<Field, 16>,
+    ) = none {
+        (number, _) = names
+        is_choice = work.types.list[work.locals[number].kind].form == ChoiceForm
+        load = known_load(work, place, is_choice)
+
+        when load {
+            0 -> ret
+            _ -> none
+        }
+
+        before = work.loads[load - 1].value
+        given = WrittenRanges::of_value(work, before)
+
+        first = when is_choice {
+            true -> WrittenRanges::over(
+                given,
+                WrittenRanges::Range { low = Wide::zero, high = Wide::zero },
+            )
+            false -> given
+        }
+
+        when from_writes(work, walk, names, first) {
+            Some(range) -> when length(fields) < 16 {
+                true -> Bounded::append(
+                    fields,
+                    Field { place = place, before = before, load = load - 1, range = range },
+                )
+                false -> none
+            }
+            Nothing -> none
+        }
+    }
+
+    known_load(work: Work::Tables, place: Terms::Term, may_be_empty: bool) = u32 {
+        plain = work.types.list[place.kind].plain
+        count: u32 = length(work.loads)
+
+        for back in 1..min([count, Places::most_loads_read]) {
+            held = work.loads[count - back]
+
+            same = (held.value != 0 and held.address == place.value and
+                held.offset == place.offset and held.kind == plain and held.under == 0)
+
+            when same {
+                true -> {
+                    is_closed = Builder::is_unused(work, held.value) and not may_be_empty
+
+                    ret when held.fixed or is_closed {
+                        true -> 0
+                        false -> (count - back) + 1
+                    }
+                }
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    from_writes(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        names: (u32, u32),
+        before: WrittenRanges::Range,
+    ) = Maybe<WrittenRanges::Range> {
+        (number, field) = names
+        whole = work.tree.nodes[walk.body]
+        word = work.locals[number].word
+        is_record = work.types.list[work.locals[number].kind].form == RecordForm
+
+        target = Changes::Target {
+            root = work.locals[number].root,
+            local = number,
+            field = when is_record {
+                true -> field
+                false -> 0
+            },
+        }
+
+        for back in 0..walk.body, reduce found: Maybe<WrittenRanges::Range> = Some(before) {
+            at = walk.body -% back
+            item = work.tree.nodes[at]
+
+            when item.token < whole.token {
+                true -> ret found
+                false -> none
+            }
+
+            range = when found {
+                Some(given) -> given
+                Nothing -> ret Nothing
+            }
+
+            part = when item.kind {
+                AssignNode -> part_of_target(work, item, word)
+                _ -> 0
+            }
+
+            when part {
+                0 -> when Changes::changes_here(work, at, target) {
+                    true -> Nothing
+                    false -> found
+                }
+                ^whole_name -> from_value(work, walk, (word, field), item.second, range, 0)
+                _ -> when part == field {
+                    true -> joined(work, walk, item.second, range)
+                    false -> found
+                }
+            }
+        }
+    }
+
+    whole_name: u32 = 0xFFFF_FFFF
+
+    part_of_target(work: Work::Tables, item: Tree::Node, word: u32) = u32 {
+        when Tree::is_name(work.tree.nodes[item.first], word) {
+            true -> ret whole_name
+            false -> none
+        }
+
+        for _ in 1..most_nested, reduce at: u32 = item.first {
+            target = work.tree.nodes[at]
+
+            when target.kind {
+                FieldNode -> when Tree::is_name(work.tree.nodes[target.first], word) {
+                    true -> ret target.word
+                    false -> target.first
+                }
+                IndexNode -> target.first
+                _ -> ret 0
+            }
+        }
+    }
+
+    joined(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        node: u32,
+        range: WrittenRanges::Range,
+    ) = Maybe<WrittenRanges::Range> {
+        when WrittenRanges::of_node(work, walk, node, 0) {
+            Some(given) -> Some(WrittenRanges::over(range, given))
+            Nothing -> Nothing
+        }
+    }
+
+    from_value(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        words: (u32, u32),
+        node: u32,
+        range: WrittenRanges::Range,
+        depth: u32,
+    ) = Maybe<WrittenRanges::Range> {
+        item = work.tree.nodes[node]
+        (word, field) = words
+
+        when depth > most_nested {
+            true -> ret Nothing
+            false -> none
+        }
+
+        when item.kind {
+            GroupNode -> from_value(work, walk, words, item.first, range, depth +% 1)
+            BlockNode -> when item.count {
+                0 -> Nothing
+                _ -> {
+                    last = Tree::child(work.tree, item, (item.count - 1) as u32)
+                    from_value(work, walk, words, last, range, depth +% 1)
+                }
+            }
+            WhenNode -> from_rows(work, walk, words, item, range, depth +% 1)
+            RecordNode -> when field_node(work, item, field) {
+                0 -> Nothing
+                given -> joined(work, walk, given, range)
+            }
+            CaseNode -> when item.second {
+                0 -> Some(range)
+                given -> joined(work, walk, given, range)
+            }
+            _ -> when Tree::is_name(item, word) {
+                true -> Some(range)
+                false -> Nothing
+            }
+        }
+    } $ {
+        depth 64
+    }
+
+    most_nested: u32 = 12
+
+    from_rows(
+        change work: Work::Tables,
+        walk: Loops::Walk,
+        words: (u32, u32),
+        item: Tree::Node,
+        range: WrittenRanges::Range,
+        depth: u32,
+    ) = Maybe<WrittenRanges::Range> {
+        for index in 0..(item.count - 1), reduce found: Maybe<WrittenRanges::Range> = Some(range) {
+            row = work.tree.nodes[Tree::child(work.tree, item, index)]
+
+            when found {
+                Some(given) -> from_value(work, walk, words, row.third, given, depth)
+                Nothing -> ret Nothing
+            }
+        }
+    } $ {
+        depth 64
+    }
+
+    field_node(work: Work::Tables, value: Tree::Node, field: u32) = u32 {
+        for index in 0..(value.count - 1) {
+            init = work.tree.nodes[Tree::child(work.tree, value, index)]
+
+            when init.kind == FieldInit and init.word == field {
+                true -> ret init.first
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    open(change work: Work::Tables, walk: Loops::Walk, fields: [Field; ..16]) = none {
+        for field in fields {
+            when Builder::is_reached(work) and walk.base != 0 {
+                true -> {
+                    Scope::keep_load(work, walk.base, field.load, field.before)
+                    value = Places::load(work, field.place)
+                    known = Builder::narrowed(work, value, field.range.low, field.range.high)
+                    Places::remember(work, field.place, known)
+                    work.loads[field.load].value = known
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

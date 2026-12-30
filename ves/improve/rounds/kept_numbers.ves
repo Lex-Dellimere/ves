@@ -1,0 +1,321 @@
+module Improve::Rounds::KeptNumbers {
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::Settling
+    use Improve::Flow::State
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Backend
+    use Work
+
+    find(change work: Work::Tables) = none {
+        Bounded::clear(work.improve.kept)
+        Bounded::clear(work.improve.called_loops)
+        each(work.improve.places, (_) -> Bounded::append(work.improve.called_loops, false))
+        each(work.improve.order, (block) -> note_calls(work, block))
+        each(work.improve.order, (block) -> note_block(work, block))
+        each(1..length(work.improve.kept), (index) -> choose(work, index -% 1))
+    } $ {
+        public
+    }
+
+    note_calls(change work: Work::Tables, block: u32) = none {
+        start = outer_loop(work, block)
+        _ = start != 0 or ret
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+
+            when work.program.operations[at].kind {
+                Call -> work.improve.called_loops[Graph::index_of(work, start)] = true
+                _ -> none
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    is_near_call(work: Work::Tables, block: u32) = bool {
+        start = outer_loop(work, block)
+
+        start != 0 and work.improve.called_loops[Graph::index_of(work, start)]
+    }
+
+    note_block(change work: Work::Tables, block: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+
+            when Settling::is_needed(work, at) {
+                true -> note_operands(work, block, held)
+                false -> none
+            }
+
+            held.next
+        }
+    }
+
+    note_operands(change work: Work::Tables, block: u32, held: Program::Operation) = none {
+        when held.kind {
+            Merge -> {
+                for way in 1..held.second {
+                    place = held.first +% ((way -% 1) *% 2)
+                    from = work.program.operands[place]
+
+                    when from {
+                        0 -> none
+                        _ -> note(work, from, work.program.operands[place +% 1], held)
+                    }
+                }
+
+                ret
+            }
+            Known -> ret
+            _ -> none
+        }
+
+        reads = Reading::reads(held.kind)
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                note(work, block, work.program.operands[held.first +% index -% 1], held)
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> note(work, block, held.first, held)
+            false -> none
+        }
+
+        when reads.second {
+            true -> note(work, block, held.second, held)
+            false -> none
+        }
+
+        when reads.third {
+            true -> note(work, block, held.third, held)
+            false -> none
+        }
+    }
+
+    outer_loop(work: Work::Tables, block: u32) = u32 {
+        _ = for _ in 1..64, reduce state: (u32, u32) = (block, 0) {
+            (at, start) = state
+            header = loop_of(work, at)
+            _ = header != 0 or ret start
+
+            (work.improve.places[Graph::index_of(work, header)].above, header)
+        }
+
+        0
+    }
+
+    loop_for(work: Work::Tables, held: Program::Operation, block: u32) = u32 {
+        when held.kind {
+            FrameAddress -> outer_loop(work, block)
+            _ -> 0
+        }
+    }
+
+    index_of(work: Work::Tables, held: Program::Operation, loop_start: u32) = u32 {
+        for (index, kept) in enumerate(work.improve.kept) {
+            is_same = (kept.kind == held.kind and kept.constant == held.constant and
+                kept.negative == held.negative and kept.loop_start == loop_start)
+
+            when is_same {
+                true -> ret wrap(index, u32) +% 1
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    most_kept: usize = 32
+
+    note(change work: Work::Tables, block: u32, value: u32, user: Program::Operation) = none {
+        when value {
+            0 -> ret
+            _ -> none
+        }
+
+        held = work.program.operations[Folding::plain_source(work, value)]
+        worth = Backend::worth_keeping(work, held, user)
+
+        when worth {
+            0 -> ret
+            _ -> none
+        }
+
+        in_loop = loop_of(work, block) != 0
+        loop_start = loop_for(work, held, block)
+        found = index_of(work, held, loop_start)
+
+        when found {
+            0 -> when length(work.improve.kept) < most_kept {
+                true -> Bounded::append(
+                    work.improve.kept,
+                    State::KeptNumber {
+                        loop_start = loop_start,
+                        kind = held.kind,
+                        constant = held.constant,
+                        negative = held.negative,
+                        count = 1,
+                        worth = worth,
+                        in_loop = in_loop,
+                        near_call = is_near_call(work, block),
+                        block = block,
+                        number = 0,
+                        is_linked = false,
+                    },
+                )
+                false -> none
+            }
+            _ -> {
+                index = found -% 1
+                kept = work.improve.kept[index]
+                common = Graph::common(work, kept.block, block)
+                work.improve.kept[index].block = common
+                work.improve.kept[index].count = kept.count +% 1
+                work.improve.kept[index].in_loop = kept.in_loop or in_loop
+                near_call = kept.near_call or is_near_call(work, block)
+                work.improve.kept[index].near_call = near_call
+            }
+        }
+    }
+
+    loop_of(work: Work::Tables, block: u32) = u32 {
+        index = Graph::index_of(work, block)
+
+        when index < length(work.improve.inside) {
+            true -> work.improve.inside[index]
+            false -> 0
+        }
+    }
+
+    is_wanted(work: Work::Tables, kept: State::KeptNumber) = bool {
+        when (work.settings.saves_bytes, kept.worth) {
+            (true, _) -> kept.count > 1
+            (false, 1) -> kept.in_loop
+            _ -> kept.in_loop or kept.count > 1
+        }
+    }
+
+    has_room(work: Work::Tables, index: usize) = bool {
+        held = work.improve.kept[index]
+        _ = held.near_call or ret true
+
+        better = for (place, kept) in enumerate(work.improve.kept), reduce count: usize = 0 {
+            is_better = kept.count > held.count or (kept.count == held.count and place < index)
+
+            when kept.near_call and is_wanted(work, kept) and is_better {
+                true -> count +% 1
+                false -> count
+            }
+        }
+
+        better < Backend::most_kept(work)
+    }
+
+    choose(change work: Work::Tables, index: usize) = none {
+        kept = work.improve.kept[index]
+
+        when is_wanted(work, kept) and has_room(work, index) {
+            true -> none
+            false -> ret
+        }
+
+        block = out_of_loops(work, kept.block)
+        var made: Program::Operation = Folding::whole_number(kept.constant, kept.negative)
+
+        when kept.kind {
+            StaticAddress -> made = work.program.operations[first_like(work, kept)]
+            FrameAddress -> made = work.program.operations[first_like(work, kept)]
+            _ -> none
+        }
+
+        made.second = 1
+        number = Folding::float(work, made)
+        work.improve.kept[index].number = number
+        work.improve.kept[index].block = block
+    }
+
+    first_like(work: Work::Tables, kept: State::KeptNumber) = u32 {
+        for at in work.improve.first_operation..(length(work.program.operations) - 1) {
+            held = work.program.operations[at]
+
+            when held.kind == kept.kind and held.constant == kept.constant {
+                true -> ret wrap(at, u32)
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    out_of_loops(work: Work::Tables, block: u32) = u32 {
+        for _ in 1..64, reduce at: u32 = block {
+            header = loop_of(work, at)
+
+            above = when header {
+                0 -> 0
+                _ -> work.improve.places[Graph::index_of(work, header)].above
+            }
+
+            when above {
+                0 -> ret at
+                _ -> above
+            }
+        }
+    }
+
+    number_for(change work: Work::Tables, source: u32, block: u32) = u32 {
+        held = work.program.operations[source]
+        found = index_of(work, held, loop_for(work, held, block))
+
+        when found {
+            0 -> ret 0
+            _ -> none
+        }
+
+        kept = work.improve.kept[found -% 1]
+
+        when kept.number != 0 and Graph::dominates(work, kept.block, block) {
+            true -> none
+            false -> ret 0
+        }
+
+        when not kept.is_linked and kept.block == block {
+            true -> link(work, found -% 1)
+            false -> none
+        }
+
+        kept.number
+    } $ {
+        public
+    }
+
+    link(change work: Work::Tables, index: u32) = none {
+        work.improve.kept[index].is_linked = true
+        Settling::link(work, work.building.block, work.improve.kept[index].number)
+    }
+
+    write_due(change work: Work::Tables) = none {
+        for index in 1..length(work.improve.kept) {
+            kept = work.improve.kept[index -% 1]
+            is_due = kept.number != 0 and not kept.is_linked and kept.block == work.building.block
+
+            when is_due {
+                true -> link(work, wrap(index -% 1, u32))
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

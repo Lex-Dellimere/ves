@@ -1,0 +1,257 @@
+module Arm64::Plans::Wants {
+    use Arm64::Plans::AddressPlans
+    use Arm64::Selection::Immediates
+    use Arm64::Plans::LogicPlans
+    use Arm64::Selection::Operands
+    use Arm64::Plans::SecondOperands
+    use Arm64::Plans::TestPlans
+    use Arm64::Plans::UnitPlans
+    use Arm64::Plans::Uses
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    find(change work: Work::Tables) = none {
+        Bounded::clear(work.shape.pending)
+
+        for index in 1..length(work.shape.values) {
+            number = wrap((index -% 1) +% work.shape.first, u32)
+
+            when work.shape.values[index -% 1].role {
+                Plain -> read_operation(work, number)
+                _ -> none
+            }
+        }
+
+        for _ in 1..100_000_000 {
+            count = length(work.shape.pending)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            number = work.shape.pending[count - 1]
+            Bounded::shorten(work.shape.pending, count - 1)
+            bits = work.arm64.needs[Shape::index_of(work, number)].bits
+            pass_on(work, number, bits)
+        }
+    } $ {
+        public
+    }
+
+    raise(change work: Work::Tables, operand: u32, bits: u32) = none {
+        value = Shape::source(work, operand)
+        index = Shape::index_of(work, value)
+        wanted: u32 = min([((bits +% 7) / 8) *% 8, 64])
+
+        when work.arm64.needs[index].bits < wanted {
+            true -> {
+                work.arm64.needs[index].bits = wanted
+                Bounded::append(work.shape.pending, value)
+            }
+            false -> none
+        }
+    }
+
+    raise_given(change work: Work::Tables, operand: u32) = none {
+        when operand {
+            0 -> none
+            _ -> raise(work, operand, 64)
+        }
+    }
+
+    raise_list(change work: Work::Tables, operation: Program::Operation) = none {
+        for index in 1..operation.second {
+            value = work.program.operands[(index -% 1) +% operation.first]
+            raise(work, value, 64)
+        }
+    }
+
+    raise_both(change work: Work::Tables, operation: Program::Operation, bits: u32) = none {
+        raise(work, operation.first, bits)
+        raise(work, operation.second, bits)
+    }
+
+    read_operation(change work: Work::Tables, number: u32) = none {
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Return -> {
+                raise_given(work, operation.first)
+                raise_given(work, operation.second)
+            }
+            Call -> raise_list(work, operation)
+            Native -> raise_list(work, operation)
+            Instruction -> raise_list(work, operation)
+            VectorLoop -> raise_list(work, operation)
+            CopyMemory -> raise_both(work, operation, 64)
+            ClearMemory -> raise(work, operation.first, 64)
+            AtomicAdd -> raise_both(work, operation, 64)
+            AtomicSwap -> raise_both(work, operation, 64)
+            Load -> raise(work, operation.first, 64)
+            Store -> {
+                raise(work, operation.first, 64)
+                raise(work, operation.second, 8 << AddressPlans::size_of(operation.width))
+            }
+            Branch -> raise(work, operation.first, 64)
+            FaultWhen -> raise(work, operation.first, 64)
+            Compare -> raise_both(work, operation, TestPlans::bits_read(work, operation))
+            Select -> raise(work, operation.first, 64)
+            DivideUnsigned -> read_division(work, operation)
+            DivideSigned -> raise_both(work, operation, 64)
+            RemainderUnsigned -> read_division(work, operation)
+            RemainderSigned -> raise_both(work, operation, 64)
+            MultiplyHigh -> raise_both(work, operation, 64)
+            MultiplyHighSigned -> raise_both(work, operation, 64)
+            FloatAdd -> raise_unit(work, operation)
+            FloatSubtract -> raise_unit(work, operation)
+            FloatMultiply -> raise_unit(work, operation)
+            FloatDivide -> raise_unit(work, operation)
+            FloatCompare -> raise_unit(work, operation)
+            FloatFromInteger -> raise_unit(work, operation)
+            FloatToInteger -> raise_unit(work, operation)
+            FloatResize -> raise_unit(work, operation)
+            FloatRoot -> raise_unit(work, operation)
+            _ -> none
+        }
+    }
+
+    raise_unit(change work: Work::Tables, operation: Program::Operation) = none {
+        bits = UnitPlans::operand_bits(operation)
+        raise(work, operation.first, bits)
+
+        when UnitPlans::reads_two(operation.kind) {
+            true -> raise(work, operation.second, bits)
+            false -> none
+        }
+    }
+
+    read_division(change work: Work::Tables, operation: Program::Operation) = none {
+        power: u32 = when Operands::number_of(work, operation.second) {
+            Some(value) -> Immediates::power_of(value)
+            Nothing -> 64
+        }
+
+        is_low = Uses::fits_low(work.program.operations[operation.first])
+
+        when (operation.kind, power, is_low) {
+            (RemainderUnsigned, 0..63, _) -> raise(work, operation.first, max([power, 1]))
+            (DivideUnsigned, 1..31, true) -> raise(work, operation.first, 32)
+            _ -> raise_both(work, operation, 64)
+        }
+    }
+
+    pass_on(change work: Work::Tables, number: u32, bits: u32) = none {
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Merge -> pass_ways(work, operation, bits)
+            Add -> raise_both(work, operation, Uses::outcome(work, number, operation).inner)
+            Subtract -> raise_both(work, operation, Uses::outcome(work, number, operation).inner)
+            Multiply -> pass_product(work, number, operation)
+            AndBits -> pass_logic(work, number, operation)
+            OrBits -> pass_logic(work, number, operation)
+            XorBits -> pass_logic(work, number, operation)
+            ShiftLeft -> pass_shift(work, number, operation)
+            ShiftRight -> pass_right(work, operation, bits)
+            ShiftRightSigned -> pass_right(work, operation, bits)
+            ExtendSign -> raise(work, operation.first, min([bits, wrap(operation.constant, u32)]))
+            TurnBytes -> raise(work, operation.first, wrap(operation.constant, u32) *% 8)
+            Select -> {
+                inner: u32 = when bits <= 32 or Uses::fits_low(operation) {
+                    true -> 32
+                    false -> 64
+                }
+
+                raise(work, operation.second, min([bits, inner]))
+                raise(work, operation.third, min([bits, inner]))
+            }
+            _ -> none
+        }
+    }
+
+    pass_ways(change work: Work::Tables, operation: Program::Operation, bits: u32) = none {
+        for way in 1..operation.second {
+            place = operation.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+
+            when block != 0 and work.shape.places[Shape::block_index(work, block)].reached {
+                true -> raise(work, work.program.operands[place +% 1], bits)
+                false -> none
+            }
+        }
+    }
+
+    pass_product(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        inner = Uses::outcome(work, number, operation).inner
+
+        when SecondOperands::left_step(work, operation) {
+            0 -> raise_both(work, operation, inner)
+            by -> raise(work, operation.first, max([inner -| by, 1]))
+        }
+    }
+
+    pass_shift(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        inner = Uses::outcome(work, number, operation).inner
+
+        when SecondOperands::left_step(work, operation) {
+            0 -> {
+                raise(work, operation.first, inner)
+                raise(work, operation.second, 8)
+            }
+            by -> raise(work, operation.first, max([inner -| by, 1]))
+        }
+    }
+
+    pass_right(change work: Work::Tables, operation: Program::Operation, bits: u32) = none {
+        when Operands::number_of(work, operation.second) {
+            Some(_) -> none
+            Nothing -> raise(work, operation.second, 8)
+        }
+
+        raise(work, operation.first, SecondOperands::bits_shifted(work, operation, bits))
+    }
+
+    pass_logic(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        result = Uses::outcome(work, number, operation)
+        (first, second) = SecondOperands::in_order(work, operation)
+
+        value = when Operands::number_of(work, second) {
+            Some(found) -> found
+            Nothing -> {
+                raise_both(
+                    work,
+                    operation,
+                    when TestPlans::joins_truths(work, operation) {
+                        true -> max([result.inner, 32])
+                        false -> result.inner
+                    },
+                )
+
+                ret
+            }
+        }
+
+        possible = LogicPlans::possible_bits(work.program.operations[first])
+        read = Immediates::ones(min([result.need, result.exact]))
+        opposite = value ^ Immediates::all_ones
+
+        changes = when operation.kind {
+            AndBits -> possible & read & opposite
+            _ -> value & read
+        }
+
+        size = LogicPlans::size_in_bits(value)
+
+        when (changes, operation.kind) {
+            (0, _) -> raise(work, first, result.need)
+            (1..0xFFFF_FFFF_FFFF_FFFF, AndBits) -> {
+                raise(work, first, max([min([result.inner, size]), 1]))
+            }
+            _ -> raise(work, first, result.inner)
+        }
+
+        raise(work, second, result.inner)
+    }
+}

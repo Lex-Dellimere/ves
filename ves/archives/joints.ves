@@ -1,0 +1,399 @@
+module Archives::Joints {
+    use Archives::Bytes
+    use Archives::Choosing
+    use Archives::Contents
+    use Archives::Objects
+    use Archives::Refusing
+    use Archives::Relocations
+    use Archives::Sections
+    use Diagnostics::Report
+    use IR::Program
+    use Work
+
+    absolute: u16 = 0xFFF1
+    undefined: u16 = 0
+    first_special: u16 = 0xFF00
+    chosen_at_start: u8 = 10
+    function_symbol: u8 = 2
+    binding_local: u8 = 0
+    binding_weak: u8 = 2
+
+    type Target: record {
+        place: Contents::Place
+        is_absent: bool
+    }
+
+    follow_all(change work: Work::Tables) = none {
+        for _ in 1..100_000_000 {
+            count = length(work.archives.pending)
+
+            when count == 0 or work.messages.errors != 0 {
+                true -> ret
+                false -> none
+            }
+
+            piece = work.archives.pending[count - 1]
+            Bounded::shorten(work.archives.pending, count - 1)
+            follow(work, piece)
+        }
+    } $ {
+        public
+    }
+
+    follow(change work: Work::Tables, piece: Contents::Piece) = none {
+        held = work.archives.members[piece.member]
+        var table: u32 = work.archives.tables[held.first_place +% piece.section]
+
+        for _ in 1..held.section_count {
+            when table {
+                0 -> ret
+                _ -> none
+            }
+
+            section = Bytes::section(work, held, table)
+
+            when read_table(work, piece, section) {
+                true -> none
+                false -> ret
+            }
+
+            table = work.archives.next_tables[held.first_place +% table]
+        }
+    }
+
+    read_table(
+        change work: Work::Tables,
+        piece: Contents::Piece,
+        section: Contents::Section,
+    ) = bool {
+        held = work.archives.members[piece.member]
+        entry_size = Bytes::relocation_size(work)
+
+        is_sound = (Relocations::is_own_table(work, section.kind) and
+            section.entry_size == entry_size and section.size % entry_size == 0 and
+            section.link == held.symbol_section and
+            not work.program.statics[piece.static_number].zeroed)
+
+        when is_sound {
+            true -> none
+            false -> {
+                Refusing::member(work, piece.member, " has a broken table of relocations")
+
+                ret false
+            }
+        }
+
+        start: u64 = (held.start as u64) +% section.offset
+        count: u64 = section.size / entry_size
+
+        for index in 1..count {
+            when join(work, piece, start +% ((index -% 1) *% entry_size)) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    join(change work: Work::Tables, piece: Contents::Piece, at: u64) = bool {
+        member = piece.member
+        held = Relocations::read(work, piece, at)
+
+        when held.kind {
+            NoJoint -> ret true
+            UnknownJoint -> {
+                Refusing::numbered(
+                    work,
+                    member,
+                    " needs a relocation this compiler does not apply, of type ",
+                    held.code,
+                )
+
+                ret false
+            }
+            PerThread -> {
+                Refusing::member(
+                    work,
+                    member,
+                    " keeps a value for each thread, and a Ves program has no place for one",
+                )
+
+                ret false
+            }
+            _ -> none
+        }
+
+        width = Relocations::width_of(held.kind)
+        size = work.program.statics[piece.static_number].size
+
+        when width <= size and held.place <= size -| width {
+            true -> none
+            false -> {
+                Refusing::member(work, member, " has a relocation that lies outside its section")
+
+                ret false
+            }
+        }
+
+        when held.symbol < work.archives.members[member].symbol_count {
+            true -> none
+            false -> {
+                Refusing::member(work, member, " has a relocation to a symbol it does not hold")
+
+                ret false
+            }
+        }
+
+        found = when target_of(work, member, held.symbol) {
+            Some(target) -> target
+            Nothing -> ret false
+        }
+
+        place = wrap(held.place, u32)
+
+        when held.kind {
+            SlotBeside32 -> through_slot(work, piece, place, found, held.addend)
+            _ -> add(work, piece, place, held.kind, (found, held.addend))
+        }
+    }
+
+    through_slot(
+        change work: Work::Tables,
+        piece: Contents::Piece,
+        at: u32,
+        found: Target,
+        addend: u64,
+    ) = bool {
+        before = length(work.program.statics)
+
+        number = when Sections::address_slot(work, piece.member, found.place) {
+            Some(made) -> made
+            Nothing -> ret false
+        }
+
+        is_new = number >= before
+        slot_piece = Contents::Piece { member = piece.member, section = 0, static_number = number }
+        filled = not is_new or add(work, slot_piece, 0, Whole64, (found, 0 as u64))
+
+        inside = Target {
+            place = Contents::Place { static_number = number, offset = 0 },
+            is_absent = false,
+        }
+
+        filled and add(work, piece, at, Beside32, (inside, addend))
+    }
+
+    add(
+        change work: Work::Tables,
+        piece: Contents::Piece,
+        at: u32,
+        kind: Contents::JointKind,
+        aim: (Target, u64),
+    ) = bool {
+        (found, addend) = when kind {
+            ThumbCall -> near(work, piece, aim)
+            _ -> aim
+        }
+
+        when length(work.archives.joints) < Contents::most_joints {
+            true -> none
+            false -> {
+                Refusing::member(
+                    work,
+                    piece.member,
+                    " needs more relocations than this compiler keeps",
+                )
+
+                ret false
+            }
+        }
+
+        Bounded::append(
+            work.archives.joints,
+            Contents::Joint {
+                static_number = piece.static_number,
+                at = at,
+                target = found.place.static_number,
+                offset = found.place.offset +% addend,
+                kind = kind,
+                member = piece.member,
+                is_absent = found.is_absent,
+            },
+        )
+
+        true
+    }
+
+    before_call: u64 = 4
+
+    near(change work: Work::Tables, piece: Contents::Piece, aim: (Target, u64)) = (Target, u64) {
+        (found, addend) = aim
+        from = work.program.statics[piece.static_number]
+        to = work.program.statics[found.place.static_number]
+
+        is_far = (work.settings.ground == BareGround and found.place.static_number != 0 and
+            Program::is_loaded(from) != Program::is_loaded(to))
+
+        when is_far {
+            true -> none
+            false -> ret aim
+        }
+
+        place = Contents::Place {
+            static_number = found.place.static_number,
+            offset = (found.place.offset +% addend +% before_call) | 1,
+        }
+
+        when Sections::bridge(work, place, Program::is_loaded(from)) {
+            Some(number) -> (at_place(number, 0), 0 -% before_call)
+            Nothing -> aim
+        }
+    }
+
+    target_of(change work: Work::Tables, member: u32, symbol: u32) = Maybe<Target> {
+        held = Bytes::symbol(work, work.archives.members[member], symbol)
+
+        when symbol == 0 or held.binding == binding_local {
+            true -> ret in_place(work, member, symbol)
+            false -> none
+        }
+
+        word = Objects::word_of(work, member, held)
+        is_optional = held.section == undefined and held.binding == binding_weak
+
+        when (Choosing::chosen(work, word), is_optional) {
+            (0, true) -> Some(nowhere)
+            (0, false) -> {
+                refuse_missing(work, member, word)
+                Nothing
+            }
+            (definition, _) -> at_definition(work, definition)
+        }
+    }
+
+    nowhere: Target = Target {
+        place = Contents::Place { static_number = 0, offset = 0 },
+        is_absent = true,
+    }
+
+    at_definition(change work: Work::Tables, chosen: u32) = Maybe<Target> {
+        definition = work.archives.definitions[chosen -% 1]
+
+        when definition.strength {
+            Common -> when Sections::shared(work, chosen) {
+                Some(number) -> Some(at_place(number, 0))
+                Nothing -> Nothing
+            }
+            _ -> in_place(work, definition.member, definition.symbol)
+        }
+    }
+
+    at_place(number: u32, offset: u64) = Target {
+        Target {
+            place = Contents::Place { static_number = number, offset = offset },
+            is_absent = false,
+        }
+    }
+
+    in_place(change work: Work::Tables, member: u32, symbol: u32) = Maybe<Target> {
+        when symbol {
+            0 -> ret Some(at_place(0, 0))
+            _ -> none
+        }
+
+        file = work.archives.members[member]
+        held = Bytes::symbol(work, file, symbol)
+
+        when held.section == absolute {
+            true -> ret Some(at_place(0, held.value))
+            false -> none
+        }
+
+        when held.kind {
+            ^chosen_at_start -> {
+                word = Objects::word_of(work, member, held)
+
+                Refusing::named(
+                    work,
+                    member,
+                    " chooses its code at the start of a program, which a Ves program can't: ",
+                    word,
+                )
+
+                ret Nothing
+            }
+            _ -> none
+        }
+
+        is_known = (held.section != undefined and held.section < first_special and
+            held.section < file.section_count)
+
+        when is_known {
+            true -> none
+            false -> {
+                refuse_symbol(work, member, held)
+
+                ret Nothing
+            }
+        }
+
+        is_old_code = (work.settings.machine == ThumbMachine and held.kind == function_symbol and
+            held.value % 2 == 0)
+
+        when is_old_code {
+            true -> {
+                Refusing::member(work, member, " holds Arm code, and this core runs Thumb code")
+
+                ret Nothing
+            }
+            false -> none
+        }
+
+        when held.value <= Bytes::section(work, file, held.section).size {
+            true -> none
+            false -> {
+                refuse_symbol(work, member, held)
+
+                ret Nothing
+            }
+        }
+
+        when Sections::static_of(work, member, held.section) {
+            Some(number) -> Some(at_place(number, held.value))
+            Nothing -> Nothing
+        }
+    }
+
+    refuse_symbol(change work: Work::Tables, member: u32, held: Contents::Symbol) = none {
+        word = Objects::word_of(work, member, held)
+        Refusing::named(work, member, " gives no usable place for the symbol ", word)
+    }
+
+    refuse_missing(change work: Work::Tables, member: u32, word: u32) = none {
+        file = work.archives.members[member].archive
+        Refusing::open(work, work.archives.files[file].item)
+        Refusing::add_member(work, member)
+        Report::add(work, " needs ")
+        Report::word(work, word)
+        Report::add(work, ", and no archive of this project defines it")
+        Report::end_title(work)
+
+        Report::add(work, "Ves links no C library of the system.\n")
+        Report::add(work, "help: an extern c block can name the archive that holds ")
+        Report::word(work, word)
+        Report::add(work, "\nhelp: this archive can be built so that it does not need ")
+        Report::word(work, word)
+        Report::add(work, "\n")
+        Report::finish(work)
+    }
+
+    place_of(change work: Work::Tables, chosen: u32) = Maybe<Contents::Place> {
+        when at_definition(work, chosen) {
+            Some(target) -> Some(target.place)
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+}

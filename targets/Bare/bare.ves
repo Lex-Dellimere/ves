@@ -1,0 +1,507 @@
+@module """
+What a program on a chip without an operating system needs around it: its log, its clock, and what
+happens when a check fails. The modules LogPort, Ticks, ChipStart, StatusLight and Registers hold
+what differs from chip to chip. A file of the same name in the folder of a chip or a board stands in
+place of the one here.
+"""
+module Bare {
+    use BaseLevels
+    use ChipStart
+    use Controller
+    use CrashRecord
+    use Faults
+    use FaultWords
+    use Alarms
+    use Gaps
+    use LogLines
+    use LogPort
+    use SafePins
+    use StatusLight
+    use Ticks
+
+    @function """
+    Adds a text to the line of the log that the reaction writes. log_line ends the line, and all of
+    it then leaves together.
+    """
+    log_text(message: [u8; ..4096]) = none {
+        LogLines::add_text(message)
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the line of the log.
+    """
+    log_line() = none {
+        LogLines::end_line()
+    } $ {
+        public
+    }
+
+    type Digit: u8 ? 0..9
+
+    @function """
+    A tenth of a number and its last digit, by divisions of 32 bits, which the processor has.
+    """
+    tenth(value: u64) = (u64, Digit) {
+        high: u32 = wrap(value >> 32, u32)
+        low: u32 = wrap(value, u32)
+        middle: u32 = ((high % 10) * 0x1_0000) + (low >> 16)
+        last: u32 = ((middle % 10) * 0x1_0000) + (low & 0xFFFF)
+        lower: u32 = ((middle / 10) * 0x1_0000) + (last / 10)
+        whole = ((high / 10) as u64) << 32
+
+        (whole | lower, (last % 10) as Digit)
+    }
+
+    @function """
+    Writes a number to the log in base 10.
+    """
+    log_unsigned(value: u64) = none {
+        var digits: [u8; 20] = map(0..19, (_) -> 0x30 as u8)
+
+        _ = for index in 0..19, reduce rest: u64 = value {
+            place: usize = 19 -| index
+            (next, digit) = tenth(rest)
+            digits[place] = 0x30 + digit
+
+            when next {
+                0 -> ret log_text(digits[place..19])
+                _ -> next
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a number to the log in base 10, with a sign when it lies below 0.
+    """
+    log_signed(value: i64) = none {
+        when value < 0 {
+            true -> {
+                log_text("-")
+                log_unsigned(0 -% wrap(value, u64))
+            }
+            false -> log_unsigned(wrap(value, u64))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Logs what ends a reaction or the program. It goes straight to the port, because the line that
+    the reaction was at may never end. Nothing may interrupt it, or another line could land inside.
+    """
+    log_directly(message: [u8; ..40]) = none -> each(message, (byte) -> LogPort::write_byte(byte))
+
+    log_address(message: [u8; ..40], address: usize) = none {
+        log_directly(message)
+
+        for index in 0..7 {
+            shift: u32 = (7 - index) * 4
+            digit = (address >> shift) & 15
+
+            LogPort::write_byte(
+                when digit {
+                    0..9 -> (0x30 + digit) as u8
+                    _ -> (0x57 + digit) as u8
+                },
+            )
+        }
+
+        LogPort::write_byte(0x0A)
+    }
+
+    news: usize $ {
+        zeroed
+    }
+
+    @function """
+    Starts the clock behind time_now. The build calls it before the first reaction of a program that
+    asks for the time.
+    """
+    start_clock() = none -> Ticks::start()
+
+    @function """
+    Runs on each interrupt of the clock.
+    """
+    count_tick() = none {
+        Ticks::count()
+        wake_schedule()
+    }
+
+    @function """
+    Runs in place of count_tick in a program with a gap or a timer above an interrupt.
+    """
+    count_and_look() = none {
+        Ticks::count()
+        Gaps::end_due()
+        Alarms::look()
+        wake_schedule()
+    }
+
+    @function """
+    Gives the time since the start, in nanoseconds.
+    """
+    time_now() = u64 {
+        Ticks::now()
+    } $ {
+        public
+    }
+
+    @function """
+    Tells once whether an interrupt has told of work since the last call.
+    """
+    has_news() = bool {
+        place = bits(ref news, usize)
+        found = Native::load_word(place) != 0
+        Native::store_word(place, 0)
+
+        found
+    }
+
+    @function """
+    Tells the scheduler that an interrupt ran, so it looks for work before it sleeps.
+    """
+    tell() = none {
+        Native::store_word(bits(ref news, usize), 1)
+        wake_schedule()
+    }
+
+    @function """
+    Holds back every interrupt whose priority number is level or larger, and gives what leave needs
+    to let them through again. Level 0 holds back all of them.
+    """
+    enter(level: usize) = usize {
+        when level {
+            0 -> (Native::hold_interrupts() *% 2) +% 1
+            _ -> BaseLevels::enter(level) *% 2
+        }
+    }
+
+    @function """
+    Ends what enter began.
+    """
+    leave(state: usize) = none {
+        when state % 2 {
+            0 -> BaseLevels::leave(state / 2)
+            _ -> {
+                _ = Native::let_interrupts(state / 2)
+            }
+        }
+    }
+
+    @function """
+    Sleeps until a time that time_now gives, or until an interrupt has told of work.
+    """
+    wait_until(time: u64) = none {
+        for _ in 1..4_000_000_000 {
+            when rest_until(time) or time_now() >= time {
+                true -> ret
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Sleeps once: until a time, until an interrupt, or not at all when an interrupt has told of work.
+    Tells whether one had.
+    """
+    rest_until(time: u64) = bool {
+        held = Native::hold_interrupts()
+        is_told = has_news()
+
+        when is_told or not Ticks::wake_at(time) {
+            true -> none
+            false -> {
+                _ = Native::wait_for_interrupt()
+            }
+        }
+
+        _ = Native::let_interrupts(held)
+
+        is_told
+    }
+
+    sleep_control: usize = 0xE000_ED10
+
+    @doc """
+    With this bit the core sleeps again at the end of an interrupt, and what it left stays left.
+    """
+    sleeps_at_the_end: usize = 2
+
+    @function """
+    Lets the schedule go on at the end of this interrupt.
+    """
+    wake_schedule() = none -> Native::store_word(sleep_control, 0)
+
+    @function """
+    Sleeps until a time, or until an interrupt tells of work. One that tells of nothing leaves the
+    core asleep at its end. The schedule sleeps here.
+    """
+    sleep_until(time: u64) = none {
+        held = Native::hold_interrupts()
+        stays_awake = has_news() or not Ticks::wake_at(time)
+
+        when stays_awake {
+            true -> {
+                _ = Native::let_interrupts(held)
+            }
+            false -> {
+                Native::store_word(sleep_control, sleeps_at_the_end)
+                _ = Native::wait_for_interrupt()
+                _ = Native::let_interrupts(held)
+                finish_stores()
+                wake_schedule()
+            }
+        }
+    }
+
+    @function """
+    Sleeps until an interrupt tells of work.
+    """
+    wait_for_ever() = none {
+        held = Native::hold_interrupts()
+
+        when has_news() {
+            true -> {
+                _ = Native::let_interrupts(held)
+            }
+            false -> {
+                Native::store_word(sleep_control, sleeps_at_the_end)
+                _ = Native::wait_for_interrupt()
+                _ = Native::let_interrupts(held)
+                finish_stores()
+                wake_schedule()
+            }
+        }
+    }
+
+    first_enable: usize = 0xE000_E100
+    first_priority: usize = 0xE000_E400
+
+    @function """
+    Sets the priority of an interrupt line and turns the line on. The build calls it for each line a
+    program uses.
+    """
+    open_interrupt(line: usize, priority: usize) = none {
+        shift: usize = line % 32
+        bit: usize = 1 << shift
+        place = first_priority +% (line & 0xFFFF_FFFC)
+        by: u32 = (wrap(line, u32) % 4) * 8
+        cleared: usize = 0xFF
+        others = Native::load_word(place) & (0xFFFF_FFFF ^ (cleared << by))
+        Native::store_word(place, others | (BaseLevels::note_line(line, priority) << by))
+        word: usize = line / 32
+        Native::store_word(first_enable +% (word *% 4), bit)
+    }
+
+    tick_control: usize = 0xE000_E010
+    vector_place: usize = 0xE000_ED08
+    first_disable: usize = 0xE000_E180
+    first_forget: usize = 0xE000_E280
+
+    core_requests: usize = 0xE000_ED04
+    forget_tick: usize = 0x0200_0000
+
+    turn_lines_off() = none {
+        Native::store_word(tick_control, 0)
+
+        for index in 0..Controller::last_word {
+            Native::store_word(first_disable +% (index *% 4), 0xFFFF_FFFF)
+            Native::store_word(first_forget +% (index *% 4), 0xFFFF_FFFF)
+        }
+
+        BaseLevels::forget_lines()
+    }
+
+    @function """
+    Puts the core in a known state, since a bootloader may have run before: no timer, no interrupt
+    line on or waiting, whole priorities, and the vector table of this program.
+    """
+    prepare_core(table: usize) = none {
+        turn_lines_off()
+        Native::store_word(reset_control, 0x05FA_0000)
+        Native::store_word(vector_place, table)
+        finish_stores()
+        ChipStart::run()
+        LogPort::prepare()
+    }
+
+    finish_stores() = none -> Native::thumb("1111 0011 1011 1111 1000 1111 0100 1111")
+
+    active_exception() = usize -> Native::thumb("1111 0011 1110 1111 1000 dddd 0000 0101")
+
+    @doc """
+    take_exception has this many bytes of its own at the start of RAM, below the stack. Above them
+    startup puts the eight registers that leave_fault gives back.
+    """
+    fault_stack_size: usize = 288
+
+    saved_registers: usize = 32
+
+    @doc """
+    Where keep_place notes the stack and the exception that was active, in bytes.
+    """
+    kept_stack: usize = 32
+
+    kept_exception: usize = 40
+
+    is_same_level(place: usize, exception: usize) = bool {
+        place != 0 and Native::load_word(place +% kept_exception) == exception
+    }
+
+    is_whole(place: usize, end: usize) = bool {
+        place >= end and Native::load_word(place +% kept_stack) >= end
+    }
+
+    @function """
+    Runs when the core stops on a fault of its own, on an NMI, and on an interrupt that nobody asked
+    for. frame_start is where the core saved the registers, and link is what its return needs. A
+    fault inside a reaction starts the reactor again. Anything else follows build.ves.
+    """
+    take_exception(frame_start: usize, link: usize) = none {
+        lowest = Native::entry_stack() -% fault_stack_size
+        is_readable = frame_start >= lowest
+
+        when LogPort::is_asking() and is_readable {
+            true -> {
+                LogPort::stop_asking()
+                FaultWords::forget_fault()
+                address = Native::load_word(frame_start +% 24)
+                Native::store_word(frame_start +% 24, address +% 2)
+                Native::leave_fault(frame_start, link)
+            }
+            false -> none
+        }
+
+        when is_readable {
+            true -> none
+            false -> {
+                CrashRecord::keep(CrashRecord::stack_end, 0)
+                log_directly("the stack ran over the end of memory\n")
+                end_by_policy()
+            }
+        }
+
+        nmi: usize = 2
+        is_nmi = active_exception() == nmi
+
+        address = Native::load_word(frame_start +% 24)
+
+        when is_nmi {
+            true -> {
+                CrashRecord::keep(CrashRecord::nmi, frame_start)
+                log_address("an NMI came at 0x", address)
+            }
+            false -> {
+                CrashRecord::keep(CrashRecord::core_fault, frame_start)
+                log_address("the core stopped at 0x", address)
+            }
+        }
+
+        FaultWords::forget_fault()
+        place = Faults::kept()
+        before = Native::load_word(frame_start +% 28) & 0x1FF
+        end = Native::entry_stack() +% saved_registers
+
+        when not is_nmi and is_whole(place, end) and is_same_level(place, before) {
+            true -> Native::restart_from_fault(place, link | 0x10)
+            false -> none
+        }
+
+        end_by_policy()
+    }
+
+    @function """
+    Ends the program: no interrupt runs from here on, the pins and the devices of every reactor go to
+    their safe state, and a debugger or an emulator gets the exit code. On a board alone the core sleeps.
+    """
+    exit(code: u8) = never {
+        end_reactors()
+        finish(code)
+    } $ {
+        public
+    }
+
+    end_reactors() = none {
+        _ = Native::hold_interrupts()
+        SafePins::make_safe()
+        LogPort::take_over()
+    }
+
+    finish(code: u8) = never {
+        LogPort::end_run(code)
+
+        when code {
+            0 -> none
+            _ -> StatusLight::stop(1)
+        }
+
+        turn_lines_off()
+        Native::store_word(core_requests, forget_tick)
+
+        when LogPort::vector {
+            0 -> none
+            _ -> leave_log_on(LogPort::vector -% 16)
+        }
+
+        Native::exit(code)
+    }
+
+    @function """
+    Lets the last lines of the log leave after the end of the program: the line of its port is the only
+    one that still wakes the core.
+    """
+    leave_log_on(line: usize) = none {
+        open_interrupt(line, 0)
+        BaseLevels::let_all()
+        _ = Native::let_interrupts(0)
+    }
+
+    @function """
+    Handles a failed check: it logs the address behind the check, which the section .ves.faults of
+    the program gives a line, and then goes back to the reaction that runs or follows build.ves. A
+    check that fails in a raw interrupt never goes back into the reaction that it interrupted.
+    """
+    report_fault() = never {
+        address = Native::caller()
+        CrashRecord::keep(CrashRecord::failed_check, address)
+        held = Native::hold_interrupts()
+        log_address("a check failed at 0x", address)
+        _ = Native::let_interrupts(held)
+
+        when is_same_level(Faults::kept(), active_exception()) {
+            true -> Faults::return_to_reaction()
+            false -> none
+        }
+
+        end_by_policy()
+    }
+
+    @doc """
+    Writing the key alone to this register gives priorities all their bits.
+    """
+    reset_control: usize = 0xE000_ED0C
+
+    @function """
+    Resets the board or ends the run after a fault that no restart follows, as build.ves says. No
+    interrupt runs from here on, so no reaction drives a pin again.
+    """
+    end_by_policy() = never {
+        end_reactors()
+
+        when Native::resets_board() {
+            true -> {
+                LogPort::flush()
+                ChipStart::reset()
+                finish_stores()
+                Native::exit(1)
+            }
+            false -> finish(1)
+        }
+    } $ {
+        public
+    }
+}

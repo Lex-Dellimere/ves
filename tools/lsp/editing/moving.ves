@@ -1,0 +1,469 @@
+module LSP::Editing::Moving {
+    use LSP::Protocol::Answers
+    use LSP::Desk
+    use LSP::Protocol::Documents
+    use LSP::Completion::Finding
+    use LSP::Looking::Index
+    use LSP::Protocol::JSON
+    use LSP::Protocol::Locations
+    use LSP::Protocol::Page
+    use LSP::Editing::Renaming
+
+    type Moved: record {
+        symbol: u32
+        start: u32
+        count: u32
+    }
+
+    type Table: record {
+        letters: Bounded<u8, 65_536>
+        list: Bounded<Moved, 512>
+        from: Bounded<u8, 4096>
+        to: Bounded<u8, 4096>
+        base: u32
+        has_bad_name: bool
+    }
+
+    ending: text = ".ves"
+
+    is_break(byte: u8) = bool -> byte == 0x5F or byte == 0x2F or byte == 0x2E
+
+    keep(change moved: Table, byte: u8) = none {
+        when length(moved.letters) < 65_536 {
+            true -> Bounded::append(moved.letters, byte)
+            false -> none
+        }
+    }
+
+    has_ending(path: Bounded<u8, 4096>) = bool {
+        size = length(path)
+
+        when size > 4 {
+            true -> all(0..3, (at) -> path[(size -| 4) +| at] == ending[at])
+            false -> false
+        }
+    }
+
+    folder_start(path: Bounded<u8, 4096>, name: Index::Span, index: Index::Table) = u32 {
+        colons = for at in 0..(name.count - 1), reduce colons: u32 = 0 {
+            when index.letters[name.start + at] {
+                0x3A -> colons +| 1
+                _ -> colons
+            }
+        }
+
+        _ = for back in 1..length(path), reduce left: u32 = colons / 2 {
+            when path[length(path) - back] {
+                0x2F -> when left {
+                    0 -> ret ((length(path) - back) + 1) as u32
+                    _ -> left -| 1
+                }
+                _ -> left
+            }
+        }
+
+        0
+    }
+
+    has_word(moved: Table, one: u32, two: u32) = bool {
+        for step in 0..4095 {
+            old = moved.from[one + step]
+            new = moved.to[two + step]
+
+            when is_break(old) or is_break(new) {
+                true -> ret is_break(old) and is_break(new)
+                false -> none
+            }
+
+            when old == new {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        false
+    }
+
+    written_before(moved: Table, name: Index::Span, word: u32) = Maybe<u32> {
+        end = length(moved.from) -| 4
+
+        _ = for at in moved.base..(end - 1), reduce place: u32 = 0 {
+            byte = moved.from[at]
+            is_start = at == moved.base or is_break(moved.from[at -| 1])
+
+            when is_start and place < name.count and has_word(moved, at as u32, word) {
+                true -> ret Some(place)
+                false -> none
+            }
+
+            when byte {
+                0x5F -> place
+                0x2F -> place +| 2
+                _ -> place +| 1
+            }
+        }
+
+        Nothing
+    }
+
+    write_word(change moved: Table, index: Index::Table, name: Index::Span, word: u32) = u32 {
+        known = written_before(moved, name, word)
+
+        for step in 0..4095, reduce count: u32 = 0 {
+            byte = moved.to[word + step]
+
+            when is_break(byte) {
+                true -> ret count
+                false -> none
+            }
+
+            letter = when known {
+                Some(place) -> index.letters[name.start +| place +| count]
+                Nothing -> when (step, byte) {
+                    (0, 0x61..0x7A) -> byte -| 0x20
+                    _ -> byte
+                }
+            }
+
+            keep(moved, letter)
+            count +| 1
+        }
+    }
+
+    write_name(change moved: Table, index: Index::Table, name: Index::Span) = none {
+        end = length(moved.to) -| 4
+
+        _ = for at in moved.base..(end - 1), reduce next: usize = moved.base {
+            when at < next {
+                true -> next
+                false -> when moved.to[at] {
+                    0x5F -> at +| 1
+                    0x2F -> {
+                        keep(moved, 0x3A)
+                        keep(moved, 0x3A)
+                        at +| 1
+                    }
+                    _ -> at +| max([write_word(moved, index, name, at as u32), 1])
+                }
+            }
+        }
+    }
+
+    is_beside(moved: Table) = bool {
+        size = moved.base as usize
+
+        when size > 0 and length(moved.to) >= size +| 4 and length(moved.from) > size +| 4 {
+            true -> all(0..(size - 1), (at) -> moved.from[at] == moved.to[at])
+            false -> false
+        }
+    }
+
+    is_well_written(moved: Table) = bool {
+        end = length(moved.to) -| 4
+
+        for at in moved.base..(end - 1), reduce has_begun: bool = false {
+            when (moved.to[at], has_begun) {
+                (0x41..0x5A, _) -> true
+                (0x61..0x7A, _) -> true
+                (0x30..0x39, true) -> true
+                (0x5F, _) -> has_begun
+                (0x2F, true) -> false
+                _ -> ret false
+            }
+        }
+    }
+
+    add_module(change moved: Table, index: Index::Table, number: u32) = none {
+        name = index.symbols[number].word
+        moved.base = folder_start(moved.from, name, index)
+        is_named = has_ending(moved.from) and has_ending(moved.to) and is_beside(moved)
+
+        when is_named and length(moved.list) < 512 {
+            true -> none
+            false -> ret
+        }
+
+        when is_well_written(moved) {
+            true -> none
+            false -> {
+                moved.has_bad_name = true
+
+                ret
+            }
+        }
+
+        start: u32 = length(moved.letters)
+        write_name(moved, index, name)
+        count = length(moved.letters) -| start
+        Bounded::append(moved.list, Moved { symbol = number, start = start, count = count })
+    }
+
+    starts_with(path: Bounded<u8, 4096>, folder: Bounded<u8, 4096>) = bool {
+        size = length(folder)
+
+        when length(path) > size and size > 0 {
+            true -> path[size] == 0x2F and all(0..(size - 1), (at) -> path[at] == folder[at])
+            false -> false
+        }
+    }
+
+    take_path(
+        change moved: Table,
+        desk: Desk::Table,
+        index: Index::Table,
+        file: u32,
+        entry: u32,
+    ) = bool {
+        path = index.files[file].path
+        old = desk.json.nodes[JSON::child(desk.json, entry, "oldUri")]
+        new = desk.json.nodes[JSON::child(desk.json, entry, "newUri")]
+        var folder: Bounded<u8, 4096> = Bounded()
+        has_old = Documents::read_path(desk.json.letters, old.start, old.count, folder)
+        has_new = Documents::read_path(desk.json.letters, new.start, new.count, moved.to)
+
+        when has_old and has_new {
+            true -> none
+            false -> ret false
+        }
+
+        Bounded::clear(moved.from)
+
+        for at in 0..(min([path.count, 4096]) - 1) {
+            Bounded::append(moved.from, index.letters[path.start + at])
+        }
+
+        when Index::has_word(index, path, folder, 0, length(folder)) {
+            true -> ret true
+            false -> none
+        }
+
+        is_within = starts_with(moved.from, folder)
+
+        when is_within {
+            true -> for at in length(folder)..(length(moved.from) - 1) {
+                letter = moved.from[at]
+
+                when length(moved.to) < 4096 {
+                    true -> Bounded::append(moved.to, letter)
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        is_within
+    }
+
+    gather(change moved: Table, desk: Desk::Table, index: Index::Table, params: u32) = none {
+        entries = desk.json.nodes[JSON::child(desk.json, params, "files")]
+
+        for number in 1..(length(index.symbols) - 1) {
+            symbol = index.symbols[number]
+            held = index.files[symbol.file]
+            is_own = not held.is_library and not held.is_board and not symbol.is_made
+            is_module = symbol.kind == ModuleSymbol and symbol.end > symbol.start
+
+            when is_module and is_own {
+                true -> {
+                    _ = for _ in 1..entries.count, reduce at: u32 = entries.first {
+                        when take_path(moved, desk, index, symbol.file, at) {
+                            true -> add_module(moved, index, number as u32)
+                            false -> none
+                        }
+
+                        desk.json.nodes[at].next
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    find_moved(moved: Table, symbol: u32) = Maybe<Moved> {
+        when symbol {
+            0 -> Nothing
+            _ -> find(moved.list, (one) -> one.symbol == symbol)
+        }
+    }
+
+    find_holder(moved: Table, index: Index::Table, one: Moved) = Maybe<Index::Symbol> {
+        for number in 1..(length(index.symbols) - 1) {
+            symbol = index.symbols[number]
+
+            is_same = (symbol.kind == ModuleSymbol and
+                Index::has_word(index, symbol.word, moved.letters, one.start, one.count))
+
+            when (is_same, find_moved(moved, number as u32)) {
+                (true, Nothing) -> ret Some(symbol)
+                _ -> none
+            }
+        }
+
+        Nothing
+    }
+
+    find_refusal(moved: Table, index: Index::Table) = Renaming::Refusal {
+        when moved.has_bad_name {
+            true -> ret BadModuleName
+            false -> none
+        }
+
+        for at in 0..(length(moved.list) - 1) {
+            when find_holder(moved, index, moved.list[at]) {
+                Some(symbol) -> {
+                    held = index.files[symbol.file]
+
+                    when held.is_library or held.is_board {
+                        true -> ret LibraryModuleName
+                        false -> ret TakenModuleName
+                    }
+                }
+                Nothing -> none
+            }
+        }
+
+        NoRefusal
+    }
+
+    path_before(index: Index::Table, file: u32, start: u32) = u32 {
+        held = index.files[file]
+
+        for back in 1..start, reduce count: u32 = 0 {
+            byte = index.bytes[held.start +| (start -| back)]
+
+            when byte == 0x3A or Finding::is_letter(byte) {
+                true -> back as u32
+                false -> ret count
+            }
+        }
+    }
+
+    last_part(moved: Table, one: Moved) = u32 {
+        for back in 1..one.count, reduce count: u32 = 0 {
+            when moved.letters[(one.start +| one.count) -| back] {
+                0x3A -> ret count
+                _ -> back as u32
+            }
+        }
+    }
+
+    write_edit(
+        change desk: Desk::Table,
+        index: Index::Table,
+        moved: Table,
+        file: u32,
+        mark: Index::Mark,
+        one: Moved,
+    ) = none {
+        before = path_before(index, file, mark.start)
+
+        shown = when before {
+            0 -> last_part(moved, one)
+            _ -> one.count
+        }
+
+        Page::open_object(desk.page)
+        Page::name(desk.page, "range")
+
+        Locations::write_range(
+            desk.page,
+            desk.cursor,
+            index,
+            desk.documents,
+            file,
+            mark.start -| before,
+            mark.start +| mark.count,
+        )
+
+        Page::name(desk.page, "newText")
+        first = (one.start +| one.count) -| shown
+        Page::letters(desk.page, moved.letters, first, shown)
+        Page::close_object(desk.page)
+    }
+
+    write_file(change desk: Desk::Table, index: Index::Table, moved: Table, file: u32) = none {
+        held = index.files[file]
+        first = held.marks
+        end = first +| held.mark_count
+
+        has_edit = any(
+            first..(end - 1),
+            (number) -> when find_moved(moved, index.marks[number].symbol) {
+                Some(_) -> true
+                Nothing -> false
+            },
+        )
+
+        when has_edit {
+            true -> none
+            false -> ret
+        }
+
+        Renaming::write_key(desk.page, index, desk.documents, file)
+        Page::open_list(desk.page)
+
+        for number in first..(end - 1) {
+            when find_moved(moved, index.marks[number].symbol) {
+                Some(one) -> write_edit(desk, index, moved, file, index.marks[number], one)
+                Nothing -> none
+            }
+        }
+
+        Page::close_list(desk.page)
+    }
+
+    answer(change desk: Desk::Table, index: Index::Table, change out: Stdout, params: u32) = none {
+        var moved: Table = Table {
+            letters = Bounded(),
+            list = Bounded(),
+            from = Bounded(),
+            to = Bounded(),
+            base = 0,
+            has_bad_name = false,
+        }
+
+        gather(moved, desk, index, params)
+
+        when desk.is_stale {
+            true -> Bounded::clear(moved.list)
+            false -> none
+        }
+
+        refusal = find_refusal(moved, index)
+
+        when refusal {
+            NoRefusal -> none
+            _ -> {
+                Renaming::refuse(desk, out, refusal)
+
+                ret
+            }
+        }
+
+        Answers::start_result(desk.page, desk.id)
+        Locations::forget(desk.cursor)
+
+        when length(moved.list) {
+            0 -> Page::word(desk.page, "null")
+            _ -> {
+                Page::open_object(desk.page)
+                Page::name(desk.page, "changes")
+                Page::open_object(desk.page)
+
+                for file in 0..(length(index.files) - 1) {
+                    when index.files[file].is_library {
+                        true -> none
+                        false -> write_file(desk, index, moved, file as u32)
+                    }
+                }
+
+                Page::close_object(desk.page)
+                Page::close_object(desk.page)
+            }
+        }
+
+        Answers::send(desk.page, out)
+    } $ {
+        public
+    }
+}

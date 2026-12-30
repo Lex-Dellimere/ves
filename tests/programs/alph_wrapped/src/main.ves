@@ -1,0 +1,215 @@
+use Alph::Cluster
+use Alph::Cluster::Plan
+use Alph::Startup
+use Show
+
+type World: record {
+    boards: [Cluster::Cluster<3, 1>; 3]
+    is_on: [bool; 3]
+    is_cut: bool
+    old: [Bounded<u8, 32>; 16]
+    count: usize
+    now: u32
+    doubled: u32
+    held: [u32; 3]
+}
+
+var world_store: World $ {
+    zeroed
+}
+
+plan: [Plan::Duty<3>; 1] = [Plan::Duty { boards = [0, 1, 2], kind = Exclusive, load = 30 }]
+
+pace: Cluster::Pace = Cluster::Pace { beat = 50, silence = 200, settle = 250, lease = 300 }
+
+hand_out(change world: World, from: usize, packet: Bounded<u8, 32>) = none ? from <= 2 {
+    now = world.now
+    place = world.count
+
+    when world.is_cut and from == 1 and place < 16 {
+        true -> {
+            world.old[place] = packet
+            world.count = place + 1
+        }
+        false -> none
+    }
+
+    for to in 0..2 {
+        passes = not world.is_cut or (from != 0 and to != 0)
+
+        when world.is_on[to] and to != from and passes {
+            true -> {
+                _ = Cluster::hear(world.boards[to], packet, now)
+            }
+            false -> none
+        }
+    }
+}
+
+count_holders(change world: World) = u32 {
+    now = world.now
+
+    for board in 0..2, reduce holders: u32 = 0 {
+        when world.is_on[board] and Cluster::holds(world.boards[board], plan, 0, now) {
+            true -> {
+                world.held[board] = world.held[board] +% 1
+                holders +% 1
+            }
+            false -> holders
+        }
+    }
+}
+
+@function """
+One millisecond. While board 0 is cut off, what board 1 sends is held back for it.
+"""
+step(change world: World) = none {
+    world.now = world.now +% 1
+    now = world.now
+
+    for from in 0..2 {
+        var packet: Bounded<u8, 32> = Bounded()
+
+        when world.is_on[from] and Cluster::transmit(world.boards[from], plan, now, packet) {
+            true -> hand_out(world, from, packet)
+            false -> none
+        }
+    }
+
+    when count_holders(world) > 1 {
+        true -> world.doubled = world.doubled +% 1
+        false -> none
+    }
+}
+
+begin(change world: World) = none {
+    world.now = 1000
+    world.is_cut = false
+    world.count = 0
+    first: u32 = 65_535
+
+    for board in 0..2 {
+        world.is_on[board] = true
+        begun = world.now -% (board as u32) * 15
+
+        start: u32 = when board {
+            0 -> first
+            _ -> 7
+        }
+
+        Cluster::begin(world.boards[board], plan, board as u8, start, pace, begun)
+    }
+}
+
+@function """
+Steps until board 0 has the beat number that its next start begins near, and gives the steps.
+"""
+run_to_cut(change world: World) = u32 {
+    for _ in 1..1_000_000, reduce beats: u32 = 0 {
+        when world.boards[0].number == 40_506 {
+            true -> beats
+            false -> {
+                step(world)
+                beats +% 1
+            }
+        }
+    }
+}
+
+restart_cut_board(change world: World, is_told_apart: bool) = none {
+    world.is_on[0] = false
+    each(1..350, (_) -> step(world))
+    next: u32 = Startup::count_on(65_535)
+    begun = world.now
+    Cluster::begin(world.boards[0], plan, 0, next, pace, begun)
+    world.is_on[0] = true
+
+    when is_told_apart {
+        true -> world.boards[0].start = 2
+        false -> none
+    }
+}
+
+play_old(change world: World, place: usize) = none ? place <= 15 {
+    beat = world.old[place]
+    now = world.now
+    _ = Cluster::hear(world.boards[0], beat, now)
+}
+
+show_setting(
+    change out: Stdout,
+    beats: u32,
+    had_it: bool,
+    is_played: bool,
+    is_told_apart: bool,
+) = none {
+    Show::words(out, "ms before the cut ")
+    Show::unsigned(out, beats)
+    Show::words(out, ", board 0 had the duty ")
+    Show::truth(out, had_it)
+    Show::words(out, ", late beats ")
+    Show::truth(out, is_played)
+    Show::words(out, ", starts told apart ")
+
+    Show::truth(out, is_told_apart)
+}
+
+show_result(change out: Stdout, world: World) = none {
+    Show::words(out, ", ms with two holders ")
+    Show::unsigned(out, world.doubled)
+    Show::words(out, ", held since the cut ")
+
+    for held in world.held {
+        Show::unsigned(out, held)
+
+        Show::words(out, " ")
+    }
+
+    Show::line(out)
+}
+
+@function """
+Board 0 is in start 65535 and starts again after about 15,470 beats, so its next start is 1. The
+line to and from it is cut 400 ms before, and two beats that board 1 sent then reach it late.
+"""
+play(change out: Stdout, change world: World, is_played: bool, is_told_apart: bool) = none {
+    begin(world)
+    beats = run_to_cut(world)
+    world.is_cut = true
+    had_it = Cluster::holds(world.boards[0], plan, 0, world.now)
+    world.doubled = 0
+
+    for board in 0..2 {
+        world.held[board] = 0
+    }
+
+    each(1..50, (_) -> step(world))
+    restart_cut_board(world, is_told_apart)
+
+    for turn in 1..1500 {
+        step(world)
+
+        when (is_played, turn) {
+            (true, 305) -> play_old(world, 0)
+            (true, 345) -> play_old(world, 1)
+            _ -> none
+        }
+    }
+
+    show_setting(out, beats, had_it, is_played, is_told_apart)
+
+    show_result(out, world)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_store
+
+    on start {
+        play(out, world, false, false)
+        play(out, world, true, true)
+        play(out, world, true, false)
+
+        Linux::exit(0)
+    }
+}

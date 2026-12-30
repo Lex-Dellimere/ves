@@ -1,0 +1,488 @@
+use Claims
+use Dice
+use Flight::Arming
+use Flight::Attitude
+use Flight::Descent
+use Flight::Ground
+use Flight::Lift
+use Flight::Mixer
+use Flight::Motion
+use Flight::Motors
+use Flight::Pilot
+use Flight::Rest
+use RadioControl
+
+choose_wish(change dice: Dice::Source) = Mixer::Wish {
+    Mixer::Wish {
+        throttle = clamp(Dice::take_below(dice, 1001), Mixer::Throttle),
+        roll = choose_turn(dice),
+        pitch = choose_turn(dice),
+        yaw = choose_turn(dice),
+    }
+}
+
+@function """
+Often 0 or one of the ends, where the mixer has to decide what gives way.
+"""
+choose_turn(change dice: Dice::Source) = Mixer::Turn {
+    when Dice::take_below(dice, 4) {
+        0 -> 0
+        1 -> when Dice::take_below(dice, 2) {
+            0 -> -500
+            _ -> 500
+        }
+        _ -> clamp(clamp(Dice::take_below(dice, 1001), i32) -| 500, Mixer::Turn)
+    }
+}
+
+is_near(one: i32, other: i32) = bool -> one -| other <= 5 and other -| one <= 5
+
+find_roll(power: [Mixer::Power; 4]) = i32 -> (power[0] + power[2]) - (power[1] + power[3])
+
+find_pitch(power: [Mixer::Power; 4]) = i32 -> (power[0] + power[1]) - (power[2] + power[3])
+
+@function """
+The motors that turn to the left push the machine to the right.
+"""
+find_yaw(power: [Mixer::Power; 4]) = i32 -> (power[1] + power[2]) - (power[0] + power[3])
+
+leans_as_asked(wish: Mixer::Wish) = bool {
+    power = Mixer::mix(wish)
+    asked: i32 = max([wish.roll, 0 - wish.roll]) + max([wish.pitch, 0 - wish.pitch])
+    has_room = asked <= 950
+
+    has_leaned = (is_near(find_roll(power), wish.roll * 2) and
+        is_near(find_pitch(power), wish.pitch * 2))
+
+    has_leaned or not has_room
+}
+
+yaws_the_right_way(wish: Mixer::Wish) = bool {
+    yaw = find_yaw(Mixer::mix(wish))
+
+    when wish.yaw {
+        1..500 -> yaw >= -4
+        -500..-1 -> yaw <= 4
+        0 -> is_near(yaw, 0)
+    }
+}
+
+try_mixer(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 31 }
+    var stays: bool = true
+    var leans: bool = true
+    var yaws: bool = true
+
+    for _ in 1..20_000 {
+        wish = choose_wish(dice)
+        power = Mixer::mix(wish)
+        stays = stays and all(power, (one) -> one >= Mixer::idle and one <= 1000)
+        leans = leans and leans_as_asked(wish)
+        yaws = yaws and yaws_the_right_way(wish)
+    }
+
+    Claims::claim(out, "no motor leaves its range or stops in the air ", stays)
+    Claims::claim(out, "roll and pitch come as asked while there is room ", leans)
+    Claims::claim(out, "yaw never turns the wrong way ", yaws)
+
+    hovers = all(
+        0..1000,
+        (throttle) -> all(
+            Mixer::mix(Mixer::Wish { throttle = throttle, roll = 0, pitch = 0, yaw = 0 }),
+            (one) -> one == 50 + throttle * 950 / 1000,
+        ),
+    )
+
+    Claims::claim(out, "without a turn all motors do the same ", hovers)
+}
+
+good: Arming::Checks = Arming::Checks {
+    is_wanted = true,
+    is_throttle_down = true,
+    is_level = true,
+    has_tipped = false,
+    has_sensors = true,
+    has_radio = true,
+    is_sound = true,
+}
+
+@function """
+Gives 0 when the propellers may turn, and otherwise a number for the reason.
+"""
+look(change arming: Arming::Arming, checks: Arming::Checks, now: u32) = u8 {
+    when Arming::look(arming, checks, now) {
+        MayTurn(permission) -> use_up(permission)
+        MustRest(reason) -> bits(reason, u8) + 1
+    }
+}
+
+use_up(take permission: Arming::Permission) = u8 -> wrap(permission.given_at, u8) & 0
+
+switch_off(change arming: Arming::Arming) = none {
+    var checks: Arming::Checks = good
+    checks.is_wanted = false
+    _ = look(arming, checks, 0)
+}
+
+try_arming(change out: Stdout) = none {
+    var arming: Arming::Arming = Arming::make_arming()
+    is_refused = look(arming, good, 0) == 2 and look(arming, good, 1) == 2
+    Claims::claim(out, "a switch that is on at the start starts nothing ", is_refused)
+    switch_off(arming)
+    Claims::claim(out, "off and on again does ", look(arming, good, 2) == 0)
+    var checks: Arming::Checks = good
+    checks.is_throttle_down = false
+    checks.is_level = false
+    checks.has_radio = false
+
+    Claims::claim(
+        out,
+        "in the air the sticks and the angle are free ",
+        look(arming, checks, 3) == 0,
+    )
+
+    checks.has_sensors = false
+    is_down = look(arming, checks, 4) == 5 and look(arming, good, 5) == 5
+    Claims::claim(out, "without sensors all ends, and stays so ", is_down)
+    try_lost_radio(out)
+    try_reasons(out)
+}
+
+@function """
+Only a switch that the radio calls off counts as off, before the first word of the radio and after a
+landing without it.
+"""
+try_lost_radio(change out: Stdout) = none {
+    var silent: Arming::Checks = good
+    silent.is_wanted = false
+    silent.has_radio = false
+    var arming: Arming::Arming = Arming::make_arming()
+    is_waiting = look(arming, silent, 0) == 6 and look(arming, good, 1) == 2
+    switch_off(arming)
+    has_flown = look(arming, good, 2) == 0
+    has_landed = look(arming, silent, 3) == 6 and look(arming, good, 4) == 2
+
+    Claims::claim(
+        out,
+        "a radio that comes back with its switch on starts nothing ",
+        is_waiting and has_flown and has_landed,
+    )
+
+    switch_off(arming)
+    var tipped: Arming::Checks = good
+    tipped.has_tipped = true
+    is_up = look(arming, good, 5) == 0
+    is_over = look(arming, tipped, 6) == 7 and look(arming, good, 7) == 7
+    Claims::claim(out, "a machine that has tipped over stops ", is_up and is_over)
+}
+
+try_reasons(change out: Stdout) = none {
+    var throttle: Arming::Checks = good
+    throttle.is_throttle_down = false
+    var lean: Arming::Checks = good
+    lean.is_level = false
+    var sensors: Arming::Checks = good
+    sensors.has_sensors = false
+    var radio: Arming::Checks = good
+    radio.has_radio = false
+    are_named = find_reason(throttle) == 3 and find_reason(lean) == 4
+    are_found = find_reason(sensors) == 5 and find_reason(radio) == 6
+    Claims::claim(out, "each check that fails has its own reason ", are_named and are_found)
+    is_kept = find_later_reason(throttle) == 3 and find_later_reason(lean) == 4
+    is_past = find_later_reason(radio) == 2
+    Claims::claim(out, "which stays until the switch goes off ", is_kept and is_past)
+}
+
+@function """
+What a machine at rest says when somebody switches it on with these checks. After that the switch
+has to go off once more.
+"""
+find_reason(checks: Arming::Checks) = u8 {
+    var arming: Arming::Arming = Arming::make_arming()
+    switch_off(arming)
+    reason = look(arming, checks, 1)
+
+    when look(arming, good, 2) {
+        0 -> 99
+        _ -> reason
+    }
+}
+
+@function """
+What it says a moment later, when all is well again and the switch is still on.
+"""
+find_later_reason(checks: Arming::Checks) = u8 {
+    var arming: Arming::Arming = Arming::make_arming()
+    switch_off(arming)
+    _ = look(arming, checks, 1)
+
+    look(arming, good, 2)
+}
+
+try_motors(change out: Stdout) = none {
+    var arming: Arming::Arming = Arming::make_arming()
+    var motors: Motors::Motors = Motors::make_motors()
+    switch_off(arming)
+    power: [Mixer::Power; 4] = [100, 200, 300, 400]
+
+    when Arming::look(arming, good, 1000) {
+        MayTurn(permission) -> Motors::spin(motors, permission, power, 1000)
+        MustRest(_) -> none
+    }
+
+    is_turning = Motors::update(motors, 1000) == power and Motors::update(motors, 1049) == power
+    is_still = Motors::update(motors, 1050) == [0, 0, 0, 0]
+
+    Claims::claim(
+        out,
+        "a loop that hangs stops the propellers after 50 ms ",
+        is_turning and is_still,
+    )
+
+    when Arming::look(arming, good, 2000) {
+        MayTurn(permission) -> Motors::spin(motors, permission, power, 2050)
+        MustRest(_) -> none
+    }
+
+    is_old = Motors::update(motors, 2050) == [0, 0, 0, 0]
+    Claims::claim(out, "an old permission turns nothing ", is_old)
+}
+
+try_pilot(change out: Stdout) = none {
+    settings = Pilot::usual
+
+    var channels: RadioControl::Channels = map(0..15, (_) -> 992)
+    channels[0] = 1811
+    channels[1] = 1811
+    channels[2] = 172
+    channels[3] = 172
+    channels[4] = 1811
+    order = Pilot::read_order(channels, settings)
+    has_angles = order.roll == 30.0 and order.pitch == -30.0 and order.yaw == -180.0
+    is_right = has_angles and order.throttle == 0 and order.is_wanted
+    Claims::claim(out, "sticks at their ends give 30 degrees and half a turn a second ", is_right)
+    level = Pilot::sink(settings.hover, 900)
+    is_level = level.roll == 0.0 and level.pitch == 0.0 and level.yaw == 0.0
+    is_sinking = level.is_wanted and level.throttle == 360
+    Claims::claim(out, "a descent is level, with a part of the power ", is_level and is_sinking)
+}
+
+@type """
+What a machine feels in g with full and with less power, and how much a gust adds.
+"""
+type Felt: record {
+    full: f32 ? 0.0..1.0
+    less: f32 ? 0.0..1.0
+    gust: f32 ? 0.0..0.2
+}
+
+@function """
+A machine that needs 600 of 1000 to stay in the air. It gets a tenth less, or a fifth less of that.
+"""
+find_powers(late: u32) = [Mixer::Power; 4] {
+    power: Mixer::Power = when late % 1000 {
+        700..999 -> 432
+        _ -> 540
+    }
+
+    map(0..3, (_) -> power)
+}
+
+@function """
+How many seconds a descent lasts in which the machine feels this, or 60.
+"""
+count_seconds(felt: Felt, change dice: Dice::Source) = u32 {
+    var descent: Descent::Descent = Descent::make_descent(400)
+
+    for late in 0..59_999 {
+        steady = when late % 1000 < 700 {
+            true -> felt.full
+            false -> felt.less
+        }
+
+        noise: f32 = (Dice::take_below(dice, 1001) as f32) / 1000.0 - 0.5
+        weight = clamp(steady + noise * felt.gust, Motion::Push)
+        Descent::feel(descent, weight, find_powers(late), late)
+
+        when Descent::has_landed(descent) {
+            true -> ret late / 1000
+            false -> none
+        }
+    }
+
+    60
+}
+
+@function """
+The weight that a machine feels goes with the square of the power, and air that it falls through
+carries the rest.
+"""
+try_hover(change out: Stdout) = none {
+    var descent: Descent::Descent = Descent::make_descent(400)
+    is_set = is_near(Descent::find_hover(descent), 400)
+
+    for late in 0..20_000 {
+        weight: Motion::Push = when late % 1000 {
+            700..999 -> 0.7084
+            _ -> 1.0
+        }
+
+        Descent::feel(descent, weight, find_powers(late), late)
+    }
+
+    found = Descent::find_hover(descent)
+
+    Claims::claim(
+        out,
+        "a descent finds the throttle that holds it ",
+        is_set and is_near(found, 578),
+    )
+}
+
+@function """
+The share of a descent that has not felt the ground.
+"""
+find_first_share(late: u32) = Descent::Share {
+    Descent::find_share(Descent::make_descent(400), late)
+}
+
+try_descent(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 77 }
+    on_ground = count_seconds(Felt { full = 1.0, less = 1.0, gust = 0.1 }, dice)
+    in_air = count_seconds(Felt { full = 0.95, less = 0.75, gust = 0.2 }, dice)
+    Claims::claim(out, "the ground is found after three seconds ", on_ground == 3)
+    Claims::claim(out, "the air is never taken for it ", in_air == 60)
+    falling = count_seconds(Felt { full = 0.8, less = 0.8, gust = 0.1 }, dice)
+    Claims::claim(out, "nor is a fall that gets faster ", falling == 60)
+    try_hover(out)
+    is_slow = find_first_share(0) == 1000 and find_first_share(500) == 949
+    is_calm = find_first_share(1000) == 898 and find_first_share(50_699) == 774
+    is_less = find_first_share(1700) == 716 and find_first_share(50_999) == 618
+
+    Claims::claim(
+        out,
+        "it sinks with a tenth less, with less and less later, and asks the ground ",
+        is_slow and is_calm and is_less,
+    )
+}
+
+@function """
+Turns to the right for a second at this rate, and then lies there for so many milliseconds.
+"""
+has_tipped_over(rate: Motion::Rate, push: Motion::Push, milliseconds: u32) = bool {
+    var attitude: Attitude::Attitude = Attitude::make_attitude()
+    var ground: Ground::Ground = Ground::make_ground(0)
+
+    for now in 1..(1000 +| milliseconds) {
+        turning: Motion::Rate = when now <= 1000 {
+            true -> rate
+            false -> 0.0
+        }
+
+        motion = Motion::Motion { turning = [turning, 0.0, 0.0], push = [0.0, 0.0, push] }
+        Attitude::follow(attitude, motion, 0.001)
+        Ground::feel(ground, motion.push, attitude, 0.001, now)
+    }
+
+    Ground::has_tipped(ground, 1000 +% milliseconds)
+}
+
+@function """
+Whether a filter that was level is so still after two seconds with this push, within a degree.
+"""
+stays_level(push: [Motion::Push; 3]) = bool {
+    var attitude: Attitude::Attitude = Attitude::make_attitude()
+    motion = Motion::Motion { turning = [0.0, 0.0, 0.0], push = push }
+
+    each(1..2000, (_) -> Attitude::follow(attitude, motion, 0.001))
+
+    Attitude::is_within(attitude, 0.99985)
+}
+
+try_throws(change out: Stdout) = none {
+    is_calm = stays_level([2.0, 0.0, -1.0]) and stays_level([0.3, 0.0, 0.0])
+    Claims::claim(out, "a throw and a fall say nothing about down ", is_calm)
+    Claims::claim(out, "a slow lean does ", not stays_level([0.0, 0.3, -0.95]))
+}
+
+try_ground(change out: Stdout) = none {
+    is_patient = not has_tipped_over(90.0, 0.0, 700)
+    is_found = has_tipped_over(90.0, 0.0, 1100) and not has_tipped_over(60.0, 0.0, 3000)
+
+    Claims::claim(
+        out,
+        "a machine on its side for a second has tipped over ",
+        is_patient and is_found,
+    )
+
+    is_felt = has_tipped_over(0.0, 1.0, 100) and not has_tipped_over(0.0, -1.0, 3000)
+    Claims::claim(out, "and one that the ground pushes from its back ", is_felt)
+}
+
+try_rest(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 5 }
+    var rest: Rest::Rest = Rest::make_rest()
+    var found: u32 = 0
+    var is_right: bool = false
+
+    for turn in 1..700 {
+        is_carried = turn >= 200 and turn < 260
+
+        when Rest::add(rest, measure(dice, is_carried)) {
+            Some(means) -> {
+                found = found +% 1
+
+                is_right = (turn == 515 and means.turning[0] > 1.4 and means.turning[0] < 1.6 and
+                    means.push[2] < -0.99 and means.push[2] > -1.01)
+            }
+            Nothing -> none
+        }
+    }
+
+    Claims::claim(out, "a machine that is carried has no rest values ", found == 1 and is_right)
+}
+
+@function """
+A sensor that is 1.5 degrees a second off, with up to 0.5 of noise. A hand turns it back and forth.
+"""
+measure(change dice: Dice::Source, is_carried: bool) = Motion::Motion {
+    noise: f32 = (Dice::take_below(dice, 1001) as f32) / 1000.0 - 0.5
+
+    hand: f32 = when is_carried {
+        true -> (Dice::take_below(dice, 100) as f32) - 50.0
+        false -> 0.0
+    }
+
+    Motion::Motion {
+        turning = [clamp(1.5 + noise + hand, Motion::Rate), 0.0, 0.0],
+        push = [0.0, 0.0, -1.0],
+    }
+}
+
+@function """
+A gust that takes away ten times as much weight as usual may move the throttle by an eighth at most.
+"""
+try_surprise(change out: Stdout) = none {
+    var lift: Lift::Lift = Lift::make_lift(500)
+    before: f32 = Lift::find_hover(lift) as f32
+    Lift::learn(lift, 2.7, 0.07)
+    after: f32 = Lift::find_hover(lift) as f32
+    Claims::claim(out, "one gust moves the throttle by an eighth at most ", after > before * 0.87)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+
+    on start {
+        try_mixer(out)
+        try_arming(out)
+        try_motors(out)
+        try_pilot(out)
+        try_descent(out)
+        try_throws(out)
+        try_ground(out)
+        try_rest(out)
+        try_surprise(out)
+        Linux::exit(0)
+    }
+}

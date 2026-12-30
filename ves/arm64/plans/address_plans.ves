@@ -1,0 +1,316 @@
+module Arm64::Plans::AddressPlans {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Operands
+    use Arm64::Plans::SecondOperands
+    use Arm64::Selection::State
+    use Arm64::Plans::Uses
+    use Arm64::Encoding::Writer
+    use Check::Typing::Types
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+
+    most_beside_static: u64 = 0x1000_0000 $ {
+        public
+    }
+
+    size_of(width: u64) = u32 {
+        when width {
+            1 -> 0
+            2 -> 1
+            4 -> 2
+            _ -> 3
+        }
+    } $ {
+        public
+    }
+
+    width_of(operation: Program::Operation) = u64 {
+        when operation.kind {
+            Load -> operation.second
+            _ -> operation.width
+        }
+    }
+
+    veto(change work: Work::Tables, operation: Program::Operation) = none {
+        value = Shape::source(work, operation.first)
+
+        when operation.constant {
+            0 -> none
+            _ -> work.arm64.needs[Shape::index_of(work, value)].is_vetoed = true
+        }
+    } $ {
+        public
+    }
+
+    plan(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        size = size_of(width_of(operation))
+        var plan: State::Plan = State::empty_plan
+        plan.form = ReachMemory
+        plan.number = operation.constant
+
+        when operation.kind {
+            Store -> plan.third = Uses::need(work, operation.second, 8 << size)
+            _ -> none
+        }
+
+        plan.first = Uses::need(work, operation.first, 64)
+
+        when is_shared(work, operation) {
+            true -> none
+            false -> plan = follow(work, plan, size)
+        }
+
+        Uses::set_plan(work, number, plan)
+    } $ {
+        public
+    }
+
+    is_shared(work: Work::Tables, operation: Program::Operation) = bool {
+        marks = work.types.list[operation.shown_type].marks
+
+        operation.device and (marks & Types::mark_atomic) != 0
+    } $ {
+        public
+    }
+
+    loads_beside(work: Work::Tables, operation: Program::Operation, plan: State::Plan) = bool {
+        base = Operands::operation(work, plan.first)
+        is_plain = operation.kind == Load and operation.second >= 4 and not operation.device
+
+        when work.arm64.is_near and is_plain and base.kind == StaticAddress {
+            true -> none
+            false -> ret false
+        }
+
+        held = work.program.statics[base.constant]
+        is_free = Shape::role_of(work, Shape::source(work, plan.first)) != Plain
+
+        is_free and plan.second == 0 and held.align >= 4 and plan.number % 4 == 0
+    } $ {
+        public
+    }
+
+    unit_of(work: Work::Tables, operation: Program::Operation) = u32 {
+        when work.settings.ground {
+            LinuxGround -> 8
+            BareGround -> when operation.width {
+                0..1 -> 1
+                2..3 -> 2
+                4..7 -> 4
+                _ -> 8
+            }
+        }
+    } $ {
+        public
+    }
+
+    most_inline(unit: u32) = u64 {
+        when unit {
+            8 -> 64
+            4 -> 32
+            2 -> 12
+            _ -> 6
+        }
+    }
+
+    is_called(work: Work::Tables, operation: Program::Operation) = bool {
+        operation.constant > most_inline(unit_of(work, operation))
+    } $ {
+        public
+    }
+
+    plan_block(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when is_called(work, operation) {
+            true -> {
+                Uses::need_whole(work, operation.first)
+
+                when operation.kind {
+                    CopyMemory -> Uses::need_whole(work, operation.second)
+                    _ -> none
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        var plan: State::Plan = State::empty_plan
+        plan.form = ReachMemory
+        unit = unit_of(work, operation)
+        (first, distance) = block_base(work, operation.first, operation.constant, unit)
+        plan.first = first
+        plan.number = distance
+
+        when operation.kind {
+            CopyMemory -> {
+                (second, other) = block_base(work, operation.second, operation.constant, unit)
+                plan.second = second
+                plan.distance = other
+            }
+            _ -> none
+        }
+
+        Uses::set_plan(work, number, plan)
+    } $ {
+        public
+    }
+
+    block_base(change work: Work::Tables, operand: u32, size: u64, unit: u32) = (u32, u32) {
+        value = Uses::need(work, operand, 64)
+        sum = work.program.operations[value]
+
+        when sum.kind == Add and Uses::is_single(work, value) {
+            true -> none
+            false -> ret (value, 0)
+        }
+
+        (first, second) = SecondOperands::in_order(work, sum)
+
+        more = when Operands::number_of(work, second) {
+            Some(found) -> found
+            Nothing -> ret (value, 0)
+        }
+
+        is_even = more % max([unit, 1]) == 0
+
+        most: u64 = when unit {
+            8 -> 512
+            _ -> 256
+        }
+
+        when is_even and more < most and more +| size <= most {
+            true -> (take_base(work, value, first), wrap(more, u32))
+            false -> (value, 0)
+        }
+    }
+
+    take_base(change work: Work::Tables, outer: u32, base: u32) = u32 {
+        value = Uses::need_inside(work, base, 64)
+        Uses::absorb(work, outer)
+
+        value
+    }
+
+    is_place(held: Program::Operation) = bool {
+        held.kind == FrameAddress or held.kind == StaticAddress
+    }
+
+    follow(change work: Work::Tables, given: State::Plan, size: u32) = State::Plan {
+        for _ in 1..8, reduce plan: State::Plan = given {
+            value = plan.first
+            sum = work.program.operations[value]
+            is_whole = Uses::exact_bits(work, sum) == 64
+
+            when sum.kind == Add and is_whole and Shape::role_of(work, value) == Plain {
+                true -> none
+                false -> ret plan
+            }
+
+            (first, second) = SecondOperands::in_order(work, sum)
+
+            when Operands::number_of(work, second) {
+                Some(more) -> {
+                    distance = plan.number +% more
+                    base = Operands::operation(work, first)
+                    is_near = Writer::reaches(size, distance)
+
+                    fits = when is_place(base) {
+                        true -> distance < most_beside_static
+                        false -> is_near or Uses::is_single(work, value)
+                    }
+
+                    when fits {
+                        true -> {
+                            var next: State::Plan = plan
+                            next.number = distance
+                            next.first = take_base(work, value, first)
+                            next
+                        }
+                        false -> ret plan
+                    }
+                }
+                Nothing -> ret indexed(work, plan, value, sum, size)
+            }
+        }
+    }
+
+    indexed(
+        change work: Work::Tables,
+        given: State::Plan,
+        value: u32,
+        sum: Program::Operation,
+        size: u32,
+    ) = State::Plan {
+        index = Shape::index_of(work, value)
+        held = work.shape.values[index]
+
+        is_only_address = (held.address_uses >= held.use_count and
+            not work.arm64.needs[index].is_vetoed)
+
+        when given.number == 0 and (held.use_count == 1 or is_only_address) {
+            true -> none
+            false -> ret given
+        }
+
+        first_step = scale_of(work, sum.first, size)
+
+        (base, scaled) = when first_step {
+            true -> (sum.second, sum.first)
+            false -> (sum.first, sum.second)
+        }
+
+        is_scaled = first_step or scale_of(work, sum.second, size)
+        var plan: State::Plan = given
+        plan.first = Uses::need_inside(work, base, 64)
+
+        when is_scaled {
+            true -> {
+                shift = Operands::operation(work, scaled)
+                extend = extend_for(work, shift.first)
+                plan.second = Uses::need_inside(work, shift.first, 32)
+                plan.code = Encoder::indexed_access(no_access, extend, true)
+            }
+            false -> {
+                plan.second = Uses::need_inside(work, scaled, 64)
+                plan.code = Encoder::indexed_access(no_access, LongExtend, false)
+            }
+        }
+
+        Uses::absorb(work, value)
+
+        plan
+    }
+
+    no_access: Encoder::Access = Encoder::Access { size = 0, is_load = false, is_signed = false }
+
+    scale_of(work: Work::Tables, operand: u32, size: u32) = bool {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        step = SecondOperands::left_step(work, held)
+        is_ours = Shape::role_of(work, value) == Plain
+        is_right_size = is_ours and step > 0 and step == size
+
+        when is_right_size and Uses::exact_bits(work, held) == 64 {
+            true -> fits_index(work, held.first)
+            false -> false
+        }
+    }
+
+    fits_index(work: Work::Tables, operand: u32) = bool {
+        index = work.program.operations[operand]
+        is_low = Uses::fits_low(index) or Uses::fits_low_signed(index)
+
+        is_low or Uses::reads(work, operand, 64)
+    }
+
+    extend_for(work: Work::Tables, operand: u32) = Encoder::Extend {
+        is_low = Uses::fits_low(work.program.operations[operand])
+
+        when (Uses::reads(work, operand, 64), is_low) {
+            (true, _) -> LongExtend
+            (false, true) -> WordExtend
+            (false, false) -> SignedWordExtend
+        }
+    }
+}

@@ -1,0 +1,431 @@
+module Translate::Writing::PointerWriter {
+    use Translate::Reading::BasicTypes
+    use Translate::Reading::CTypes
+    use Translate::Writing::ConditionWriter
+    use Translate::Writing::ExpressionWriter
+    use Translate::Failing
+    use Translate::Writing::Output
+    use Translate::Writing::Pieces
+    use Translate::Study::Ranges
+    use Translate::Reading::Replacing
+    use Translate::Store
+    use Translate::Study::Uses
+    use Translate::Study::Views
+    use Translate::Study::Walking
+
+    type Term: record {
+        symbol: u32
+        node: u32
+        word: u32
+        value: u32
+        is_hex: bool
+        is_less: bool
+    } $ {
+        public
+    }
+
+    type Terms: record {
+        list: Bounded<Term, 16>
+        base: u32
+    } $ {
+        public
+    }
+
+    add_term(change store: Store::Table, change terms: Terms, term: Term, token: u32) = none {
+        when length(terms.list) < 16 {
+            true -> Bounded::append(terms.list, term)
+            false -> Failing::fail(store, token, "this line moves a pointer in too many steps")
+        }
+    } $ {
+        public
+    }
+
+    gather_name(change store: Store::Table, change terms: Terms, node: Store::Node) = none {
+        symbol = store.symbols[node.symbol]
+
+        when Walking::is_pointer(store, node.c_type) {
+            true -> none
+            false -> ret
+        }
+
+        when symbol.reason {
+            0 -> none
+            _ -> Failing::fail_as(store, node.token, symbol.reason)
+        }
+
+        when symbol.is_moved or symbol.has_offset {
+            true -> add_term(
+                store,
+                terms,
+                Term {
+                    symbol = node.symbol,
+                    node = 0,
+                    word = 0,
+                    value = 0,
+                    is_hex = false,
+                    is_less = false,
+                },
+                node.token,
+            )
+            false -> none
+        }
+
+        when symbol.kind {
+            LocalSymbol -> terms.base = Uses::find_base(store, symbol.base)
+            _ -> none
+        }
+    }
+
+    gather_item(change store: Store::Table, change terms: Terms, node: Store::Node) = none {
+        inner = store.nodes[node.first]
+
+        when inner.kind {
+            IndexNode -> none
+            _ -> ret
+        }
+
+        index = store.nodes[inner.first].next
+        gather(store, terms, inner.first)
+
+        add_term(
+            store,
+            terms,
+            Term { symbol = 0, node = index, word = 0, value = 0, is_hex = false, is_less = false },
+            node.token,
+        )
+    } $ {
+        depth 64
+    }
+
+    refuse_view(change store: Store::Table, number: u32) = none {
+        when Views::is_changed(store, number) {
+            true -> Failing::fail(store, store.nodes[number].token, Views::reason)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    gather(change store: Store::Table, change terms: Terms, pointer: u32) = none {
+        number = Replacing::strip(store, pointer)
+        node = store.nodes[number]
+
+        when Replacing::find_replaced(store, number) {
+            Some(found) -> {
+                var inner: Terms = Terms { list = Bounded(), base = 0 }
+                gather(store, inner, node.first)
+                terms.base = inner.base
+
+                add_term(
+                    store,
+                    terms,
+                    Term {
+                        symbol = 0,
+                        node = 0,
+                        word = found.word,
+                        value = 0,
+                        is_hex = false,
+                        is_less = false,
+                    },
+                    node.token,
+                )
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        terms.base = number
+
+        when node.kind {
+            NameNode -> gather_name(store, terms, node)
+            BinaryNode -> {
+                side = Walking::pointer_side(store, number)
+                whole = Walking::whole_side(store, number)
+                gather(store, terms, side)
+
+                add_term(
+                    store,
+                    terms,
+                    Term {
+                        symbol = 0,
+                        node = whole,
+                        word = 0,
+                        value = 0,
+                        is_hex = false,
+                        is_less = node.mark == Minus,
+                    },
+                    node.token,
+                )
+            }
+            CastNode -> {
+                refuse_view(store, number)
+                gather(store, terms, node.first)
+            }
+            AddressNode -> gather_item(store, terms, node)
+            FieldNode -> none
+            StarNode -> none
+            IndexNode -> none
+            GapNode -> Failing::fail_as(store, node.token, node.word)
+            NumberNode -> Failing::fail(store, node.token, Failing::register_reason)
+            _ -> Failing::fail(
+                store,
+                node.token,
+                "nothing says which list this pointer points into",
+            )
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    find_number(store: Store::Table, term: Term) = Maybe<u32> {
+        node = store.nodes[term.node]
+
+        when term.value == 0 and (node.kind != NumberNode or node.value > 0xFFFF) {
+            true -> Nothing
+            false -> Some(term.value +% clamp(node.value, u32))
+        }
+    }
+
+    is_number(store: Store::Table, term: Term) = bool {
+        when find_number(store, term) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    }
+
+    add_numbers(change store: Store::Table, change terms: Terms) = none {
+        count = count(terms.list, (term) -> is_number(store, term))
+        size = length(terms.list)
+
+        when size > 1 and count > 0 {
+            true -> none
+            false -> ret
+        }
+
+        var kept: Bounded<Term, 16> = Bounded()
+        var sum: u32 = 0
+        var is_hex: bool = false
+
+        for at in 0..(size - 1) {
+            term = terms.list[at]
+            is_hex = is_hex or term.is_hex or store.nodes[term.node].is_hex
+
+            when (find_number(store, term), term.is_less) {
+                (Some(value), false) -> sum = sum +% value
+                (Some(value), true) -> sum = sum -% value
+                (Nothing, _) -> Bounded::append(kept, term)
+            }
+        }
+
+        when sum {
+            0 -> none
+            _ -> Bounded::append(kept, term_of_sum(sum, is_hex))
+        }
+
+        terms.list = kept
+    } $ {
+        public
+    }
+
+    term_of_sum(sum: u32, is_hex: bool) = Term {
+        is_less = sum >= 0x8000_0000
+
+        value = when is_less {
+            true -> 0 -% sum
+            false -> sum
+        }
+
+        Term { symbol = 0, node = 0, word = 0, value = value, is_hex = is_hex, is_less = is_less }
+    }
+
+    find_terms(change store: Store::Table, pointer: u32) = Terms {
+        var terms: Terms = Terms { list = Bounded(), base = 0 }
+        gather(store, terms, pointer)
+        add_numbers(store, terms)
+
+        terms
+    } $ {
+        public
+    }
+
+    write_term(change store: Store::Table, term: Term, is_first: bool, is_only: bool) = none {
+        when term.word {
+            0 -> none
+            word -> {
+                Output::write_word(store, word)
+
+                ret
+            }
+        }
+
+        when term.value {
+            0 -> none
+            value -> {
+                Pieces::write_constant(store, value, BasicTypes::u32_type, term.is_hex)
+
+                ret
+            }
+        }
+
+        when term.symbol {
+            0 -> when is_first and not is_only {
+                true -> {
+                    _ = ExpressionWriter::write_typed(store, term.node, BasicTypes::u32_type, 6)
+                }
+                false -> {
+                    _ = ExpressionWriter::write_fitting(store, term.node, BasicTypes::u32_type, 7)
+                }
+            }
+            symbol -> Output::write_word(store, store.symbols[symbol].offset_name)
+        }
+    }
+
+    index_type(store: Store::Table, index: u32) = u32 {
+        basic = CTypes::basic_of(store, store.nodes[index].c_type)
+        is_long = BasicTypes::bits_of(basic) == 64
+        range = Ranges::range_of(store, index)
+
+        when store.is_wide and is_long and Ranges::fits(range, BasicTypes::u64_type) {
+            true -> BasicTypes::u64_type
+            false -> BasicTypes::u32_type
+        }
+    } $ {
+        public
+    }
+
+    write_index(change store: Store::Table, terms: Terms) = none {
+        when length(terms.list) {
+            1 -> none
+            _ -> ret write_offset(store, terms)
+        }
+
+        term = terms.list[0]
+
+        when term.word == 0 and term.value == 0 and term.symbol == 0 {
+            true -> {
+                wanted = index_type(store, term.node)
+                _ = ExpressionWriter::write_fitting(store, term.node, wanted, 0)
+            }
+            false -> write_offset(store, terms)
+        }
+    } $ {
+        public
+    }
+
+    write_offset(change store: Store::Table, terms: Terms) = none {
+        size = length(terms.list)
+
+        when size {
+            0 -> {
+                Output::write(store, "0")
+
+                ret
+            }
+            _ -> none
+        }
+
+        for at in 0..(size - 1) {
+            term = terms.list[at]
+
+            when (at, term.is_less) {
+                (0, false) -> none
+                (0, true) -> Output::write(store, "(0 as u32) -% ")
+                (_, true) if at > 0 -> Output::write(store, " -% ")
+                (_, false) if at > 0 -> Output::write(store, " +% ")
+            }
+
+            write_term(store, term, at == 0, size == 1)
+        }
+    } $ {
+        public
+    }
+
+    write_pointer_comparison(change store: Store::Table, node: Store::Node) = Pieces::Written {
+        second = store.nodes[node.first].next
+        var written: Pieces::Written = Pieces::begin(store)
+        written.basic = BasicTypes::truth_type
+
+        is_nothing = (store.nodes[node.first].kind == NumberNode or
+            store.nodes[second].kind == NumberNode)
+
+        pointer = when store.nodes[node.first].kind {
+            NumberNode -> second
+            _ -> node.first
+        }
+
+        when is_nothing {
+            true -> {
+                holds = node.mark != Same
+
+                ret ConditionWriter::write_presence(store, written.start, pointer, holds)
+            }
+            false -> none
+        }
+
+        left = find_terms(store, node.first)
+        right = find_terms(store, second)
+
+        when Walking::is_same_place(store, left.base, right.base) {
+            true -> none
+            false -> Failing::fail(store, node.token, "this line compares pointers into two lists")
+        }
+
+        write_offset(store, left)
+        ConditionWriter::write_mark(store, node.mark)
+        write_offset(store, right)
+        written.strength = 3
+
+        written
+    } $ {
+        public
+    }
+
+    write_distance(change store: Store::Table, node: Store::Node) = Pieces::Written {
+        second = store.nodes[node.first].next
+        left = find_terms(store, node.first)
+        right = find_terms(store, second)
+        var written: Pieces::Written = Pieces::begin(store)
+
+        when Walking::is_same_place(store, left.base, right.base) {
+            true -> none
+            false -> Failing::fail(
+                store,
+                node.token,
+                "this line takes the distance of pointers into two lists",
+            )
+        }
+
+        write_side_offset(store, left)
+
+        when length(right.list) {
+            0 -> none
+            _ -> {
+                Output::write(store, " - ")
+                write_side_offset(store, right)
+            }
+        }
+
+        written.range = Ranges::range_of_type(BasicTypes::i32_type)
+
+        written.strength = when length(left.list) < 2 and length(right.list) == 0 {
+            true -> Pieces::atom
+            false -> 6
+        }
+
+        written
+    } $ {
+        public
+    }
+
+    write_side_offset(change store: Store::Table, terms: Terms) = none {
+        start = Output::end_of(store)
+        write_offset(store, terms)
+
+        when length(terms.list) {
+            0..1 -> none
+            _ -> Output::enclose(store, start)
+        }
+    }
+}

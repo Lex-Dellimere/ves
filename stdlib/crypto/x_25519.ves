@@ -1,0 +1,186 @@
+@module """
+The key exchange X25519 of RFC 7748. The ladder takes 255 equal steps for every key.
+"""
+module Crypto::X25519 {
+    use Crypto::HKDF
+    use Crypto::Parts::Edwards25519
+    use Crypto::Parts::Field25519
+    use Crypto::Secrets
+
+    @type """
+    A private key for this exchange and no other. The build erases it where its owner's path ends.
+    """
+    type PrivateKey: record {
+        bytes: secret [u8; 32]
+    } $ {
+        public
+        linear
+        sealed
+        release forget
+    }
+
+    @type """
+    What both sides know after an exchange. Its bytes are uneven and no key yet. Take keys from
+    extract_root, since the language does not stop a program from reading the bytes.
+    """
+    type SharedSecret: record {
+        bytes: secret [u8; 32]
+    } $ {
+        public
+        linear
+        sealed
+        release forget_shared
+    }
+
+    base: Field25519::Place = 16
+
+    first_x: Field25519::Place = 24
+
+    first_z: Field25519::Place = 32
+
+    second_x: Field25519::Place = 40
+
+    second_z: Field25519::Place = 48
+
+    spare: Field25519::Place = 56
+
+    other_spare: Field25519::Place = 64
+
+    @function """
+    Makes a private key from 32 secret bytes that a random source gave.
+    """
+    make_key(bytes: secret [u8; 32]) = PrivateKey {
+        PrivateKey { bytes = bytes }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a private key that is not wanted any more.
+    """
+    forget(take key: PrivateKey) = none {
+        key.bytes = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a shared secret that is not wanted any more.
+    """
+    forget_shared(take shared: SharedSecret) = none {
+        shared.bytes = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    read_bit(key: PrivateKey, position: usize) = secret u32 ? position <= 254 {
+        when position {
+            0..2 -> 0
+            254 -> 1
+            _ -> (key.bytes[position / 8] >> (position % 8)) & 1
+        }
+    }
+
+    exchange_points(change room: secret [u32; 72], mask: secret u32) = none {
+        for index in 0..15 {
+            difference = (room[first_x + index] ^ room[second_x + index]) & mask
+            room[first_x + index] = room[first_x + index] ^ difference
+            room[second_x + index] = room[second_x + index] ^ difference
+        }
+    }
+
+    take_step(change room: secret [u32; 72]) = none {
+        Field25519::add_times(room, spare, first_x, first_z, 1)
+        Field25519::subtract(room, first_z, first_x, first_z)
+        Field25519::add_times(room, first_x, second_x, second_z, 1)
+        Field25519::subtract(room, second_z, second_x, second_z)
+        Field25519::multiply(room, second_z, second_z, spare)
+        Field25519::multiply(room, first_x, first_x, first_z)
+        Field25519::add_times(room, second_x, second_z, first_x, 1)
+        Field25519::subtract(room, second_z, second_z, first_x)
+        Field25519::multiply(room, second_x, second_x, second_x)
+        Field25519::multiply(room, second_z, second_z, second_z)
+        Field25519::multiply(room, second_z, second_z, base)
+        Field25519::multiply(room, spare, spare, spare)
+        Field25519::multiply(room, first_z, first_z, first_z)
+        Field25519::multiply(room, first_x, spare, first_z)
+        Field25519::subtract(room, first_z, spare, first_z)
+        Field25519::add_times(room, other_spare, spare, first_z, 121_665)
+
+        Field25519::multiply(room, first_z, first_z, other_spare)
+    }
+
+    climb(change room: secret [u32; 72], key: PrivateKey) = none {
+        for index in 0..7 {
+            room[first_x + index] = 0
+            room[first_z + index] = 0
+            room[second_x + index] = room[base + index]
+            room[second_z + index] = 0
+        }
+
+        room[first_x] = 1
+        room[second_z] = 1
+        var last: secret u32 = 0
+
+        for step in 0..254 {
+            bit = read_bit(key, 254 - step)
+            exchange_points(room, 0 -% (bit ^ last))
+            last = bit
+            take_step(room)
+        }
+
+        Field25519::invert(room, second_x, first_z, second_z)
+        Field25519::multiply(room, first_x, first_x, second_x)
+
+        Field25519::settle(room, first_x)
+    }
+
+    @function """
+    Gives the public key that belongs to a private key.
+    """
+    derive_public_key(key: PrivateKey) = [u8; 32] {
+        var room: Secrets::Held<u32, 96> = Secrets::Held { items = map(0..95, (_) -> 0) }
+        Field25519::read(room.items, Edwards25519::first_scalar, key.bytes)
+        lowest = Edwards25519::first_scalar
+        room.items[lowest] = room.items[lowest] & 0xFFFF_FFF8
+        room.items[lowest + 7] = (room.items[lowest + 7] & 0x3FFF_FFFF) | 0x4000_0000
+        Edwards25519::multiply_base(room.items)
+        Edwards25519::encode_for_exchange(room.items)
+
+        for index in 0..31, collect {
+            declassify(Field25519::read_byte(room.items, Edwards25519::sum_y, index))
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives what this side shares with the owner of the public key theirs. Gives Nothing when that is
+    all zeros, which a public key of small order causes.
+    """
+    agree(key: PrivateKey, theirs: [u8; 32]) = Maybe<SharedSecret> {
+        var room: Secrets::Held<u32, 72> = Secrets::Held { items = map(0..71, (_) -> 0) }
+        Field25519::read(room.items, base, theirs)
+        room.items[base + 7] = room.items[base + 7] & 0x7FFF_FFFF
+        climb(room.items, key)
+
+        when declassify(Field25519::make_mask_of_zero(room.items, first_x) != 0) {
+            true -> Nothing
+            false -> Some(SharedSecret {
+                bytes = map(0..31, (index) -> Field25519::read_byte(room.items, first_x, index)),
+            })
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a shared secret and gives the root that HKDF::expand makes keys from. Several public keys
+    give the same secret, so put both public keys in the label, as RFC 7748 section 6.1 allows.
+    """
+    extract_root(take shared: SharedSecret, salt: [u8; ..1_073_741_824]) = HKDF::Root {
+        HKDF::extract(salt, shared.bytes)
+    } $ {
+        public
+    }
+}

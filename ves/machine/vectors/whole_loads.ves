@@ -1,0 +1,361 @@
+module Machine::Vectors::WholeLoads {
+    use Base::Wide
+    use Improve::Storage::Objects
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::ByteParts
+    use Machine::Registers::MemoryChanges
+    use Machine::Registers::PrivateCopies
+    use Work
+
+    most_listed: usize = 65_536
+    most_passed: usize = 256
+
+    type Table: record {
+        order: Bounded<u32, most_listed>
+    } $ {
+        public
+    }
+
+    type Found: record {
+        size: u32
+        is_turned: bool
+        is_loaded: bool
+        base: u32
+        offset: u64
+        is_secret: bool
+    }
+
+    nothing: Found = Found {
+        size = 0,
+        is_turned = false,
+        is_loaded = false,
+        base = 0,
+        offset = 0,
+        is_secret = false,
+    }
+
+    run(change work: Work::Tables, function: u32) = none {
+        _ = (reads_anywhere(work) and has_joined_bytes(work, function)) or ret
+
+        when work.private_copy.is_open {
+            true -> none
+            false -> PrivateCopies::open(work, function)
+        }
+
+        first = work.program.functions[function].first_block
+
+        _ = for _ in 1..10_000_000, reduce block: u32 = first {
+            _ = block != 0 or ret count_operations(work, function)
+            change_block(work, block)
+            work.program.blocks[block].next
+        }
+    } $ {
+        public
+    }
+
+    reads_anywhere(work: Work::Tables) = bool {
+        when work.settings.machine {
+            X86Machine -> true
+            ThumbMachine -> not work.settings.is_small
+            Arm64Machine -> work.settings.ground == LinuxGround
+            _ -> false
+        }
+    }
+
+    is_join(kind: Program::OperationKind) = bool -> kind == OrBits or kind == XorBits or kind == Add
+
+    one_if(condition: bool) = u32 {
+        when condition {
+            true -> 1
+            false -> 0
+        }
+    }
+
+    has_joined_bytes(work: Work::Tables, function: u32) = bool {
+        held = work.program.functions[function]
+        _ = not held.is_naked or ret false
+
+        bytes = for index in 1..held.operation_count, reduce count: u32 = 0 {
+            operation = work.program.operations[(held.first_operation +% index) -% 1]
+            is_byte = operation.kind == Load and operation.second < 8 and not operation.device
+            count +% one_if(is_byte)
+        }
+
+        bytes >= 2
+    }
+
+    count_operations(change work: Work::Tables, function: u32) = none {
+        first = work.program.functions[function].first_operation
+        count = (length(work.program.operations) -| first) as u32
+        work.program.functions[function].operation_count = count
+    }
+
+    change_block(change work: Work::Tables, block: u32) = none {
+        list_block(work, block)
+        count = length(work.whole_loads.order)
+
+        for back in 1..count {
+            index: usize = count - back
+            held = work.program.operations[work.whole_loads.order[index]]
+            is_plain = is_join(held.kind) and not (held.is_float or held.negative)
+
+            when is_plain {
+                true -> change_root(work, block, index)
+                false -> none
+            }
+        }
+    }
+
+    list_block(change work: Work::Tables, block: u32) = none {
+        Bounded::clear(work.whole_loads.order)
+
+        _ = for _ in 1..most_listed, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            Bounded::append(work.whole_loads.order, at)
+            work.program.operations[at].next
+        }
+    }
+
+    size_of(parts: ByteParts::Parts) = u32 {
+        size: u32 = for place in 0..7, reduce count: u32 = 0 {
+            when parts.list[place].value == 0 {
+                true -> count
+                false -> (place as u32) + 1
+            }
+        }
+
+        is_filled = all(0..7, (place) -> place >= size or parts.list[place].value != 0)
+
+        when size {
+            2 if is_filled -> 2
+            4 if is_filled -> 4
+            8 if is_filled -> 8
+            _ -> 0
+        }
+    }
+
+    change_root(change work: Work::Tables, block: u32, index: usize) = none {
+        root = work.whole_loads.order[index]
+        var left: u32 = ByteParts::most_read
+        parts = ByteParts::parts_of(work, root, left)
+        _ = parts.is_known or ret
+        found = find(work, parts, size_of(parts))
+        _ = found.size != 0 or ret
+        _ = (not found.is_loaded or stays_whole(work, parts, found, index)) or ret
+        given = parts.list[0].value
+
+        value = when found.is_loaded {
+            true -> load(work, (block, index), found)
+            false -> given
+        }
+
+        whole = when found.is_turned {
+            true -> turn(work, (block, index), found, value)
+            false -> value
+        }
+
+        work.program.operations[root].kind = Known
+        work.program.operations[root].first = whole
+        work.program.operations[root].second = 0
+        work.program.operations[root].third = 0
+        work.program.operations[root].constant = 0
+    }
+
+    find(work: Work::Tables, parts: ByteParts::Parts, size: u32) = Found {
+        _ = size != 0 or ret nothing
+        first = parts.list[0]
+
+        is_one_value = all(
+            0..(size - 1),
+            (place) -> (parts.list[place].value == first.value and
+                parts.list[place].place == (size - 1) - place),
+        )
+
+        var found: Found = nothing
+
+        when is_one_value {
+            true -> {
+                found.size = size
+                found.is_turned = true
+
+                ret found
+            }
+            false -> none
+        }
+
+        in_memory(work, parts, size)
+    }
+
+    type Spot: record {
+        base: u32
+        index: u32
+        offset: u64
+    }
+
+    is_whole_sum(work: Work::Tables, held: Program::Operation) = bool {
+        fills_address = held.width *% 8 == work.settings.address_bits
+
+        held.kind == Add and (held.third == 0 or fills_address) and not held.is_float
+    }
+
+    spot_of(work: Work::Tables, part: ByteParts::Part) = Maybe<Spot> {
+        held = work.program.operations[part.value]
+        is_plain = held.kind == Load and not (held.device or held.is_float or held.negative)
+        _ = is_plain or ret Nothing
+        reach = Objects::reach_of(work, held.first, held.constant +% part.place, 1)
+        sum = work.program.operations[reach.base]
+
+        when is_whole_sum(work, sum) {
+            true -> none
+            false -> ret Some(Spot { base = reach.base, index = 0, offset = reach.offset })
+        }
+
+        base = Builder::source_of(work, sum.first)
+        index = Builder::source_of(work, sum.second)
+        inner = work.program.operations[index]
+        number = work.program.operations[Builder::source_of(work, inner.second)]
+
+        has_number = is_whole_sum(work, inner) and number.kind == Constant and not inner.is_secret
+
+        spot = when has_number {
+            true -> Spot {
+                base = base,
+                index = Builder::source_of(work, inner.first),
+                offset = reach.offset +% number.constant,
+            }
+            false -> Spot { base = base, index = index, offset = reach.offset }
+        }
+
+        Some(spot)
+    }
+
+    is_beside(work: Work::Tables, one: Spot, two: Spot) = bool {
+        Objects::same_base(work, one.base, two.base) and one.index == two.index
+    }
+
+    in_memory(work: Work::Tables, parts: ByteParts::Parts, size: u32) = Found {
+        start = when spot_of(work, parts.list[0]) {
+            Some(spot) -> spot
+            Nothing -> ret nothing
+        }
+
+        var goes_up: bool = parts.list[0].value != parts.list[1].value
+        var goes_down: bool = true
+        var is_secret: bool = false
+
+        for place in 0..(size - 1) {
+            spot = when spot_of(work, parts.list[place]) {
+                Some(spot) -> spot
+                Nothing -> ret nothing
+            }
+
+            is_near = is_beside(work, start, spot)
+            goes_up = goes_up and is_near and spot.offset -% start.offset == place
+            goes_down = goes_down and is_near and start.offset -% spot.offset == place
+            is_secret = is_secret or work.program.operations[parts.list[place].value].is_secret
+        }
+
+        _ = (goes_up or goes_down) or ret nothing
+
+        lowest = when goes_down {
+            true -> parts.list[clamp(size -| 1, ByteParts::BytePlace)]
+            false -> parts.list[0]
+        }
+
+        first_load = work.program.operations[lowest.value]
+
+        Found {
+            size = size,
+            is_turned = goes_down,
+            is_loaded = true,
+            base = first_load.first,
+            offset = first_load.constant +% lowest.place,
+            is_secret = is_secret,
+        }
+    }
+
+    stays_whole(work: Work::Tables, parts: ByteParts::Parts, found: Found, index: usize) = bool {
+        reach = Objects::reach_of(work, found.base, found.offset, found.size)
+
+        distinct: u32 = for place in 0..(found.size - 1), reduce count: u32 = 0 {
+            is_again = any(
+                0..7,
+                (earlier) -> (earlier < place and
+                    parts.list[earlier].value == parts.list[place].value),
+            )
+
+            count +% one_if(not is_again)
+        }
+
+        _ = for back in 1..min([index, most_passed]), reduce missing: u32 = distinct {
+            at = work.whole_loads.order[index - back]
+            is_part = any(0..(found.size - 1), (place) -> parts.list[place].value == at)
+            rest = missing -| one_if(is_part)
+            _ = rest != 0 or ret true
+            passed = work.program.operations[at]
+            _ = not MemoryChanges::may_change(work, passed, reach) or ret false
+
+            rest
+        }
+
+        false
+    }
+
+    most_in(size: u32) = Wide::Wide -> Wide::subtract(Wide::power_of_two(size *% 8), Wide::one)
+
+    load(change work: Work::Tables, place: (u32, usize), found: Found) = u32 {
+        var made: Program::Operation = Builder::ranged(Load, Wide::zero, most_in(found.size))
+        made.first = found.base
+        made.second = found.size
+        made.constant = found.offset
+        made.is_secret = found.is_secret
+
+        put_before(work, place, made)
+    }
+
+    turn(change work: Work::Tables, place: (u32, usize), found: Found, value: u32) = u32 {
+        var made: Program::Operation = Builder::ranged(TurnBytes, Wide::zero, most_in(found.size))
+        made.first = value
+        made.constant = found.size
+        made.is_secret = work.program.operations[value].is_secret
+
+        put_before(work, place, made)
+    }
+
+    put_before(
+        change work: Work::Tables,
+        place: (u32, usize),
+        operation: Program::Operation,
+    ) = u32 {
+        (block, index) = place
+        root = work.whole_loads.order[index]
+        number: u32 = length(work.program.operations)
+        var made: Program::Operation = operation
+        made.node = work.program.operations[root].node
+        made.next = root
+        Bounded::append(work.program.operations, made)
+        before = before_root(work, block, root)
+
+        when before {
+            0 -> work.program.blocks[block].first = number
+            _ -> work.program.operations[before].next = number
+        }
+
+        number
+    }
+
+    before_root(work: Work::Tables, block: u32, root: u32) = u32 {
+        (_, before) = for _ in 1..10_000_000, reduce state: (u32, u32) = (
+            work.program.blocks[block].first,
+            0,
+        ) {
+            (at, before) = state
+            _ = at != root or ret before
+
+            (work.program.operations[at].next, at)
+        }
+
+        before
+    }
+}

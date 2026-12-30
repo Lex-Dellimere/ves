@@ -1,0 +1,204 @@
+@module """
+Asks the devices on a serial line one after the other, and asks again when nobody answers.
+"""
+module Modbus::Asker {
+    use Modbus::Bytes
+    use Modbus::Line
+    use Modbus::Reply
+    use Time
+
+    @type """
+    patience, the timeout, has to be longer than the slowest answer, since a late one names no
+    question. Where that is not known, a rest of twice the patience lets late answers pass by.
+    """
+    type Pace: record {
+        patience: Time::Span
+        silence: Time::Span
+        rest: Time::Span
+        tries: u8
+    } $ {
+        public
+    }
+
+    @type """
+    Whether a question is under way: none, one that waits for a quiet line, or one that was sent.
+    """
+    type Stage: choice -> u8 {
+        Idle
+        Waiting
+        Asked
+    } $ {
+        public
+    }
+
+    @type """
+    The line rests from rests_since on, so late answers to the last question pass by. Zeroed memory
+    is an asker without a question.
+    """
+    type Asker: record {
+        stage: Stage
+        address: Line::Address
+        question: Bounded<u8, 253>
+        answer: Bounded<u8, 253>
+        reader: Line::Reader
+        asked_at: Time::Moment
+        tries: u8
+        rests_since: Time::Moment
+        rest: Time::Span
+    } $ {
+        public
+    }
+
+    @type """
+    Answered: the answer is in asker.answer. Told: a question to everybody has gone out. Silent: the
+    device has not answered after all tries.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Answered: Reply::Finding
+        Told
+        Silent
+    } $ {
+        public
+    }
+
+    @function """
+    Gives false while another question has no answer yet.
+    """
+    ask(change asker: Asker, address: Line::Address, question: [u8; ..253]) = bool {
+        when asker.stage {
+            Idle -> none
+            _ -> ret false
+        }
+
+        asker.address = address
+        Bounded::clear(asker.question)
+        Bounded::append_all(asker.question, question)
+        asker.stage = Waiting
+        asker.tries = 0
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the question to a line when it is due. Behind a question that went out more than once or
+    had no answer, it waits for the rest.
+    """
+    transmit(
+        change asker: Asker,
+        now: Time::Moment,
+        change line: Bounded<u8, room>,
+    ) = bool ? room >= Line::longest {
+        is_rested = Time::is_over(asker.rests_since, now, asker.rest)
+
+        when asker.stage == Waiting and is_rested {
+            true -> none
+            false -> ret false
+        }
+
+        Bounded::clear(line)
+        Line::clear(asker.reader)
+        _ = Line::write(line, asker.address, asker.question)
+        asker.asked_at = now
+        asker.tries = asker.tries +| 1
+        asker.stage = Asked
+        asker.rest = 0
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a byte that came in on the line. now is the moment it came.
+    """
+    receive(change asker: Asker, byte: untrusted u8, now: Time::Moment) = none {
+        Line::receive(asker.reader, byte, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Says what has become of the question. Call it often.
+    """
+    look(change asker: Asker, pace: Pace, now: Time::Moment) = News {
+        when asker.stage {
+            Asked -> none
+            _ -> ret NoNews
+        }
+
+        when asker.address {
+            ^Line::everybody -> ret end_telling(asker, pace, now)
+            _ -> none
+        }
+
+        when Line::take_frame(asker.reader, now, pace.silence) {
+            Some(frame) -> when frame.address == asker.address {
+                true -> {
+                    finding = Reply::look_at(asker.question, frame.message)
+
+                    when finding {
+                        Wrong -> none
+                        _ -> {
+                            asker.answer = frame.message
+                            end_question(asker, pace, now, asker.tries > 1)
+
+                            ret Answered(finding)
+                        }
+                    }
+                }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        is_late = Time::is_over(asker.asked_at, now, pace.patience)
+
+        when (is_late, asker.tries < pace.tries) {
+            (false, _) -> NoNews
+            (true, true) -> {
+                asker.stage = Waiting
+                NoNews
+            }
+            (true, false) -> {
+                end_question(asker, pace, now, true)
+                Silent
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    has_late_answers says that an answer to this question may still be on its way.
+    """
+    end_question(
+        change asker: Asker,
+        pace: Pace,
+        now: Time::Moment,
+        has_late_answers: bool,
+    ) = none {
+        asker.stage = Idle
+        asker.rests_since = now
+
+        asker.rest = when has_late_answers {
+            true -> pace.rest
+            false -> 0
+        }
+    }
+
+    @function """
+    Nobody answers a question to everybody, so the devices get the time of an answer for it.
+    """
+    end_telling(change asker: Asker, pace: Pace, now: Time::Moment) = News {
+        when Time::is_over(asker.asked_at, now, pace.patience) {
+            true -> {
+                asker.stage = Idle
+                Told
+            }
+            false -> NoNews
+        }
+    }
+}

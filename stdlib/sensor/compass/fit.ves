@@ -1,0 +1,268 @@
+@module """
+Lays an ellipsoid through points. Without iron they would lie on a sphere around zero, and what the
+machine adds moves it and stretches it.
+"""
+module Sensor::Compass::Fit {
+    use Math::Float32
+    use Sensor::Compass::Correction
+    use Sensor::Compass::Equations
+    use Sensor::Compass::Symmetric
+    use Sensor::Field
+
+    @doc """
+    How many points a fit takes.
+    """
+    needed: usize = 48 $ {
+        public
+    }
+
+    @type """
+    In microtesla, from the centre to the surface.
+    """
+    type Radius: f32 ? 0.1..2000.0 $ {
+        public
+    }
+
+    @type """
+    In parts of the radius. worst is how far one of the points lies beside the surface, and aside
+    how far their middle lies from the centre: 0 for a whole sphere, and 0.5 for half of one.
+    """
+    type Fit: record {
+        correction: Correction::Correction
+        radius: Radius
+        worst: Fault
+        aside: Fault
+    } $ {
+        public
+    }
+
+    @type """
+    How far the points lie from the shape that fits them best.
+    """
+    type Fault: f32 ? 0.0..1000.0 $ {
+        public
+    }
+
+    @type """
+    Where the points lie and how far apart, so that the sums are made of small numbers.
+    """
+    type Cloud: record {
+        middle: Field::Field
+        width: Width
+    }
+
+    type Width: f32 ? 1.0..2000.0
+
+    type Unit: f32 ? -100.0..100.0
+
+    @type """
+    The surface is where a point times matrix times the point, less twice the point times slope, is
+    level.
+    """
+    type Surface: record {
+        matrix: Symmetric::Symmetric
+        slope: Symmetric::Row
+        level: Symmetric::Cell
+    }
+
+    @function """
+    Gives nothing for points that leave the shape open, as those of a machine that turns flat on the
+    ground do. fit_ring is for them.
+    """
+    fit(points: [Field::Field; needed]) = Maybe<Fit> {
+        cloud = find_cloud(points)
+        var sums: Equations::Sums = Equations::make_sums()
+
+        each(points, (point) -> Equations::add(sums, make_equation(shrink(cloud, point))))
+
+        when Equations::solve(sums) {
+            Some(numbers) -> measure(points, cloud, read_surface(numbers))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @doc """
+    The columns that a ring leaves open: the size, and all that has to do with the height.
+    """
+    unseen: [usize; 4] = [0, 3, 4, 7]
+
+    @function """
+    Lays an ellipse through points on flat ground. The centre has their mean height, and the shape
+    makes the ring 1 wide.
+    """
+    fit_ring(points: [Field::Field; needed]) = Maybe<Fit> {
+        height = find_cloud(points).middle[2]
+        flat: [Field::Field; needed] = map(points, (point) -> [point[0], point[1], height])
+        cloud = find_cloud(flat)
+        var sums: Equations::Sums = Equations::make_sums()
+
+        each(flat, (point) -> Equations::add(sums, make_equation(shrink(cloud, point))))
+        each(unseen, (column) -> Equations::add(sums, hold_at_zero(column)))
+
+        when Equations::solve(sums) {
+            Some(numbers) -> measure(flat, cloud, read_surface(numbers))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    hold_at_zero(column: usize) = Equations::Equation {
+        map(
+            0..9,
+            (index) -> when index == column {
+                true -> 1.0
+                false -> 0.0
+            },
+        )
+    }
+
+    find_cloud(points: [Field::Field; needed]) = Cloud {
+        middle: Field::Field = for axis in 0..2, collect {
+            sum = for point in points, reduce sum: Sum = 0.0 {
+                clamp(sum + point[axis], Sum)
+            }
+
+            clamp(sum / 48.0, Field::Strength)
+        }
+
+        squares = for point in points, reduce squares: Sum = 0.0 {
+            x: f32 = point[0] - middle[0]
+            y: f32 = point[1] - middle[1]
+            z: f32 = point[2] - middle[2]
+
+            clamp(squares + x * x + y * y + z * z, Sum)
+        }
+
+        width = Float32::square_root(max([squares / 48.0, 0.0]))
+
+        Cloud { middle = middle, width = clamp(width, Width) }
+    }
+
+    type Sum: f32 ? -1.0e9..1.0e9
+
+    shrink(cloud: Cloud, point: Field::Field) = [Unit; 3] {
+        map(0..2, (axis) -> clamp((point[axis] - cloud.middle[axis]) / cloud.width, Unit))
+    }
+
+    @function """
+    With the first two columns the three squares keep a sum of 3, so that no size is open.
+    """
+    make_equation(point: [Unit; 3]) = Equations::Equation {
+        [x, y, z] = point
+
+        [
+            x * x + y * y - 2.0 * z * z,
+            x * x - 2.0 * y * y + z * z,
+            x * y,
+            x * z,
+            y * z,
+            x,
+            y,
+            z,
+            1.0,
+            x * x + y * y + z * z,
+        ]
+    }
+
+    read_surface(numbers: Equations::Numbers) = Surface {
+        [first, second, across, along, aside, x, y, z, level] = numbers
+
+        Surface {
+            matrix = [
+                clamp(1.0 - first - second, Symmetric::Cell),
+                clamp(1.0 - first + 2.0 * second, Symmetric::Cell),
+                clamp(1.0 + 2.0 * first - second, Symmetric::Cell),
+                clamp(across / -2.0, Symmetric::Cell),
+                clamp(along / -2.0, Symmetric::Cell),
+                clamp(aside / -2.0, Symmetric::Cell),
+            ],
+            slope = map([x, y, z], (cell) -> clamp(cell / 2.0, Symmetric::Cell)),
+            level = clamp(level, Symmetric::Cell),
+        }
+    }
+
+    @function """
+    Turns the surface to a centre, a radius and a shape in microtesla.
+    """
+    measure(points: [Field::Field; needed], cloud: Cloud, surface: Surface) = Maybe<Fit> {
+        centre = when Symmetric::invert(surface.matrix) {
+            Some(inverse) -> Symmetric::apply(inverse, surface.slope)
+            Nothing -> ret Nothing
+        }
+
+        [x, y, z] = surface.slope
+        size: f32 = surface.level + centre[0] * x + centre[1] * y + centre[2] * z
+
+        when size > 0.01 and size < 10_000.0 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        root = when is_round(surface.matrix) {
+            true -> Symmetric::find_root(surface.matrix)
+            false -> Nothing
+        }
+
+        radius = clamp(Float32::square_root(max([size, 0.0])) * cloud.width, Radius)
+
+        correction = when root {
+            Some(shape) -> make_correction(cloud, centre, shape, radius)
+            Nothing -> ret Nothing
+        }
+
+        found = Fit {
+            correction = correction,
+            radius = radius,
+            worst = find_worst(correction, points),
+            aside = clamp(find_length(centre) * cloud.width / radius, Fault),
+        }
+
+        Some(found)
+    }
+
+    @function """
+    True when iron can have made this shape: no axis is half as long as another or shorter.
+    """
+    is_round(matrix: Symmetric::Symmetric) = bool {
+        is_even = all(0..2, (index) -> matrix[index] > 0.4 and matrix[index] < 2.0)
+
+        is_even and all(3..5, (index) -> matrix[index] > -0.4 and matrix[index] < 0.4)
+    }
+
+    make_correction(
+        cloud: Cloud,
+        centre: Symmetric::Row,
+        shape: Symmetric::Symmetric,
+        radius: Radius,
+    ) = Correction::Correction {
+        Correction::Correction {
+            centre = map(
+                0..2,
+                (axis) -> clamp(cloud.middle[axis] + centre[axis] * cloud.width, Field::Strength),
+            ),
+            shape = Symmetric::scale(shape, 1.0 / radius),
+            along = 0.0,
+        }
+    }
+
+    find_worst(correction: Correction::Correction, points: [Field::Field; needed]) = Fault {
+        reduce(points, 0.0, (worst, point) -> max([worst, find_fault(correction, point)]))
+    }
+
+    find_fault(correction: Correction::Correction, point: Field::Field) = Fault {
+        length = find_length(Correction::correct(correction, point))
+
+        clamp(max([length - 1.0, 1.0 - length]), Fault)
+    }
+
+    find_length(row: Symmetric::Row) = Length {
+        [x, y, z] = row
+
+        clamp(Float32::square_root(max([x * x + y * y + z * z, 0.0])), Length)
+    }
+
+    type Length: f32 ? 0.0..1.0e7
+}

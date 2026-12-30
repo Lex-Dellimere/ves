@@ -1,0 +1,667 @@
+module Check::Evaluation::Constants {
+    use Base::Float
+    use Base::FloatConversion
+    use Base::FloatDecimal
+    use Base::Wide
+    use Check::Layouts::Braces
+    use Check::States::FixedMarks
+    use Check::Evaluation::FloatTerms
+    use Check::Naming::Lookup
+    use Check::Naming::Names
+    use Check::Looping::Places
+    use Check::Typing::TypeNames
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Check::Typing::WrittenKinds
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Floats
+    use IR::Program
+    use Source::Lexer
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    evaluate(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        scale: u32,
+    ) = Maybe<Wide::Wide> {
+        item = work.tree.nodes[node]
+
+        when size_of_type(work, module_number, item) {
+            Some(size) -> ret Some(number_at(size, scale))
+            Nothing -> none
+        }
+
+        when item.kind {
+            NumberNode -> Some(number_at(item.value, scale))
+            QuantityNode -> Some(number_at(quantity(item), scale))
+            DecimalNode -> when scale {
+                0 -> refuse_decimal(work, module_number, node)
+                _ -> Some(decimal(work, item, scale))
+            }
+            GroupNode -> evaluate(work, module_number, item.first, scale)
+            NegateNode -> when evaluate(work, module_number, item.first, scale) {
+                Some(value) -> Some(Wide::negate(value))
+                Nothing -> Nothing
+            }
+            BinaryNode -> when item.word {
+                ^Words::mark_shift_left -> shifted(work, module_number, node, scale)
+                _ -> combine(work, module_number, node, scale)
+            }
+            NameNode -> when binding_of(work, item.word) {
+                Some(number) -> Some(number_at(number, scale))
+                Nothing -> {
+                    number = Lookup::find(work, module_number, item.word)
+                    named(work, node, number, scale)
+                }
+            }
+            MemberNode -> {
+                number = Lookup::find_member(work, module_number, item.first, item.word)
+                named(work, node, number, scale)
+            }
+            TypeName -> named(work, node, Lookup::find_path(work, module_number, node), scale)
+            _ -> Nothing
+        }
+    } $ {
+        public
+        depth 512
+    }
+
+    size_of_type(change work: Work::Tables, module_number: u32, item: Tree::Node) = Maybe<u64> {
+        _ = item.word == Words::word_size or ret Nothing
+
+        number = when (item.kind, item.count) {
+            (MemberNode, _) -> Lookup::find_path(work, module_number, item.first)
+            (TypeName, 1) -> Lookup::find(work, module_number, Tree::child(work.tree, item, 0))
+            _ -> 0
+        }
+
+        declaration = work.names.list[number]
+        is_plain = declaration.kind == TypeName and work.tree.nodes[declaration.node].count == 0
+        _ = is_plain or ret Nothing
+        entry = work.types.list[TypeReader::plain_declared(work, number)]
+
+        Some(max([entry.size, entry.layout_size]))
+    }
+
+    quantity(item: Tree::Node) = u64 {
+        reduce(1..item.second, item.value, (value, _) -> value / 10)
+    } $ {
+        public
+    }
+
+    binding_of(work: Work::Tables, word: u32) = Maybe<u64> {
+        count = length(work.bindings)
+
+        for back in 1..count {
+            binding = work.bindings[count - back]
+
+            when (binding.word, binding.is_number) {
+                (0, _) -> ret Nothing
+                (1..0xFFFF_FFFF, true) -> when binding.word == word {
+                    true -> ret Some(binding.number)
+                    false -> none
+                }
+                _ -> none
+            }
+        }
+
+        Nothing
+    } $ {
+        public
+    }
+
+    refuse_circle(change work: Work::Tables, number: u32) = none {
+        declaration = work.names.list[number]
+        work.names.list[number].is_broken = true
+
+        when declaration.is_broken {
+            true -> none
+            false -> tell_circle(work, declaration.node, declaration.word)
+        }
+
+        work.messages.quiet = true
+    }
+
+    tell_circle(change work: Work::Tables, node: u32, word: u32) = none {
+        Report::start(work, 217, node)
+        Report::word(work, word)
+        Report::add(work, " depends on itself, so it has no value")
+        Report::end_title(work)
+        Helps::say(work, "a number in place of one of the names ends the circle")
+        Report::finish(work)
+    } $ {
+        public
+    }
+
+    refuse_decimal(change work: Work::Tables, module_number: u32, node: u32) = Maybe<Wide::Wide> {
+        when module_number {
+            0 -> none
+            _ -> {
+                Report::simple(
+                    work,
+                    506,
+                    node,
+                    "a number with decimals needs a type that holds them",
+                )
+
+                work.messages.quiet = true
+            }
+        }
+
+        Nothing
+    }
+
+    named(change work: Work::Tables, node: u32, number: u32, scale: u32) = Maybe<Wide::Wide> {
+        declaration = work.names.list[number]
+        value = work.tree.nodes[declaration.node]
+
+        when declaration.kind == ValueName and value.second != 0 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when finished_bits(work, declaration) {
+            Some(held) -> {
+                FixedMarks::refuse(work, node, declaration)
+
+                ret rescaled(work, node, declaration, held, scale)
+            }
+            Nothing -> none
+        }
+
+        when declaration.is_followed {
+            true -> {
+                refuse_circle(work, number)
+
+                ret Nothing
+            }
+            false -> none
+        }
+
+        FixedMarks::refuse(work, node, declaration)
+        work.names.list[number].is_followed = true
+        written = WrittenKinds::of_value(work, declaration)
+
+        own = when written == 0 or length(work.types.list) == 0 {
+            true -> scale
+            false -> work.types.list[written].scale as u32
+        }
+
+        found = evaluate(work, declaration.module_number, value.second, own)
+        work.names.list[number].is_followed = false
+
+        when found {
+            Some(order) -> kept(work, node, order, own, scale)
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+        depth 512
+    }
+
+    finished_bits(work: Work::Tables, declaration: Names::Declaration) = Maybe<u64> {
+        is_whole = declaration.progress == Finished and not declaration.is_broken
+
+        when is_whole and Types::is_number(work.types, declaration.kind_number) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when declaration.is_constant or declaration.number == 0 {
+            true -> when declaration.is_constant {
+                true -> ret Some(declaration.constant)
+                false -> ret Nothing
+            }
+            false -> none
+        }
+
+        held = work.program.statics[declaration.number]
+
+        when held.changes or held.zeroed {
+            true -> ret Nothing
+            false -> none
+        }
+
+        when Braces::bytes_at(work, declaration.kind_number, held.data as u64) {
+            Some(found) -> {
+                (_, bits) = found
+                Some(bits)
+            }
+            Nothing -> Nothing
+        }
+    }
+
+    rescaled(
+        change work: Work::Tables,
+        node: u32,
+        declaration: Names::Declaration,
+        held: u64,
+        scale: u32,
+    ) = Maybe<Wide::Wide> {
+        kind = declaration.kind_number
+        from = work.types.list[kind].scale
+        (low, _) = Places::range_of(work, kind)
+        order = Builder::read_bits(FloatTerms::order_of(work, kind, held), low.negative)
+
+        kept(work, node, order, from as u32, scale)
+    }
+
+    kept(
+        change work: Work::Tables,
+        node: u32,
+        order: Wide::Wide,
+        from: u32,
+        scale: u32,
+    ) = Maybe<Wide::Wide> {
+        found = exactly(order, from, scale)
+
+        when found {
+            Some(_) -> none
+            Nothing -> {
+                Report::start(work, 501, node)
+                Report::source(work, node)
+                Report::add(work, " is ")
+                TypeNames::add_range(work, order, order, clamp(from, u8))
+
+                when scale {
+                    0 -> Report::add(work, ", and a whole number goes here")
+                    _ -> Report::add(work, ", and the type here can't hold it exactly")
+                }
+
+                Report::finish(work)
+                work.messages.quiet = true
+            }
+        }
+
+        found
+    }
+
+    exactly(order: Wide::Wide, from: u32, scale: u32) = Maybe<Wide::Wide> {
+        when from == scale {
+            true -> ret Some(order)
+            false -> none
+        }
+
+        when (from > 127 or scale > 127, order.high == 0) {
+            (true, true) -> ret through_parts(parts_of(order, from), scale)
+            (true, false) -> ret Nothing
+            (false, _) -> none
+        }
+
+        when scale > from {
+            true -> ret Some(scaled(order, scale - from))
+            false -> none
+        }
+
+        divisor = Wide::power_of_two(from -| scale)
+        whole = Wide::divide_down(order, divisor)
+
+        when Wide::is_equal(Wide::multiply(whole, divisor), order) {
+            true -> Some(whole)
+            false -> Nothing
+        }
+    }
+
+    parts_of(order: Wide::Wide, from: u32) = Float::Parts {
+        when from {
+            0..127 -> Float::Parts {
+                negative = order.negative,
+                exponent = 0 -% wrap(from, i32),
+                size = order.low,
+            }
+            _ -> {
+                format = Float::format_of(Types::float_bytes(clamp(from, u8)))
+                Float::split(FloatConversion::from_order(order, format), format)
+            }
+        }
+    }
+
+    through_parts(given: Float::Parts, scale: u32) = Maybe<Wide::Wide> {
+        when scale {
+            0..127 -> none
+            _ -> {
+                format = Float::format_of(Types::float_bytes(clamp(scale, u8)))
+                below = Float::join(given, format, Down)
+                above = Float::join(given, format, Up)
+
+                ret when below == above {
+                    true -> Some(FloatConversion::to_order(below, format))
+                    false -> Nothing
+                }
+            }
+        }
+
+        var parts: Float::Parts = given
+        parts.exponent = parts.exponent +% wrap(scale, i32)
+        below = FloatConversion::whole_size(parts, Down)
+        above = FloatConversion::whole_size(parts, Up)
+
+        when (below, above) {
+            (Some(one), Some(two)) if one == two -> {
+                negative = parts.negative and one != 0
+                Some(Wide::Wide { high = 0, low = one, negative = negative })
+            }
+            _ -> Nothing
+        }
+    }
+
+    scaled(value: Wide::Wide, scale: u32) = Wide::Wide {
+        Wide::multiply(value, Wide::power_of_two(scale))
+    }
+
+    number_at(value: u64, scale: u32) = Wide::Wide {
+        when scale {
+            0..127 -> scaled(Wide::from_unsigned(value), scale)
+            _ -> rounded(Float::Parts { negative = false, exponent = 0, size = value }, scale)
+        }
+    }
+
+    rounded(parts: Float::Parts, scale: u32) = Wide::Wide {
+        format = Float::format_of(Types::float_bytes(clamp(scale, u8)))
+
+        FloatConversion::to_order(Float::join(parts, format, Nearest), format)
+    }
+
+    decimal(work: Work::Tables, item: Tree::Node, scale: u32) = Wide::Wide {
+        when scale > 127 or item.second == Lexer::long_decimal {
+            true -> none
+            false -> ret short_decimal(item, scale)
+        }
+
+        token = work.tokens.list[item.token]
+
+        var parts: Float::Parts = FloatDecimal::from_text(
+            work.files.bytes,
+            token.start,
+            token.count,
+        )
+
+        when scale {
+            0..127 -> {
+                parts.exponent = parts.exponent +% wrap(scale, i32)
+
+                when FloatConversion::whole_size(parts, Nearest) {
+                    Some(size) -> Wide::from_unsigned(size)
+                    Nothing -> Wide::largest
+                }
+            }
+            _ -> rounded(parts, scale)
+        }
+    } $ {
+        public
+    }
+
+    short_decimal(item: Tree::Node, scale: u32) = Wide::Wide {
+        ten = Wide::from_unsigned(10)
+        divisor = reduce(1..item.second, Wide::one, (product, _) -> Wide::multiply(product, ten))
+
+        round_even(scaled(Wide::from_unsigned(item.value), scale), divisor)
+    }
+
+    round_even(value: Wide::Wide, divisor: Wide::Wide) = Wide::Wide {
+        whole = Wide::divide_down(value, divisor)
+        rest = Wide::subtract(value, Wide::multiply(whole, divisor))
+        twice = Wide::add(rest, rest)
+        is_odd = (Wide::to_bits(whole) & 1) == 1
+        goes_up = Wide::is_less(divisor, twice) or (Wide::is_equal(divisor, twice) and is_odd)
+
+        when goes_up {
+            true -> Wide::add(whole, Wide::one)
+            false -> whole
+        }
+    } $ {
+        public
+    }
+
+    shifted(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        scale: u32,
+    ) = Maybe<Wide::Wide> {
+        item = work.tree.nodes[node]
+        left = evaluate(work, module_number, item.first, 0)
+        right = evaluate(work, module_number, item.second, 0)
+        shape = shape_shifted(work, module_number, item.first)
+
+        bits: u32 = when shape {
+            Some(held) -> held.bits
+            Nothing -> 64
+        }
+
+        when (left, right) {
+            (Some(one), Some(two)) -> {
+                when Wide::is_less(two, Wide::from_unsigned(bits)) and not two.negative {
+                    true -> none
+                    false -> {
+                        refuse_distance(work, node, two, bits)
+
+                        ret Nothing
+                    }
+                }
+
+                whole = Wide::multiply(one, Wide::power_of_two(clamp(two.low, u32)))
+
+                order = when shape {
+                    Some(held) -> cut(whole, held)
+                    Nothing -> whole
+                }
+
+                kept(work, node, order, 0, scale)
+            }
+            _ -> Nothing
+        }
+    }
+
+    cut(value: Wide::Wide, shape: WrittenKinds::Shape) = Wide::Wide {
+        spare = 64 -| shape.bits
+        top = Wide::multiply(value, Wide::power_of_two(spare))
+        order = Builder::read_bits(Wide::to_bits(top), shape.signed)
+
+        Wide::divide_down(order, Wide::power_of_two(spare))
+    }
+
+    refuse_distance(change work: Work::Tables, node: u32, by: Wide::Wide, bits: u32) = none {
+        Report::start(work, 503, node)
+        Report::add(work, "a shift by ")
+        TypeNames::add_range(work, by, by, 0)
+
+        when by.negative {
+            true -> Report::add(work, " is none, because a shift goes by 0 bits or more")
+            false -> {
+                Report::add(work, " moves every bit out of a type of ")
+                Report::number(work, bits)
+                Report::add(work, " bits")
+            }
+        }
+
+        Report::finish(work)
+        work.messages.quiet = true
+    }
+
+    is_bound_number(work: Work::Tables, word: u32) = bool {
+        when binding_of(work, word) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    }
+
+    value_named(change work: Work::Tables, module_number: u32, item: Tree::Node) = u32 {
+        when item.kind {
+            NameNode -> when is_bound_number(work, item.word) {
+                true -> 0
+                false -> Lookup::find(work, module_number, item.word)
+            }
+            MemberNode -> Lookup::find_member(work, module_number, item.first, item.word)
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    shape_shifted(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+    ) = Maybe<WrittenKinds::Shape> {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            GroupNode -> shape_shifted(work, module_number, item.first)
+            BinaryNode -> when item.word {
+                ^Words::mark_shift_left -> shape_shifted(work, module_number, item.first)
+                _ -> Nothing
+            }
+            _ -> {
+                is_bound = item.kind == NameNode and is_bound_number(work, item.word)
+                number = value_named(work, module_number, item)
+
+                kind = when is_bound {
+                    true -> Types::size_type
+                    false -> kind_named(work, number)
+                }
+
+                WrittenKinds::shape_of(work, kind)
+            }
+        }
+    } $ {
+        depth 512
+    }
+
+    kind_named(change work: Work::Tables, number: u32) = u32 {
+        declaration = work.names.list[number]
+        is_finished = declaration.progress == Finished
+
+        when (declaration.kind == ValueName, is_finished) {
+            (true, true) -> declaration.kind_number
+            (true, false) -> WrittenKinds::of_value(work, declaration)
+            (false, _) -> 0
+        }
+    }
+
+    any_scale: u32 = 255
+
+    own_scale(change work: Work::Tables, module_number: u32, node: u32, scale: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NumberNode -> any_scale
+            GroupNode -> own_scale(work, module_number, item.first, scale)
+            NegateNode -> own_scale(work, module_number, item.first, scale)
+            BinaryNode -> when item.word {
+                ^Words::mark_shift_left -> 0
+                _ -> {
+                    left = own_scale(work, module_number, item.first, scale)
+                    right = own_scale(work, module_number, item.second, scale)
+                    joined_scale(left, right, scale)
+                }
+            }
+            _ -> {
+                number = value_named(work, module_number, item)
+                kind = kind_named(work, number)
+
+                when Types::is_number(work.types, kind) {
+                    true -> work.types.list[kind].scale as u32
+                    false -> any_scale
+                }
+            }
+        }
+    } $ {
+        depth 512
+    }
+
+    joined_scale(left: u32, right: u32, scale: u32) = u32 {
+        when (left == any_scale, right == any_scale) {
+            (true, _) -> right
+            (false, true) -> left
+            (false, false) -> when left == right or (left > 127 and right > 127) {
+                true -> max([left, right])
+                false -> scale
+            }
+        }
+    }
+
+    combine(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        scale: u32,
+    ) = Maybe<Wide::Wide> {
+        item = work.tree.nodes[node]
+
+        own = when scale > 127 {
+            true -> own_scale(work, module_number, node, scale)
+            false -> scale
+        }
+
+        when own != scale and (own == 0 or (own > 127 and own != any_scale)) {
+            true -> ret when evaluate(work, module_number, node, own) {
+                Some(order) -> kept(work, node, order, own, scale)
+                Nothing -> Nothing
+            }
+            false -> none
+        }
+
+        left = evaluate(work, module_number, item.first, scale)
+        right = evaluate(work, module_number, item.second, scale)
+
+        when scale > 127 {
+            true -> ret combine_floats(item.word, left, right, clamp(scale, u8))
+            false -> none
+        }
+
+        when (left, right) {
+            (Some(one), Some(two)) -> when item.word {
+                ^Words::mark_plus -> Some(Wide::add(one, two))
+                ^Words::mark_minus -> Some(Wide::subtract(one, two))
+                ^Words::mark_star -> {
+                    product = Wide::multiply(one, two)
+                    Some(round_even(product, Wide::power_of_two(scale)))
+                }
+                ^Words::mark_slash -> when Wide::is_zero(two) {
+                    true -> Nothing
+                    false -> Some(Wide::divide(scaled(one, scale), two))
+                }
+                _ -> Nothing
+            }
+            _ -> Nothing
+        }
+    }
+
+    combine_floats(
+        word: u32,
+        left: Maybe<Wide::Wide>,
+        right: Maybe<Wide::Wide>,
+        scale: u8,
+    ) = Maybe<Wide::Wide> {
+        bytes = Types::float_bytes(scale)
+        format = Float::format_of(bytes)
+
+        kind: Program::OperationKind = when word {
+            ^Words::mark_plus -> FloatAdd
+            ^Words::mark_minus -> FloatSubtract
+            ^Words::mark_star -> FloatMultiply
+            ^Words::mark_slash -> FloatDivide
+            _ -> ret Nothing
+        }
+
+        when (left, right) {
+            (Some(one), Some(two)) -> {
+                first = FloatConversion::from_order(one, format)
+                second = FloatConversion::from_order(two, format)
+                result = Floats::calculate(kind, first, second, bytes)
+
+                when Float::is_number(result, format) {
+                    true -> Some(FloatConversion::to_order(result, format))
+                    false -> Nothing
+                }
+            }
+            _ -> Nothing
+        }
+    }
+}

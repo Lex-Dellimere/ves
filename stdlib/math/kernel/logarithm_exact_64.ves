@@ -1,0 +1,268 @@
+@module """
+The second phase of the f64 logarithms, on 128 bits, for the few results that lie close to a tie.
+"""
+module Math::Kernel::LogarithmExact64 {
+    use Math::Float64::Rounding
+    use Math::Kernel::Logarithm64
+    use Math::Kernel::LogarithmBase64
+    use Math::Kernel::Wide
+    use Processor
+
+    type PartExponent: i64 ? -53..-8 $ {
+        public
+    }
+
+    @type """
+    A number z = size * 2^(exponent - 52). Size has 53 bits, and flip is all ones for z below 0.
+    """
+    type Part: record {
+        size: u64
+        exponent: PartExponent
+        flip: u64
+    } $ {
+        public
+    }
+
+    @doc """
+    1 / (index + 2) in units of 2^-128.
+    """
+    inverses: [Wide::Wide; 17] = [
+        Wide::Wide { high = 0x8000_0000_0000_0000, low = 0x0000_0000_0000_0000 },
+        Wide::Wide { high = 0x5555_5555_5555_5555, low = 0x5555_5555_5555_5555 },
+        Wide::Wide { high = 0x4000_0000_0000_0000, low = 0x0000_0000_0000_0000 },
+        Wide::Wide { high = 0x3333_3333_3333_3333, low = 0x3333_3333_3333_3333 },
+        Wide::Wide { high = 0x2AAA_AAAA_AAAA_AAAA, low = 0xAAAA_AAAA_AAAA_AAAB },
+        Wide::Wide { high = 0x2492_4924_9249_2492, low = 0x4924_9249_2492_4925 },
+        Wide::Wide { high = 0x2000_0000_0000_0000, low = 0x0000_0000_0000_0000 },
+        Wide::Wide { high = 0x1C71_C71C_71C7_1C71, low = 0xC71C_71C7_1C71_C71C },
+        Wide::Wide { high = 0x1999_9999_9999_9999, low = 0x9999_9999_9999_999A },
+        Wide::Wide { high = 0x1745_D174_5D17_45D1, low = 0x745D_1745_D174_5D17 },
+        Wide::Wide { high = 0x1555_5555_5555_5555, low = 0x5555_5555_5555_5555 },
+        Wide::Wide { high = 0x13B1_3B13_B13B_13B1, low = 0x3B13_B13B_13B1_3B14 },
+        Wide::Wide { high = 0x1249_2492_4924_9249, low = 0x2492_4924_9249_2492 },
+        Wide::Wide { high = 0x1111_1111_1111_1111, low = 0x1111_1111_1111_1111 },
+        Wide::Wide { high = 0x1000_0000_0000_0000, low = 0x0000_0000_0000_0000 },
+        Wide::Wide { high = 0x0F0F_0F0F_0F0F_0F0F, low = 0x0F0F_0F0F_0F0F_0F0F },
+        Wide::Wide { high = 0x0E38_E38E_38E3_8E38, low = 0xE38E_38E3_8E38_E38E },
+    ]
+
+    @function """
+    Turns the sign of a value where flip is all ones.
+    """
+    turn(value: Wide::Wide, flip: u64) = Wide::Wide {
+        one = flip & 1
+        low = (value.low ^ flip) +% one
+
+        Wide::Wide { high = (value.high ^ flip) +% Wide::carry(low, one), low = low }
+    }
+
+    @function """
+    Gives the size of 1 - ln(1 + z) / z for the size of a z below 2^-6. Keep is all ones for z above
+    0, and 0 for z below 0.
+    """
+    find_slope(size: Wide::Wide, keep: u64) = Wide::Wide {
+        sum = for back in 0..15, reduce total: Wide::Wide = inverses[16] {
+            Wide::add(inverses[15 - back], turn(Wide::multiply(size, total), keep))
+        }
+
+        Wide::multiply(size, sum)
+    }
+
+    @function """
+    Gives the size of the scaled ln(1 + z). Scaled is the size of z times the scale, in any unit.
+    """
+    bend_scaled(scaled: Wide::Wide, size: Wide::Wide, keep: u64) = Wide::Wide {
+        Wide::add(scaled, turn(Wide::multiply(scaled, find_slope(size, keep)), keep))
+    }
+
+    multiply_scale(value: Wide::Wide, base: LogarithmBase64::Base) = Wide::Wide {
+        when base.is_scaled {
+            true -> Wide::multiply(
+                value,
+                Wide::Wide { high = base.scale.high, low = base.scale.low },
+            )
+            false -> value
+        }
+    }
+
+    @type """
+    A whole number and 128 bits below it. A sum below 0 wraps.
+    """
+    type Total: record {
+        whole: u64
+        part: Wide::Wide
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a value below 1 with a sign.
+    """
+    add_signed(total: Total, value: Wide::Wide) = Total {
+        low = total.part.low +% value.low
+        middle = total.part.high +% Wide::carry(low, value.low)
+        high = middle +% value.high
+        carried = Wide::carry(middle, total.part.high) +% Wide::carry(high, value.high)
+        sign = wrap(wrap(value.high, i64) >> 63, u64)
+
+        Total {
+            whole = (total.whole +% sign) +% carried,
+            part = Wide::Wide { high = high, low = low },
+        }
+    }
+
+    @function """
+    Gives the product of two numbers with a sign.
+    """
+    multiply_signed(left: i64, right: i64) = Wide::Wide {
+        Wide::Wide {
+            high = wrap((left * right) >> 64, u64),
+            low = wrap(left, u64) *% wrap(right, u64),
+        }
+    }
+
+    type Index: u64 ? 0..63
+
+    @function """
+    Adds the steps of an exponent and the row, both with what the first phase leaves out of them.
+    """
+    add_steps(exponent: i64, index: Index, base: LogarithmBase64::Base) = Total {
+        row = base.rows[index]
+        steps = wrap(exponent *% 4096, u64)
+        small = (steps *% base.step.low) +% row.low
+        carried = wrap(wrap(small, i64) >> 32, u64)
+        line: u64 = base.scale.line as u64 << 13
+        large = (((steps *% base.step.high) +% row.high) +% line) +% carried
+
+        start = Total {
+            whole = wrap(wrap(large, i64) >> 44, u64),
+            part = Wide::Wide {
+                high = (large << 20) | ((small & 0xFFFF_FFFF) >> 12),
+                low = small << 52,
+            },
+        }
+
+        of_row = add_signed(start, multiply_signed(base.rests[index], 1))
+
+        add_signed(of_row, multiply_signed(exponent -% 1023, base.step.rest))
+    }
+
+    @type """
+    The lower word of a fraction in units of 2^-127.
+    """
+    type Low: u64 ? 0..0x8000_0000_0000_0000 $ {
+        public
+    }
+
+    type Reciprocal: u32 ? 0..2047
+
+    @function """
+    Gives fraction * r / 2048 - 1 in units of 2^-128. The fraction counts units of 2^-63, and low is
+    below it.
+    """
+    find_rest(fraction: u64, low: Low, reciprocal: Reciprocal) = Wide::Wide {
+        top = (fraction * reciprocal) >> 64
+        middle = fraction *% reciprocal
+        bottom = (low * reciprocal) >> 10
+
+        Wide::add(
+            Wide::Wide { high = (top << 54) | (middle >> 10), low = middle << 54 },
+            Wide::Wide { high = 0, low = bottom },
+        )
+    }
+
+    @function """
+    Gives the scaled ln(1 + rest). The products count 64 times finer units, so that they lose less.
+    """
+    find_logarithm(rest: Wide::Wide, base: LogarithmBase64::Base) = Wide::Wide {
+        flip = wrap(wrap(rest.high, i64) >> 63, u64)
+        size = turn(rest, flip)
+        raised = Wide::Wide { high = (size.high << 6) | (size.low >> 58), low = size.low << 6 }
+        found = bend_scaled(multiply_scale(raised, base), size, flip ^ u64::high)
+
+        turn(
+            Wide::Wide { high = found.high >> 6, low = (found.high << 58) | (found.low >> 6) },
+            flip,
+        )
+    }
+
+    @function """
+    Gives the scaled logarithm of fraction * 2^(exponent - 1023). The fraction counts units of
+    2^-63, and low is below it.
+    """
+    find_total(exponent: i64, fraction: u64, low: Low, base: LogarithmBase64::Base) = Total {
+        index = (fraction >> 57) & 63
+        rest = find_rest(fraction, low, base.rows[index].low & 2047)
+
+        add_signed(add_steps(exponent, index, base), find_logarithm(rest, base))
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the bits of the same logarithm, for a result of 2^-8 and more.
+    """
+    round_sum(exponent: i64, fraction: u64, low: Low, base: LogarithmBase64::Base) = u64 {
+        round_total(find_total(exponent, fraction, low, base), base.place)
+    } $ {
+        public
+    }
+
+    round_total(total: Total, place: u64) = u64 {
+        flip = wrap(wrap(total.whole, i64) >> 63, u64)
+        top = ((total.whole << 52) | (total.part.high >> 12)) ^ flip
+        next = ((total.part.high << 52) | (total.part.low >> 12)) ^ flip
+        raised = Logarithm64::raise_sum(top, next)
+
+        join_size(raised.size, (place -% 8) -% raised.shift, flip)
+    }
+
+    join_size(size: u64, place: u64, flip: u64) = u64 {
+        Rounding::join(size +% Rounding::half, place) | (flip << 63)
+    }
+
+    @function """
+    Gives the part of a number beside 1, other than 1, from its bits less those of 1.
+    """
+    measure_from_one(distance: i64) = Part {
+        flip = wrap(distance >> 63, u64)
+        size = max([(wrap(distance, u64) ^ flip) -% flip, 1])
+        count: u64 = (Processor::leading_zeros_64(size) as u64) -% 11
+
+        Part {
+            size = size << (count & 63),
+            exponent = clamp(wrap(flip -% count, i64), PartExponent),
+            flip = flip,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the size of the scaled logarithm of 1 + z in units of 2^(exponent - 125), with the
+    exponent of z.
+    """
+    find_near(part: Part, base: LogarithmBase64::Base) = Wide::Wide {
+        full: u64 = part.size << 11
+        up: u64 = wrap(part.exponent + 65, u64) & 63
+        size = Wide::Wide { high = (full >> 1) >> (63 - up), low = full << up }
+        quarter = Wide::Wide { high = full >> 2, low = 0 }
+
+        bend_scaled(multiply_scale(quarter, base), size, part.flip ^ u64::high)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the bits of the logarithm of 1 + z.
+    """
+    round_near(part: Part, base: LogarithmBase64::Base) = u64 {
+        total = find_near(part, base)
+        raised = Logarithm64::raise_sum(total.high, total.low)
+        place = wrap(base.place + part.exponent, u64) -% 17
+
+        join_size(raised.size, place -% raised.shift, part.flip)
+    } $ {
+        public
+    }
+}

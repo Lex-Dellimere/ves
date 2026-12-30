@@ -1,0 +1,277 @@
+module LSP::Looking::Measures {
+    use Check::Naming::Lookup
+    use Check::States::Markers
+    use Check::Naming::Names
+    use LSP::Completion::Describing
+    use LSP::Looking::Index
+    use LSP::Looking::Naming
+    use LSP::Analysis::Scratch
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Free: record {
+        word: u32
+        token: u32
+        meaning: Index::Meaning
+    }
+
+    most_free: usize = 32
+
+    meaning_of(value: u64) = Index::Meaning {
+        when value {
+            ^Tree::stands_for_frame -> FrameMeaning
+            ^Tree::stands_for_unit -> UnitMeaning
+            _ -> PlainMeaning
+        }
+    } $ {
+        public
+    }
+
+    keep_free(change list: Bounded<Free, most_free>, free: Free) = none {
+        when free.word {
+            0 -> ret
+            _ -> none
+        }
+
+        for number in 0..(length(list) - 1) {
+            when list[number].word == free.word {
+                true -> {
+                    list[number].token = min([list[number].token, free.token])
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        when length(list) < most_free {
+            true -> Bounded::append(list, free)
+            false -> none
+        }
+    }
+
+    keep_from(
+        change work: Work::Tables,
+        change list: Bounded<Free, most_free>,
+        home: u32,
+        node: u32,
+    ) = none {
+        item = work.tree.nodes[node]
+
+        when item.kind == TypeName {
+            true -> none
+            false -> ret
+        }
+
+        arguments = work.tree.nodes[item.first]
+
+        for index in 0..(arguments.count - 1) {
+            child = Tree::child(work.tree, arguments, index)
+            meaning = meaning_of(Markers::stands_for(work, home, node, index))
+
+            when meaning {
+                PlainMeaning -> none
+                _ -> keep_free(
+                    list,
+                    Free {
+                        word = Markers::argument_variable(work, child),
+                        token = work.tree.nodes[child].token,
+                        meaning = meaning,
+                    },
+                )
+            }
+        }
+
+        keep_free(
+            list,
+            Free {
+                word = Markers::unit_variable(work, home, node),
+                token = work.tree.nodes[item.second].token,
+                meaning = UnitMeaning,
+            },
+        )
+
+        keep_free(
+            list,
+            Free {
+                word = Markers::frame_variable(work, home, node),
+                token = item.last,
+                meaning = FrameMeaning,
+            },
+        )
+    }
+
+    signature_of(
+        change index: Index::Table,
+        name: Index::Span,
+        meaning: Index::Meaning,
+    ) = Index::Span {
+        first: u32 = length(index.letters)
+
+        for at in name.start..((name.start +| name.count) - 1) {
+            Index::letter(index, index.letters[at])
+        }
+
+        when meaning {
+            UnitMeaning -> each(": unit", (letter) -> Index::letter(index, letter))
+            _ -> each(": frame", (letter) -> Index::letter(index, letter))
+        }
+
+        Index::span_from(index, first)
+    }
+
+    add_free(
+        change work: Work::Tables,
+        change index: Index::Table,
+        change scratch: Scratch::Table,
+        file: u32,
+        function: u32,
+        free: Free,
+    ) = none {
+        var symbol: Index::Symbol = Index::empty_symbol
+        symbol.kind = TypeParameterSymbol
+        symbol.meaning = free.meaning
+        symbol.word = Describing::word(index, work, free.word)
+        symbol.file = file
+        symbol.start = Naming::offset(work, file, free.token)
+        symbol.end = Naming::offset_after(work, file, free.token)
+        symbol.whole_start = symbol.start
+        symbol.whole_end = symbol.end
+        symbol.shown_end = symbol.end
+        symbol.owner = function
+        symbol.signature = signature_of(index, symbol.word, free.meaning)
+        symbol.scope_start = index.symbols[function].whole_start
+        symbol.scope_end = index.symbols[function].whole_end
+        number: u32 = length(index.symbols)
+
+        when number < Scratch::most_symbols {
+            true -> none
+            false -> ret
+        }
+
+        Bounded::append(index.symbols, symbol)
+        scratch.symbol_word[number] = free.word
+        Scratch::tie(scratch, free.token, number, Scratch::declares)
+    }
+
+    add_all(
+        change work: Work::Tables,
+        change index: Index::Table,
+        change scratch: Scratch::Table,
+        file: u32,
+        declaration: Names::Declaration,
+        function: u32,
+    ) = none {
+        item = work.tree.nodes[declaration.node]
+        body = work.tree.nodes[Tree::child(work.tree, item, Tree::function_body)]
+        quiet = work.messages.quiet
+        work.messages.quiet = true
+        var list: Bounded<Free, most_free> = Bounded()
+
+        for node in declaration.first_node..(declaration.node - 1) {
+            when work.tree.nodes[node].token < body.token {
+                true -> keep_from(work, list, declaration.module_number, node as u32)
+                false -> none
+            }
+        }
+
+        work.messages.quiet = quiet
+        each(list, (free) -> add_free(work, index, scratch, file, function, free))
+    } $ {
+        public
+    }
+
+    parameter_called(index: Index::Table, scratch: Scratch::Table, word: u32) = u32 {
+        for number in scratch.first_symbol..(scratch.end_symbol - 1) {
+            is_parameter = index.symbols[number].kind == TypeParameterSymbol
+
+            when is_parameter and scratch.symbol_word[number] == word {
+                true -> ret number as u32
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    tie(
+        work: Work::Tables,
+        index: Index::Table,
+        change scratch: Scratch::Table,
+        home: u32,
+        token: u32,
+        wanted: Names::DeclarationKind,
+    ) = none {
+        word = work.tokens.list[token].word
+
+        when scratch.token_role[token] == Scratch::declares {
+            true -> ret
+            false -> none
+        }
+
+        when Words::is_capital(work.words, word) {
+            true -> {
+                symbol = parameter_called(index, scratch, word)
+                Scratch::tie(scratch, token, symbol, Scratch::reads)
+            }
+            false -> {
+                number = Lookup::find(work, home, word)
+
+                when work.names.list[number].kind == wanted {
+                    true -> {
+                        symbol = scratch.declaration_symbol[number]
+                        Scratch::tie(scratch, token, symbol, Scratch::reads)
+                    }
+                    false -> none
+                }
+            }
+        }
+    }
+
+    tie_unit(
+        work: Work::Tables,
+        index: Index::Table,
+        change scratch: Scratch::Table,
+        home: u32,
+        unit: Tree::Node,
+    ) = none {
+        for token in unit.token..unit.last {
+            tie(work, index, scratch, home, token as u32, UnitName)
+        }
+    } $ {
+        public
+    }
+
+    tie_type(
+        change work: Work::Tables,
+        index: Index::Table,
+        change scratch: Scratch::Table,
+        home: u32,
+        node: u32,
+    ) = none {
+        item = work.tree.nodes[node]
+
+        when item.value {
+            0 -> none
+            _ -> tie(work, index, scratch, home, item.last, FrameName)
+        }
+
+        arguments = work.tree.nodes[item.first]
+
+        for at in 0..(arguments.count - 1) {
+            child = work.tree.nodes[Tree::child(work.tree, arguments, at)]
+            is_name = child.kind == TypeName and child.count == 0
+
+            when is_name and Words::is_capital(work.words, child.word) {
+                true -> when Markers::stands_for(work, home, node, at) {
+                    0 -> none
+                    _ -> tie(work, index, scratch, home, child.token, FrameName)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+}

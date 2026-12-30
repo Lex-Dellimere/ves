@@ -1,0 +1,225 @@
+use Crypto::SDLSCommands
+use Crypto::SDLSHeader
+use Crypto::SDLSTelemetry
+use Crypto::Secrets
+use Questions
+
+read_byte(field: Bounded<u8, 65536>, place: usize) = u8 {
+    when place < length(field) {
+        true -> field[place]
+        false -> 0
+    }
+}
+
+read_number(field: Bounded<u8, 65536>, place: usize) = u64 {
+    reduce(0..7, 0, (number, index) -> (number << 8) | read_byte(field, place +% index))
+}
+
+make_header(field: Bounded<u8, 65536>) = SDLSHeader::Header {
+    plain = when read_byte(field, 0) {
+        0 -> SDLSHeader::make_command_header(false)
+        1 -> SDLSHeader::make_command_header(true)
+        _ -> SDLSHeader::make_telemetry_header()
+    }
+
+    SDLSHeader::cover(plain, map(0..11, (at) -> read_byte(field, at + 1)))
+}
+
+fill_frame(
+    change frame: Bounded<u8, 2048>,
+    field: Bounded<u8, 65536>,
+    first: usize,
+    count: usize,
+) = none ? count <= 65536 {
+    Bounded::clear(frame)
+
+    for index in 0..(count - 1) {
+        when length(frame) < 2048 {
+            true -> Bounded::append(frame, read_byte(field, first +% index))
+            false -> none
+        }
+    }
+}
+
+add_frame(change given: Bounded<u8, 65536>, good: bool, frame: Bounded<u8, 2048>) = none {
+    Bounded::append(given, bits(good, u8))
+
+    each(frame, (byte) -> Bounded::append(given, byte))
+}
+
+sign(
+    change frame: Bounded<u8, 2048>,
+    header: SDLSHeader::Header,
+    take sender: SDLSCommands::Sender,
+    skips: bool,
+) = bool {
+    is_ready = skips or SDLSCommands::prepare(sender, (_) -> true)
+
+    is_ready and SDLSCommands::sign(sender, header, frame)
+}
+
+seal(
+    change frame: Bounded<u8, 2048>,
+    header: SDLSHeader::Header,
+    take sender: SDLSTelemetry::Sender,
+    skips: bool,
+) = bool {
+    is_ready = skips or SDLSTelemetry::prepare(sender, (_) -> true)
+
+    is_ready and SDLSTelemetry::seal(sender, header, frame)
+}
+
+send_command(
+    change frame: Bounded<u8, 2048>,
+    header: SDLSHeader::Header,
+    key: secret [u8; 32],
+    stored: u64,
+    skips: bool,
+) = bool {
+    when stored {
+        0 -> sign(frame, header, SDLSCommands::open_sender(0x1234, key, 10), skips)
+        _ -> when SDLSCommands::reopen_sender(0x1234, key, 10, stored) {
+            Some(sender) -> sign(frame, header, sender, skips)
+            Nothing -> false
+        }
+    }
+}
+
+send_telemetry(
+    change frame: Bounded<u8, 2048>,
+    header: SDLSHeader::Header,
+    key: secret [u8; 32],
+    stored: u64,
+    skips: bool,
+) = bool {
+    when stored {
+        0 -> seal(frame, header, SDLSTelemetry::open_sender(0x1234, key, [1, 2, 3, 4], 10), skips)
+        _ -> when SDLSTelemetry::reopen_sender(0x1234, key, [1, 2, 3, 4], 10, stored) {
+            Some(sender) -> seal(frame, header, sender, skips)
+            Nothing -> false
+        }
+    }
+}
+
+send(change question: Questions::Question, is_command: bool) = none {
+    header = make_header(question.second)
+
+    key: Secrets::Held<u8, 32> = Secrets::Held {
+        items = map(0..31, (at) -> read_byte(question.first, at)),
+    }
+
+    stored = read_number(question.third, 0)
+    skips = read_number(question.third, 8) == 1
+    var frame: Bounded<u8, 2048> = Bounded()
+    fill_frame(frame, question.fourth, 0, length(question.fourth))
+
+    good = when is_command {
+        true -> send_command(frame, header, key.items, stored, skips)
+        false -> send_telemetry(frame, header, key.items, stored, skips)
+    }
+
+    add_frame(question.sixth, good, frame)
+}
+
+take_all(change question: Questions::Question, is_command: bool) = none {
+    header = make_header(question.second)
+
+    key: Secrets::Held<u8, 32> = Secrets::Held {
+        items = map(0..31, (at) -> read_byte(question.first, at)),
+    }
+
+    last = read_number(question.third, 0)
+    step = read_number(question.third, 8)
+
+    var commands = SDLSCommands::open_receiver(
+        0x1234,
+        key.items,
+        clamp(last, u32),
+        clamp(step, u32),
+    )
+
+    var telemetry = SDLSTelemetry::open_receiver(0x1234, key.items, [1, 2, 3, 4], last, step)
+    var frame: Bounded<u8, 2048> = Bounded()
+
+    _ = for _ in 1..10_000, reduce place: usize = 0 {
+        when place +% 1 < length(question.fourth) {
+            true -> none
+            false -> ret
+        }
+
+        high: usize = read_byte(question.fourth, place)
+        low: usize = read_byte(question.fourth, place +% 1)
+        count: usize = (high << 8) | low
+        fill_frame(frame, question.fourth, place +% 2, count)
+
+        good = when is_command {
+            true -> accept_command(commands, header, frame)
+            false -> SDLSTelemetry::open(telemetry, header, frame)
+        }
+
+        add_frame(question.sixth, good, frame)
+        (place +% 2) +% count
+    }
+}
+
+accept_command(
+    change receiver: SDLSCommands::Receiver,
+    header: SDLSHeader::Header,
+    frame: [u8; ..2048],
+) = bool {
+    before = SDLSCommands::read_newest(receiver)
+    good = SDLSCommands::accept(receiver, header, frame)
+    has_risen = SDLSCommands::read_newest(receiver) > before
+
+    when good == has_risen {
+        true -> good
+        false -> Linux::exit(8)
+    }
+}
+
+add_growth(change given: Bounded<u8, 65536>) = none {
+    Bounded::append(given, SDLSCommands::added)
+
+    Bounded::append(given, SDLSTelemetry::added)
+}
+
+solve(change question: Questions::Question, change out: Stdout) = none {
+    when question.work {
+        1 -> send(question, true)
+        2 -> send(question, false)
+        3 -> take_all(question, true)
+        4 -> take_all(question, false)
+        5 -> add_growth(question.sixth)
+        _ -> Linux::exit(2)
+    }
+
+    Questions::answer(out, question.sixth)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> solve(question, out)
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

@@ -1,0 +1,332 @@
+module Improve::Rounds::LimitWriting {
+    use Improve::Storage::Copying
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::LimitEnds
+    use Improve::Rounds::Limits
+    use Improve::Rounds::Threading
+    use Improve::Rounds::Unrolling
+    use Improve::WordWalks::WordParts
+    use IR::Builder
+    use IR::Edges
+    use IR::Program
+    use IR::Reading
+    use Work
+
+    type Blocks: record {
+        guard: u32
+        front: u32
+        free: u32
+        checked: u32
+        ended: u32
+    }
+
+    type Joined: record {
+        value: u32
+        merge: u32
+    }
+
+    most_joined: usize = 256
+
+    write(
+        change work: Work::Tables,
+        round: Unrolling::Round,
+        ends: LimitEnds::Ends,
+        limits: Bounded<Limits::Limit, Limits::most_limits>,
+    ) = none {
+        end = work.program.operations[work.program.blocks[round.head].last]
+        work.building.node = end.node
+        work.building.word = 0
+
+        var blocks: Blocks = Blocks {
+            guard = Builder::new_block(work),
+            front = 0,
+            free = Builder::new_block(work),
+            checked = Builder::new_block(work),
+            ended = Builder::new_block(work),
+        }
+
+        blocks.front = write_tests(work, ends, limits, blocks)
+        WordParts::jump(work, blocks.front, blocks.free)
+        WordParts::turn_way(work, round.front, round.head, blocks.guard)
+        copy_loop(work, round, limits, blocks)
+        work.building.node = end.node
+        WordParts::jump(work, blocks.checked, round.head)
+        Edges::rename_way(work, round.head, round.front, blocks.checked)
+        work.program.blocks[round.head].keeps_limits = true
+        leave_together(work, round, blocks)
+    } $ {
+        public
+    }
+
+    write_tests(
+        change work: Work::Tables,
+        ends: LimitEnds::Ends,
+        limits: Bounded<Limits::Limit, Limits::most_limits>,
+        blocks: Blocks,
+    ) = u32 {
+        last = when any(limits, (limit) -> limit.is_last) {
+            true -> LimitEnds::write_last(work, ends, blocks.guard)
+            false -> 0
+        }
+
+        for limit in limits, reduce block: u32 = blocks.guard {
+            at_round = when limit.is_last {
+                true -> last
+                false -> ends.first
+            }
+
+            places = (block, at_round)
+            depth = LimitEnds::most_depth
+            value = LimitEnds::write_value(work, ends, places, limit.value, depth)
+
+            write_test(work, blocks, block, limit.condition, (value, limit.bound))
+        }
+    }
+
+    write_test(
+        change work: Work::Tables,
+        blocks: Blocks,
+        block: u32,
+        condition: Program::Condition,
+        operands: (u32, u32),
+    ) = u32 {
+        next = Builder::new_block(work)
+        test = WordParts::compare(work, block, condition, operands)
+        WordParts::branch(work, block, test, (next, blocks.checked))
+
+        next
+    }
+
+    copy_loop(
+        change work: Work::Tables,
+        round: Unrolling::Round,
+        limits: Bounded<Limits::Limit, Limits::most_limits>,
+        blocks: Blocks,
+    ) = none {
+        Unrolling::forget_values(work)
+        Unrolling::list_operations(work, round.head)
+        count = length(work.improve.pending)
+
+        for index in 0..(count - 1) {
+            at = work.improve.pending[index]
+            held = work.program.operations[at]
+            work.building.node = held.node
+            work.building.word = held.word
+
+            when held.kind {
+                Merge -> open_merge(work, round, blocks, at)
+                Branch -> close_loop(work, blocks, held)
+                _ -> copy_operation(work, limits, blocks, at)
+            }
+        }
+
+        for index in 0..(count - 1) {
+            fill_merge(work, round, blocks, work.improve.pending[index])
+        }
+    }
+
+    keep(change work: Work::Tables, at: u32, value: u32) = none {
+        work.improve.values[Unrolling::place_in(work, at)] = value
+    }
+
+    open_merge(change work: Work::Tables, round: Unrolling::Round, blocks: Blocks, at: u32) = none {
+        var made: Program::Operation = work.program.operations[at]
+        ways = Copying::open_ways(work, 2)
+        give_way(work, ways, (blocks.front, Threading::way_value(work, made, round.front)))
+        made.next = 0
+        made.first = ways
+        made.second = 2
+        keep(work, at, WordParts::emit(work, blocks.free, made))
+    }
+
+    fill_merge(change work: Work::Tables, round: Unrolling::Round, blocks: Blocks, at: u32) = none {
+        held = work.program.operations[at]
+        _ = held.kind == Merge or ret
+        next = Unrolling::settled(work, Threading::way_value(work, held, round.latch))
+        merge = work.program.operations[Unrolling::settled(work, at)]
+        give_way(work, merge.first +% 2, (blocks.free, next))
+    }
+
+    close_loop(change work: Work::Tables, blocks: Blocks, held: Program::Operation) = none {
+        test = Unrolling::settled(work, held.first)
+        WordParts::branch(work, blocks.free, test, (blocks.free, blocks.ended))
+    }
+
+    copy_operation(
+        change work: Work::Tables,
+        limits: Bounded<Limits::Limit, Limits::most_limits>,
+        blocks: Blocks,
+        at: u32,
+    ) = none {
+        held = work.program.operations[at]
+
+        when Limits::truth_of(limits, at) {
+            Some(holds) -> {
+                bits: u64 = when holds {
+                    true -> 1
+                    false -> 0
+                }
+
+                number = Folding::number(work, bits, false)
+                keep(work, at, number)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        is_ruled = held.kind == Select or held.kind == FaultWhen
+
+        truth: Maybe<bool> = when is_ruled {
+            true -> Limits::truth_of(limits, Folding::plain_source(work, held.first))
+            false -> Nothing
+        }
+
+        when (truth, held.kind) {
+            (Some(holds), Select) -> settle(work, blocks, at, holds)
+            (Some(false), FaultWhen) -> none
+            _ -> {
+                var made: Program::Operation = Unrolling::with_values(work, held)
+                made.next = 0
+                keep(work, at, WordParts::emit(work, blocks.free, made))
+            }
+        }
+    }
+
+    settle(change work: Work::Tables, blocks: Blocks, at: u32, holds: bool) = none {
+        held = work.program.operations[at]
+
+        arm = when holds {
+            true -> held.second
+            false -> held.third
+        }
+
+        made = Unrolling::known_as(held, Unrolling::settled(work, arm))
+        keep(work, at, WordParts::emit(work, blocks.free, made))
+    }
+
+    leave_together(change work: Work::Tables, round: Unrolling::Round, blocks: Blocks) = none {
+        work.program.operations[work.program.blocks[round.head].last].third = blocks.ended
+        Edges::rename_way(work, round.after, round.head, blocks.ended)
+        var joined: Bounded<Joined, most_joined> = Bounded()
+
+        for block in work.improve.order {
+            when block == round.head {
+                true -> none
+                false -> join_values(work, round, blocks, block, joined)
+            }
+        }
+
+        WordParts::jump(work, blocks.ended, round.after)
+    }
+
+    join_values(
+        change work: Work::Tables,
+        round: Unrolling::Round,
+        blocks: Blocks,
+        block: u32,
+        change joined: Bounded<Joined, most_joined>,
+    ) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            held = work.program.operations[at]
+            reads = Reading::reads(held.kind)
+
+            when (held.kind == Merge, reads.many) {
+                (true, _) -> for way in 1..held.second {
+                    place = held.first +% ((way -% 1) *% 2) +% 1
+                    value = work.program.operands[place]
+                    work.program.operands[place] = join(work, round, blocks, value, joined)
+                }
+                (false, true) -> for index in 1..held.second {
+                    place = held.first +% index -% 1
+                    value = work.program.operands[place]
+                    work.program.operands[place] = join(work, round, blocks, value, joined)
+                }
+                (false, false) -> join_fields(work, round, blocks, at, joined)
+            }
+
+            held.next
+        }
+    }
+
+    join_fields(
+        change work: Work::Tables,
+        round: Unrolling::Round,
+        blocks: Blocks,
+        at: u32,
+        change joined: Bounded<Joined, most_joined>,
+    ) = none {
+        held = work.program.operations[at]
+        reads = Reading::reads(held.kind)
+
+        when reads.first {
+            true -> {
+                value = join(work, round, blocks, held.first, joined)
+                work.program.operations[at].first = value
+            }
+            false -> none
+        }
+
+        when reads.second {
+            true -> {
+                value = join(work, round, blocks, held.second, joined)
+                work.program.operations[at].second = value
+            }
+            false -> none
+        }
+
+        when reads.third {
+            true -> {
+                value = join(work, round, blocks, held.third, joined)
+                work.program.operations[at].third = value
+            }
+            false -> none
+        }
+    }
+
+    join(
+        change work: Work::Tables,
+        round: Unrolling::Round,
+        blocks: Blocks,
+        value: u32,
+        change joined: Bounded<Joined, most_joined>,
+    ) = u32 {
+        _ = (value != 0 and Graph::home_of(work, value) == round.head) or ret value
+
+        for known in joined {
+            when known.value == value {
+                true -> ret known.merge
+                false -> none
+            }
+        }
+
+        var made: Program::Operation = work.program.operations[value]
+        ways = Copying::open_ways(work, 2)
+        give_way(work, ways, (round.head, value))
+        give_way(work, ways +% 2, (blocks.free, Unrolling::settled(work, value)))
+        work.building.node = made.node
+        work.building.word = made.word
+        made.kind = Merge
+        made.next = 0
+        made.first = ways
+        made.second = 2
+        made.third = 0
+        made.constant = 0
+        merge = WordParts::emit(work, blocks.ended, made)
+
+        when length(joined) < most_joined {
+            true -> Bounded::append(joined, Joined { value = value, merge = merge })
+            false -> none
+        }
+
+        merge
+    }
+
+    give_way(change work: Work::Tables, place: u32, way: (u32, u32)) = none {
+        (from, value) = way
+        work.program.operands[place] = from
+        work.program.operands[place +% 1] = value
+    }
+}

@@ -1,0 +1,422 @@
+@module """
+A driver for the W5500 by WIZnet, which joins a board to an Ethernet cable over SPI in mode 0.
+"""
+module Net::Card::W5500 {
+    use Net::Card::W5500::Bus
+    use Net::Ethernet
+    use Time
+
+    @type """
+    Fresh: the pin RSTn may have risen just now. Resting: the chip gets a reset next. Starting: it
+    comes out of one. Lost: no W5500 answered.
+    """
+    type Stage: choice -> u8 {
+        Fresh
+        Resting
+        Starting
+        Open
+        Lost
+    }
+
+    @type """
+    given and taken are the ends of the frames in the memory of the chip that the program has
+    written and read.
+    """
+    type Card: record {
+        address: Ethernet::Card
+        stage: Stage
+        since: Time::Moment
+        is_joined: bool
+        is_sending: bool
+        given: u16
+        taken: u16
+        sent_at: Time::Moment
+    } $ {
+        public
+    }
+
+    @type """
+    Joined and Left tell of the cable. Silent means that no W5500 answers, and comes each second
+    until one does.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Joined
+        Left
+        Silent
+    } $ {
+        public
+    }
+
+    @doc """
+    The registers of the chip: its mode, its address, the state of the line, and its version.
+    """
+    mode: Bus::Place = Bus::Place { block = Common, address = 0x00 }
+
+    own_address: Bus::Place = Bus::Place { block = Common, address = 0x09 }
+
+    line_state: Bus::Place = Bus::Place { block = Common, address = 0x2E }
+
+    version: Bus::Place = Bus::Place { block = Common, address = 0x39 }
+
+    @doc """
+    The registers of the first socket.
+    """
+    socket_mode: Bus::Place = Bus::Place { block = Socket, address = 0x00 }
+
+    socket_command: Bus::Place = Bus::Place { block = Socket, address = 0x01 }
+
+    socket_events: Bus::Place = Bus::Place { block = Socket, address = 0x02 }
+
+    socket_state: Bus::Place = Bus::Place { block = Socket, address = 0x03 }
+
+    write_end: Bus::Place = Bus::Place { block = Socket, address = 0x24 }
+
+    waiting_size: Bus::Place = Bus::Place { block = Socket, address = 0x26 }
+
+    read_end: Bus::Place = Bus::Place { block = Socket, address = 0x28 }
+
+    @doc """
+    Whole frames, only those for this card and for everybody, and none of IPv6.
+    """
+    whole_frames: u8 = 0x94
+
+    is_whole_frames: u8 = 0x42
+
+    @doc """
+    The commands of a socket, and the event that a frame has gone out.
+    """
+    command_open: u8 = 0x01
+
+    command_send: u8 = 0x20
+
+    command_receive: u8 = 0x40
+
+    has_sent: u8 = 0x10
+
+    @doc """
+    The chip needs a millisecond until its clock runs.
+    """
+    start_time: Time::Span = 5
+
+    look_pause: Time::Span = 100
+
+    longest_sending: Time::Span = 500
+
+    @doc """
+    The two bytes before each frame that say how long it is, with themselves.
+    """
+    size_bytes: u16 = 2
+
+    @function """
+    Takes the address that the card has on the cable. The chip has none of its own.
+    """
+    make_card(address: Ethernet::Card) = Card {
+        Card {
+            address = address,
+            stage = Fresh,
+            since = 0,
+            is_joined = false,
+            is_sending = false,
+            given = 0,
+            taken = 0,
+            sent_at = 0,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the card is set up and its cable has a partner at the other end.
+    """
+    is_open(card: Card) = bool {
+        card.stage == Open and card.is_joined
+    } $ {
+        public
+    }
+
+    @function """
+    Starts the chip, looks at the cable, and starts the chip again when it has lost its settings.
+    Call it each millisecond.
+    """
+    update(change card: Card, change bus: SPI, change select: Pin, now: Time::Moment) = News {
+        when card.stage {
+            Fresh -> {
+                move_on(card, Resting, now)
+
+                NoNews
+            }
+            Resting -> when Time::is_over(card.since, now, start_time) {
+                true -> {
+                    Bus::write_byte(bus, select, mode, 0x80)
+                    move_on(card, Starting, now)
+
+                    NoNews
+                }
+                false -> NoNews
+            }
+            Starting -> when Time::is_over(card.since, now, start_time) {
+                true -> finish_start(card, bus, select, now)
+                false -> NoNews
+            }
+            Open -> when Time::is_over(card.since, now, look_pause) {
+                true -> look(card, bus, select, now)
+                false -> NoNews
+            }
+            Lost -> when Time::is_over(card.since, now, 1000) {
+                true -> let_rest(card, now)
+                false -> NoNews
+            }
+        }
+    } $ {
+        public
+    }
+
+    move_on(change card: Card, stage: Stage, now: Time::Moment) = none {
+        card.stage = stage
+        card.since = now
+    }
+
+    @function """
+    Lets the chip start again. Tells that the cable is gone when it was there.
+    """
+    let_rest(change card: Card, now: Time::Moment) = News {
+        was_joined = card.is_joined
+        card.is_joined = false
+        card.is_sending = false
+        move_on(card, Resting, now)
+
+        when was_joined {
+            true -> Left
+            false -> NoNews
+        }
+    }
+
+    finish_start(change card: Card, change bus: SPI, change select: Pin, now: Time::Moment) = News {
+        when set_up(card, bus, select) {
+            true -> {
+                move_on(card, Open, now)
+
+                NoNews
+            }
+            false -> {
+                move_on(card, Lost, now)
+
+                Silent
+            }
+        }
+    }
+
+    set_up(change card: Card, change bus: SPI, change select: Pin) = bool {
+        when Bus::read_byte(bus, select, version) {
+            4 -> none
+            _ -> ret false
+        }
+
+        card.is_sending = false
+        Bus::write_all(bus, select, own_address, card.address)
+        Bus::write_sizes(bus, select)
+        Bus::write_byte(bus, select, socket_mode, whole_frames)
+
+        when give_command(bus, select, command_open) {
+            true -> none
+            false -> ret false
+        }
+
+        card.given = Bus::read_pair(bus, select, write_end)
+        card.taken = Bus::read_pair(bus, select, read_end)
+
+        Bus::read_byte(bus, select, socket_state) == is_whole_frames
+    }
+
+    @function """
+    Gives a command, and tells whether the chip has taken it.
+    """
+    give_command(change bus: SPI, change select: Pin, number: u8) = bool {
+        Bus::write_byte(bus, select, socket_command, number)
+
+        any(1..100, (_) -> Bus::read_byte(bus, select, socket_command) == 0)
+    }
+
+    look(change card: Card, change bus: SPI, change select: Pin, now: Time::Moment) = News {
+        is_working = Bus::read_byte(bus, select, socket_state) == is_whole_frames
+
+        when is_working {
+            true -> none
+            false -> ret let_rest(card, now)
+        }
+
+        card.since = now
+        has_cable = (Bus::read_byte(bus, select, line_state) & 1) == 1
+
+        when has_cable == card.is_joined {
+            true -> ret NoNews
+            false -> card.is_joined = has_cable
+        }
+
+        when has_cable {
+            true -> Joined
+            false -> Left
+        }
+    }
+
+    @function """
+    Takes the next frame that has come. Gives false when there is none. A frame that is too long
+    for packet leaves it empty.
+    """
+    receive(
+        change card: Card,
+        change bus: SPI,
+        change select: Pin,
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        when card.stage {
+            Open -> none
+            _ -> ret false
+        }
+
+        waiting = read_waiting(bus, select)
+
+        when waiting {
+            0 -> ret false
+            _ -> none
+        }
+
+        Bus::begin_reading(bus, select, Bus::Place { block = Incoming, address = card.taken })
+        size = Bus::take_pair(bus)
+        is_right = size >= size_bytes + 14 and size <= waiting
+
+        when is_right {
+            true -> take_frame(bus, front, packet, size -| (size_bytes + 14))
+            false -> none
+        }
+
+        Bus::end(select)
+
+        when is_right and free_space(card, bus, select, size) {
+            true -> true
+            false -> {
+                card.stage = Resting
+
+                false
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The count changes while the chip takes a frame, so it counts once two looks agree.
+    """
+    read_waiting(change bus: SPI, change select: Pin) = u16 {
+        var last: u16 = Bus::read_pair(bus, select, waiting_size)
+
+        for _ in 1..8 {
+            next = Bus::read_pair(bus, select, waiting_size)
+
+            when next == last {
+                true -> ret next
+                false -> last = next
+            }
+        }
+
+        0
+    }
+
+    take_frame(
+        change bus: SPI,
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, room>,
+        count: u16,
+    ) = none {
+        front = map(0..13, (_) -> Bus::take_byte(bus))
+        Bounded::clear(packet)
+
+        when count <= room {
+            true -> none
+            false -> ret
+        }
+
+        for _ in 1..count {
+            when length(packet) < room {
+                true -> Bounded::append(packet, Bus::take_byte(bus))
+                false -> none
+            }
+        }
+    }
+
+    free_space(change card: Card, change bus: SPI, change select: Pin, size: u16) = bool {
+        card.taken = card.taken +% size
+        Bus::write_pair(bus, select, read_end, card.taken)
+
+        give_command(bus, select, command_receive)
+    }
+
+    @function """
+    Sends a frame with this front and what it carries, with zeros behind one that is too short for
+    a cable. Gives false without a cable, and while the frame before still goes out.
+    """
+    send(
+        change card: Card,
+        change bus: SPI,
+        change select: Pin,
+        front: Ethernet::Front,
+        packet: [u8; ..1500],
+        now: Time::Moment,
+    ) = bool {
+        when is_open(card) and is_free(card, bus, select, now) {
+            true -> none
+            false -> ret false
+        }
+
+        size: u16 = max([length(front) + length(packet), Ethernet::least])
+        Bus::begin_writing(bus, select, Bus::Place { block = Outgoing, address = card.given })
+        each(front, (byte) -> Bus::put(bus, byte))
+        each(packet, (byte) -> Bus::put(bus, byte))
+        each(length(front) + length(packet) + 1..Ethernet::least, (_) -> Bus::put(bus, 0))
+        Bus::end(select)
+        card.given = card.given +% size
+        Bus::write_pair(bus, select, write_end, card.given)
+        card.is_sending = give_command(bus, select, command_send)
+        card.sent_at = now
+
+        card.is_sending
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the last frame has gone out, and clears its event.
+    """
+    is_free(change card: Card, change bus: SPI, change select: Pin, now: Time::Moment) = bool {
+        when card.is_sending {
+            true -> none
+            false -> ret true
+        }
+
+        when Bus::read_byte(bus, select, socket_events) & has_sent {
+            0 -> {
+                give_up_late(card, now)
+
+                ret false
+            }
+            _ -> none
+        }
+
+        Bus::write_byte(bus, select, socket_events, has_sent)
+        card.is_sending = false
+
+        true
+    }
+
+    @function """
+    Starts the chip again when a frame has not gone out in half a second.
+    """
+    give_up_late(change card: Card, now: Time::Moment) = none {
+        when Time::is_over(card.sent_at, now, longest_sending) {
+            true -> card.stage = Resting
+            false -> none
+        }
+    }
+}

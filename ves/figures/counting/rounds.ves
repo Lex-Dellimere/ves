@@ -1,0 +1,440 @@
+module Figures::Counting::Rounds {
+    use Check::Calling::NativeCalls
+    use Figures::Pages::Exits
+    use Figures::Pages::Givens
+    use Figures::Counting::Graph
+    use Figures::Reading::Table
+    use Figures::Counting::VectorRounds
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Shape
+    use Work
+
+    keep(change work: Work::Tables, function: u32) = none {
+        when work.figures.timing.is_known {
+            true -> none
+            false -> ret
+        }
+
+        for _ in length(work.figures.traces)..function {
+            Bounded::append(
+                work.figures.traces,
+                Table::Trace {
+                    first_span = 0,
+                    span_count = 0,
+                    first_round = 0,
+                    round_count = 0,
+                    after_fault = 0,
+                    is_known = false,
+                    has_device = false,
+                },
+            )
+        }
+
+        first_span: u32 = length(work.figures.spans)
+        first_round: u32 = length(work.figures.rounds)
+        Shape::read(work, function)
+        read_blocks(work)
+        is_known = Graph::find(work)
+
+        when is_known {
+            true -> {
+                keep_rounds(work)
+                keep_spans(work)
+            }
+            false -> none
+        }
+
+        work.figures.traces[function] = Table::Trace {
+            first_span = first_span,
+            span_count = wrap(length(work.figures.spans) -% first_span, u32),
+            first_round = first_round,
+            round_count = wrap(length(work.figures.rounds) -% first_round, u32),
+            after_fault = place_after_fault(work),
+            is_known = is_known,
+            has_device = has_device(work),
+        }
+    } $ {
+        public
+    }
+
+    place_after_fault(work: Work::Tables) = u32 {
+        for block in work.shape.order {
+            end = work.program.operations[work.program.blocks[block].last]
+
+            back = when end.kind {
+                Branch -> way_back(work, end)
+                _ -> 0
+            }
+
+            when back {
+                0 -> none
+                _ -> ret code_place(work, Shape::block_index(work, back))
+            }
+        }
+
+        0
+    }
+
+    way_back(work: Work::Tables, end: Program::Operation) = u32 {
+        test = work.program.operations[Reading::first_source(work, end)]
+        is_kept = is_note(test)
+        note = work.program.operations[Reading::first_source(work, test)]
+        last = work.program.operations[Reading::second_source(work, test)]
+        is_test = test.kind == Compare and is_note(note)
+        with_nothing = is_test and last.kind == Constant and last.constant == 0
+
+        way = when (is_kept, with_nothing, test.condition) {
+            (true, _, _) -> end.second
+            (false, true, NotEqual) -> end.second
+            (false, true, Above) -> end.second
+            (false, true, Equal) -> end.third
+            _ -> ret 0
+        }
+
+        when work.shape.places[Shape::block_index(work, way)].way_count {
+            1 -> way
+            _ -> 0
+        }
+    }
+
+    is_note(held: Program::Operation) = bool {
+        held.kind == Native and held.constant == NativeCalls::keep_place
+    }
+
+    has_device(work: Work::Tables) = bool {
+        any(work.shape.order, (block) -> block_has_device(work, work.program.blocks[block].first))
+    }
+
+    block_has_device(work: Work::Tables, first: u32) = bool {
+        _ = for _ in 1..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret false
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+
+            when held.device or held.kind == Native or held.kind == Instruction {
+                true -> ret true
+                false -> held.next
+            }
+        }
+
+        false
+    }
+
+    read_blocks(change work: Work::Tables) = none {
+        Bounded::clear(work.figures.blocks)
+        Bounded::clear(work.figures.numbers)
+        each(1..work.shape.block_count, (_) -> Bounded::append(work.figures.numbers, 0))
+
+        for index in 1..length(work.shape.order) {
+            block = work.shape.order[index -% 1]
+            work.figures.numbers[Shape::block_index(work, block)] = index as u32
+        }
+
+        for block in work.shape.order {
+            end = work.program.operations[work.program.blocks[block].last]
+            var made: Table::Block = Table::no_block
+            made.place = block
+
+            when end.kind {
+                Jump -> made.first_way = number_of(work, end.first)
+                Branch -> {
+                    made.first_way = number_of(work, end.second)
+                    made.second_way = number_of(work, end.third)
+                }
+                _ -> none
+            }
+
+            Bounded::append(work.figures.blocks, made)
+        }
+    }
+
+    number_of(work: Work::Tables, block: u32) = u32 {
+        work.figures.numbers[Shape::block_index(work, block)]
+    }
+
+    keep_rounds(change work: Work::Tables) = none {
+        for index in 1..length(work.figures.loops) {
+            held = work.figures.loops[index -% 1]
+            block = work.figures.blocks[held.header].place
+            whole = most_rounds(work, held.header, index as u32)
+            most = VectorRounds::cut(work, Shape::block_index(work, block), whole)
+            node = work.program.operations[work.program.blocks[block].last].node
+
+            Bounded::append(
+                work.figures.rounds,
+                Table::Loop {
+                    header = held.header,
+                    parent = held.parent,
+                    most = most,
+                    given = VectorRounds::cut(
+                        work,
+                        Shape::block_index(work, block),
+                        given_rounds(work, held.header, index as u32),
+                    ),
+                    lasts = lasting(work, held.header, index as u32),
+                    node = node,
+                },
+            )
+        }
+    }
+
+    code_place(work: Work::Tables, index: u32) = u32 {
+        when work.settings.machine {
+            ThumbMachine -> work.thumb.blocks[index]
+            _ -> 0
+        }
+    }
+
+    keep_spans(change work: Work::Tables) = none {
+        for (index, held) in enumerate(work.figures.blocks) {
+            at = code_place(work, Shape::block_index(work, held.place))
+
+            when at {
+                0 -> none
+                _ -> Bounded::append(
+                    work.figures.spans,
+                    Table::Span { at = at, home = work.figures.blocks[index].home },
+                )
+            }
+        }
+    }
+
+    counted: u64 = 0x4000_0000_0000_0000 $ {
+        public
+    }
+
+    lasting(work: Work::Tables, header: u32, number: u32) = u64 {
+        when marked(work, header, number) {
+            0..0x3FFF_FFFF_FFFF_FFFF -> marked(work, header, number)
+            _ -> 0
+        }
+    }
+
+    marked_rounds(work: Work::Tables, header: u32, number: u32) = u64 {
+        marked(work, header, number) -| counted
+    }
+
+    marked(work: Work::Tables, header: u32, number: u32) = u64 {
+        for block in work.figures.sequence, reduce longest: u64 = 0 {
+            held = work.figures.blocks[block]
+            is_way = held.first_way == header +% 1 or held.second_way == header +% 1
+
+            when is_way and Graph::is_within(work, block, number) {
+                true -> when mark_of(work, held.place, number) {
+                    0 -> ret 0
+                    given -> max([longest, given])
+                }
+                false -> longest
+            }
+        }
+    }
+
+    mark_of(work: Work::Tables, block: u32, number: u32) = u64 {
+        tests = Exits::testing_block(work, block)
+
+        when tests {
+            0 -> ret 0
+            _ -> none
+        }
+
+        home = number_of(work, tests)
+
+        when home != 0 and work.figures.blocks[home -% 1].home == number {
+            true -> work.program.operations[work.program.blocks[tests].last].constant
+            false -> 0
+        }
+    }
+
+    most_rounds(work: Work::Tables, header: u32, number: u32) = u64 {
+        counted_rounds = counter_rounds(work, header, number)
+
+        when marked_rounds(work, header, number) {
+            0 -> counted_rounds
+            given -> when counted_rounds {
+                0 -> given
+                _ -> min([given, counted_rounds])
+            }
+        }
+    }
+
+    of_loop(work: Work::Tables, held: Table::Loop) = u64 {
+        when (Givens::is_valid(work), held.given, held.most) {
+            (true, 1..0xFFFF_FFFF_FFFF_FFFF, 1..0xFFFF_FFFF_FFFF_FFFF) -> min(
+                [held.given, held.most],
+            )
+            (true, 1..0xFFFF_FFFF_FFFF_FFFF, 0) -> held.given
+            (_, _, _) -> held.most
+        }
+    } $ {
+        public
+    }
+
+    given_rounds(work: Work::Tables, header: u32, number: u32) = u64 {
+        block = work.figures.blocks[header].place
+        first = work.program.blocks[block].first
+
+        (_, least) = for _ in 1..1_000_000, reduce state: (u32, u64) = (first, 0) {
+            (at, best) = state
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret best
+            }
+
+            most = given_by(work, at, held, number)
+
+            when most != 0 and (best == 0 or most < best) {
+                true -> (held.next, most)
+                false -> (held.next, best)
+            }
+        }
+
+        least
+    }
+
+    given_by(work: Work::Tables, merge: u32, held: Program::Operation, number: u32) = u64 {
+        var most: u64 = 0
+
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+            value = work.program.operands[place +% 1]
+            is_reached = block != 0 and number_of(work, block) != 0
+
+            when is_reached and Graph::is_within(work, number_of(work, block) -% 1, number) {
+                true -> {
+                    step = step_of(work, merge, value)
+                    next = Builder::source_of(work, value)
+                    found = Exits::by_end(work, merge, block, next, step)
+
+                    when found == 0 or most != 0 {
+                        true -> ret 0
+                        false -> most = found
+                    }
+                }
+                false -> none
+            }
+        }
+
+        most
+    }
+
+    counter_rounds(work: Work::Tables, header: u32, number: u32) = u64 {
+        block = work.figures.blocks[header].place
+        first = work.program.blocks[block].first
+
+        (_, least) = for _ in 1..1_000_000, reduce state: (u32, u64) = (first, 0) {
+            (at, best) = state
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret best
+            }
+
+            most = rounds_of(work, at, held, number)
+
+            when most != 0 and (best == 0 or most < best) {
+                true -> (held.next, most)
+                false -> (held.next, best)
+            }
+        }
+
+        least
+    }
+
+    rounds_of(work: Work::Tables, merge: u32, held: Program::Operation, number: u32) = u64 {
+        var least: u64 = 0
+        var only_step: u64 = 0
+
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+            value = work.program.operands[place +% 1]
+            is_reached = block != 0 and number_of(work, block) != 0
+
+            when is_reached and Graph::is_within(work, number_of(work, block) -% 1, number) {
+                true -> {
+                    step = step_of(work, merge, value)
+                    most = rounds_by(work, merge, held, block, value, step)
+                    is_joined = only_step == 0 or (only_step == step and least == most)
+
+                    when most == 0 or not is_joined {
+                        true -> ret 0
+                        false -> least = most
+                    }
+
+                    only_step = step
+                }
+                false -> none
+            }
+        }
+
+        least
+    }
+
+    rounds_by(
+        work: Work::Tables,
+        merge: u32,
+        held: Program::Operation,
+        block: u32,
+        value: u32,
+        step: u64,
+    ) = u64 {
+        next = Builder::source_of(work, value)
+
+        size = when step < 0x8000_0000_0000_0000 {
+            true -> step
+            false -> 0 -% step
+        }
+
+        when size {
+            0 -> ret 0
+            _ -> none
+        }
+
+        by_exit = Exits::rounds(work, merge, block, next, step)
+        steps: u64 = (held.high -% held.low) / size
+        by_range = steps +| 1
+
+        when (stays_apart(held, work.program.operations[next], size), by_exit) {
+            (true, 0) -> by_range
+            (true, 1..0xFFFF_FFFF_FFFF_FFFF) -> min([by_range, by_exit])
+            (false, _) -> by_exit
+        }
+    }
+
+    step_of(work: Work::Tables, merge: u32, value: u32) = u64 {
+        next = work.program.operations[Builder::source_of(work, value)]
+        by = work.program.operations[Reading::second_source(work, next)]
+        is_step = next.kind == Add or next.kind == Subtract
+        comes_from = is_step and Builder::source_of(work, next.first) == merge
+
+        when comes_from and by.kind == Constant {
+            true -> none
+            false -> ret 0
+        }
+
+        when next.kind {
+            Add -> by.constant
+            _ -> 0 -% by.constant
+        }
+    }
+
+    stays_apart(held: Program::Operation, next: Program::Operation, size: u64) = bool {
+        whole: u64 = when next.width {
+            1 -> 0xFF
+            2 -> 0xFFFF
+            4 -> 0xFFFF_FFFF
+            _ -> 0xFFFF_FFFF_FFFF_FFFF
+        }
+
+        next.third == 0 or (held.high -% held.low) +| size <= whole
+    }
+}

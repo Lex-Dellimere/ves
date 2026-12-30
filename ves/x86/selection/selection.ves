@@ -1,0 +1,449 @@
+module X86::Selection::Selection {
+    use Base::Wide
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Registers::Liveness
+    use Machine::Registers::Shape
+    use Work
+    use X86::Selection::Branches
+    use X86::Selection::Instructions
+    use X86::Selection::JoinedLoads
+    use X86::Selection::Rotations
+
+    argument_registers: [u8; 6] = [7, 6, 8, 9, 10, 11] $ {
+        public
+    }
+
+    kept: u32 = 0xF028 $ {
+        public
+    }
+
+    changed: u32 = 0x0FC0 $ {
+        public
+    }
+
+    most_moved: u64 = 128 $ {
+        public
+    }
+
+    free_number(change work: Work::Tables, index: u32) = none {
+        operation = work.program.operations[work.shape.first +% index]
+        stands = work.shape.values[index].home != 0
+
+        when stands and operation.kind == Constant and operation.second == 1 {
+            true -> work.shape.values[index].role = Plain
+            false -> none
+        }
+    }
+
+    find(change work: Work::Tables) = none {
+        for index in 0..(length(work.shape.values) - 1) {
+            when work.shape.values[index].role {
+                Fixed -> free_number(work, index as u32)
+                _ -> none
+            }
+        }
+
+        for index in 0..(length(work.shape.values) - 1) {
+            when work.shape.values[index].role {
+                Plain -> join_address(work, index as u32)
+                _ -> none
+            }
+        }
+
+        for index in 0..(length(work.shape.values) - 1) {
+            when is_always_scaled(work, index as u32) {
+                true -> work.shape.values[index].role = Joined
+                false -> none
+            }
+        }
+
+        for index in 0..(length(work.shape.values) - 1) {
+            when work.shape.values[index].role {
+                Plain -> join_compare(work, index as u32)
+                _ -> none
+            }
+        }
+
+        for index in 0..(length(work.shape.values) - 1) {
+            when work.shape.values[index].role {
+                Plain -> Rotations::join(work, index as u32)
+                _ -> none
+            }
+        }
+
+        for index in 0..(length(work.shape.values) - 1) {
+            when work.shape.values[index].role {
+                Plain -> join_sum(work, index as u32)
+                _ -> none
+            }
+        }
+
+        for index in 0..(length(work.shape.values) - 1) {
+            when work.shape.values[index].role {
+                Plain -> JoinedLoads::join(work, index as u32)
+                _ -> none
+            }
+        }
+
+        for index in 0..(length(work.shape.order) - 1) {
+            block = work.shape.order[index]
+            list_block(work, block)
+        }
+    } $ {
+        public
+    }
+
+    join_address(change work: Work::Tables, index: u32) = none {
+        value = work.shape.values[index]
+        operation = work.program.operations[work.shape.first +% index]
+        only_addresses = value.address_uses == value.use_count and value.use_count > 0
+
+        when only_addresses and operation.kind == Add and operation.third == 0 {
+            true -> work.shape.values[index].role = Joined
+            false -> ret
+        }
+
+        right = Shape::index_of(work, Shape::source(work, operation.second))
+        work.shape.values[right].scaled_uses = work.shape.values[right].scaled_uses +% 1
+    }
+
+    is_scaled(work: Work::Tables, number: u32) = bool {
+        held = work.program.operations[number]
+
+        held.kind == Multiply and held.third == 0 and is_scale(work, held.second)
+    }
+
+    is_always_scaled(work: Work::Tables, index: u32) = bool {
+        value = work.shape.values[index]
+        is_only_scaled = value.scaled_uses > 0 and value.scaled_uses == value.use_count
+
+        value.role == Plain and is_only_scaled and is_scaled(work, work.shape.first +% index)
+    }
+
+    join_product(change work: Work::Tables, sum: Program::Operation) = none {
+        right = Shape::source(work, sum.second)
+        value = work.shape.values[Shape::index_of(work, right)]
+
+        when is_scaled(work, right) and value.use_count == 1 and value.role == Plain {
+            true -> work.shape.values[Shape::index_of(work, right)].role = Joined
+            false -> none
+        }
+    }
+
+    join_sum(change work: Work::Tables, index: u32) = none {
+        operation = work.program.operations[work.shape.first +% index]
+        _ = (operation.kind == Add and operation.third == 0) or ret
+        first = work.program.operations[Shape::source(work, operation.first)]
+
+        when first.kind != Constant {
+            true -> join_product(work, operation)
+            false -> none
+        }
+    }
+
+    is_scale(work: Work::Tables, value: u32) = bool {
+        held = work.program.operations[value]
+        by = held.constant
+
+        held.kind == Constant and (by == 2 or by == 4 or by == 8)
+    }
+
+    join_compare(change work: Work::Tables, index: u32) = none {
+        operation = work.program.operations[work.shape.first +% index]
+
+        is_user = when operation.kind {
+            Branch -> true
+            FaultWhen -> true
+            Select -> true
+            _ -> false
+        }
+
+        when is_user {
+            true -> none
+            false -> ret
+        }
+
+        test = Shape::source(work, operation.first)
+        test_index = Shape::index_of(work, test)
+        is_alone = work.shape.values[test_index].use_count == 1
+        kind = work.program.operations[test].kind
+
+        when is_alone and (kind == Compare or kind == FloatCompare) {
+            true -> work.shape.values[test_index].role = Joined
+            false -> ret
+        }
+
+        held = work.program.operations[test]
+
+        when kind == Compare and Branches::can_mask(work, held) {
+            true -> {
+                masked = Shape::index_of(work, Shape::source(work, held.first))
+                work.shape.values[masked].role = Joined
+            }
+            false -> none
+        }
+    }
+
+    list_block(change work: Work::Tables, block: u32) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            when Shape::role_of(work, at) {
+                Plain -> list_operation(work, at)
+                _ -> none
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    list_operation(change work: Work::Tables, number: u32) = none {
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Jump -> none
+            Unreachable -> none
+            Constant -> none
+            VectorTotal -> none
+            VectorLoop -> list_operands(work, number, operation)
+            Parameter -> hint_parameter(work, number, operation)
+            Merge -> list_merge(work, number, operation)
+            Load -> list_address(work, operation.first, number)
+            Store -> {
+                list_address(work, operation.first, number)
+                list(work, operation.second, number)
+            }
+            Branch -> list_test(work, operation.first, number)
+            FaultWhen -> list_test(work, operation.first, number)
+            Select -> {
+                list_test(work, operation.first, number)
+                list(work, operation.second, number)
+                list_first(work, operation.third, number)
+            }
+            Return -> when operation.first {
+                0 -> none
+                _ -> list(work, operation.first, number)
+            }
+            ExtendSign -> list_first(work, operation.first, number)
+            TurnBytes -> list_first(work, operation.first, number)
+            FloatFromInteger -> list(work, operation.first, number)
+            FloatToInteger -> list(work, operation.first, number)
+            FloatResize -> list_first(work, operation.first, number)
+            FloatRoot -> list_first(work, operation.first, number)
+            ClearMemory -> {
+                list(work, operation.first, number)
+                note_large(work, number, operation.constant)
+            }
+            CopyMemory -> {
+                list(work, operation.first, number)
+                list(work, operation.second, number)
+                note_large(work, number, operation.constant)
+            }
+            Call -> list_call(work, number, operation, true)
+            Native -> list_call(work, number, operation, false)
+            Instruction -> Instructions::list(work, number, operation)
+            AtomicAdd -> Instructions::list_shared(work, number, operation)
+            AtomicSwap -> Instructions::list_shared(work, number, operation)
+            Add -> list_sum(work, number, operation)
+            OrBits -> list_joint(work, number, operation)
+            XorBits -> list_joint(work, number, operation)
+            _ -> {
+                list_first(work, operation.first, number)
+                list_second(work, operation.second, number)
+            }
+        }
+    }
+
+    list_second(change work: Work::Tables, operand: u32, number: u32) = none {
+        when JoinedLoads::is_joined(work, operand) {
+            true -> {
+                held = work.program.operations[Shape::source(work, operand)]
+                list_address(work, held.first, number)
+            }
+            false -> list(work, operand, number)
+        }
+    }
+
+    list_sum(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        list_first(work, operation.first, number)
+        right = Shape::source(work, operation.second)
+
+        is_scaled = (Shape::role_of(work, right) == Joined and
+            not JoinedLoads::is_joined(work, right))
+
+        when is_scaled {
+            true -> list(work, work.program.operations[right].first, number)
+            false -> list_second(work, right, number)
+        }
+    }
+
+    list_joint(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when Rotations::find(work, operation) {
+            Some(turn) -> when Rotations::is_joined(work, turn) {
+                true -> ret list_first(work, turn.value, number)
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        list_first(work, operation.first, number)
+        list_second(work, operation.second, number)
+    }
+
+    list(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> Shape::add_use(work, value, user)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    list_first(change work: Work::Tables, operand: u32, user: u32) = none {
+        list(work, operand, user)
+        value = Shape::source(work, operand)
+        user_index = Shape::index_of(work, user)
+
+        when (Shape::role_of(work, value) == Plain, work.shape.values[user_index].hint) {
+            (true, 0) -> {
+                hint = Shape::index_of(work, value) +% 1
+                work.shape.values[user_index].hint = hint
+            }
+            _ -> none
+        }
+    }
+
+    list_address(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> none
+            _ -> {
+                list(work, value, user)
+
+                ret
+            }
+        }
+
+        sum = work.program.operations[value]
+        list(work, sum.first, user)
+        right = Shape::source(work, sum.second)
+
+        when Shape::role_of(work, right) {
+            Joined -> list(work, work.program.operations[right].first, user)
+            _ -> list(work, right, user)
+        }
+    }
+
+    list_test(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> {
+                test = work.program.operations[value]
+                list(work, Branches::tested_value(work, test), user)
+                list(work, test.second, user)
+            }
+            _ -> list(work, value, user)
+        }
+    }
+
+    list_merge(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        index = Shape::index_of(work, number)
+
+        for way in 0..(operation.second - 1) {
+            place = operation.first +% wrap(way *% 2, u32)
+            block = work.program.operands[place]
+            value = Shape::source(work, work.program.operands[place +% 1])
+            is_reached = block != 0 and work.shape.places[Shape::block_index(work, block)].reached
+
+            when is_reached and Shape::role_of(work, value) == Plain {
+                true -> {
+                    Shape::add_use(work, value, Liveness::way_mark +% block)
+                    join_hints(work, index, Shape::index_of(work, value))
+                }
+                false -> none
+            }
+        }
+    }
+
+    join_hints(change work: Work::Tables, merge: u32, value: u32) = none {
+        when work.shape.values[value].hint {
+            0 -> work.shape.values[value].hint = merge +% 1
+            _ -> none
+        }
+
+        when work.shape.values[merge].hint {
+            0 -> work.shape.values[merge].hint = value +% 1
+            _ -> none
+        }
+    }
+
+    hint_parameter(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when operation.constant < length(argument_registers) {
+            true -> {
+                register = argument_registers[operation.constant]
+                hint = Allocation::register_hint +% register
+                work.shape.values[Shape::index_of(work, number)].hint = hint
+            }
+            false -> none
+        }
+    }
+
+    list_operands(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        for index in 0..(operation.second - 1) {
+            list(work, work.program.operands[index +% operation.first], number)
+        }
+    }
+
+    note_large(change work: Work::Tables, number: u32, size: u64) = none {
+        when size > most_moved {
+            true -> note_call(work, number)
+            false -> none
+        }
+    }
+
+    note_call(change work: Work::Tables, number: u32) = none {
+        place = work.shape.values[Shape::index_of(work, number)].place
+        Bounded::append(work.shape.calls, place)
+    } $ {
+        public
+    }
+
+    list_call(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        has_hints: bool,
+    ) = none {
+        note_call(work, number)
+
+        for index in 0..(operation.second - 1) {
+            value = Shape::source(work, work.program.operands[index +% operation.first])
+            list(work, value, number)
+            is_plain = Shape::role_of(work, value) == Plain
+
+            when has_hints and is_plain and index < length(argument_registers) {
+                true -> hint_argument(work, value, argument_registers[index])
+                false -> none
+            }
+        }
+    }
+
+    hint_argument(change work: Work::Tables, value: u32, register: u8) = none {
+        index = Shape::index_of(work, value)
+
+        when work.shape.values[index].hint {
+            0 -> work.shape.values[index].hint = Allocation::register_hint +% register
+            _ -> none
+        }
+    }
+}

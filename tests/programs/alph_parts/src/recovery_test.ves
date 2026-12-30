@@ -1,0 +1,217 @@
+module RecoveryTest {
+    use Alph::Recovery
+    use Random
+
+    type World: record {
+        plan: Recovery::Plan<6>
+        parts: [Recovery::Part; 6]
+        is_running: [bool; 6]
+        is_leaving: [bool; 6]
+        is_coming: [bool; 6]
+        may_stop: u32
+        now: u32
+        early_starts: u32
+        early_stops: u32
+        needless_stops: u32
+        starts: u32
+        stops: u32
+        failures: u32
+        resets: u32
+        not_up: u32
+        sleep_errors: u32
+        promised: u32
+        has_promise: bool
+    } $ {
+        public
+    }
+
+    make_part(needs: u32) = Recovery::Part {
+        Recovery::Part { needs = needs, limit = 200, steady = 1000, pause = 4, patience = 400 }
+    }
+
+    has_bit(mask: u32, index: usize) = bool -> ((mask >> (index & 31)) & 1) != 0
+
+    begin(change world: World, change source: Random::Source) = none {
+        for index in 0..5 {
+            one: u32 = 1
+            world.parts[index] = make_part(Random::take_next(source) & ((one << (index & 31)) -% 1))
+            world.is_running[index] = false
+            world.is_leaving[index] = false
+            world.is_coming[index] = false
+        }
+
+        world.may_stop = 0
+        world.has_promise = false
+        _ = Recovery::begin(world.plan, world.parts, world.now)
+    } $ {
+        public
+    }
+
+    note_start(change world: World, index: usize) = none ? index <= 5 {
+        world.starts = world.starts +% 1
+        needs = world.parts[index].needs
+        has_all = all(0..5, (other) -> world.is_running[other] or not has_bit(needs, other))
+
+        when has_all and not world.is_running[index] {
+            true -> none
+            false -> world.early_starts = world.early_starts +% 1
+        }
+
+        world.is_coming[index] = true
+    }
+
+    note_stop(change world: World, index: usize) = none ? index <= 5 {
+        world.stops = world.stops +% 1
+
+        is_used = any(
+            0..5,
+            (other) -> (has_bit(world.parts[other].needs, index) and
+                (world.is_running[other] or world.is_coming[other] or world.is_leaving[other])),
+        )
+
+        when is_used {
+            true -> world.early_stops = world.early_stops +% 1
+            false -> none
+        }
+
+        when has_bit(world.may_stop, index) {
+            true -> none
+            false -> world.needless_stops = world.needless_stops +% 1
+        }
+
+        world.is_running[index] = false
+        world.is_coming[index] = false
+        world.is_leaving[index] = true
+    }
+
+    note_failure(change world: World, index: usize) = none ? index <= 5 {
+        world.failures = world.failures +% 1
+        world.has_promise = false
+        one: u32 = 1
+        world.may_stop = world.may_stop | (one << (index & 31))
+
+        for _ in 1..6 {
+            for other in 0..5 {
+                when world.parts[other].needs & world.may_stop {
+                    0 -> none
+                    _ -> world.may_stop = world.may_stop | (one << (other & 31))
+                }
+            }
+        }
+
+        Recovery::note_failed(world.plan, wrap(index, u8), world.now)
+    }
+
+    act(change world: World) = none {
+        for turn in 1..20 {
+            quiet = Recovery::find_sleep_time(world.plan, world.now)
+            is_kept = turn > 1 or not world.has_promise or quiet == world.promised
+            step = Recovery::choose_step(world.plan, world.now)
+
+            is_rest = when step {
+                Rest -> true
+                _ -> false
+            }
+
+            when is_rest == (quiet > 0) and is_kept {
+                true -> none
+                false -> world.sleep_errors = world.sleep_errors +% 1
+            }
+
+            world.has_promise = quiet > 0 and quiet < 1_000_000
+            world.promised = quiet -| 1
+
+            when step {
+                Rest -> ret
+                Start(index) -> note_start(world, clamp(index, Place))
+                Stop(index) -> note_stop(world, clamp(index, Place))
+                ResetBoard(_) -> {
+                    world.resets = world.resets +% 1
+
+                    ret
+                }
+            }
+        }
+    }
+
+    type Place: u8 ? 0..5
+
+    step(change world: World, change source: Random::Source, may_fail: bool) = none {
+        world.now = world.now +% 1
+        act(world)
+
+        for index in 0..5 {
+            is_time = Random::take_below(source, 4) == 0
+
+            when is_time and world.is_coming[index] {
+                true -> {
+                    world.is_coming[index] = false
+                    world.is_running[index] = true
+                    world.has_promise = false
+                    Recovery::note_started(world.plan, wrap(index, u8))
+                }
+                false -> none
+            }
+
+            when is_time and world.is_leaving[index] {
+                true -> {
+                    world.is_leaving[index] = false
+                    world.has_promise = false
+                    one: u32 = 1
+                    world.may_stop = world.may_stop & (0xFFFF_FFFF ^ (one << (index & 31)))
+                    Recovery::note_stopped(world.plan, wrap(index, u8))
+                }
+                false -> none
+            }
+
+            when may_fail and Random::take_below(source, 200) == 0 and world.is_running[index] {
+                true -> note_failure(world, index)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    settle(change world: World, change source: Random::Source) = none {
+        each(1..3000, (_) -> step(world, source, false))
+        is_right = Recovery::is_up(world.plan) and all(world.is_running, (running) -> running)
+
+        when is_right {
+            true -> none
+            false -> world.not_up = world.not_up +% 1
+        }
+    } $ {
+        public
+    }
+
+    fail_times(change plan: Recovery::Plan<6>, count: u32, gap: u32) = u8 {
+        var now: u32 = 4_294_967_000
+
+        parts: [Recovery::Part; 6] = for _ in 0..5, collect {
+            Recovery::Part { needs = 0, limit = 3, steady = 1000, pause = 5, patience = 50 }
+        }
+
+        _ = Recovery::begin(plan, parts, now)
+
+        for _ in 1..((count * 100) + 3) {
+            when Recovery::choose_step(plan, now) {
+                Start(index) -> Recovery::note_started(plan, index)
+                Stop(index) -> Recovery::note_stopped(plan, index)
+                ResetBoard(index) -> ret index
+                Rest -> none
+            }
+
+            now = now +% (gap / 100)
+
+            when (now -% 4_294_967_000) % gap {
+                0 -> Recovery::note_failed(plan, 2, now)
+                _ -> none
+            }
+        }
+
+        99
+    } $ {
+        public
+    }
+}

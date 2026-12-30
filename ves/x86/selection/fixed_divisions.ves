@@ -1,0 +1,149 @@
+module X86::Selection::FixedDivisions {
+    use Improve::Arithmetic::Quotients
+    use Improve::Arithmetic::Reciprocals
+    use Improve::Arithmetic::SignedQuotients
+    use IR::Program
+    use Machine::Registers::Shape
+    use Work
+    use X86::Selection::Calculations
+    use X86::Selection::Encoder
+    use X86::Selection::Products
+
+    write(change work: Work::Tables, number: u32, given: Program::Operation) = bool {
+        var held: Program::Operation = given
+        held.second = Shape::source(work, given.second)
+        is_signed = held.kind == DivideSigned or held.kind == RemainderSigned
+        has_sign = work.program.operations[held.first].negative
+
+        good = when (is_signed, has_sign) {
+            (false, false) -> Quotients::has_fixed_divisor(work, held)
+            (true, false) -> Quotients::has_fixed_divisor(work, held)
+            (true, true) -> fits_signed(work, held)
+            (false, true) -> false
+        }
+
+        _ = good or ret false
+        divisor = work.program.operations[held.second].constant
+
+        when has_sign {
+            true -> find_signed(work, held, divisor)
+            false -> find_unsigned(work, held, divisor)
+        }
+
+        when held.kind == RemainderSigned or held.kind == RemainderUnsigned {
+            true -> keep_rest(work, number, held, divisor)
+            false -> Calculations::keep(work, number, Encoder::rdx)
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    fits_signed(work: Work::Tables, held: Program::Operation) = bool {
+        _ = SignedQuotients::has_fixed_divisor(work, held) or ret false
+        most = SignedQuotients::size_of(work.program.operations[held.first])
+
+        most <= 0x8000_0000 and work.program.operations[held.second].constant <= 0x7FFF_FFFF
+    }
+
+    find_unsigned(change work: Work::Tables, held: Program::Operation, divisor: u64) = none {
+        most = work.program.operations[held.first].high
+        plan = Reciprocals::find(most, divisor, 64)
+        Calculations::load(work, held.first, Encoder::rax)
+
+        when (plan.is_long, divisor & 1) {
+            (false, _) -> multiply(work, plan)
+            (true, 0) -> {
+                (by, odd) = Quotients::without_twos(divisor)
+                shift_right(work, Encoder::rax, by)
+                multiply(work, Reciprocals::find(most >> by, odd, 64))
+            }
+            _ -> multiply_with_carry(work, held, plan)
+        }
+    }
+
+    shift_right(change work: Work::Tables, register: u8, by: u32) = none {
+        Calculations::shift_by(work, 5, true, register, wrap(by, u8))
+    }
+
+    take_high(change work: Work::Tables, factor: u64) = none {
+        Encoder::load_number(work, Encoder::rcx, factor)
+        by_rcx = Encoder::in_register(Encoder::rcx)
+        Encoder::instruction(work, 0xF7, true, 4, by_rcx, false)
+    }
+
+    multiply(change work: Work::Tables, plan: Reciprocals::Plan) = none {
+        take_high(work, plan.factor)
+        shift_right(work, Encoder::rdx, plan.shift -| 64)
+    }
+
+    multiply_with_carry(
+        change work: Work::Tables,
+        held: Program::Operation,
+        plan: Reciprocals::Plan,
+    ) = none {
+        rax = Encoder::in_register(Encoder::rax)
+        rdx = Encoder::in_register(Encoder::rdx)
+        take_high(work, plan.factor)
+        Calculations::load(work, held.first, Encoder::rax)
+        Encoder::instruction(work, 0x2B, true, Encoder::rax, rdx, false)
+        shift_right(work, Encoder::rax, 1)
+        Encoder::instruction(work, 0x03, true, Encoder::rdx, rax, false)
+        shift_right(work, Encoder::rdx, plan.shift -| 65)
+    }
+
+    shift_down(change work: Work::Tables, held: Program::Operation, divisor: u64) = none {
+        rcx = Encoder::in_register(Encoder::rcx)
+        rdx = Encoder::in_register(Encoder::rdx)
+        Calculations::load(work, held.first, Encoder::rdx)
+        Calculations::shift_by(work, 7, true, Encoder::rdx, 63)
+        Encoder::with_number(work, 4, true, rdx, wrap(divisor -% 1, u32))
+        Calculations::load(work, held.first, Encoder::rcx)
+        Encoder::instruction(work, 0x03, true, Encoder::rdx, rcx, false)
+        Calculations::shift_by(work, 7, true, Encoder::rdx, Products::power_of(divisor))
+    }
+
+    find_signed(change work: Work::Tables, held: Program::Operation, divisor: u64) = none {
+        when divisor & (divisor -% 1) {
+            0 -> ret shift_down(work, held, divisor)
+            _ -> none
+        }
+
+        value = work.program.operations[held.first]
+        plan = Reciprocals::find(SignedQuotients::size_of(value), divisor, 32)
+        Calculations::load(work, held.first, Encoder::rdx)
+        Encoder::load_number(work, Encoder::rcx, plan.factor)
+        rcx = Encoder::in_register(Encoder::rcx)
+        Encoder::instruction(work, 0x0FAF, true, Encoder::rdx, rcx, false)
+        Calculations::shift_by(work, 7, true, Encoder::rdx, wrap(plan.shift, u8))
+        Calculations::load(work, held.first, Encoder::rcx)
+        Calculations::shift_by(work, 7, true, Encoder::rcx, 63)
+        Encoder::instruction(work, 0x2B, true, Encoder::rdx, rcx, false)
+    }
+
+    keep_rest(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        divisor: u64,
+    ) = none {
+        rcx = Encoder::in_register(Encoder::rcx)
+        rdx = Encoder::in_register(Encoder::rdx)
+
+        when divisor {
+            0..0x7FFF_FFFF -> {
+                Encoder::instruction(work, 0x69, true, Encoder::rdx, rdx, false)
+                Encoder::word_32(work, wrap(divisor, u32))
+            }
+            _ -> {
+                Encoder::load_number(work, Encoder::rcx, divisor)
+                Encoder::instruction(work, 0x0FAF, true, Encoder::rdx, rcx, false)
+            }
+        }
+
+        Calculations::load(work, held.first, Encoder::rax)
+        Encoder::instruction(work, 0x2B, true, Encoder::rax, rdx, false)
+        Calculations::keep(work, number, Encoder::rax)
+    }
+}

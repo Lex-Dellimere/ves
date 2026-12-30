@@ -1,0 +1,273 @@
+@module """
+The angle of a pair of numbers on the bits of an f32.
+"""
+module Math::Float32::Angle {
+    use Math::Float32::Parts
+    use Math::Kernel::PairAngle
+    use Math::Kernel::Reciprocal
+    use Math::Kernel::Wide
+    use Processor
+
+    sign: u32 = 0x8000_0000
+
+    @doc """
+    Nothing, half of pi and pi in units of 2^-62, for the parts of a plane that a Quarter names.
+    """
+    starts: [u64; 4] = [0, 0xC90F_DAA2_2168_C235, 0x6487_ED51_10B4_611B, 0x6487_ED51_10B4_611B]
+
+    @type """
+    Where a direction points: 0 near the right end, 1 near the left end, 2 near the top on the right
+    side and 3 near the top on the left side.
+    """
+    type Quarter: u32 ? 0..3
+
+    @type """
+    Two numbers with a fraction from 2^31 up, the larger one first, and how many places apart they
+    are.
+    """
+    type Pair: record {
+        high: u32
+        low: u32
+        gap: Gap
+    }
+
+    type Gap: u32 ? 0..300
+
+    @type """
+    A number fraction * 2^(place - 158), with a fraction from 2^31 up.
+    """
+    type Parts: record {
+        fraction: u32
+        place: i32
+    }
+
+    parts_of(size: u32) = Parts {
+        when size {
+            0..0x7F_FFFF -> {
+                zeros = Processor::leading_zeros_32(max([size, 1])) & 31
+
+                Parts { fraction = size << zeros, place = 9 - zeros }
+            }
+            _ -> Parts { fraction = (size << 8) | sign, place = wrap(size >> 23, i32) }
+        }
+    }
+
+    @function """
+    Gives a pair with a number below 2^-126 among them. A 0 counts as 300 places apart.
+    """
+    small_pair(high: u32, low: u32) = Pair {
+        one = parts_of(high)
+        two = parts_of(low)
+
+        gap = when low {
+            0 -> 300
+            _ -> clamp(one.place -% two.place, Gap)
+        }
+
+        Pair { high = one.fraction, low = two.fraction, gap = gap }
+    }
+
+    pair_of(high: u32, low: u32) = Pair {
+        when low {
+            0..0x7F_FFFF -> small_pair(high, low)
+            _ -> {
+                gap = clamp((high >> 23) -% (low >> 23), Gap)
+
+                Pair { high = (high << 8) | sign, low = (low << 8) | sign, gap = gap }
+            }
+        }
+    }
+
+    @function """
+    Gives the nearest f32 to the angle from the direction (1, 0) to the direction (across, up), for
+    a pair other than (0, 0). A zero counts with its sign, as a number too small to tell from 0.
+    """
+    of_pair(up: u32, across: u32) = u32 {
+        tall = Parts::size_of(up)
+        long = Parts::size_of(across)
+        pair = pair_of(max([tall, long]), min([tall, long]))
+        side = across >> 31
+
+        quarter: Quarter = when tall > long {
+            true -> side + 2
+            false -> side
+        }
+
+        size_of(pair, quarter) | (up & sign)
+    } $ {
+        public
+    }
+
+    size_of(pair: Pair, quarter: Quarter) = u32 {
+        when pair.gap {
+            0..5 -> {
+                angle = PairAngle::near(pair.high, pair.low >> min([pair.gap, 31]))
+
+                when quarter {
+                    0 -> rounded(pair, 0, angle, 126)
+                    _ -> rounded(pair, quarter, turned(quarter, angle >> 2), 128)
+                }
+            }
+            6..25 -> {
+                angle = narrow_angle(pair)
+
+                when quarter {
+                    0 -> rounded(pair, 0, angle, 131 - pair.gap)
+                    _ -> rounded(pair, quarter, turned(quarter, angle >> (pair.gap - 3)), 128)
+                }
+            }
+            _ -> when quarter {
+                0 -> of_quotient(pair)
+                _ -> {
+                    angle = narrow_angle(pair) >> (min([pair.gap, 66]) - 3)
+
+                    rounded(pair, quarter, turned(quarter, angle), 128)
+                }
+            }
+        }
+    }
+
+    turned(quarter: Quarter, angle: u64) = u64 {
+        when quarter {
+            3 -> starts[3] +% angle
+            _ -> starts[quarter] -% angle
+        }
+    }
+
+    @function """
+    Gives low / high in units of 2^-59, less the places between the two.
+    """
+    quotient_of(pair: Pair) = u64 {
+        long: u64 = pair.high
+
+        PairAngle::quotient(pair.low >> 1, long << 4, Reciprocal::near_inverse(pair.high))
+    }
+
+    @function """
+    Gives the angle of a pair that is more than 5 places apart in units of 2^-(59 + gap), to 2^-40
+    of the angle.
+    """
+    narrow_angle(pair: Pair) = u64 {
+        part = quotient_of(pair)
+        thin = wrap(part >> 28, u32)
+        twice: u32 = pair.gap * 2
+
+        PairAngle::bent(part, wrap((thin * thin) >> 32, u32) >> min([twice -| 11, 31]))
+    }
+
+    type Place: u32 ? 1..254
+
+    @doc """
+    More than the largest error of a size with its highest bit set, in units of 2^-63 of its first
+    bit.
+    """
+    margin: u64 = 0x200_0000
+
+    @function """
+    Gives the nearest f32 to an angle. top is the exponent field of a size with its highest bit set.
+    A size too close to the middle between two numbers goes to the second phase.
+    """
+    rounded(pair: Pair, quarter: Quarter, size: u64, top: u32) = u32 {
+        zeros = Processor::leading_zeros_32(wrap(size >> 32, u32) | 1) & 31
+        full = size << zeros
+        place = clamp(top -% zeros, Place)
+        near = (full >> 1) +% 0x40_0000_0000
+
+        when ((near +% margin) & 0x7F_FFFF_FFFF) < margin * 2 {
+            true -> settled(pair, quarter, wrap(full >> 40, u32), place)
+            false -> field_of(place) +% wrap(near >> 39, u32)
+        }
+    }
+
+    @function """
+    Gives the exponent field, less the 1 that the highest bit of a fraction adds to it.
+    """
+    field_of(place: Place) = u32 {
+        less: u32 = place - 1
+
+        less << 23
+    }
+
+    @doc """
+    What lies behind the point in half of pi and in pi, in units of 2^-128.
+    """
+    quarter_part: Wide::Wide = Wide::Wide {
+        high = 0x921F_B544_42D1_8469,
+        low = 0x898C_C517_01B8_39A2,
+    }
+
+    half_part: Wide::Wide = Wide::Wide { high = 0x243F_6A88_85A3_08D3, low = 0x1319_8A2E_0370_7345 }
+
+    type Middle: u32 ? 87..150
+
+    @function """
+    Gives the lower of two neighbours, or the one above it when the angle lies past their middle.
+    The exact comparison decides.
+    """
+    settled(pair: Pair, quarter: Quarter, fraction: u32, place: Place) = u32 {
+        odd: u64 = (fraction << 1) | 1
+        middle = Wide::Wide { high = odd << (clamp(place, Middle) - 87), low = 0 }
+
+        is_upper = when quarter {
+            0 -> is_above(pair, middle)
+            1 -> not is_above(pair, PairAngle::less(half_part, middle))
+            2 -> not is_above(pair, PairAngle::less(quarter_part, middle))
+            3 -> is_above(pair, PairAngle::less(middle, quarter_part))
+        }
+
+        below = field_of(place) +% fraction
+
+        when is_upper {
+            true -> below +% 1
+            false -> below
+        }
+    }
+
+    is_above(pair: Pair, border: Wide::Wide) = bool {
+        high: u64 = pair.high >> 8
+
+        PairAngle::is_above(high << min([pair.gap, 27]), pair.low >> 8, border)
+    }
+
+    @function """
+    Gives the angle of a pair more than 25 places apart. It lies below the quotient by less than any
+    quotient can lie beside a middle, so the quotient decides, and a quotient in the middle goes
+    down.
+    """
+    of_quotient(pair: Pair) = u32 {
+        part = quotient_of(pair)
+
+        when part {
+            0 -> ret 0
+            _ -> none
+        }
+
+        zeros = Processor::leading_zeros_32(wrap(part >> 32, u32) | 1) & 31
+        place: i32 = 131 - wrap(pair.gap, i32) - wrap(zeros, i32)
+
+        drop: u32 = when place {
+            1..254 -> 40
+            -23..0 -> 41 - place
+            _ -> ret 0
+        }
+
+        whole = ((part << zeros) >> 1) >> (drop - 1)
+        low: u64 = pair.low >> 8
+        high: u64 = pair.high >> 8
+        is_upper = (low << clamp(60 +% zeros -% drop, Drop)) > ((whole << 1) | 1) *% high
+
+        field: u32 = when place {
+            1..254 -> field_of(clamp(place, Place))
+            _ -> 0
+        }
+
+        near = field +% wrap(whole, u32)
+
+        when is_upper {
+            true -> near +% 1
+            false -> near
+        }
+    }
+
+    type Drop: u32 ? 0..63
+}

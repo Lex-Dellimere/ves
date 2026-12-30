@@ -1,0 +1,253 @@
+@module """
+The MPU-6050, a cheap sensor that measures turns and pushes over I2C.
+"""
+module Sensor::MPU6050 {
+    use Flight::Motion
+    use Sensor::MPU6050::Reading
+    use Sensor::Order
+    use Sensor::Placing
+    use Time
+
+    @doc """
+    The address while the pin AD0 is low or joined to nothing on the board.
+    """
+    usual_address: u8 = 0x68 $ {
+        public
+    }
+
+    @doc """
+    The address while AD0 is high.
+    """
+    other_address: u8 = 0x69 $ {
+        public
+    }
+
+    @type """
+    NoAnswer stands for a wire, the supply, or the other address. OtherChip holds what the chip says
+    in place of 0x68.
+    """
+    type Trouble: choice -> u8 {
+        NoAnswer
+        OtherChip: u8
+    } $ {
+        public
+    }
+
+    type Stage: choice -> u8 {
+        Asleep
+        Restarting
+        SettingUp
+        Waking
+        Measuring
+    }
+
+    type SettingNumber: usize ? 0..3
+
+    @type """
+    since is the moment in which the stage began, or in which the sensor last said that it is on.
+    trouble says why no measurement comes.
+    """
+    type Sensor: record {
+        placing: Placing::Placing
+        stage: Stage
+        since: Time::Moment
+        setting: SettingNumber
+        trouble: Maybe<Trouble>
+    } $ {
+        public
+    }
+
+    power: u8 = 0x6B
+
+    identity: Order::Place = Order::Place { first = 0x75, count = 1 }
+
+    state: Order::Place = Order::Place { first = power, count = 1 }
+
+    measurement: Order::Place = Order::Place { first = 0x3B, count = 14 }
+
+    restart: [u8; 2] = [power, 0x80]
+
+    @doc """
+    Awake, with the clock of the turning axes.
+    """
+    awake: u8 = 0x01
+
+    @doc """
+    The sensor wakes, smooths above 184 Hz, and measures up to 2000 degrees a second and 16 g.
+    """
+    settings: [[u8; 2]; 4] = [[power, awake], [0x1A, 0x01], [0x1B, 0x18], [0x1C, 0x18]]
+
+    @doc """
+    The time that the sensor needs after its power comes on and after a restart, and until a silent
+    one is asked again.
+    """
+    resting_time: Time::Span = 100
+
+    waking_time: Time::Span = 60
+
+    @doc """
+    How often a sensor that measures has to say that it is still on.
+    """
+    asking_time: Time::Span = 100
+
+    @function """
+    placing says how the chip sits in the machine, such as Placing::flat.
+    """
+    make_sensor(placing: Placing::Placing) = Sensor ? Placing::is_possible(placing) {
+        Sensor {
+            placing = placing,
+            stage = Asleep,
+            since = 0,
+            setting = 0,
+            trouble = Some(NoAnswer),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says what to do on the bus. Give the answer to hear.
+    """
+    find_order(sensor: Sensor, now: Time::Moment) = Order::Order {
+        when sensor.stage {
+            Asleep -> order_after(sensor, now, resting_time, Write(restart))
+            Restarting -> order_after(sensor, now, resting_time, Read(identity))
+            SettingUp -> Write(settings[sensor.setting])
+            Waking -> order_after(sensor, now, waking_time, Read(measurement))
+            Measuring -> when Time::is_over(sensor.since, now, asking_time) {
+                true -> Read(state)
+                false -> Read(measurement)
+            }
+        }
+    } $ {
+        public
+    }
+
+    order_after(
+        sensor: Sensor,
+        now: Time::Moment,
+        span: Time::Span,
+        order: Order::Order,
+    ) = Order::Order {
+        when Time::is_over(sensor.since, now, span) {
+            true -> order
+            false -> Wait
+        }
+    }
+
+    @function """
+    Takes the answer to the last order. now has to be the moment that find_order got.
+    """
+    hear(change sensor: Sensor, answer: Order::Answer, now: Time::Moment) = Maybe<Motion::Motion> {
+        when answer {
+            Unasked -> Nothing
+            Silent -> {
+                fail(sensor, NoAnswer, now)
+
+                Nothing
+            }
+            Taken -> {
+                go_on(sensor, now)
+
+                Nothing
+            }
+            Heard(bytes) -> take_bytes(sensor, bytes, now)
+        }
+    } $ {
+        public
+    }
+
+    fail(change sensor: Sensor, trouble: Trouble, now: Time::Moment) = none {
+        sensor.trouble = Some(trouble)
+        go_to(sensor, Asleep, now)
+    }
+
+    go_to(change sensor: Sensor, stage: Stage, now: Time::Moment) = none {
+        sensor.stage = stage
+        sensor.since = now
+    }
+
+    go_on(change sensor: Sensor, now: Time::Moment) = none {
+        when sensor.stage {
+            Asleep -> go_to(sensor, Restarting, now)
+            SettingUp -> when sensor.setting < 3 {
+                true -> sensor.setting = min([sensor.setting, 2]) + 1
+                false -> go_to(sensor, Waking, now)
+            }
+            _ -> none
+        }
+    }
+
+    take_bytes(
+        change sensor: Sensor,
+        bytes: Order::Bytes,
+        now: Time::Moment,
+    ) = Maybe<Motion::Motion> {
+        when sensor.stage {
+            Restarting -> {
+                meet(sensor, bytes[0], now)
+
+                Nothing
+            }
+            Waking -> {
+                go_to(sensor, Measuring, now)
+
+                take_motion(sensor, bytes)
+            }
+            Measuring -> when Time::is_over(sensor.since, now, asking_time) {
+                true -> {
+                    check_power(sensor, bytes[0], now)
+
+                    Nothing
+                }
+                false -> take_motion(sensor, bytes)
+            }
+            _ -> Nothing
+        }
+    }
+
+    meet(change sensor: Sensor, name: u8, now: Time::Moment) = none {
+        when is_known(name) {
+            true -> {
+                sensor.setting = 0
+                go_to(sensor, SettingUp, now)
+            }
+            false -> fail(sensor, OtherChip(name), now)
+        }
+    }
+
+    check_power(change sensor: Sensor, value: u8, now: Time::Moment) = none {
+        when value == awake {
+            true -> sensor.since = now
+            false -> fail(sensor, NoAnswer, now)
+        }
+    }
+
+    @function """
+    The MPU-6050 says 0x68 at both addresses. The MPU-6500, the MPU-9250, the MPU-9255 and a common
+    copy have the same registers.
+    """
+    is_known(name: u8) = bool {
+        when name {
+            0x68 -> true
+            0x70 -> true
+            0x71 -> true
+            0x73 -> true
+            0x98 -> true
+            _ -> false
+        }
+    }
+
+    take_motion(change sensor: Sensor, bytes: Order::Bytes) = Maybe<Motion::Motion> {
+        measured: Reading::Bytes = map(0..13, (index) -> bytes[index])
+
+        when Reading::is_dead(measured) {
+            true -> Nothing
+            false -> {
+                sensor.trouble = Nothing
+
+                Some(Reading::turn_to_machine(sensor.placing, measured))
+            }
+        }
+    }
+}

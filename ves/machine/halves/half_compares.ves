@@ -1,0 +1,207 @@
+module Machine::Halves::HalfCompares {
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::HalfNumbers
+    use Machine::Halves::HalfValues
+    use Machine::Vectors::SumCompares
+    use Work
+
+    type Side: record {
+        low: u32
+        high: u32
+    }
+
+    unsigned_form(condition: Program::Condition) = Program::Condition {
+        when condition {
+            Less -> Below
+            LessOrEqual -> BelowOrEqual
+            Greater -> Above
+            GreaterOrEqual -> AboveOrEqual
+            _ -> condition
+        }
+    }
+
+    signed_form(condition: Program::Condition) = Program::Condition {
+        when condition {
+            Below -> Less
+            BelowOrEqual -> LessOrEqual
+            Above -> Greater
+            AboveOrEqual -> GreaterOrEqual
+            _ -> condition
+        }
+    }
+
+    form_for(
+        held: Program::Operation,
+        one: Program::Operation,
+        two: Program::Operation,
+    ) = Maybe<Program::Condition> {
+        both_unsigned = HalfValues::fits_unsigned(one) and HalfValues::fits_unsigned(two)
+        both_signed = HalfValues::fits_signed(one) and HalfValues::fits_signed(two)
+
+        when (both_unsigned, both_signed) {
+            (true, _) -> Some(unsigned_form(held.condition))
+            (false, true) -> Some(signed_form(held.condition))
+            (false, false) -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        one = work.program.operations[held.first]
+        two = work.program.operations[held.second]
+
+        when form_for(held, one, two) {
+            Some(condition) -> {
+                left = HalfValues::low(work, held.first)
+                right = HalfValues::low(work, held.second)
+                keep(work, number, condition, left, right)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when SumCompares::find(work, held) {
+            Some(test) -> {
+                keep(work, number, test.condition, test.first, test.second)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        left = side_of(work, held.first)
+        right = side_of(work, held.second)
+
+        when held.condition {
+            Above -> above(work, number, held, (left, right), Below)
+            BelowOrEqual -> above(work, number, held, (left, right), AboveOrEqual)
+            Greater -> above(work, number, held, (left, right), Less)
+            LessOrEqual -> above(work, number, held, (left, right), GreaterOrEqual)
+            _ -> compare_sides(work, number, held.condition, left, right)
+        }
+    } $ {
+        public
+    }
+
+    side_of(change work: Work::Tables, value: u32) = Side {
+        high_half = HalfValues::high(work, value)
+
+        Side { low = HalfValues::low(work, value), high = high_half }
+    }
+
+    keep(
+        change work: Work::Tables,
+        number: u32,
+        condition: Program::Condition,
+        first: u32,
+        second: u32,
+    ) = none {
+        var made: Program::Operation = HalfValues::word(Compare, first, second)
+        made.condition = condition
+        made.high = 1
+        made.width = 1
+        copied = Builder::emit(work, made)
+        HalfValues::keep(work, number, copied, 0)
+    }
+
+    above(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        sides: (Side, Side),
+        swapped: Program::Condition,
+    ) = none {
+        (left, right) = sides
+        two = work.program.operations[held.second]
+
+        last: u64 = when swapped == Less or swapped == GreaterOrEqual {
+            true -> 0x7FFF_FFFF_FFFF_FFFF
+            false -> 0xFFFF_FFFF_FFFF_FFFF
+        }
+
+        when two.kind == Constant and two.constant != last {
+            true -> none
+            false -> {
+                compare_sides(work, number, swapped, right, left)
+
+                ret
+            }
+        }
+
+        next = two.constant +% 1
+        is_signed = last != 0xFFFF_FFFF_FFFF_FFFF
+
+        upper = when is_signed {
+            true -> Arithmetic::apply(ShiftRightSigned, next, 32)
+            false -> next >> 32
+        }
+
+        high_half = HalfValues::half_constant(work, upper, is_signed)
+        low_half = Builder::number(work, HalfValues::low_word(next))
+        raised = Side { low = low_half, high = high_half }
+        compare_sides(work, number, Arithmetic::opposite(swapped), left, raised)
+    }
+
+    compare_sides(
+        change work: Work::Tables,
+        number: u32,
+        condition: Program::Condition,
+        left: Side,
+        right: Side,
+    ) = none {
+        is_equality = condition == Equal or condition == NotEqual
+
+        known_highs = (
+            HalfValues::known_word(work, left.high),
+            HalfValues::known_word(work, right.high),
+        )
+
+        when known_highs {
+            (Some(one), Some(two)) -> {
+                when one == two {
+                    true -> keep(work, number, unsigned_form(condition), left.low, right.low)
+                    false -> keep(work, number, condition, left.high, right.high)
+                }
+
+                ret
+            }
+            _ -> none
+        }
+
+        ends_in_zeros = HalfValues::is_word(work, right.low, 0)
+        is_nothing = ends_in_zeros and HalfValues::is_word(work, right.high, 0)
+
+        when (is_equality, is_nothing, ends_in_zeros) {
+            (true, true, _) -> {
+                whole = HalfNumbers::combine_words(work, OrBits, left.low, left.high)
+                keep(work, number, condition, whole, right.low)
+            }
+            (false, _, true) -> keep(work, number, condition, left.high, right.high)
+            _ -> compare_both(work, number, condition, left, right)
+        }
+    }
+
+    compare_both(
+        change work: Work::Tables,
+        number: u32,
+        condition: Program::Condition,
+        left: Side,
+        right: Side,
+    ) = none {
+        var lower: Program::Operation = HalfValues::word(Compare, left.low, right.low)
+        lower.high = 1
+        lower.width = 1
+        low_test = Builder::emit(work, lower)
+        var made: Program::Operation = HalfValues::word(CompareWide, left.high, right.high)
+        made.third = low_test
+        made.condition = condition
+        made.high = 1
+        made.width = 1
+        copied = Builder::emit(work, made)
+        HalfValues::keep(work, number, copied, 0)
+    }
+}

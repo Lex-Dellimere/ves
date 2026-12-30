@@ -1,0 +1,252 @@
+@module """
+Moves several stepper motors along a straight line, so that all of them begin and arrive together,
+as the axes of a plotter or a mill have to.
+"""
+module Motor::Line {
+    use Motor::Ramp
+    use Motor::Stepper
+
+    @type """
+    way is how many steps this motor has on the line. sum grows by it for each step of the longest
+    way, and a step of this motor belongs where the sum reaches the longest way. due is the moment
+    for that, once it is known.
+    """
+    type Axis: record {
+        place: Ramp::Place
+        way: Way
+        sum: Way
+        is_forward: bool
+        has_step: bool
+        due: Maybe<Stepper::Moment>
+    }
+
+    type Way: u32 ? 0..1_000_000_000
+
+    @type """
+    There is one ramp for all motors, and it counts the steps of the one with the longest way. clock
+    goes on as long as the calls of update come in time, and stands still for a call that is late.
+    """
+    type Line<count: usize>: record {
+        leader: Stepper::Stepper
+        axes: [Axis; count]
+        longest: Way
+        is_known: bool
+        clock: Stepper::Moment
+        called_at: Stepper::Moment
+    } $ {
+        public
+    }
+
+    @type """
+    IsMoving means that the motors are still on a line, IsUnknown that nobody named their places,
+    and TooFar that one of them has more than a billion steps to go.
+    """
+    type Answer: choice -> u8 {
+        Goes
+        IsMoving
+        IsUnknown
+        TooFar
+    } $ {
+        public
+    }
+
+    @function """
+    fastest and gain are those of the motor with the longest way, so each motor has to bear them.
+    """
+    make_line(fastest: Ramp::Speed, gain: Ramp::Gain) = Line<count> ? count > 0 {
+        axis = Axis {
+            place = 0,
+            way = 0,
+            sum = 0,
+            is_forward = true,
+            has_step = false,
+            due = Nothing,
+        }
+
+        Line {
+            leader = Stepper::make_stepper(fastest, gain),
+            axes = map(0..(count - 1), (_) -> axis),
+            longest = 0,
+            is_known = false,
+            clock = 0,
+            called_at = 0,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says where the motors stand, as after a search of each one with Home. Call it while they rest.
+    """
+    stand_at(change line: Line<count>, places: [Ramp::Place; count]) = none ? count > 0 {
+        for index in 0..(count - 1) {
+            line.axes[index].place = places[index]
+        }
+
+        line.is_known = true
+    } $ {
+        public
+    }
+
+    @function """
+    Call it when a driver loses its power.
+    """
+    let_go(change line: Line<count>) = none ? count > 0 {
+        Ramp::let_go(line.leader.ramp)
+        line.is_known = false
+
+        for index in 0..(count - 1) {
+            line.axes[index].due = Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends all motors to their places on the shortest way.
+    """
+    go_to(change line: Line<count>, places: [Ramp::Place; count]) = Answer ? count > 0 {
+        when (line.is_known, is_resting(line)) {
+            (false, _) -> ret IsUnknown
+            (true, false) -> ret IsMoving
+            (true, true) -> none
+        }
+
+        longest = for index in 0..(count - 1), reduce longest: u32 = 0 {
+            max([longest, find_way(line.axes[index].place, places[index])])
+        }
+
+        when longest > Way::high {
+            true -> ret TooFar
+            false -> none
+        }
+
+        line.longest = clamp(longest, Way)
+
+        each(0..(count - 1), (index) -> aim(line.axes[index], places[index], line.longest))
+        Ramp::stand_at(line.leader.ramp, 0)
+        _ = Ramp::go_to(line.leader.ramp, line.longest)
+
+        Goes
+    } $ {
+        public
+    }
+
+    find_way(from: Ramp::Place, to: Ramp::Place) = u32 {
+        clamp(max([from, to]) as i64 - min([from, to]), u32)
+    }
+
+    @function """
+    Half a step at the start puts each step where the line is nearest to it.
+    """
+    aim(change axis: Axis, target: Ramp::Place, longest: Way) = none {
+        axis.way = clamp(find_way(axis.place, target), Way)
+        axis.sum = longest / 2
+        axis.due = Nothing
+        axis.is_forward = target >= axis.place
+    }
+
+    @function """
+    Lets the motors come to rest on their line as soon as the ramp allows.
+    """
+    halt(change line: Line<count>) = none {
+        Ramp::halt(line.leader.ramp)
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether all motors have reached the end of the line.
+    """
+    is_resting(line: Line<count>) = bool {
+        Stepper::is_resting(line.leader)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the place of one motor, in steps.
+    """
+    find_place(line: Line<count>, index: usize) = Ramp::Place ? index < count {
+        line.axes[index].place
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the levels for the wires of each motor. Call it at least five times in each pause at full
+    speed, as Stepper::update. With fewer calls no step is lost, and the line takes longer.
+    """
+    update(change line: Line<count>, now: Stepper::Moment) = [Stepper::Levels; count] ? count > 0 {
+        pass_time(line, now)
+        was_planned = line.leader.stage == Waiting
+        _ = Stepper::update(line.leader, line.clock)
+        is_planned = line.leader.stage == Waiting and not was_planned
+
+        for index in 0..(count - 1) {
+            when is_planned {
+                true -> plan_step(line.axes[index], line.leader, line.longest)
+                false -> none
+            }
+
+            take_step(line.axes[index], line.clock)
+        }
+
+        for axis in line.axes, collect {
+            Stepper::Levels { step = axis.has_step, forward = axis.is_forward }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    A call that comes late moves all later steps on. A motor follows no steps that catch up.
+    """
+    pass_time(change line: Line<count>, now: Stepper::Moment) = none {
+        passed: u64 = now -| line.called_at
+        line.clock = line.clock +% min([passed, line.leader.pause / 4])
+        line.called_at = now
+    }
+
+    @function """
+    Each pause of the leader has room for one step of this motor at the most. It belongs where the
+    sum reaches the longest way, so the pauses of this motor are as even as those of the leader.
+    """
+    plan_step(change axis: Axis, leader: Stepper::Stepper, longest: Way) = none {
+        sum: u32 = axis.sum + axis.way
+
+        when sum < longest or axis.way == 0 {
+            true -> {
+                axis.sum = clamp(sum, Way)
+
+                ret
+            }
+            false -> none
+        }
+
+        missing: f32 = (longest -| axis.sum) as f32
+        part: Part = clamp(missing / (max([axis.way, 1]) as f32), Part)
+        after: Ramp::Pause = clamp(part * (leader.pause as f32), Ramp::Pause)
+        axis.due = Some(leader.due -% leader.pause +% min([after, leader.pause]))
+        axis.sum = clamp(sum - longest, Way)
+    }
+
+    type Part: f32 ? 0.0..1.0
+
+    take_step(change axis: Axis, clock: Stepper::Moment) = none {
+        axis.has_step = when axis.due {
+            Some(due) -> clock >= due
+            Nothing -> false
+        }
+
+        when axis.has_step {
+            true -> axis.due = Nothing
+            false -> ret
+        }
+
+        axis.place = when axis.is_forward {
+            true -> clamp((axis.place as i64) + 1, Ramp::Place)
+            false -> clamp((axis.place as i64) - 1, Ramp::Place)
+        }
+    }
+}

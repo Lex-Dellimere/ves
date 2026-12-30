@@ -1,0 +1,461 @@
+@module """
+TCP connections of a program on Linux, without ever waiting for them.
+"""
+module Linux::Sockets {
+    use Linux::Handles
+    use Linux::Sockets::AddressText
+    use Linux::Sockets::Calls
+    use Time
+
+    @type """
+    Where a connection leads: four numbers that name a computer, and a port on it.
+    """
+    type Address: record {
+        host: [u8; 4]
+        port: u16
+    } $ {
+        public
+    }
+
+    @type """
+    How far a connection has come.
+    """
+    type Stage: choice -> u8 {
+        Closed
+        Joining
+        Open
+    } $ {
+        public
+    }
+
+    @type """
+    waiting holds up to room bytes that the network has not taken yet, and moved_at is when it last
+    took or brought some. After close a stream stays Open until both ends have ended.
+    """
+    type Stream<room: usize>: record {
+        stage: Stage
+        handle: usize
+        address: Address
+        waiting: Bounded<u8, room>
+        wants_end: bool
+        has_sent_end: bool
+        other_ended: bool
+        opened_at: Time::Moment
+        moved_at: Time::Moment
+    } $ {
+        public
+    }
+
+    @type """
+    A port on which a program waits for others.
+    """
+    type Listener: record {
+        handle: usize
+    } $ {
+        public
+    }
+
+    @doc """
+    How long a stream that was closed waits for the network or the other end to go on.
+    """
+    longest_end: Time::Span = 60_000
+
+    @function """
+    Reads an address such as 192.168.1.20:1883. Nothing stands for any other text.
+    """
+    read_address(text: [u8; ..64]) = Maybe<Address> {
+        AddressText::read(text)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a stream that is closed. Call it once before anything else here.
+    """
+    clear(change stream: Stream<room>) = none {
+        stream.stage = Closed
+        stream.handle = Handles::none_open
+        stream.address = Address { host = [0, 0, 0, 0], port = 0 }
+        Bounded::clear(stream.waiting)
+
+        begin(stream)
+    } $ {
+        public
+    }
+
+    begin(change stream: Stream<room>) = none {
+        stream.wants_end = false
+        stream.has_sent_end = false
+        stream.other_ended = false
+        stream.opened_at = read_clock()
+        stream.moved_at = stream.opened_at
+    }
+
+    read_clock() = Time::Moment -> wrap(Linux::time_now() / 1_000_000, u32)
+
+    @function """
+    Begins to open a connection. Ask update_stage for the rest. One that is open is cut first.
+    """
+    open(change stream: Stream<room>, address: Address) = none {
+        cut(stream)
+        begin(stream)
+        stream.handle = Calls::make_socket()
+
+        when stream.handle {
+            ^Handles::none_open -> none
+            _ -> {
+                stream.address = address
+                stream.stage = Joining
+                join(stream)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Asks Linux to connect. Asked again, it says how far that is.
+    """
+    join(change stream: Stream<room>) = none {
+        when Calls::join(stream.handle, stream.address) {
+            Ready -> {
+                stream.stage = Open
+                begin(stream)
+            }
+            Waiting -> none
+            Failed -> drop(stream)
+        }
+    }
+
+    @function """
+    Says how far a connection is, and sends what waits. It goes back to Closed when nobody answers
+    at the address, and after both ends have ended.
+    """
+    update_stage(change stream: Stream<room>) = Stage {
+        now = read_clock()
+        stream.opened_at = Time::make_aged(stream.opened_at, now)
+        stream.moved_at = Time::make_aged(stream.moved_at, now)
+
+        when stream.stage {
+            Joining -> join(stream)
+            Open -> settle(stream)
+            Closed -> none
+        }
+
+        stream.stage
+    } $ {
+        public
+    }
+
+    @function """
+    Says that no more bytes follow. Those that were written still go out while the program calls
+    update_stage, and bytes still come in. A stream on which nothing moves for a minute then is cut.
+    """
+    close(change stream: Stream<room>) = none {
+        when stream.stage {
+            Open -> {
+                note_move(stream)
+                stream.wants_end = true
+                settle(stream)
+            }
+            _ -> cut(stream)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a connection at once. Bytes that wait are lost, and the other end is told that it broke.
+    """
+    cut(change stream: Stream<room>) = none {
+        when stream.stage {
+            Open -> Calls::break_at_close(stream.handle)
+            _ -> none
+        }
+
+        drop(stream)
+    } $ {
+        public
+    }
+
+    drop(change stream: Stream<room>) = none {
+        Handles::close(stream.handle)
+        stream.stage = Closed
+
+        Bounded::clear(stream.waiting)
+    }
+
+    note_move(change stream: Stream<room>) = none {
+        stream.moved_at = read_clock()
+    }
+
+    @function """
+    Goes on with the end of a stream: first the bytes that wait, then the word that no more follow,
+    and then the end of the other side.
+    """
+    settle(change stream: Stream<room>) = none {
+        flush(stream)
+
+        when stream.stage == Open and stream.wants_end {
+            true -> none
+            false -> ret
+        }
+
+        when length(stream.waiting) {
+            0 -> end_sending(stream)
+            _ -> none
+        }
+
+        is_late = Time::is_over(stream.moved_at, read_clock(), longest_end)
+
+        when stream.stage == Open and is_late {
+            true -> cut(stream)
+            false -> none
+        }
+    }
+
+    @function """
+    Tells the other end once that no more bytes follow, and ends the stream when it has ended too.
+    """
+    end_sending(change stream: Stream<room>) = none {
+        when stream.has_sent_end {
+            true -> none
+            false -> {
+                Calls::end_sending(stream.handle)
+                stream.has_sent_end = true
+                note_move(stream)
+            }
+        }
+
+        when Calls::look_ahead(stream.handle) {
+            Ended -> note_end(stream)
+            Broken -> drop(stream)
+            _ -> none
+        }
+
+        when stream.other_ended {
+            true -> drop(stream)
+            false -> none
+        }
+    }
+
+    @function """
+    The other end sends nothing more. When the connection broke, Linux doesn't know the other end
+    any longer, and then all is over.
+    """
+    note_end(change stream: Stream<room>) = none {
+        when Calls::knows_other(stream.handle) {
+            true -> stream.other_ended = true
+            false -> drop(stream)
+        }
+    }
+
+    @function """
+    Tells whether the other end sends nothing more and all of its bytes were read.
+    """
+    has_ended(stream: Stream<room>) = bool {
+        stream.stage == Closed or stream.other_ended
+    } $ {
+        public
+    }
+
+    @function """
+    How long ago a stream was opened, as long as it is open, and 0 otherwise.
+    """
+    measure_open_time(stream: Stream<room>) = Time::Span {
+        when stream.stage {
+            Open -> clamp(Time::count_passed(stream.opened_at, read_clock()), Time::Span)
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    How long ago the network last took or brought some bytes, as long as a stream is open, and 0
+    otherwise.
+    """
+    measure_silence(stream: Stream<room>) = Time::Span {
+        when stream.stage {
+            Open -> clamp(Time::count_passed(stream.moved_at, read_clock()), Time::Span)
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the bytes that have come to a list, as far as it has room, and gives their count. After the
+    last ones has_ended is true, and the program can still answer.
+    """
+    read(change stream: Stream<room>, change list: Bounded<u8, size>) = usize {
+        when stream.stage {
+            Open -> none
+            _ -> ret 0
+        }
+
+        when Handles::read(stream.handle, list, size) {
+            Bytes(count) -> {
+                note_move(stream)
+                count
+            }
+            NotNow -> 0
+            Ended -> {
+                note_end(stream)
+                0
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the network has all that was written before.
+    """
+    is_free(change stream: Stream<room>) = bool {
+        flush(stream)
+
+        stream.stage == Open and length(stream.waiting) == 0
+    } $ {
+        public
+    }
+
+    @function """
+    How many bytes write takes at this moment.
+    """
+    count_free_bytes(change stream: Stream<room>) = usize {
+        flush(stream)
+
+        when stream.stage == Open and not stream.wants_end {
+            true -> room -| length(stream.waiting)
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Keeps bytes until the network has them. Gives false, and keeps nothing, when there is no room
+    for all of them.
+    """
+    write(change stream: Stream<room>, bytes: [u8; ..65_536]) = bool {
+        when (length(bytes) <= count_free_bytes(stream) and
+            length(stream.waiting) + length(bytes) <= room) {
+            true -> Bounded::append_all(stream.waiting, bytes)
+            false -> ret false
+        }
+
+        flush(stream)
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Gives waiting bytes to Linux.
+    """
+    flush(change stream: Stream<room>) = none {
+        when stream.stage == Open and length(stream.waiting) > 0 {
+            true -> none
+            false -> ret
+        }
+
+        when Calls::send(stream.handle, stream.waiting) {
+            Some(0) -> none
+            Some(taken) if taken > 0 -> {
+                drop_front(stream.waiting, taken)
+                note_move(stream)
+            }
+            Nothing -> drop(stream)
+        }
+    }
+
+    drop_front(change list: Bounded<u8, room>, count: usize) = none {
+        bytes: Bounded<u8, room> = list
+        last = length(bytes) -| 1
+        Bounded::clear(list)
+
+        when count <= last and last < length(bytes) {
+            true -> none
+            false -> ret
+        }
+
+        _ = length(list) + length(bytes[count..last]) <= room or ret
+
+        Bounded::append_all(list, bytes[count..last])
+    }
+
+    @function """
+    Makes a listener that waits for nobody. Call it once before anything else with it.
+    """
+    clear_listener(change listener: Listener) = none {
+        listener.handle = Handles::none_open
+    } $ {
+        public
+    }
+
+    @function """
+    Lets others connect to an address of this computer. The host 0.0.0.0 stands for all of its
+    networks, and 127.0.0.1 for programs on this computer alone. With the port 0, Linux chooses one.
+    """
+    listen(change listener: Listener, address: Address) = bool {
+        stop(listener)
+        listener.handle = Calls::make_socket()
+        is_there = listener.handle != Handles::none_open
+
+        when is_there and Calls::listen(listener.handle, address) {
+            true -> true
+            false -> {
+                stop(listener)
+                false
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The port on which a listener waits, or 0 when it waits for nobody.
+    """
+    find_port(listener: Listener) = u16 {
+        Calls::find_port(listener.handle)
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the next connection that somebody has made, into a stream that is closed. Gives false when
+    there is none.
+    """
+    accept(change listener: Listener, change stream: Stream<room>) = bool {
+        when stream.stage == Closed and listener.handle != Handles::none_open {
+            true -> none
+            false -> ret false
+        }
+
+        handle = Calls::accept(listener.handle)
+
+        when handle {
+            ^Handles::none_open -> ret false
+            _ -> none
+        }
+
+        clear(stream)
+        stream.handle = handle
+        stream.stage = Open
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Lets nobody connect any more. Connections that were taken stay.
+    """
+    stop(change listener: Listener) = none {
+        Handles::close(listener.handle)
+    } $ {
+        public
+    }
+}

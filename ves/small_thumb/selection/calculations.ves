@@ -1,0 +1,298 @@
+module SmallThumb::Selection::Calculations {
+    use IR::Program
+    use Machine::Registers::Shape
+    use SmallThumb::Selection::Codes
+    use SmallThumb::Selection::Constants
+    use SmallThumb::Calls::Finishing
+    use SmallThumb::Selection::Fits
+    use SmallThumb::Selection::Masks
+    use SmallThumb::Selection::OperandOrder
+    use SmallThumb::Selection::Spares
+    use SmallThumb::Selection::Sums
+    use SmallThumb::Selection::Values
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Fields
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::Patterns
+    use Work
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        work.small_thumb.care = when Patterns::is_low_half(work, number) {
+            true -> KeepsCarry
+            false -> KeepsNoFlag
+        }
+
+        write_kind(work, number, held)
+        work.small_thumb.care = KeepsNoFlag
+    } $ {
+        public
+    }
+
+    write_kind(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.kind {
+            Add -> Sums::add(work, number, held)
+            Subtract -> Sums::subtract(work, number, held)
+            AddCarry -> Sums::with_carry(work, number, held)
+            SubtractBorrow -> Sums::with_carry(work, number, held)
+            Multiply -> multiply(work, number, held)
+            AndBits -> Masks::write(work, number, held)
+            OrBits -> when write_turned(work, number, held) {
+                true -> none
+                false -> combine(work, number, held, Codes::or_logic)
+            }
+            XorBits -> combine(work, number, held, Codes::xor_logic)
+            ShiftLeft -> shift(work, number, held, LeftShift)
+            ShiftRight -> shift(work, number, held, RightShift)
+            ShiftRightSigned -> shift(work, number, held, SignedShift)
+            DivideUnsigned -> divide(work, number, held)
+            RemainderUnsigned -> rest(work, number, held)
+            ExtendSign -> extend_sign(work, number, held)
+            TurnBytes -> turn_bytes(work, number, held)
+            _ -> work.thumb.failed = true
+        }
+    }
+
+    write_turned(change work: Work::Tables, number: u32, held: Program::Operation) = bool {
+        when Fields::reversed(work, number, held) {
+            Some(root) -> {
+                from = Values::low(work, root)
+                to = Values::target(work, number)
+                Encoder::reverse_bytes(work, to, from)
+                Values::keep(work, number, to)
+
+                ret true
+            }
+            Nothing -> none
+        }
+
+        when Fields::rotation(work, held) {
+            Some(turn) -> {
+                rotate(work, number, turn)
+                true
+            }
+            Nothing -> false
+        }
+    }
+
+    rotate(change work: Work::Tables, number: u32, turn: Fields::Turn) = none {
+        by = when turn.by {
+            0 -> Values::low(work, turn.register)
+            count -> {
+                spare = Spares::next(work)
+                Constants::load(work, spare, count)
+                spare
+            }
+        }
+
+        value_register = Values::held_low(work, turn.value)
+        to = Values::target(work, number)
+
+        amount = when by == to and value_register != to {
+            true -> {
+                spare = Spares::next(work)
+                Codes::move(work, spare, by)
+                spare
+            }
+            false -> by
+        }
+
+        Values::into(work, turn.value, to)
+        Codes::logic(work, Codes::rotate_shift, to, amount)
+        Values::keep(work, number, to)
+    }
+
+    combine(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        logic_code: u32,
+    ) = none {
+        (first, second) = OperandOrder::ordered(work, held)
+
+        known = when Values::number_of(work, second) {
+            Some(value) -> value
+            Nothing -> 1
+        }
+
+        when (known, held.kind == XorBits) {
+            (0, _) -> copy_value(work, number, first)
+            (0xFFFF_FFFF, true) -> {
+                from = Values::low(work, first)
+                to = Values::target(work, number)
+                Codes::logic(work, Codes::not_logic, to, from)
+                Finishing::finish(work, number, held, to)
+            }
+            _ -> {
+                to = Values::target(work, number)
+                Finishing::write_two(work, (first, second), to, logic_code, true)
+                Finishing::finish(work, number, held, to)
+            }
+        }
+    }
+
+    copy_value(change work: Work::Tables, number: u32, operand: u32) = none {
+        to = Values::target(work, number)
+        Values::into(work, operand, to)
+        Values::keep(work, number, to)
+    } $ {
+        public
+    }
+
+    multiply(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        (first, second) = OperandOrder::ordered(work, held)
+
+        power = when Values::number_of(work, second) {
+            Some(value) -> Immediates::power_of(value)
+            Nothing -> 32
+        }
+
+        when power {
+            0..31 -> {
+                from = Values::low(work, first)
+                to = Values::target(work, number)
+                Codes::shift(work, LeftShift, to, from, power)
+                Finishing::finish(work, number, held, to)
+            }
+            _ -> {
+                to = Values::target(work, number)
+
+                Finishing::write_two(work, (first, second), to, Codes::multiply_logic, true)
+                Finishing::finish(work, number, held, to)
+            }
+        }
+    }
+
+    shift_code(kind: Encoder::ShiftKind) = u32 {
+        when kind {
+            LeftShift -> Codes::left_shift
+            RightShift -> Codes::right_shift
+            SignedShift -> Codes::signed_shift
+            RotateShift -> Codes::rotate_shift
+        }
+    }
+
+    shift(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        kind: Encoder::ShiftKind,
+    ) = none {
+        drops = held.kind == ShiftLeft and Patterns::drops_bits(work, held)
+
+        to = when Values::number_of(work, held.second) {
+            Some(by) -> {
+                from = Values::low(work, held.first)
+                made = Values::target(work, number)
+                shift_known(work, (made, from), kind, by)
+                made
+            }
+            Nothing -> {
+                made = Values::target(work, number)
+                pair = (held.first, held.second)
+                Finishing::write_two(work, pair, made, shift_code(kind), false)
+                made
+            }
+        }
+
+        when drops {
+            true -> Codes::extend(work, held.width, held.negative, to, to)
+            false -> none
+        }
+
+        Values::keep(work, number, to)
+    }
+
+    shift_known(
+        change work: Work::Tables,
+        registers: (u8, u8),
+        kind: Encoder::ShiftKind,
+        by: u32,
+    ) = none {
+        (to, from) = registers
+
+        when (by > 31, kind == SignedShift) {
+            (false, _) -> Codes::shift(work, kind, to, from, by)
+            (true, true) -> Codes::shift(work, SignedShift, to, from, 31)
+            (true, false) -> Codes::set(work, to, 0)
+        }
+    }
+
+    divide(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        power = when Values::number_of(work, held.second) {
+            Some(value) -> Immediates::power_of(value)
+            Nothing -> 32
+        }
+
+        when power {
+            0..31 -> {
+                from = Values::low(work, held.first)
+                to = Values::target(work, number)
+                Codes::shift(work, RightShift, to, from, power)
+                Finishing::finish(work, number, held, to)
+            }
+            _ -> work.thumb.failed = true
+        }
+    }
+
+    rest(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        divisor = when Values::number_of(work, held.second) {
+            Some(value) -> value
+            Nothing -> 0
+        }
+
+        when (Fits::is_power(divisor), divisor) {
+            (false, _) -> work.thumb.failed = true
+            (true, 1) -> {
+                to = Values::target(work, number)
+                Codes::set(work, to, 0)
+                Values::keep(work, number, to)
+            }
+            _ -> Masks::take_low(work, number, held, held.first, divisor -% 1)
+        }
+    }
+
+    turn_bytes(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from = Values::low(work, held.first)
+        to = Values::target(work, number)
+
+        when held.constant {
+            2 -> {
+                Encoder::reverse_bytes(work, to, from)
+                Codes::shift(work, RightShift, to, to, 16)
+            }
+            _ -> Encoder::reverse_bytes(work, to, from)
+        }
+
+        Values::keep(work, number, to)
+    }
+
+    extend_sign(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        bits_kept: u32 = clamp(held.constant, u32)
+        value = Shape::source(work, held.first)
+
+        when Shape::role_of(work, value) == Joined {
+            true -> {
+                Masks::take_field(work, number, held.first, bits_kept, true)
+
+                ret
+            }
+            false -> none
+        }
+
+        from = Values::low(work, held.first)
+        to = Values::target(work, number)
+
+        when bits_kept {
+            8 -> Codes::extend(work, 1, true, to, from)
+            16 -> Codes::extend(work, 2, true, to, from)
+            0 -> Codes::move(work, to, from)
+            32..0xFFFF_FFFF -> Codes::move(work, to, from)
+            _ -> {
+                Codes::shift(work, LeftShift, to, from, 32 -% bits_kept)
+                Codes::shift(work, SignedShift, to, to, 32 -% bits_kept)
+            }
+        }
+
+        Values::keep(work, number, to)
+    }
+}

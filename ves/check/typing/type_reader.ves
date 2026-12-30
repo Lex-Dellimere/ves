@@ -1,0 +1,1712 @@
+module Check::Typing::TypeReader {
+    use Base::Wide
+    use Check::Naming::Bindings
+    use Check::Memory::Buffers
+    use Check::Contracts::Claims
+    use Check::Evaluation::Constants
+    use Check::Typing::EndUnits
+    use Check::Layouts::LayoutReader
+    use Check::Naming::Lookup
+    use Check::States::Markers
+    use Check::Naming::Names
+    use Check::Memory::Regions
+    use Check::Naming::Sealing
+    use Check::Typing::TypeNames
+    use Check::Typing::Types
+    use Check::Typing::Units
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use Journals::Reader
+    use Source::ItemParser
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    most_nested: u16 = 60
+
+    most_bytes(work: Work::Tables) = u64 {
+        when work.settings.address_bits {
+            64 -> 0x4000_0000_0000
+            _ -> 0x8000_0000
+        }
+    }
+
+    read(change work: Work::Tables, module_number: u32, node: u32) = u32 {
+        kind = read_form(work, module_number, node)
+        entry = work.types.list[kind]
+
+        when entry.nested > most_nested {
+            true -> {
+                Report::start(work, 116, node)
+                Report::source(work, node)
+                Report::add(work, " holds types inside types more than 60 levels deep")
+                Report::finish(work)
+
+                ret Types::broken
+            }
+            false -> none
+        }
+
+        when entry.size > most_bytes(work) {
+            true -> {
+                Report::start(work, 501, node)
+                Report::source(work, node)
+                Report::add(work, " takes more bytes than an address of this target can reach")
+                Report::finish(work)
+                Types::broken
+            }
+            false -> kind
+        }
+    } $ {
+        public
+        depth 512
+    }
+
+    read_form(change work: Work::Tables, module_number: u32, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            TypeName -> read_named(work, module_number, node, item)
+            CaseNode -> read_case(work, module_number, node, item)
+            NameNode -> read_name(work, module_number, node, item.word)
+            ArrayType -> read_array(work, module_number, item, ArrayForm)
+            ViewType -> read_array(work, module_number, item, ViewForm)
+            MarkedType -> {
+                inner = read(work, module_number, item.first)
+
+                when item.value {
+                    ^Tree::mark_dma -> ret Buffers::make(work, inner, node)
+                    _ -> none
+                }
+
+                marks: u8 = work.types.list[inner].marks | wrap(item.value, u8)
+                Types::with_marks(work.types, inner, marks)
+            }
+            TupleType -> read_tuple(work, module_number, item, TupleForm, 0)
+            FunctionType -> {
+                result = read(work, module_number, item.first)
+                read_tuple(work, module_number, item, FunctionForm, result)
+            }
+            GroupNode -> read(work, module_number, item.first)
+            _ -> {
+                Report::simple(work, 110, node, "a type must stand here")
+                Types::broken
+            }
+        }
+    }
+
+    small_type(word: u32) = u32 {
+        when word {
+            ^Words::word_none -> Types::nothing
+            ^Words::word_never -> Types::never_type
+            ^Words::word_bool -> Types::truth
+            ^Words::word_u8 -> Types::unsigned_8
+            ^Words::word_u16 -> Types::unsigned_16
+            ^Words::word_u32 -> Types::unsigned_32
+            ^Words::word_u64 -> Types::unsigned_64
+            ^Words::word_i8 -> Types::signed_8
+            ^Words::word_i16 -> Types::signed_16
+            ^Words::word_i32 -> Types::signed_32
+            ^Words::word_i64 -> Types::signed_64
+            ^Words::word_usize -> Types::size_type
+            ^Words::word_isize -> Types::offset_type
+            ^Words::word_addr -> Types::address
+            ^Words::word_fraction16 -> Types::fraction_16
+            ^Words::word_fraction32 -> Types::fraction_32
+            ^Words::word_fixed32 -> Types::fixed_32
+            ^Words::word_f32 -> Types::float_32
+            ^Words::word_f64 -> Types::float_64
+            ^Words::word_type -> Types::kind_of_type
+            ^Words::word_name -> Types::kind_of_type
+            ^Words::word_code -> Types::code
+            _ -> Types::broken
+        }
+    } $ {
+        public
+    }
+
+    read_name(change work: Work::Tables, module_number: u32, node: u32, word: u32) = u32 {
+        kind = small_type(word)
+
+        when kind {
+            0 -> named_type(work, module_number, node, word, 0, 0)
+            _ -> kind
+        }
+    }
+
+    read_case(change work: Work::Tables, module_number: u32, node: u32, item: Tree::Node) = u32 {
+        named_type(work, module_number, node, item.word, item.first, 0)
+    }
+
+    read_named(change work: Work::Tables, module_number: u32, node: u32, item: Tree::Node) = u32 {
+        small = small_type(item.word)
+
+        kind = when small {
+            0 -> when item.word {
+                ^Words::word_text -> Types::make_list(work.types, TextForm, Types::unsigned_8, 0)
+                ^Words::word_fresh -> read_fresh(work, module_number, item)
+                ^Words::word_vector3 -> vector_type(work)
+                _ -> named_type(work, module_number, node, item.word, node, item.first)
+            }
+            _ -> {
+                refuse_arguments(work, node, item.word, item.first)
+                small
+            }
+        }
+
+        when item.second == 0 and item.value == 0 {
+            true -> kind
+            false -> read_detail(work, module_number, node, item, kind)
+        }
+    }
+
+    vector_type(change work: Work::Tables) = u32 {
+        Types::make_list(work.types, ArrayForm, Types::fixed_32, 3)
+    }
+
+    read_fresh(change work: Work::Tables, module_number: u32, item: Tree::Node) = u32 {
+        arguments = work.tree.nodes[item.first]
+        kind = read(work, module_number, Tree::child(work.tree, arguments, 0))
+
+        when arguments.count == 2 and kind != Types::broken {
+            true -> none
+            false -> {
+                Report::simple(
+                    work,
+                    511,
+                    item.first,
+                    "fresh takes a type and an age, as fresh<Speed, 5ms>",
+                )
+
+                ret kind
+            }
+        }
+
+        age = Constants::quantity(work.tree.nodes[Tree::child(work.tree, arguments, 1)])
+
+        Types::with_age(work.types, kind, age)
+    }
+
+    read_detail(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        item: Tree::Node,
+        kind: u32,
+    ) = u32 {
+        held = work.types.list[kind]
+        state_word = item.value as u32
+
+        unit = when item.second {
+            0 -> held.unit
+            _ -> read_unit(work, module_number, item.second)
+        }
+
+        when held.form == LayoutForm {
+            true -> {
+                state = LayoutReader::find_state(work, kind, state_word)
+
+                when state {
+                    0 -> Lookup::unknown(work, node, state_word)
+                    _ -> none
+                }
+
+                ret Types::with_detail(work.types, kind, unit, state)
+            }
+            false -> none
+        }
+
+        frame_number = when state_word {
+            0 -> 0
+            _ -> frame_called(work, module_number, node, state_word)
+        }
+
+        Types::with_detail(work.types, kind, unit, frame_number)
+    }
+
+    frame_called(change work: Work::Tables, module_number: u32, node: u32, word: u32) = u32 {
+        bound = bound_kind(work, word)
+
+        when bound {
+            0 -> read_marker(work, module_number, node, word, FrameName)
+            _ -> {
+                held = work.types.list[bound]
+
+                when held.state {
+                    0 -> Report::named(
+                        work,
+                        510,
+                        node,
+                        word,
+                        " stands for a unit, and a frame goes here",
+                    )
+                    _ -> none
+                }
+
+                held.state
+            }
+        }
+    } $ {
+        public
+    }
+
+    unit_called(change work: Work::Tables, module_number: u32, node: u32, word: u32) = u32 {
+        bound = bound_kind(work, word)
+
+        when bound {
+            0 -> when read_marker(work, module_number, node, word, UnitName) {
+                0 -> 0
+                part -> Units::one_of(work.types, part)
+            }
+            _ -> {
+                held = work.types.list[bound]
+
+                when held.form == KindForm and held.state == 0 {
+                    true -> none
+                    false -> Report::named(
+                        work,
+                        510,
+                        node,
+                        word,
+                        " stands for a frame, and a unit goes here",
+                    )
+                }
+
+                held.unit
+            }
+        }
+    } $ {
+        public
+    }
+
+    read_marker(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        word: u32,
+        wanted: Names::DeclarationKind,
+    ) = u32 {
+        number = Lookup::find(work, module_number, word)
+
+        when number != 0 and work.names.list[number].kind == wanted {
+            true -> number
+            false -> {
+                Lookup::unknown(work, node, word)
+                0
+            }
+        }
+    }
+
+    read_unit(change work: Work::Tables, module_number: u32, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        for index in 0..(item.count - 1), reduce unit: u32 = 0 {
+            word = Tree::child(work.tree, item, index)
+            factor = unit_called(work, module_number, node, word)
+
+            when index {
+                0 -> factor
+                _ -> Units::quotient(work.types, unit, factor)
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_other_quantity(work: Work::Tables, node: u32) = bool {
+        item = work.tree.nodes[node]
+        is_size = item.word == Words::word_kib or item.word == Words::word_mib
+
+        item.kind == QuantityNode and not is_size
+    }
+
+    has_unit(change work: Work::Tables, module_number: u32, node: u32) = bool {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            GroupNode -> has_unit(work, module_number, item.first)
+            NegateNode -> has_unit(work, module_number, item.first)
+            BinaryNode -> {
+                left = has_unit(work, module_number, item.first)
+                right = has_unit(work, module_number, item.second)
+
+                when item.word {
+                    ^Words::mark_slash -> left != right
+                    _ -> left or right
+                }
+            }
+            NameNode -> names_measured(work, module_number, item)
+            MemberNode -> names_measured(work, module_number, item)
+            _ -> false
+        }
+    } $ {
+        depth 512
+    }
+
+    names_measured(change work: Work::Tables, module_number: u32, item: Tree::Node) = bool {
+        number = Constants::value_named(work, module_number, item)
+        declaration = work.names.list[number]
+
+        when number != 0 and declaration.kind == ValueName {
+            true -> none
+            false -> ret false
+        }
+
+        written = work.tree.nodes[work.tree.nodes[declaration.node].first]
+
+        kind = when declaration.progress == Finished {
+            true -> declaration.kind_number
+            false -> when written.kind == TypeName and written.second == 0 {
+                true -> 0
+                false -> read(
+                    work,
+                    declaration.module_number,
+                    work.tree.nodes[declaration.node].first,
+                )
+            }
+        }
+
+        work.types.list[kind].unit != 0
+    } $ {
+        depth 512
+    }
+
+    read_length(change work: Work::Tables, module_number: u32, node: u32) = u64 {
+        when has_unit(work, module_number, node) {
+            true -> {
+                Report::start(work, 510, node)
+                Report::source(work, node)
+                Report::add(work, " has a unit, and a length is a plain number")
+                Report::end_title(work)
+
+                Helps::example(
+                    work,
+                    "a value of its own gives the length, as a plain number",
+                    "most_items: usize = 8",
+                )
+
+                Report::finish(work)
+
+                ret 0
+            }
+            false -> none
+        }
+
+        when is_other_quantity(work, node) {
+            true -> {
+                Report::start(work, 510, node)
+                Report::source(work, node)
+                Report::add(work, " is a time or an energy, and a length is a whole number")
+                Report::finish(work)
+
+                ret 0
+            }
+            false -> none
+        }
+
+        when Constants::evaluate(work, module_number, node, 0) {
+            Some(length_found) -> when (length_found.negative, length_found.high == 0) {
+                (true, _) -> {
+                    Report::simple(work, 501, node, "a length can't be below 0")
+                    0
+                }
+                (false, true) -> length_found.low
+                (false, false) -> {
+                    Report::simple(work, 501, node, "this length needs more than 64 bits")
+                    0
+                }
+            }
+            Nothing -> {
+                Report::simple(work, 201, node, "this length is not a number known at build time")
+                0
+            }
+        }
+    }
+
+    read_array(
+        change work: Work::Tables,
+        module_number: u32,
+        item: Tree::Node,
+        form: Types::Form,
+    ) = u32 {
+        inner = read(work, module_number, item.first)
+        count = read_length(work, module_number, item.second)
+
+        when inner {
+            0 -> 0
+            _ -> Types::make_list(work.types, form, kept(work, item.first, inner), count)
+        }
+    }
+
+    is_open_text(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        entry.form == TextForm and entry.count == 0
+    } $ {
+        public
+    }
+
+    refuse_text(change work: Work::Tables, node: u32) = none {
+        Report::start(work, 806, node)
+        Report::add(work, "text says no size, and a field, a list or a result needs one")
+        Report::end_title(work)
+
+        Helps::example(work, "there is room for a text of exactly 4 bytes", "[u8; 4]")
+        Helps::example(work, "there is room for any text of up to 16 bytes", "Bounded<u8, 16>")
+        Report::finish(work)
+    } $ {
+        public
+    }
+
+    kept(change work: Work::Tables, node: u32, kind: u32) = u32 {
+        when is_open_text(work, kind) {
+            true -> {
+                refuse_text(work, node)
+                Types::broken
+            }
+            false -> stored(work, node, kind)
+        }
+    } $ {
+        public
+    }
+
+    stored(change work: Work::Tables, node: u32, kind: u32) = u32 {
+        when work.types.list[kind].form {
+            ViewForm -> {
+                when Report::is_own(work, node) {
+                    true -> Report::simple(
+                        work,
+                        806,
+                        node,
+                        "a view is only lent to a call, so nothing holds it",
+                    )
+                    false -> none
+                }
+
+                Types::broken
+            }
+            FunctionForm -> {
+                Report::simple(work, 803, node, "a function given as an argument is never stored")
+                Types::broken
+            }
+            _ -> kind
+        }
+    } $ {
+        public
+    }
+
+    read_tuple(
+        change work: Work::Tables,
+        module_number: u32,
+        item: Tree::Node,
+        form: Types::Form,
+        result: u32,
+    ) = u32 {
+        mark: u32 = length(work.kinds)
+
+        for index in 0..(item.count - 1) {
+            part = Tree::child(work.tree, item, index)
+            given = read(work, module_number, part)
+
+            kind = when form {
+                TupleForm -> kept(work, part, given)
+                _ -> given
+            }
+
+            Bounded::append(work.kinds, kind)
+        }
+
+        kind = make_tuple(work, mark, form, result)
+        Bounded::shorten(work.kinds, mark)
+
+        kind
+    }
+
+    make_tuple(change work: Work::Tables, mark: u32, form: Types::Form, result: u32) = u32 {
+        count = (length(work.kinds) - mark) as u32
+
+        key = for index in 0..(count - 1), reduce so_far: u32 = 1 {
+            Types::pair_number(work.types, so_far, work.kinds[mark + index])
+        }
+
+        space: u64 = when form {
+            TupleForm -> 9
+            _ -> 10
+        }
+
+        when Types::find_made(work.types, space, key, result) {
+            Some(kind) -> ret kind
+            Nothing -> none
+        }
+
+        var entry: Types::Entry = Types::empty
+        entry.form = form
+        entry.item = result
+        entry.members = length(work.types.members)
+        entry.member_count = count
+        each(0..(count - 1), (index) -> add_field(work, entry, work.kinds[mark + index], 0, 0))
+        entry.size = Types::round_up(entry.size, entry.align)
+        entry.linear = entry.linear and form == TupleForm
+        kind = Types::add(work.types, entry)
+        Types::keep_made(work.types, space, key, result, kind)
+
+        kind
+    } $ {
+        public
+    }
+
+    add_field(
+        change work: Work::Tables,
+        change entry: Types::Entry,
+        kind: u32,
+        word: u32,
+        node: u32,
+    ) = none {
+        held = work.types.list[kind]
+        join_home(work, entry, Types::home_inside(held), node)
+        offset = Types::round_up(entry.size, held.align)
+        var member: Types::Member = Types::empty_member
+        member.word = word
+        member.kind = kind
+        member.node = node
+        member.offset = offset
+        Bounded::append(work.types.members, member)
+        entry.size = offset +% held.size
+        entry.align = max([entry.align, held.align])
+        entry.linear = entry.linear or held.linear
+    } $ {
+        public
+    }
+
+    named_type(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        word: u32,
+        path: u32,
+        arguments: u32,
+    ) = u32 {
+        prefixed = path != 0 and work.tree.nodes[path].count > 0
+
+        when prefixed {
+            true -> none
+            false -> {
+                bound = bound_kind(work, word)
+
+                when (bound != 0, Markers::is_marker(work, bound)) {
+                    (false, _) -> none
+                    (true, true) -> {
+                        Markers::refuse_as_type(work, node, word, bound)
+
+                        ret Types::broken
+                    }
+                    (true, false) -> ret bound
+                }
+
+                own = Lookup::find(work, module_number, word)
+
+                when work.names.list[own].kind == TypeName {
+                    true -> ret declared_type(work, module_number, node, own, arguments)
+                    false -> none
+                }
+
+                when word == Words::name_bounded {
+                    true -> ret read_bounded(work, module_number, node, arguments)
+                    false -> none
+                }
+
+                when word == Words::name_storage {
+                    true -> ret read_storage(work, module_number, node, arguments)
+                    false -> none
+                }
+
+                when is_handle(word) {
+                    true -> {
+                        when word {
+                            ^Words::name_dma_token -> none
+                            _ -> refuse_arguments(work, node, word, arguments)
+                        }
+
+                        ret handle_of(work, module_number, word, arguments)
+                    }
+                    false -> none
+                }
+            }
+        }
+
+        number = when prefixed {
+            true -> Lookup::find_path(work, module_number, path)
+            false -> Lookup::find(work, module_number, word)
+        }
+
+        when work.names.list[number].kind == TypeName {
+            true -> declared_type(work, module_number, node, number, arguments)
+            false -> {
+                Lookup::unknown(work, node, word)
+                0
+            }
+        }
+    } $ {
+        public
+    }
+
+    bound_kind(work: Work::Tables, word: u32) = u32 {
+        count = length(work.bindings)
+
+        for back in 1..count {
+            binding = work.bindings[count - back]
+
+            when binding.word {
+                0 -> ret 0
+                _ -> when binding.word == word and not binding.is_number {
+                    true -> ret binding.kind
+                    false -> none
+                }
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    is_built_in(work: Work::Tables, word: u32) = bool {
+        names_library_type(word) or bound_kind(work, word) != 0
+    } $ {
+        public
+    }
+
+    names_library_type(word: u32) = bool {
+        (small_type(word) != 0 or is_handle(word) or word == Words::name_bounded or
+            word == Words::name_storage or word == Words::word_text or word == Words::word_fresh or
+            word == Words::word_vector3)
+    } $ {
+        public
+    }
+
+    is_handle(word: u32) = bool {
+        when word {
+            ^Words::name_stdout -> true
+            ^Words::name_stdin -> true
+            ^Words::name_files -> true
+            ^Words::name_arguments -> true
+            ^Words::name_core -> true
+            ^Words::name_clock -> true
+            ^Words::name_pin -> true
+            ^Words::name_io_ports -> true
+            ^Words::name_dma_channel -> true
+            ^Words::name_dma_token -> true
+            ^Words::name_dram_controller -> true
+            _ -> false
+        }
+    }
+
+    read_storage(change work: Work::Tables, module_number: u32, node: u32, arguments: u32) = u32 {
+        list = work.tree.nodes[arguments]
+
+        when list.count {
+            1 -> none
+            _ -> {
+                Report::simple(work, 511, node, "Storage takes one type")
+
+                ret 0
+            }
+        }
+
+        kind = read(work, module_number, Tree::child(work.tree, list, 0))
+
+        Buffers::storage(work, kind, node)
+    }
+
+    handle_of(change work: Work::Tables, module_number: u32, word: u32, arguments: u32) = u32 {
+        kind = handle_type(work, word)
+        list = work.tree.nodes[arguments]
+
+        when word == Words::name_dma_token and arguments != 0 and list.count == 1 {
+            true -> {
+                held = read(work, module_number, Tree::child(work.tree, list, 0))
+                Types::with_detail(work.types, kind, held, 0)
+            }
+            false -> kind
+        }
+    }
+
+    handle_type(change work: Work::Tables, word: u32) = u32 {
+        when Types::find_made(work.types, 11, word, 0) {
+            Some(kind) -> ret kind
+            Nothing -> none
+        }
+
+        var entry: Types::Entry = work.types.list[Types::size_type]
+        entry.form = HandleForm
+        entry.word = word
+        entry.base = 0
+        entry.plain = 0
+
+        entry.linear = (word == Words::name_dma_token or word == Words::name_pin or
+            word == Words::name_dma_channel or word == Words::name_clock)
+
+        kind = Types::add(work.types, entry)
+        Types::keep_made(work.types, 11, word, 0, kind)
+
+        kind
+    } $ {
+        public
+    }
+
+    read_bounded(change work: Work::Tables, module_number: u32, node: u32, arguments: u32) = u32 {
+        list = work.tree.nodes[arguments]
+
+        when list.count == 2 {
+            true -> none
+            false -> {
+                Report::simple(work, 511, node, "Bounded takes a type and a length")
+
+                ret 0
+            }
+        }
+
+        inner = read(work, module_number, Tree::child(work.tree, list, 0))
+        count = read_length(work, module_number, length_node(work, list))
+
+        when inner {
+            0 -> 0
+            _ -> {
+                item = kept(work, Tree::child(work.tree, list, 0), inner)
+                Types::make_list(work.types, BoundedForm, item, count)
+            }
+        }
+    }
+
+    length_node(change work: Work::Tables, list: Tree::Node) = u32 {
+        node = Tree::child(work.tree, list, 1)
+        as_value(work, node)
+
+        node
+    }
+
+    as_value(change work: Work::Tables, node: u32) = none {
+        item = work.tree.nodes[node]
+
+        when item.kind == TypeName and item.count == 0 {
+            true -> work.tree.nodes[node].kind = NameNode
+            false -> none
+        }
+    }
+
+    refuse_arguments(change work: Work::Tables, node: u32, word: u32, arguments: u32) = none {
+        when arguments {
+            0 -> none
+            _ -> Report::named(work, 511, node, word, " takes no type arguments")
+        }
+    }
+
+    declared_type(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        number: u32,
+        arguments: u32,
+    ) = u32 {
+        declaration = work.names.list[number]
+        item = work.tree.nodes[declaration.node]
+
+        when item.count {
+            0 -> {
+                refuse_arguments(work, node, declaration.word, arguments)
+                plain_declared(work, number)
+            }
+            _ -> made_type(work, module_number, node, number, arguments)
+        }
+    }
+
+    holds_broken(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        for index in 0..(entry.member_count - 1) {
+            member = work.types.members[entry.members + index]
+
+            is_written = when entry.form {
+                RecordForm -> true
+                LayoutForm -> true
+                ChoiceForm -> (work.tree.nodes[member.node].kind == ChoiceCase and
+                    work.tree.nodes[member.node].first != 0)
+                _ -> false
+            }
+
+            when is_written and member.kind == Types::broken {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    plain_declared(change work: Work::Tables, number: u32) = u32 {
+        declaration = work.names.list[number]
+
+        when declaration.progress {
+            Finished -> declaration.kind_number
+            Working -> {
+                Report::named(
+                    work,
+                    217,
+                    declaration.node,
+                    declaration.word,
+                    " holds itself, so it has no size",
+                )
+
+                0
+            }
+            Waiting -> {
+                work.names.list[number].progress = Working
+                errors = work.messages.errors
+                made = make(work, number)
+                is_whole = work.messages.errors == errors and not holds_broken(work, made)
+
+                kind: u32 = when is_whole {
+                    true -> made
+                    false -> Types::broken
+                }
+
+                work.names.list[number].progress = Finished
+                work.names.list[number].kind_number = kind
+                kind
+            }
+        }
+    } $ {
+        public
+    }
+
+    check_argument(
+        change work: Work::Tables,
+        home: u32,
+        parameter: Tree::Node,
+        given: u32,
+        number: u64,
+    ) = none {
+        kind = read(work, home, parameter.first)
+        entry = work.types.list[kind]
+        value = Wide::from_unsigned(number)
+        is_number = Types::is_number(work.types, kind) and entry.form != ExactForm
+        is_inside = Wide::is_at_most(entry.low, value) and Wide::is_at_most(value, entry.high)
+
+        when is_number and not is_inside {
+            true -> {
+                Report::start(work, 413, given)
+                Report::source(work, given)
+                Report::add(work, " is outside ")
+                TypeNames::add(work, kind)
+                Report::add(work, ", the type of this parameter")
+                Report::finish(work)
+            }
+            false -> none
+        }
+    }
+
+    read_type_argument(
+        change work: Work::Tables,
+        module_number: u32,
+        parameter: Tree::Node,
+        node: u32,
+    ) = u32 {
+        item = work.tree.nodes[node]
+
+        is_measure = when work.names.list[Lookup::find(work, module_number, item.word)].kind {
+            FrameName -> true
+            UnitName -> true
+            _ -> false
+        }
+
+        is_named = item.kind == TypeName and item.count == 0 and is_measure
+
+        when item.kind == UnitNode or is_named {
+            true -> {
+                Markers::refuse_argument(work, parameter, node)
+                Types::broken
+            }
+            false -> read(work, module_number, node)
+        }
+    }
+
+    made_type(
+        change work: Work::Tables,
+        module_number: u32,
+        node: u32,
+        number: u32,
+        arguments: u32,
+    ) = u32 {
+        declaration = work.names.list[number]
+        item = work.tree.nodes[declaration.node]
+        list = work.tree.nodes[arguments]
+
+        when list.count == item.count {
+            true -> none
+            false -> {
+                Report::named(
+                    work,
+                    511,
+                    node,
+                    declaration.word,
+                    " is given the wrong number of type arguments",
+                )
+
+                ret 0
+            }
+        }
+
+        kinds: u32 = length(work.kinds)
+
+        for index in 0..(list.count - 1) {
+            parameter = work.tree.nodes[Tree::child(work.tree, item, index)]
+            given = Tree::child(work.tree, list, index)
+
+            kind = when (parameter.first == 0, parameter.value == 0) {
+                (true, true) -> read_type_argument(work, module_number, parameter, given)
+                (true, false) -> Markers::read_argument(work, module_number, parameter, given)
+                (false, _) -> 0
+            }
+
+            Bounded::append(work.kinds, kind)
+
+            when parameter.first == 0 and kind == 0 and work.messages.errors != 0 {
+                true -> {
+                    Bounded::shorten(work.kinds, kinds)
+
+                    ret 0
+                }
+                false -> none
+            }
+        }
+
+        errors = work.messages.errors
+        mark: u32 = length(work.types.arguments)
+
+        when declaration.word {
+            ^Words::name_pool -> {
+                item_node = Tree::child(work.tree, list, 0)
+                kind = work.kinds[kinds]
+
+                when Buffers::is_buffer(work, kind) or kind == Types::broken {
+                    true -> none
+                    false -> {
+                        Report::simple(
+                            work,
+                            510,
+                            item_node,
+                            "a pool holds dma buffers, whose type is one such as dma [u8; 64]",
+                        )
+
+                        Bounded::shorten(work.kinds, kinds)
+
+                        ret Types::broken
+                    }
+                }
+            }
+            _ -> none
+        }
+
+        for index in 0..(list.count - 1) {
+            parameter = work.tree.nodes[Tree::child(work.tree, item, index)]
+            given = Tree::child(work.tree, list, index)
+
+            argument = when parameter.first {
+                0 -> {
+                    kind = kept(work, given, work.kinds[kinds + index])
+                    Types::Argument { kind = kind, number = 0 }
+                }
+                _ -> {
+                    as_value(work, given)
+                    number_given = read_length(work, module_number, given)
+                    check_argument(work, declaration.module_number, parameter, given, number_given)
+                    Types::Argument { kind = 0, number = number_given }
+                }
+            }
+
+            Bounded::append(work.types.arguments, argument)
+        }
+
+        Bounded::shorten(work.kinds, kinds)
+
+        when work.messages.errors != errors {
+            true -> {
+                Bounded::shorten(work.types.arguments, mark)
+
+                ret Types::broken
+            }
+            false -> none
+        }
+
+        asked = work.asked_type
+
+        when Report::is_own(work, node) {
+            true -> work.asked_type = node
+            false -> none
+        }
+
+        made = type_for(work, number, mark)
+        work.asked_type = asked
+
+        made
+    }
+
+    type_for(change work: Work::Tables, number: u32, mark: u32) = u32 {
+        count = (length(work.types.arguments) - mark) as u32
+
+        key = for index in 0..(count - 1), reduce so_far: u32 = number {
+            argument = work.types.arguments[mark + index]
+            with_kind = Types::pair_number(work.types, so_far, argument.kind)
+            low = Types::pair_number(work.types, with_kind, wrap(argument.number, u32))
+            Types::pair_number(work.types, low, wrap(argument.number >> 32, u32))
+        }
+
+        when Types::find_made(work.types, 7, key, 0) {
+            Some(kind) -> {
+                Bounded::shorten(work.types.arguments, mark)
+
+                ret kind
+            }
+            Nothing -> none
+        }
+
+        declaration = work.names.list[number]
+        item = work.tree.nodes[declaration.node]
+        held: u32 = length(work.bindings)
+
+        when Types::find_made(work.types, 7, key, 1) {
+            Some(_) -> {
+                Report::named(
+                    work,
+                    217,
+                    declaration.node,
+                    declaration.word,
+                    " holds itself, so it has no size",
+                )
+
+                ret Types::broken
+            }
+            Nothing -> none
+        }
+
+        Types::keep_made(work.types, 7, key, 1, 0)
+
+        for index in 0..(count - 1) {
+            parameter = work.tree.nodes[Tree::child(work.tree, item, index)]
+            argument = work.types.arguments[mark + index]
+
+            Bounded::append(
+                work.bindings,
+                Bindings::Binding {
+                    word = parameter.word,
+                    kind = argument.kind,
+                    number = argument.number,
+                    is_number = parameter.first != 0,
+                },
+            )
+        }
+
+        kind = make(work, number)
+        Bounded::shorten(work.bindings, held)
+        work.types.list[kind].arguments = mark
+        work.types.list[kind].argument_count = count
+        Types::keep_made(work.types, 7, key, 0, kind)
+
+        kind
+    } $ {
+        public
+    }
+
+    make(change work: Work::Tables, number: u32) = u32 {
+        declaration = work.names.list[number]
+        item = work.tree.nodes[declaration.node]
+        base = work.tree.nodes[item.first]
+        home = declaration.module_number
+
+        when base.kind == TypeName and item.second == 0 {
+            true -> {
+                named = read(work, home, item.first)
+
+                when work.types.list[named].is_device {
+                    true -> ret named
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        under = when base.kind {
+            RecordBase -> 0
+            LayoutBase -> 0
+            JournalBase -> 0
+            ChoiceBase -> base.second
+            _ -> item.first
+        }
+
+        when under != 0 and read(work, home, under) == Types::broken {
+            true -> ret Types::broken
+            false -> none
+        }
+
+        var entry: Types::Entry = when base.kind {
+            RecordBase -> build_record(work, home, number, base)
+            ChoiceBase -> build_choice(work, home, number, base)
+            LayoutBase -> LayoutReader::make(work, home, number, base)
+            JournalBase -> build_journal(work, home, base)
+            _ -> build_on(work, home, item.first)
+        }
+
+        entry.word = declaration.word
+        entry.node = declaration.node
+        entry.owner = number
+        entry.plain = 0
+        read_rule(work, home, entry, item.second)
+        read_claims(work, home, entry, item.third)
+
+        Types::add(work.types, entry)
+    }
+
+    build_on(change work: Work::Tables, home: u32, node: u32) = Types::Entry {
+        base = read(work, home, node)
+        var entry: Types::Entry = work.types.list[base]
+        entry.base = base
+        entry.rule = 0
+
+        entry
+    }
+
+    read_rule(change work: Work::Tables, home: u32, change entry: Types::Entry, rule: u32) = none {
+        node = work.tree.nodes[rule]
+
+        when rule {
+            0 -> ret
+            _ -> none
+        }
+
+        when node.kind == BinaryNode and node.word == Words::mark_range {
+            true -> {
+                low = Constants::evaluate(work, home, node.first, entry.scale)
+                high = Constants::evaluate(work, home, node.second, entry.scale)
+
+                when (low, high) {
+                    (Some(least), Some(most)) -> {
+                        EndUnits::refuse_other(work, home, entry, node.first)
+                        EndUnits::refuse_other(work, home, entry, node.second)
+                        check_ends(work, entry, node, (least, most))
+                        entry.low = Wide::larger(entry.low, least)
+                        entry.high = Wide::smaller(entry.high, most)
+                    }
+                    _ -> Report::simple(
+                        work,
+                        110,
+                        rule,
+                        "the ends of a rule's range are numbers known at build time",
+                    )
+                }
+            }
+            false -> entry.rule = rule
+        }
+    }
+
+    check_ends(
+        change work: Work::Tables,
+        entry: Types::Entry,
+        rule: Tree::Node,
+        ends: (Wide::Wide, Wide::Wide),
+    ) = none {
+        (least, most) = ends
+        is_outside = Wide::is_less(least, entry.low) or Wide::is_less(entry.high, most)
+
+        when (Wide::is_less(most, least), is_outside) {
+            (true, _) -> Report::simple(
+                work,
+                110,
+                rule.first,
+                "this range starts above its end, so it holds no value",
+            )
+            (false, true) -> {
+                Report::start(work, 501, rule.first)
+                Report::add(work, "the rule ")
+                TypeNames::add_range(work, least, most, entry.scale)
+                Report::add(work, " goes past its type, which goes from ")
+                TypeNames::add_between(work, entry.low, entry.high, entry.scale)
+                Report::finish(work)
+            }
+            (false, false) -> none
+        }
+    }
+
+    read_claims(
+        change work: Work::Tables,
+        home: u32,
+        change entry: Types::Entry,
+        claims: u32,
+    ) = none {
+        block = work.tree.nodes[claims]
+        Claims::inspect_repeats(work, block)
+
+        for index in 0..(block.count - 1) {
+            node = Tree::child(work.tree, block, index)
+            claim = work.tree.nodes[node]
+            argument = Tree::child(work.tree, claim, 0)
+
+            when claim.word {
+                ^Words::word_public -> none
+                ^Words::word_sealed -> entry.is_sealed = true
+                ^Words::word_kept -> entry.is_kept = true
+                ^Words::word_open -> entry.is_open = true
+                ^Words::word_linear -> {
+                    entry.linear = true
+                    entry.is_single = true
+                }
+                ^Words::word_release -> entry.release = work.tree.nodes[argument].word
+                ^Words::word_region -> {
+                    Regions::inspect_claim(work, node)
+                    join_home(work, entry, work.tree.nodes[argument].word, node)
+                }
+                ^Words::word_align -> {
+                    entry.align = max([entry.align, read_align(work, home, argument)])
+                    entry.size = Types::round_up(entry.size, entry.align)
+                }
+                _ -> when Reader::is_claim(work, entry, claim.word) {
+                    true -> none
+                    false -> Report::named(work, 423, node, claim.word, " is no entry for a type")
+                }
+            }
+        }
+    }
+
+    join_home(change work: Work::Tables, change entry: Types::Entry, word: u32, node: u32) = none {
+        when word == 0 or word == entry.region {
+            true -> ret
+            false -> none
+        }
+
+        when entry.region {
+            0 -> entry.region = word
+            _ -> {
+                Report::start(work, 423, node)
+                Report::add(work, "one part of this type lies in ")
+                Report::word(work, entry.region)
+                Report::add(work, " and another in ")
+                Report::word(work, word)
+                Report::finish(work)
+            }
+        }
+    }
+
+    read_align(change work: Work::Tables, home: u32, node: u32) = u64 {
+        align = read_length(work, home, node)
+
+        when align {
+            0 -> none
+            _ -> when align & (align - 1) {
+                0 -> ret align
+                _ -> none
+            }
+        }
+
+        Report::simple(work, 423, node, "align takes a power of two, such as 32")
+
+        1
+    }
+
+    ruled(change work: Work::Tables, home: u32, owner: u32, kind: u32, rule: u32) = u32 {
+        when rule == 0 or kind == Types::broken {
+            true -> ret kind
+            false -> none
+        }
+
+        var entry: Types::Entry = work.types.list[kind]
+        entry.base = kind
+        entry.rule = 0
+        entry.owner = owner
+        entry.plain = 0
+        read_rule(work, home, entry, rule)
+
+        Types::add(work.types, entry)
+    } $ {
+        public
+    }
+
+    build_record(
+        change work: Work::Tables,
+        home: u32,
+        owner: u32,
+        base: Tree::Node,
+    ) = Types::Entry {
+        mark: u32 = length(work.kinds)
+
+        for index in 0..(base.count - 1) {
+            field = work.tree.nodes[Tree::child(work.tree, base, index)]
+            given = kept(work, field.first, read(work, home, field.first))
+            kind = ruled(work, home, owner, given, field.second)
+            Bounded::append(work.kinds, kind)
+        }
+
+        var entry: Types::Entry = Types::empty
+        entry.form = RecordForm
+        entry.members = length(work.types.members)
+        entry.member_count = base.count
+
+        for index in 0..(base.count - 1) {
+            node = Tree::child(work.tree, base, index)
+            word = work.tree.nodes[node].word
+
+            for earlier in 0..(index - 1) {
+                other = work.tree.nodes[Tree::child(work.tree, base, earlier)].word
+
+                when other == word {
+                    true -> Report::named(work, 202, node, word, " is a field already")
+                    false -> none
+                }
+            }
+
+            add_field(work, entry, work.kinds[mark + index], word, node)
+        }
+
+        Bounded::shorten(work.kinds, mark)
+        entry.size = Types::round_up(entry.size, entry.align)
+
+        entry
+    }
+
+    from_bytes(change work: Work::Tables, home: u32, node: u32) = u32 {
+        kind = read(work, home, node)
+        _ = Sealing::may_come_from_bytes(work, home, kind, node)
+
+        when kind {
+            0 -> Types::unsigned_8
+            _ -> kind
+        }
+    } $ {
+        public
+    }
+
+    build_journal(change work: Work::Tables, home: u32, base: Tree::Node) = Types::Entry {
+        mark: u32 = length(work.kinds)
+
+        for index in 0..(base.count - 1) {
+            field = work.tree.nodes[Tree::child(work.tree, base, index)]
+
+            kind = when field.kind == JournalField {
+                true -> from_bytes(work, home, field.first)
+                false -> 0
+            }
+
+            Bounded::append(work.kinds, kind)
+        }
+
+        var entry: Types::Entry = Types::empty
+        entry.form = RecordForm
+        entry.members = length(work.types.members)
+
+        for index in 0..(base.count - 1) {
+            node = Tree::child(work.tree, base, index)
+            field = work.tree.nodes[node]
+
+            when field.kind == JournalField {
+                true -> {
+                    add_field(work, entry, work.kinds[mark + index], field.word, node)
+                    entry.member_count = entry.member_count +% 1
+                }
+                false -> none
+            }
+        }
+
+        Bounded::shorten(work.kinds, mark)
+        entry.size = Types::round_up(entry.size, entry.align)
+
+        entry
+    }
+
+    build_choice(
+        change work: Work::Tables,
+        home: u32,
+        owner: u32,
+        base: Tree::Node,
+    ) = Types::Entry {
+        tag = read(work, home, base.second)
+        first_case = work.tree.nodes[Tree::child(work.tree, base, 0)]
+
+        when first_case.second != 0 and first_case.first == 0 {
+            true -> build_ranges(work, home, work.names.list[owner].node, base, tag)
+            false -> build_tags(work, home, owner, base, tag)
+        }
+    }
+
+    build_ranges(
+        change work: Work::Tables,
+        home: u32,
+        node: u32,
+        base: Tree::Node,
+        tag: u32,
+    ) = Types::Entry {
+        var entry: Types::Entry = work.types.list[tag]
+        entry.base = tag
+        entry.ranged = true
+        read_rule(work, home, entry, base.first)
+        entry.members = length(work.types.members)
+        entry.member_count = base.count
+
+        for index in 0..(base.count - 1) {
+            case_node = Tree::child(work.tree, base, index)
+            item = work.tree.nodes[case_node]
+            var member: Types::Member = Types::empty_member
+            member.word = item.word
+            member.node = case_node
+            member.value = index
+            rule = work.tree.nodes[item.second]
+            low = Constants::evaluate(work, home, rule.first, entry.scale)
+            high = Constants::evaluate(work, home, rule.second, entry.scale)
+
+            when (low, high) {
+                (Some(least), Some(most)) -> {
+                    EndUnits::refuse_other(work, home, entry, rule.first)
+                    EndUnits::refuse_other(work, home, entry, rule.second)
+                    member.low = least
+                    member.high = most
+                }
+                _ -> Report::simple(work, 110, case_node, "every case of this choice is a range")
+            }
+
+            check_overlap(work, entry, member, index)
+            Bounded::append(work.types.members, member)
+        }
+
+        check_cover(work, entry, node)
+
+        entry
+    }
+
+    check_overlap(
+        change work: Work::Tables,
+        entry: Types::Entry,
+        member: Types::Member,
+        count: u32,
+    ) = none {
+        for index in 0..(count - 1) {
+            other = work.types.members[index +% entry.members]
+            apart = Wide::is_less(other.high, member.low) or Wide::is_less(member.high, other.low)
+
+            when apart {
+                true -> none
+                false -> {
+                    Report::start(work, 304, member.node)
+                    Report::add(work, "the cases ")
+                    Report::word(work, other.word)
+                    Report::add(work, " and ")
+                    Report::word(work, member.word)
+                    Report::add(work, " both hold ")
+                    Report::wide(work, Wide::larger(other.low, member.low))
+                    Report::finish(work)
+                }
+            }
+        }
+    }
+
+    gap_end(work: Work::Tables, entry: Types::Entry, first: Wide::Wide) = Wide::Wide {
+        for index in 0..(entry.member_count - 1), reduce end: Wide::Wide = entry.high {
+            member = work.types.members[index +% entry.members]
+            below = Wide::subtract(member.low, Wide::one)
+
+            when Wide::is_less(first, member.low) {
+                true -> Wide::smaller(end, below)
+                false -> end
+            }
+        }
+    }
+
+    check_cover(change work: Work::Tables, entry: Types::Entry, node: u32) = none {
+        _ = for _ in 0..entry.member_count, reduce next: Wide::Wide = entry.low {
+            found = find(
+                0..(entry.member_count - 1),
+                (index) -> holds(work, entry, index as u32, next),
+            )
+
+            when found {
+                Some(index) -> {
+                    member = work.types.members[index +% entry.members]
+
+                    when Wide::is_at_most(entry.high, member.high) {
+                        true -> ret
+                        false -> Wide::add(member.high, Wide::one)
+                    }
+                }
+                Nothing -> {
+                    Report::start(work, 303, node)
+                    Report::add(work, "no case of ")
+                    Report::word(work, work.tree.nodes[node].word)
+                    Report::add(work, " takes ")
+                    TypeNames::add_range(work, next, gap_end(work, entry, next), entry.scale)
+                    Report::finish(work)
+
+                    ret
+                }
+            }
+        }
+    }
+
+    holds(work: Work::Tables, entry: Types::Entry, index: u32, number: Wide::Wide) = bool {
+        member = work.types.members[index +% entry.members]
+
+        Wide::is_at_most(member.low, number) and Wide::is_at_most(number, member.high)
+    }
+
+    build_tags(
+        change work: Work::Tables,
+        home: u32,
+        owner: u32,
+        base: Tree::Node,
+        tag: u32,
+    ) = Types::Entry {
+        mark: u32 = length(work.kinds)
+
+        for index in 0..(base.count - 1) {
+            case_node = Tree::child(work.tree, base, index)
+            item = work.tree.nodes[case_node]
+
+            when item.first == 0 and item.second != 0 {
+                true -> Report::simple(
+                    work,
+                    110,
+                    case_node,
+                    "the first case of this choice is no range, so no case is one",
+                )
+                false -> none
+            }
+
+            kind = when item.first {
+                0 -> 0
+                _ -> {
+                    given = kept(work, item.first, read(work, home, item.first))
+                    ruled(work, home, owner, given, item.second)
+                }
+            }
+
+            Bounded::append(work.kinds, kind)
+        }
+
+        held = work.types.list[tag]
+        var entry: Types::Entry = Types::empty
+        entry.form = ChoiceForm
+        entry.item = tag
+        entry.bits = held.bits
+        entry.members = length(work.types.members)
+        entry.member_count = base.count
+        entry.align = held.align
+        entry.size = held.size
+
+        _ = for index in 0..(base.count - 1), reduce next: u64 = 0 {
+            node = Tree::child(work.tree, base, index)
+            value = case_tag(work, home, node, next)
+            check_tag(work, node, value, tag)
+            add_case(work, entry, node, work.kinds[mark + index], value, index)
+            value +% 1
+        }
+
+        place_values(work, entry, held.size)
+        Bounded::shorten(work.kinds, mark)
+
+        entry
+    }
+
+    case_tag(change work: Work::Tables, home: u32, node: u32, next: u64) = u64 {
+        item = work.tree.nodes[node]
+
+        when item.third {
+            0 -> next
+            _ -> when Constants::evaluate(work, home, item.third, 0) {
+                Some(value) -> Wide::to_bits(value)
+                Nothing -> {
+                    Report::simple(work, 201, node, "a tag is a number known at build time")
+                    next
+                }
+            }
+        }
+    }
+
+    check_tag(change work: Work::Tables, node: u32, value: u64, tag: u32) = none {
+        held = work.types.list[tag]
+
+        number = when held.signed {
+            true -> Wide::from_signed(value)
+            false -> Wide::from_unsigned(value)
+        }
+
+        when Wide::is_at_most(held.low, number) and Wide::is_at_most(number, held.high) {
+            true -> none
+            false -> {
+                Report::start(work, 501, node)
+                Report::add(work, "the tag of ")
+                Report::word(work, work.tree.nodes[node].word)
+                Report::add(work, " is ")
+                Report::wide(work, number)
+                Report::add(work, ", which may not fit in ")
+                TypeNames::add(work, tag)
+                Report::finish(work)
+            }
+        }
+    }
+
+    add_case(
+        change work: Work::Tables,
+        change entry: Types::Entry,
+        node: u32,
+        kind: u32,
+        value: u64,
+        count: u32,
+    ) = none {
+        for index in 0..(count - 1) {
+            when work.types.members[index +% entry.members].value == value {
+                true -> Report::simple(work, 309, node, "another case of this choice has this tag")
+                false -> none
+            }
+        }
+
+        var member: Types::Member = Types::empty_member
+        member.word = work.tree.nodes[node].word
+        member.node = node
+        member.kind = kind
+        member.value = value
+        join_home(work, entry, Types::home_inside(work.types.list[kind]), node)
+        Bounded::append(work.types.members, member)
+    }
+
+    place_values(change work: Work::Tables, change entry: Types::Entry, tag_size: u64) = none {
+        count = entry.member_count
+
+        align = for index in 0..(count - 1), reduce most: u64 = 1 {
+            kind = work.types.members[index +% entry.members].kind
+            max([most, work.types.list[kind].align])
+        }
+
+        size = for index in 0..(count - 1), reduce most: u64 = 0 {
+            kind = work.types.members[index +% entry.members].kind
+            max([most, work.types.list[kind].size])
+        }
+
+        carries = any(
+            0..(count - 1),
+            (index) -> work.types.members[index +% entry.members].kind != 0,
+        )
+
+        offset = Types::round_up(tag_size, align)
+
+        for index in 0..(count - 1) {
+            kind = work.types.members[index +% entry.members].kind
+            work.types.members[index +% entry.members].offset = offset
+            entry.linear = entry.linear or work.types.list[kind].linear
+        }
+
+        entry.scalar = not carries
+
+        when carries {
+            true -> {
+                entry.align = max([entry.align, align])
+                entry.size = Types::round_up(offset +% size, entry.align)
+            }
+            false -> none
+        }
+    }
+}

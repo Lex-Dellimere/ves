@@ -1,0 +1,173 @@
+@module """
+The talk with the broker: MQTT in TLS in TCP.
+"""
+module Talk {
+    use Cable
+    use Crypto::Secrets
+    use MQTT
+    use Net::TCP
+    use Random::Keys
+    use Secret
+    use TLS
+    use TLS::Hello
+    use TLS::Pipe
+
+    @type """
+    tried_at is when the board last opened a stream to the broker.
+    """
+    type Talk: record {
+        stream: TCP::Stream<2048>
+        pipe: Pipe::Pipe<1041, 800>
+        broker: MQTT::Client<256, 8>
+        tried_at: u32
+        has_greeted: bool
+    } $ {
+        public
+    }
+
+    broker_port: u16 = 8883
+
+    @doc """
+    A broker that has taken the stream has to prove itself within this time.
+    """
+    longest_handshake: u32 = 15_000
+
+    begin(change talk: Talk) = none {
+        TCP::clear(talk.stream)
+
+        MQTT::open(talk.broker, 20)
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a stream to the broker once a second as long as there is none, and greets the broker when
+    it has taken the stream.
+    """
+    keep_open(
+        change talk: Talk,
+        change client: TLS::Client,
+        change generator: Keys::Generator,
+        now: u32,
+    ) = none {
+        when (TCP::update_stage(talk.stream, now), talk.has_greeted) {
+            (Closed, _) -> open_stream(talk, generator, now)
+            (Open, false) -> greet(talk, client, generator)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The port and the first number of a stream are random, so nobody can guess them (RFC 6528).
+    """
+    open_stream(change talk: Talk, change generator: Keys::Generator, now: u32) = none {
+        when now -% talk.tried_at >= 1000 {
+            true -> talk.tried_at = now
+            false -> ret
+        }
+
+        var bytes: secret [u8; 6] = map(0..5, (_) -> 0)
+        Keys::fill(generator, bytes)
+        [first, second, third, fourth, fifth, sixth] = declassify(bytes)
+        start = ((first as u32) << 24) | ((second as u32) << 16) | ((third as u32) << 8) | fourth
+        own_port: u16 = 0xC000 | ((fifth as u16) << 8) | sixth
+        talk.has_greeted = false
+
+        TCP::open(talk.stream, Cable::laptop, broker_port, own_port, start, now)
+    }
+
+    greet(change talk: Talk, change client: TLS::Client, change generator: Keys::Generator) = none {
+        wish = Hello::Wish {
+            name = Bounded(),
+            protocol = Bounded(),
+            secret_name = map(Secret::name, (letter) -> letter),
+            most = 1024,
+        }
+
+        var seeds: Secrets::Held<u8, 64> = Secrets::Held { items = map(0..63, (_) -> 0) }
+        Keys::fill(generator, seeds.items)
+        Pipe::clear(talk.pipe)
+        is_written = TLS::open_by_secret(client, seeds, wish, Secret::bytes, talk.pipe.going)
+
+        talk.has_greeted = is_written
+    }
+
+    @function """
+    Carries the bytes of one round between the stream, the client and MQTT.
+    """
+    go_on(change talk: Talk, change client: TLS::Client, now: u32) = none {
+        when TCP::update_stage(talk.stream, now) == Open and talk.has_greeted {
+            true -> none
+            false -> ret
+        }
+
+        _ = TCP::read(talk.stream, talk.pipe.coming)
+        read_news(talk, client, now)
+        send_message(talk, client, now)
+
+        when length(talk.pipe.going) > 0 and TCP::write(talk.stream, talk.pipe.going) {
+            true -> Bounded::clear(talk.pipe.going)
+            false -> none
+        }
+
+        is_late = when client.stage {
+            Open -> MQTT::is_lost(talk.broker, now)
+            _ -> TCP::measure_open_time(talk.stream, now) > longest_handshake
+        }
+
+        when TCP::has_ended(talk.stream) or is_late {
+            true -> TCP::cut(talk.stream)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    read_news(change talk: Talk, change client: TLS::Client, now: u32) = none {
+        for _ in 1..256 {
+            when Pipe::go_on(client, talk.pipe) {
+                NoNews -> ret
+                Opened -> {
+                    Log::info("the broker knows the secret")
+                    _ = MQTT::begin(talk.broker, MQTT::make_card("board"), now)
+                }
+                Arrived -> hear(talk, now)
+                Ended -> TCP::close(talk.stream)
+                Broken -> {
+                    Log::info(
+                        "the talk is broken, and the alert of the broker was {client.refusal}",
+                    )
+
+                    TCP::close(talk.stream)
+                }
+            }
+        }
+    }
+
+    hear(change talk: Talk, now: u32) = none {
+        for byte in talk.pipe.buffer.body {
+            when MQTT::receive(talk.broker, byte, now) {
+                Joined(_) -> Log::info("the broker takes reports")
+                Refused(reason) -> Log::info("the broker refuses, reason {reason}")
+                _ -> none
+            }
+        }
+    }
+
+    @function """
+    Seals the next packet of MQTT. It takes none out before there is room for it in the pipe.
+    """
+    send_message(change talk: Talk, change client: TLS::Client, now: u32) = none {
+        is_ready = client.stage == Open and length(talk.pipe.going) == 0
+        var line: Bounded<u8, 256> = Bounded()
+
+        when is_ready and MQTT::transmit(talk.broker, now, line) {
+            true -> {
+                _ = Pipe::send(client, talk.pipe, line)
+            }
+            false -> none
+        }
+    }
+}

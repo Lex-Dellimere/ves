@@ -1,0 +1,195 @@
+module LSP::Editing::Branching {
+    use Base::Wide
+    use Check::Typing::Types
+    use Kept::Notes
+    use LSP::Protocol::Answers
+    use LSP::Desk
+    use LSP::Looking::Index
+    use LSP::Protocol::Locations
+    use LSP::Looking::Measuring
+    use LSP::Looking::Naming
+    use LSP::Protocol::Page
+    use LSP::Looking::Pointing
+    use Source::Tree
+    use Work
+
+    type Span: record {
+        low: Wide::Wide
+        high: Wide::Wide
+        is_known: bool
+    }
+
+    unknown: Span = Span { low = Wide::zero, high = Wide::zero, is_known = false }
+
+    literal(work: Work::Tables, node: u32) = Span {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NumberNode -> {
+                value = Wide::from_unsigned(item.value)
+                Span { low = value, high = value, is_known = true }
+            }
+            NegateNode -> {
+                inner = work.tree.nodes[item.first]
+                value = Wide::negate(Wide::from_unsigned(inner.value))
+                Span { low = value, high = value, is_known = inner.kind == NumberNode }
+            }
+            _ -> unknown
+        }
+    }
+
+    pattern_range(work: Work::Tables, node: u32, kind: u32) = Span {
+        item = work.tree.nodes[node]
+        entry = work.types.list[kind]
+
+        when item.kind {
+            LiteralPattern -> literal(work, item.first)
+            RangePattern -> {
+                low = literal(work, item.first)
+                high = literal(work, item.second)
+                Span { low = low.low, high = high.high, is_known = low.is_known and high.is_known }
+            }
+            CasePattern -> when Types::find_member(work.types, kind, item.word) {
+                Some(number) -> {
+                    value = Wide::from_unsigned(Types::member(work.types, kind, number).value)
+                    Span { low = value, high = value, is_known = entry.form == ChoiceForm }
+                }
+                Nothing -> unknown
+            }
+            _ -> unknown
+        }
+    }
+
+    add_rows(work: Work::Tables, change index: Index::Table, file: u32, node: u32) = none {
+        item = work.tree.nodes[node]
+        subject = work.notes.list[min([item.first, Notes::most_nodes - 1])]
+        entry = work.types.list[subject.kind]
+        is_whole = entry.form == IntegerForm or (entry.form == ChoiceForm and entry.scalar)
+
+        for at in 0..(item.count - 1) {
+            row = work.tree.nodes[Tree::child(work.tree, item, at)]
+            pattern = work.tree.nodes[row.first]
+            range = pattern_range(work, row.first, subject.kind)
+            below = Wide::is_less(range.high, subject.low)
+            above = Wide::is_less(subject.high, range.low)
+            is_known = is_whole and subject.has_range and range.is_known
+
+            when length(index.rows) < 200_000 {
+                true -> Bounded::append(
+                    index.rows,
+                    Index::Row {
+                        file = file,
+                        when_start = Naming::offset(work, file, item.token),
+                        when_end = Naming::offset_after(work, file, item.last),
+                        start = Naming::offset(work, file, row.token),
+                        pattern_end = Naming::offset_after(work, file, pattern.last),
+                        end = Naming::offset_after(work, file, row.last),
+                        is_dead = is_known and (below or above),
+                        has_test = pattern.kind != AnyPattern and pattern.kind != NamePattern,
+                        low = subject.low,
+                        high = subject.high,
+                    },
+                )
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    answer(change desk: Desk::Table, index: Index::Table, change out: Stdout, params: u32) = none {
+        point = Pointing::find(desk, index, params)
+
+        chosen = when point.has_file and point.is_kept {
+            true -> smallest_when(index, point)
+            false -> length(index.rows)
+        }
+
+        Answers::start_result(desk.page, desk.id)
+
+        when chosen < length(index.rows) {
+            true -> write_rows(desk, index, chosen)
+            false -> Page::word(desk.page, "null")
+        }
+
+        Answers::send(desk.page, out)
+    } $ {
+        public
+    }
+
+    smallest_when(index: Index::Table, point: Pointing::Point) = usize {
+        count = length(index.rows)
+
+        for number in 0..(count - 1), reduce best: usize = count {
+            row = index.rows[number]
+            holds = row.when_start <= point.offset and point.offset <= row.when_end
+
+            is_better = when best < count {
+                true -> {
+                    size = index.rows[best].when_end -| index.rows[best].when_start
+                    row.when_end -| row.when_start < size
+                }
+                false -> true
+            }
+
+            when row.file == point.file and holds and is_better {
+                true -> number
+                false -> best
+            }
+        }
+    }
+
+    write_rows(change desk: Desk::Table, index: Index::Table, chosen: usize) = none {
+        held = index.rows[chosen]
+        Locations::forget(desk.cursor)
+        Page::open_object(desk.page)
+        Page::name(desk.page, "range")
+        write_range(desk, index, held.file, held.when_start, held.when_end)
+        Page::name(desk.page, "rows")
+        Page::open_list(desk.page)
+
+        for number in 0..(length(index.rows) - 1) {
+            row = index.rows[number]
+            is_part = row.file == held.file and row.when_start == held.when_start
+
+            when is_part and row.when_end == held.when_end {
+                true -> write_row(desk, index, row)
+                false -> none
+            }
+        }
+
+        Page::close_list(desk.page)
+        Page::close_object(desk.page)
+    }
+
+    write_row(change desk: Desk::Table, index: Index::Table, row: Index::Row) = none {
+        base = index.files[row.file].start +| row.start
+        Page::open_object(desk.page)
+        Page::name(desk.page, "pattern")
+        Page::letters(desk.page, index.bytes, base, row.pattern_end -| row.start)
+        Page::name(desk.page, "range")
+        write_range(desk, index, row.file, row.start, row.end)
+        Page::name(desk.page, "reached")
+        Page::truth(desk.page, not row.is_dead)
+        Page::name(desk.page, "lowered")
+
+        when row.has_test {
+            true -> Page::sentence(desk.page, "compares")
+            false -> Page::sentence(desk.page, "no test")
+        }
+
+        Page::name(desk.page, "cycles")
+        Measuring::write_unknown(desk.page, "The compiler does not count cycles yet.")
+        Page::close_object(desk.page)
+    }
+
+    write_range(
+        change desk: Desk::Table,
+        index: Index::Table,
+        file: u32,
+        start: u32,
+        end: u32,
+    ) = none {
+        Locations::write_range(desk.page, desk.cursor, index, desk.documents, file, start, end)
+    }
+}

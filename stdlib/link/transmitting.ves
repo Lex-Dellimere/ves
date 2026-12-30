@@ -1,0 +1,222 @@
+@module """
+Which frame of a link goes out next, and when.
+"""
+module Link::Transmitting {
+    use Link
+    use Link::Frame
+    use Link::GreetingBytes
+    use Link::Numbers
+    use Link::Outgoing
+    use Link::Tail
+    use Time
+
+    @doc """
+    A board counts the other one as lost after so many idle times of silence.
+    """
+    silent_times: Time::Span = 3
+
+    transmit(
+        change end: Link::End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        end.heard_at = Time::make_aged(end.heard_at, now)
+
+        when space -| length(line) < room {
+            true -> ret false
+            false -> none
+        }
+
+        repeat_late_messages(end, now)
+
+        when end.talk.stage {
+            Open -> none
+            _ -> ret greet_in_time(end, now, line)
+        }
+
+        must_answer = end.talk.must_answer
+        is_greeting_due = must_answer or has_lost_touch(end, now)
+        is_other_turn = end.was_greeting and has_work(end)
+
+        when is_greeting_due and not is_other_turn {
+            true -> greet(end, now, line, not must_answer)
+            false -> write_due_frame(end, now, line)
+        }
+    } $ {
+        public
+    }
+
+    repeat_late_messages(change end: Link::End<room, kept>, now: Time::Moment) = none {
+        when Outgoing::is_late(end.outgoing, now) {
+            true -> {
+                count = Outgoing::retry(end.outgoing, end.longest)
+                end.counts.resent = end.counts.resent +| count
+            }
+            false -> none
+        }
+    }
+
+    has_work(end: Link::End<room, kept>) = bool {
+        Outgoing::has_next(end.outgoing) or end.has_newest or end.incoming.owes
+    }
+
+    write_due_frame(
+        change end: Link::End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        has_message = Outgoing::has_next(end.outgoing)
+        is_idle = Time::is_over(end.transmitted_at, now, end.idle)
+        is_newest_due = end.has_newest and (end.newest_waits or not has_message)
+
+        when (is_newest_due, has_message, end.incoming.owes or is_idle) {
+            (true, _, _) -> write_newest(end, now, line)
+            (false, true, _) -> write_message(end, now, line)
+            (false, false, true) -> write_receipt(end, now, line)
+            (false, false, false) -> false
+        }
+    }
+
+    find_sleep_time(end: Link::End<room, kept>, now: Time::Moment) = Time::Span {
+        when end.talk.stage {
+            Open -> none
+            _ -> when end.talk.must_answer or not end.was_greeting {
+                true -> ret 0
+                false -> ret Time::count_left(end.transmitted_at, now, end.patience)
+            }
+        }
+
+        when has_work(end) or end.talk.must_answer {
+            true -> ret 0
+            false -> none
+        }
+
+        until_idle = Time::count_left(end.transmitted_at, now, end.idle)
+
+        until_lost = max(
+            [
+                Time::count_left(end.heard_at, now, end.idle *| silent_times),
+                Time::count_left(end.greeted_at, now, end.idle),
+            ],
+        )
+
+        min([until_idle, until_lost, Outgoing::find_time_to_retry(end.outgoing, now)])
+    } $ {
+        public
+    }
+
+    has_lost_touch(end: Link::End<room, kept>, now: Time::Moment) = bool {
+        is_silent = Time::is_over(end.heard_at, now, end.idle *| silent_times)
+
+        is_silent and Time::is_over(end.greeted_at, now, end.idle)
+    }
+
+    greet_in_time(
+        change end: Link::End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        is_time = Time::is_over(end.transmitted_at, now, end.patience)
+
+        when end.talk.must_answer or is_time or not end.was_greeting {
+            true -> greet(end, now, line, true)
+            false -> false
+        }
+    }
+
+    greet(
+        change end: Link::End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+        wants_answer: bool,
+    ) = bool {
+        end.talk.must_answer = false
+        end.was_greeting = true
+        end.greeted_at = now
+        end.transmitted_at = now
+
+        (first, last) = Tail::make_bytes(
+            Tail::Tail { meaning = Greeting, due = 0, again = wants_answer, from_higher = false },
+        )
+
+        greeting = GreetingBytes::write(end.talk, wrap(room, u8))
+        end.talk.claimed = 0
+
+        Frame::write(line, greeting, first, last)
+    }
+
+    @function """
+    The two bytes behind a message. They carry the receipt, so none is owed after them.
+    """
+    make_tail(
+        change end: Link::End<room, kept>,
+        meaning: Tail::Meaning,
+        now: Time::Moment,
+    ) = (Frame::Mark, Frame::Mark) {
+        marks = Tail::make_bytes(
+            Tail::Tail {
+                meaning = meaning,
+                due = end.incoming.due,
+                again = end.incoming.again,
+                from_higher = end.talk.board > end.talk.other_board,
+            },
+        )
+
+        end.incoming.owes = false
+        end.incoming.again = false
+        end.was_greeting = false
+        end.transmitted_at = now
+
+        marks
+    }
+
+    write_message(
+        change end: Link::End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        posted = end.outgoing.posted
+        place = Outgoing::find_place(end.outgoing, posted)
+        number: Numbers::Number = end.outgoing.number +% clamp(posted, Numbers::Number)
+
+        when posted {
+            0 -> end.outgoing.sent_at = now
+            _ -> none
+        }
+
+        end.outgoing.posted = posted +| 1
+        end.newest_waits = true
+        meaning: Tail::Meaning = Sent(number)
+        (first, last) = make_tail(end, meaning, now)
+
+        when place < kept {
+            true -> Frame::write(line, end.outgoing.messages[place], first, last)
+            false -> false
+        }
+    }
+
+    write_newest(
+        change end: Link::End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        end.has_newest = false
+        end.newest_waits = false
+        meaning: Tail::Meaning = Newest
+        (first, last) = make_tail(end, meaning, now)
+
+        Frame::write(line, end.newest, first, last)
+    }
+
+    write_receipt(
+        change end: Link::End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        meaning: Tail::Meaning = Receipt
+        (first, last) = make_tail(end, meaning, now)
+        empty: Bounded<u8, 1> = Bounded()
+
+        Frame::write(line, empty, first, last)
+    }
+}

@@ -1,0 +1,295 @@
+@module """
+Gives addresses to the computers on a cable (RFC 2131, 4.3).
+"""
+module Net::DHCP::Server {
+    use Net::DHCP
+    use Net::DHCP::Leases
+    use Net::Ethernet
+    use Net::IP
+    use Net::UDP
+    use Time
+
+    @type """
+    How many addresses a server can give out.
+    """
+    type Size: usize ? 1..250 $ {
+        public
+    }
+
+    @type """
+    The place of an address in the list.
+    """
+    type Place<count: Size>: usize ? 0..(count - 1) $ {
+        public
+    }
+
+    @type """
+    An address that is given away. A card that had one gets it again, also when its time is over,
+    as long as nobody else needs it. is_blocked says that a stranger was seen with it.
+    """
+    type Lease: record {
+        card: Ethernet::Card
+        is_used: bool
+        is_blocked: bool
+        begun_at: Time::Moment
+        span: Time::Span
+    } $ {
+        public
+    }
+
+    @type """
+    The server gives count addresses from first on, in a network of bits, for span. DHCP::nobody for
+    the router in way_out or the name server in names leaves that one out.
+    """
+    type Server<count: Size>: record {
+        first: IP::Address
+        bits: u8 ? 0..30
+        way_out: IP::Address
+        names: IP::Address
+        span: Time::Span
+        leases: [Lease; count]
+    } $ {
+        public
+    }
+
+    @doc """
+    How long an offer waits for the client to accept it.
+    """
+    offer_span: Time::Span = 60_000
+
+    @function """
+    Forgets all addresses that were given out.
+    """
+    clear(change server: Server<count>) = none {
+        for index in 0..(count - 1) {
+            server.leases[index].is_used = false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives true when answer holds a packet to send. A question counts for nothing when answer has
+    less room than DHCP::packet_size.
+    """
+    receive(
+        change server: Server<count>,
+        change host: IP::Host,
+        packet: [u8; ..1500],
+        message: UDP::Message,
+        now: Time::Moment,
+        change answer: Bounded<u8, room>,
+    ) = bool {
+        when message.to_port == DHCP::server_port and room >= DHCP::packet_size {
+            true -> none
+            false -> ret false
+        }
+
+        question = when DHCP::read(packet, message) {
+            Some(question) -> question
+            Nothing -> ret false
+        }
+
+        when question.is_question and question.relay == DHCP::nobody {
+            true -> none
+            false -> ret false
+        }
+
+        Leases::forget_old(server, now)
+
+        when question.server == DHCP::nobody or question.server == host.address {
+            true -> carry_out(server, host, question, now, answer)
+            false -> {
+                note_other_server(server, question)
+                false
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    A client that accepts the offer of another server needs none here (RFC 2131, 4.3.2).
+    """
+    note_other_server(change server: Server<count>, question: DHCP::Message) = none {
+        when question.kind {
+            ^DHCP::request -> Leases::free_card(server, question.card)
+            _ -> none
+        }
+    }
+
+    carry_out(
+        change server: Server<count>,
+        change host: IP::Host,
+        question: DHCP::Message,
+        now: Time::Moment,
+        change answer: Bounded<u8, room>,
+    ) = bool {
+        when question.kind {
+            ^DHCP::discover -> make_offer(server, host, question, now, answer)
+            ^DHCP::request -> decide(server, host, question, now, answer)
+            ^DHCP::inform -> describe_network(server, host, question, answer)
+            ^DHCP::decline -> {
+                block(server, host, question, now)
+                false
+            }
+            ^DHCP::release -> {
+                take_back(server, host, question)
+                false
+            }
+            _ -> false
+        }
+    }
+
+    describe_own_network(
+        server: Server<count>,
+        host: IP::Host,
+        question: DHCP::Message,
+        kind: u8,
+    ) = DHCP::Message {
+        var told: DHCP::Message = DHCP::begin(kind, false, question.number, question.card)
+        told.server = host.address
+        told.mask = IP::make_mask(server.bits)
+        told.way_out = server.way_out
+        told.names = server.names
+
+        told
+    }
+
+    find_receiver(question: DHCP::Message) = IP::Address {
+        when question.current == DHCP::nobody {
+            true -> IP::everybody
+            false -> question.current
+        }
+    }
+
+    @function """
+    The answer names neither an address nor a time (RFC 2131, 4.3.5).
+    """
+    describe_network(
+        server: Server<count>,
+        change host: IP::Host,
+        question: DHCP::Message,
+        change answer: Bounded<u8, room>,
+    ) = bool {
+        told = describe_own_network(server, host, question, DHCP::agree)
+
+        DHCP::write(host, answer, find_receiver(question), told)
+    }
+
+    make_offer(
+        change server: Server<count>,
+        change host: IP::Host,
+        question: DHCP::Message,
+        now: Time::Moment,
+        change answer: Bounded<u8, room>,
+    ) = bool {
+        place = when Leases::choose(server, host, question, now) {
+            Some(place) -> place
+            Nothing -> ret false
+        }
+
+        lease = server.leases[place]
+
+        when Leases::is_of(lease, question.card) and not Leases::is_free(lease, now) {
+            true -> none
+            false -> server.leases[place] = Leases::make_lease(question.card, now, offer_span)
+        }
+
+        var told: DHCP::Message = describe_own_network(server, host, question, DHCP::offer)
+        told.given = Leases::find_address(server, place)
+        told.seconds = server.span / 1000
+
+        DHCP::write(host, answer, IP::everybody, told)
+    }
+
+    decide(
+        change server: Server<count>,
+        change host: IP::Host,
+        question: DHCP::Message,
+        now: Time::Moment,
+        change answer: Bounded<u8, room>,
+    ) = bool {
+        address = when question.wanted == DHCP::nobody {
+            true -> question.current
+            false -> question.wanted
+        }
+
+        place = when Leases::find_place(server, host, address) {
+            Some(place) -> place
+            Nothing -> ret refuse(host, question, answer)
+        }
+
+        lease = server.leases[place]
+
+        when (Leases::is_of(lease, question.card), Leases::is_free(lease, now)) {
+            (true, _) -> none
+            (false, true) -> Leases::free_card(server, question.card)
+            (false, false) -> ret refuse(host, question, answer)
+        }
+
+        server.leases[place] = Leases::make_lease(question.card, now, server.span)
+        var told: DHCP::Message = describe_own_network(server, host, question, DHCP::agree)
+        told.current = question.current
+        told.given = address
+        told.seconds = server.span / 1000
+
+        DHCP::write(host, answer, find_receiver(question), told)
+    }
+
+    refuse(
+        change host: IP::Host,
+        question: DHCP::Message,
+        change answer: Bounded<u8, room>,
+    ) = bool {
+        var told: DHCP::Message = DHCP::begin(DHCP::refuse, false, question.number, question.card)
+        told.server = host.address
+
+        DHCP::write(host, answer, IP::everybody, told)
+    }
+
+    @function """
+    Gives Nothing when the address is not that of the card.
+    """
+    find_held_place(
+        server: Server<count>,
+        host: IP::Host,
+        card: Ethernet::Card,
+        address: IP::Address,
+    ) = Maybe<Place<count>> {
+        place = when Leases::find_place(server, host, address) {
+            Some(place) -> place
+            Nothing -> ret Nothing
+        }
+
+        when Leases::is_of(server.leases[place], card) {
+            true -> Some(place)
+            false -> Nothing
+        }
+    }
+
+    take_back(change server: Server<count>, host: IP::Host, question: DHCP::Message) = none {
+        when find_held_place(server, host, question.card, question.current) {
+            Some(place) -> server.leases[place].is_used = false
+            Nothing -> none
+        }
+    }
+
+    @function """
+    A client has found a stranger with its address, so nobody gets it for a while.
+    """
+    block(
+        change server: Server<count>,
+        host: IP::Host,
+        question: DHCP::Message,
+        now: Time::Moment,
+    ) = none {
+        when find_held_place(server, host, question.card, question.wanted) {
+            Some(place) -> {
+                server.leases[place] = Leases::make_lease(question.card, now, server.span)
+                server.leases[place].is_blocked = true
+            }
+            Nothing -> none
+        }
+    }
+}

@@ -1,0 +1,986 @@
+module Check::Layouts::Fields {
+    use Base::Wide
+    use Check::Contracts::Causes
+    use Check::Layouts::FieldAccess
+    use Check::Typing::Fitting
+    use Check::Layouts::ListCounts
+    use Check::Layouts::LoosePlaces
+    use Check::Naming::MemberNames
+    use Check::Layouts::OutsideBits
+    use Check::Looping::Places
+    use Check::Layouts::RegisterWrites
+    use Check::Choices::RowGuards
+    use Check::Naming::Scope
+    use Check::Naming::Shadows
+    use Check::Evaluation::Statements
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeNames
+    use Check::Typing::Types
+    use Check::Helps::WaitHelps
+    use Diagnostics::CodeLines
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Prove::Forms
+    use Prove::Solver
+    use Source::Tree
+    use Work
+
+    word_bits: u64 = 32
+
+    is_device(work: Work::Tables, kind: u32) = bool {
+        entry = work.types.list[kind]
+
+        entry.form == LayoutForm and entry.is_device
+    } $ {
+        public
+    }
+
+    as_place(change work: Work::Tables, base: Terms::Term) = Terms::Term {
+        lies_in_memory = base.form == PlaceTerm and not base.device
+
+        when is_device(work, base.kind) and (base.form == ValueTerm or lies_in_memory) {
+            true -> none
+            false -> ret base
+        }
+
+        var place: Terms::Term = base
+
+        when lies_in_memory {
+            true -> place.value = Places::load(work, base)
+            false -> none
+        }
+
+        place.form = PlaceTerm
+        place.offset = 0
+        place.device = true
+
+        place
+    } $ {
+        public
+    }
+
+    find(change work: Work::Tables, node: u32, word: u32, given_base: Terms::Term) = Terms::Term {
+        base = as_place(work, given_base)
+        entry = work.types.list[base.kind]
+
+        when Types::find_member(work.types, base.kind, word) {
+            Some(number) -> {
+                member = Types::member(work.types, base.kind, number)
+                var term: Terms::Term = field_term(work, base, entry, member)
+                term.node = node
+                term
+            }
+            Nothing -> {
+                MemberNames::refuse(work, 201, node, word, base.kind, "field")
+                Terms::broken
+            }
+        }
+    } $ {
+        public
+    }
+
+    field_term(
+        change work: Work::Tables,
+        base: Terms::Term,
+        parent: Types::Entry,
+        member: Types::Member,
+    ) = Terms::Term {
+        held = work.types.list[member.kind]
+        bytes: u64 = member.offset / 8
+        marks: u8 = held.marks | (parent.marks & 3)
+        kind = Types::with_marks(work.types, member.kind, marks)
+
+        when held.form {
+            LayoutForm -> ret LoosePlaces::noted(work, Places::part(base, kind, bytes), base)
+            ArrayForm -> {
+                var list: Terms::Term = Places::part(base, kind, bytes)
+                list.flags = member.flags
+                list.field = member.node
+                list.parent = base.kind
+                list.parent_offset = base.offset
+
+                ret LoosePlaces::noted(work, list, base)
+            }
+            ViewForm -> ret counted_items(work, base, member, kind)
+            _ -> none
+        }
+
+        var field: Terms::Term = base
+        field.form = FieldTerm
+
+        field.kind = when base.device and is_open_choice(work, member) {
+            true -> Types::with_marks(work.types, member.kind, marks | 1)
+            false -> kind
+        }
+
+        field.offset = (base.offset *% 8) +% member.offset
+        field.count = member.width
+        field.flags = member.flags
+        field.field = member.node
+        field.parent = base.kind
+        field.parent_offset = base.offset
+        field.scale = held.scale
+
+        field
+    } $ {
+        public
+        depth 32
+    }
+
+    is_open_choice(work: Work::Tables, member: Types::Member) = bool {
+        held = work.types.list[member.kind]
+
+        when member.width < 32 {
+            true -> none
+            false -> ret held.form == IntegerForm and has_rule(work, held)
+        }
+
+        one: u64 = 1
+        all_values: u64 = one << member.width as Place
+
+        when held.form {
+            ChoiceForm -> held.member_count != all_values
+            IntegerForm -> (not held.signed and
+                (held.rule != 0 or held.low.low != 0 or held.high.low +% 1 < all_values))
+            _ -> false
+        }
+    }
+
+    has_rule(work: Work::Tables, held: Types::Entry) = bool {
+        base = work.types.list[held.base]
+        same_ends = Wide::is_equal(held.low, base.low) and Wide::is_equal(held.high, base.high)
+
+        held.rule != 0 or not same_ends
+    }
+
+    type Place: u32 ? 0..31
+
+    counted_items(
+        change work: Work::Tables,
+        base: Terms::Term,
+        member: Types::Member,
+        kind: u32,
+    ) = Terms::Term {
+        entry = work.types.list[base.kind]
+        items = LoosePlaces::noted(work, Places::part(base, kind, member.offset / 8), base)
+        address = Places::address_of(work, items)
+
+        when ListCounts::find_counter(work, base.kind, member.word) {
+            Some(counter) -> {
+                stored = load(work, field_term(work, base, entry, counter))
+                count = ListCounts::items_in(work, counter, stored, work.types.list[kind].count)
+
+                ret Terms::viewed(kind, address, count, base)
+            }
+            Nothing -> none
+        }
+
+        whole = Builder::number(work, work.types.list[kind].count)
+
+        Terms::viewed(kind, address, whole, base)
+    }
+
+    help_twin(change work: Work::Tables, node: u32, term: Terms::Term, access: u64) = none {
+        entry = work.types.list[term.parent]
+        given = work.tree.nodes[node]
+
+        read = when given.kind == AssignNode {
+            true -> work.tree.nodes[given.first]
+            false -> given
+        }
+
+        place = for index in 0..(entry.member_count - 1), reduce offset: u64 = 0 {
+            when work.types.members[entry.members + index].node == term.field {
+                true -> work.types.members[entry.members + index].offset
+                false -> offset
+            }
+        }
+
+        for index in 0..(entry.member_count - 1) {
+            other = work.types.members[entry.members + index]
+            is_twin = other.offset == place and other.node != term.field
+
+            when is_twin and (other.flags & access) != 0 {
+                true -> {
+                    Report::end_title(work)
+                    Report::add(work, "help: ")
+                    Report::word(work, other.word)
+
+                    when access {
+                        ^Tree::field_write -> Report::add(work, " is written at the same place")
+                        _ -> Report::add(work, " is read at the same place")
+                    }
+
+                    Helps::next_line(work, 0)
+
+                    when read.kind == FieldNode {
+                        true -> {
+                            Report::source(work, read.first)
+                            Report::add(work, ".")
+                        }
+                        false -> none
+                    }
+
+                    Report::word(work, other.word)
+
+                    when given.kind == AssignNode {
+                        true -> {
+                            Report::add(work, " = ")
+                            CodeLines::add(work, given.second, 0)
+                        }
+                        false -> none
+                    }
+
+                    Helps::close(work)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    name_field(change work: Work::Tables, term: Terms::Term) = none {
+        Report::word(work, work.tree.nodes[term.field].word)
+    }
+
+    load(change work: Work::Tables, term: Terms::Term) = u32 {
+        when term.device and work.making.rule_depth > 0 {
+            true -> ret Shadows::read(work, term)
+            false -> none
+        }
+
+        node = work.building.node
+
+        when FieldAccess::is_write_only(term.flags) {
+            true -> {
+                Report::start(work, 908, node)
+                name_field(work, term)
+                Report::add(work, " can only be written, so nothing reads it back")
+                help_twin(work, node, term, Tree::field_read)
+                Report::finish(work)
+            }
+            false -> none
+        }
+
+        when term.device {
+            true -> load_register(work, term, node)
+            false -> load_bytes(work, term)
+        }
+    } $ {
+        public
+        depth 32
+    }
+
+    check_item(change work: Work::Tables, place: Terms::Term, writes: bool) = none {
+        when place.device and place.field != 0 and work.making.rule_depth == 0 {
+            true -> none
+            false -> ret
+        }
+
+        node = work.building.node
+
+        is_wrong = when writes {
+            true -> FieldAccess::is_read_only(place.flags)
+            false -> FieldAccess::is_write_only(place.flags)
+        }
+
+        when (is_wrong, writes) {
+            (true, true) -> {
+                Report::start(work, 907, node)
+                name_field(work, place)
+                Report::add(work, " can only be read")
+                help_twin(work, node, place, Tree::field_write)
+                Report::finish(work)
+            }
+            (true, false) -> {
+                Report::start(work, 908, node)
+                name_field(work, place)
+                Report::add(work, " can only be written, so nothing reads it back")
+                help_twin(work, node, place, Tree::field_read)
+                Report::finish(work)
+            }
+            (false, true) -> none
+            (false, false) -> {
+                waits_on = Tree::child(work.tree, work.tree.nodes[place.field], 2)
+
+                when waits_on {
+                    0 -> none
+                    _ -> keep_waiting(work, place, node, waits_on)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    load_register(change work: Work::Tables, term: Terms::Term, node: u32) = u32 {
+        clears = (term.flags & Tree::field_consume) != 0
+
+        when clears and not term.changes {
+            true -> {
+                Report::start(work, 911, node)
+                Report::add(work, "reading ")
+                name_field(work, term)
+                Report::add(work, " changes the device, so take the device as change")
+                Report::end_title(work)
+                Statements::help_device(work, node)
+                Report::finish(work)
+            }
+            false -> none
+        }
+
+        when clears {
+            true -> {
+                _ = RowGuards::refuses_change(work, node, term)
+            }
+            false -> none
+        }
+
+        waits_on = Tree::child(work.tree, work.tree.nodes[term.field], 2)
+
+        when waits_on {
+            0 -> none
+            _ -> keep_waiting(work, term, node, waits_on)
+        }
+
+        cleared = flag_beside(work, term, Tree::field_consume)
+
+        when not clears and cleared != 0 {
+            true -> warn_of_clearing(work, node, cleared)
+            false -> none
+        }
+
+        word = load_word(work, term)
+        value = cut_field(work, term, word, term.offset % word_bits)
+
+        when term.count {
+            1 -> Shadows::note_flag(work, term, value)
+            _ -> none
+        }
+
+        value
+    }
+
+    warn_of_clearing(change work: Work::Tables, node: u32, cleared: u32) = none {
+        quiet = work.messages.quiet
+        read = work.tree.nodes[node]
+        holder = work.tree.nodes[read.first]
+        Report::start(work, 903, node)
+        Report::add(work, "this read clears ")
+
+        when read.kind == FieldNode and holder.kind == FieldNode {
+            true -> {
+                Report::word(work, holder.word)
+                Report::add(work, ".")
+            }
+            false -> none
+        }
+
+        Report::word(work, work.tree.nodes[cleared].word)
+        Report::add(work, " and never uses it")
+        Report::finish_warning(work)
+        work.messages.quiet = quiet
+    }
+
+    word_place(work: Work::Tables, term: Terms::Term) = Terms::Term {
+        var place: Terms::Term = term
+        place.form = PlaceTerm
+        place.kind = Types::unsigned_32
+        place.offset = term.offset / word_bits *% 4
+        place.root = 0
+        place.field = 0
+        place.flags = 0
+        place.device = true
+
+        place
+    } $ {
+        public
+    }
+
+    load_word(change work: Work::Tables, term: Terms::Term) = u32 {
+        Places::load(work, word_place(work, term))
+    }
+
+    cut_field(change work: Work::Tables, term: Terms::Term, word: u32, bit: u64) = u32 {
+        all = Wide::subtract(Wide::power_of_two(term.count), Wide::one)
+        by = Builder::number(work, bit)
+        top = Wide::divide_down(Builder::high(work, word), Wide::power_of_two(wrap(bit, u32)))
+        moved = Builder::binary(work, ShiftRight, word, by, Wide::zero, top)
+        mask = Builder::constant(work, all)
+
+        cut = when Wide::is_at_most(top, all) {
+            true -> moved
+            false -> Builder::binary(work, AndBits, moved, mask, Wide::zero, all)
+        }
+
+        kept = Places::kept_secret(work, term.kind, cut)
+        entry = work.types.list[term.kind]
+
+        when term.device {
+            true -> {
+                raw = when entry.signed {
+                    true -> with_sign(work, kept, term.count)
+                    false -> kept
+                }
+
+                ret OutsideBits::number(work, raw, term.kind, 412)
+            }
+            false -> none
+        }
+
+        when entry.signed {
+            true -> with_sign(work, kept, term.count)
+            false -> {
+                (low, high) = Places::range_of(work, term.kind)
+                Builder::narrowed(work, kept, low, high)
+            }
+        }
+    }
+
+    with_sign(change work: Work::Tables, value: u32, width: u32) = u32 {
+        half = Wide::power_of_two(width -% 1)
+        sign = Builder::constant(work, half)
+        most = Wide::subtract(Wide::add(half, half), Wide::one)
+        turned = Builder::binary(work, XorBits, value, sign, Wide::zero, most)
+        top = Wide::subtract(half, Wide::one)
+
+        Builder::binary(work, Subtract, turned, sign, Wide::negate(half), top)
+    }
+
+    has_waited(change work: Work::Tables, term: Terms::Term, waits_on: u32) = bool {
+        waited = work.tree.nodes[waits_on]
+
+        when waited.kind == BinaryNode {
+            true -> {
+                first = has_waited(work, term, waited.first)
+
+                ret first or has_waited(work, term, waited.second)
+            }
+            false -> none
+        }
+
+        is_low = waited.kind == NotNode
+
+        path = when is_low {
+            true -> waited.first
+            false -> waits_on
+        }
+
+        (bit, _) = flag_place(work, term, path)
+
+        address = when term.layout_address {
+            0 -> term.value
+            _ -> term.layout_address
+        }
+
+        key = Shadows::key_of(work, address)
+        is_cleared = (term.flags & Tree::field_consume) != 0
+
+        for back in 1..length(work.flag_reads) {
+            index = (length(work.flag_reads) - back) as u32
+            flag = work.flag_reads[index]
+            is_over = not is_cleared and flag.is_written
+            same = flag.key == key and flag.bit == bit and flag.value != 0 and not is_over
+
+            when same and holds(work, flag.value, not is_low) {
+                true -> {
+                    work.flag_reads[index].used = term.node
+
+                    when is_cleared {
+                        true -> Shadows::forget_flags(work, key)
+                        false -> none
+                    }
+
+                    ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 512
+    }
+
+    first_flag(work: Work::Tables, waits_on: u32) = u32 {
+        waited = work.tree.nodes[waits_on]
+
+        when waited.kind == BinaryNode {
+            true -> first_flag(work, waited.first)
+            false -> waits_on
+        }
+    } $ {
+        depth 512
+    }
+
+    keep_waiting(change work: Work::Tables, term: Terms::Term, node: u32, waits_on: u32) = none {
+        when has_waited(work, term, waits_on) {
+            true -> ret
+            false -> none
+        }
+
+        read = work.tree.nodes[node]
+        flag = first_flag(work, waits_on)
+        is_low = work.tree.nodes[flag].kind == NotNode
+
+        path = when is_low {
+            true -> work.tree.nodes[flag].first
+            false -> flag
+        }
+
+        Report::start(work, 901, node)
+
+        when read.kind == FieldNode {
+            true -> Report::source(work, node)
+            false -> name_field(work, term)
+        }
+
+        say_missing_wait(work, term, path, waits_on)
+        Report::end_title(work)
+
+        WaitHelps::help_wait(
+            work,
+            node,
+            WaitHelps::Flag { path = path, is_low = is_low, kind = term.kind },
+        )
+
+        Report::finish(work)
+    }
+
+    say_missing_wait(
+        change work: Work::Tables,
+        term: Terms::Term,
+        path: u32,
+        waits_on: u32,
+    ) = none {
+        when is_wait_over(work, term, path) {
+            true -> {
+                Report::add(work, " is read after a write to the device, which ends the wait on ")
+                Report::source(work, waits_on)
+            }
+            false -> {
+                Report::add(work, " is read before a wait on ")
+                Report::source(work, waits_on)
+            }
+        }
+    }
+
+    is_wait_over(change work: Work::Tables, term: Terms::Term, path: u32) = bool {
+        (bit, _) = flag_place(work, term, path)
+
+        address = when term.layout_address {
+            0 -> term.value
+            _ -> term.layout_address
+        }
+
+        key = Shadows::key_of(work, address)
+
+        any(work.flag_reads, (flag) -> flag.key == key and flag.bit == bit and flag.is_written)
+    }
+
+    holds(change work: Work::Tables, value: u32, is_high: bool) = bool {
+        parts: u32 = length(work.forms.parts)
+
+        limit = when is_high {
+            true -> Wide::one
+            false -> Wide::zero
+        }
+
+        form = Forms::bound(work, value, limit, is_high)
+        answer = Solver::holds(work, form)
+        Bounded::shorten(work.forms.parts, parts)
+
+        answer
+    }
+
+    flag_place(change work: Work::Tables, term: Terms::Term, path: u32) = (u64, u32) {
+        flag = path_field(work, term, path)
+
+        (flag.offset, flag.count)
+    }
+
+    path_field(change work: Work::Tables, term: Terms::Term, path: u32) = Terms::Term {
+        item = work.tree.nodes[path]
+        var whole: Terms::Term = term
+        whole.form = PlaceTerm
+        whole.kind = term.parent
+        whole.offset = term.parent_offset
+
+        base = when item.kind {
+            FieldNode -> path_field(work, term, item.first)
+            _ -> whole
+        }
+
+        find(work, path, item.word, base)
+    } $ {
+        depth 512
+    }
+
+    word_has(work: Work::Tables, term: Terms::Term, flag: u64) = bool {
+        flag_beside(work, term, flag) != 0
+    }
+
+    flag_beside(work: Work::Tables, term: Terms::Term, flag: u64) = u32 {
+        entry = work.types.list[term.parent]
+        word: u64 = term.offset / word_bits
+
+        for index in 0..(entry.member_count - 1) {
+            other = Types::member(work.types, term.parent, index)
+            place = (term.parent_offset *% 8) +% other.offset
+            same_word = place / word_bits == word and other.node != term.field
+
+            when same_word and (other.flags & flag) != 0 {
+                true -> ret other.node
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    takes(change work: Work::Tables, term: Terms::Term, value: u32) = bool {
+        node = work.building.node
+
+        when FieldAccess::is_read_only(term.flags) {
+            true -> {
+                Report::start(work, 907, node)
+                name_field(work, term)
+                Report::add(work, " can only be read")
+                help_twin(work, node, term, Tree::field_write)
+                Report::finish(work)
+
+                ret false
+            }
+            false -> none
+        }
+
+        fits_field(work, term, value) and fits_list(work, term, value)
+    } $ {
+        public
+    }
+
+    store(change work: Work::Tables, term: Terms::Term, value: u32) = none {
+        node = work.building.node
+        _ = takes(work, term, value) or ret
+
+        when term.device {
+            true -> store_register(work, term, value, node)
+            false -> store_bytes(work, term, without_sign(work, term, value))
+        }
+    } $ {
+        public
+        depth 32
+    }
+
+    counter_in(work: Work::Tables, term: Terms::Term) = Maybe<Types::Member> {
+        for index in 0..(work.types.list[term.parent].member_count - 1) {
+            member = Types::member(work.types, term.parent, index)
+
+            when member.node == term.field and ListCounts::counted_word(work, member) != 0 {
+                true -> ret Some(member)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    fits_list(change work: Work::Tables, term: Terms::Term, value: u32) = bool {
+        counter = when counter_in(work, term) {
+            Some(counter) -> counter
+            Nothing -> ret true
+        }
+
+        list = when ListCounts::find_list(work, term.parent, counter) {
+            Some(list) -> list
+            Nothing -> ret true
+        }
+
+        room = work.types.list[list.kind].count
+        (low, high) = ListCounts::ends_for(counter, room)
+        _ = not Fitting::lies_in(work, value, low, high) or ret true
+        Report::start(work, 501, work.building.node)
+        name_field(work, term)
+        Report::add(work, " may count more items than ")
+        Report::word(work, list.word)
+        Report::add(work, " has room for")
+        Report::end_title(work)
+        Report::add(work, "There is room for ")
+        Report::number(work, room)
+
+        when ListCounts::is_plain(counter) {
+            true -> none
+            false -> {
+                Report::add(work, ", so the field takes anything from ")
+                TypeNames::add_between(work, low, high, 0)
+            }
+        }
+
+        Report::add(work, ", and what goes there")
+        Causes::add_reach(work, value, 0)
+        Report::add(work, ".\n")
+        Report::finish(work)
+
+        false
+    }
+
+    fits_field(change work: Work::Tables, term: Terms::Term, value: u32) = bool {
+        half = Wide::power_of_two(term.count -| 1)
+        whole = Wide::power_of_two(term.count)
+
+        (low, high) = when work.types.list[term.kind].signed {
+            true -> (Wide::negate(half), Wide::subtract(half, Wide::one))
+            false -> (Wide::zero, Wide::subtract(whole, Wide::one))
+        }
+
+        when Fitting::lies_in(work, value, low, high) {
+            true -> ret true
+            false -> none
+        }
+
+        Report::start(work, 501, work.building.node)
+        Report::add(work, "this may not fit in the field ")
+        name_field(work, term)
+        Report::end_title(work)
+        name_field(work, term)
+        Report::add(work, " has ")
+        Report::number(work, term.count)
+        Report::add(work, " bits, for anything from ")
+        TypeNames::add_between(work, low, high, 0)
+        Report::add(work, ", and what goes there")
+        Causes::add_reach(work, value, 0)
+        Report::add(work, ".\n")
+        Report::finish(work)
+
+        false
+    }
+
+    without_sign(change work: Work::Tables, term: Terms::Term, value: u32) = u32 {
+        mask = Wide::subtract(Wide::power_of_two(term.count), Wide::one)
+
+        when Builder::low(work, value).negative {
+            true -> {
+                limited = Builder::constant(work, mask)
+                Builder::binary(work, AndBits, value, limited, Wide::zero, mask)
+            }
+            false -> value
+        }
+    }
+
+    placed_bits(change work: Work::Tables, term: Terms::Term, value: u32) = u32 {
+        bit: u64 = term.offset % word_bits
+        full = Wide::subtract(Wide::power_of_two(32), Wide::one)
+        by = Builder::number(work, bit)
+        bits = without_sign(work, term, value)
+        top = Wide::multiply(Builder::high(work, bits), Wide::power_of_two(wrap(bit, u32)))
+
+        Builder::binary(work, ShiftLeft, bits, by, Wide::zero, Wide::smaller(top, full))
+    } $ {
+        public
+    }
+
+    store_register(change work: Work::Tables, term: Terms::Term, value: u32, node: u32) = none {
+        placed = placed_bits(work, term, value)
+        beside = RegisterWrites::find(work, term)
+
+        whole = when beside.needs_old and term.count < 32 {
+            true -> join_old(work, term, placed, beside, node)
+            false -> with_ones(work, placed, RegisterWrites::ones_beside(term, beside))
+        }
+
+        Places::store(work, word_place(work, term), whole)
+
+        when FieldAccess::is_flag(term.flags) {
+            true -> Shadows::lose(work, term)
+            false -> Shadows::write(work, term, value)
+        }
+    }
+
+    with_ones(change work: Work::Tables, value: u32, ones: u64) = u32 {
+        when ones {
+            0 -> value
+            _ -> {
+                full = Wide::subtract(Wide::power_of_two(32), Wide::one)
+                Builder::binary(work, OrBits, value, Builder::number(work, ones), Wide::zero, full)
+            }
+        }
+    }
+
+    join_old(
+        change work: Work::Tables,
+        term: Terms::Term,
+        placed: u32,
+        beside: RegisterWrites::Beside,
+        node: u32,
+    ) = u32 {
+        when word_has(work, term, Tree::field_consume) {
+            true -> {
+                Report::start(work, 914, node)
+                name_field(work, term)
+                Report::add(work, " shares its register with a flag that a read clears")
+                Report::finish(work)
+            }
+            false -> none
+        }
+
+        old = load_word(work, term)
+        rest_mask = Builder::number(work, beside.kept)
+
+        rest = Builder::binary(
+            work,
+            AndBits,
+            old,
+            rest_mask,
+            Wide::zero,
+            Wide::from_unsigned(beside.kept),
+        )
+
+        full = Wide::subtract(Wide::power_of_two(32), Wide::one)
+        whole = Builder::binary(work, OrBits, rest, placed, Wide::zero, full)
+
+        with_ones(work, whole, beside.ones)
+    }
+
+    byte_place(term: Terms::Term, distance: u64) = Terms::Term {
+        var place: Terms::Term = term
+        place.form = PlaceTerm
+        place.kind = Types::unsigned_8
+        place.offset = distance
+        place.field = 0
+        place.flags = 0
+
+        place
+    }
+
+    is_plain(work: Work::Tables, term: Terms::Term) = bool {
+        bytes: u64 = term.count / 8
+        whole = term.offset % 8 == 0 and term.count % 8 == 0
+        sized = bytes == 1 or bytes == 2 or bytes == 4 or bytes == 8
+        aligned = whole and sized and (term.offset / 8) % max([bytes, 1]) == 0
+        turned = (term.flags & Tree::field_big) != 0 and bytes > 1
+
+        is_even = bytes == 1 or not LoosePlaces::is_loose(work, term.value)
+
+        aligned and not turned and is_even and work.types.list[term.parent].align >= bytes
+    }
+
+    plain_kind(term: Terms::Term) = u32 {
+        when term.count {
+            8 -> Types::unsigned_8
+            16 -> Types::unsigned_16
+            32 -> Types::unsigned_32
+            _ -> Types::unsigned_64
+        }
+    }
+
+    load_bytes(change work: Work::Tables, term: Terms::Term) = u32 {
+        when is_plain(work, term) {
+            true -> {
+                var place: Terms::Term = byte_place(term, term.offset / 8)
+                place.kind = plain_kind(term)
+                word = Places::load(work, place)
+
+                ret cut_field(work, term, word, 0)
+            }
+            false -> none
+        }
+
+        first: u64 = term.offset / 8
+        last: u64 = (term.offset +% term.count -% 1) / 8
+        is_big = (term.flags & Tree::field_big) != 0
+        nothing = Builder::number(work, 0)
+
+        whole = for index in first..last, reduce so_far: u32 = nothing {
+            byte = Places::load(work, byte_place(term, index))
+
+            shift = when is_big {
+                true -> (last -% index) *% 8
+                false -> (index -% first) *% 8
+            }
+
+            join_byte(work, so_far, byte, shift)
+        }
+
+        cut_field(work, term, whole, term.offset % 8)
+    }
+
+    join_byte(change work: Work::Tables, so_far: u32, byte: u32, shift: u64) = u32 {
+        by = Builder::number(work, shift)
+        most = Wide::multiply(Wide::from_unsigned(255), Wide::power_of_two(wrap(shift, u32)))
+        placed = Builder::binary(work, ShiftLeft, byte, by, Wide::zero, most)
+        end = Wide::add(Builder::high(work, so_far), most)
+
+        Builder::binary(work, OrBits, so_far, placed, Wide::zero, end)
+    }
+
+    store_bytes(change work: Work::Tables, term: Terms::Term, value: u32) = none {
+        when is_plain(work, term) {
+            true -> {
+                var place: Terms::Term = byte_place(term, term.offset / 8)
+                place.kind = plain_kind(term)
+                Places::store(work, place, value)
+
+                ret
+            }
+            false -> none
+        }
+
+        first: u64 = term.offset / 8
+        last: u64 = (term.offset +% term.count -% 1) / 8
+        is_big = (term.flags & Tree::field_big) != 0
+
+        when term.offset % 8 == 0 and term.count % 8 == 0 {
+            true -> for index in first..last {
+                shift = when is_big {
+                    true -> (last -% index) *% 8
+                    false -> (index -% first) *% 8
+                }
+
+                byte = byte_of(work, value, shift)
+                Places::store(work, byte_place(term, index), byte)
+            }
+            false -> store_bits(work, term, value, first)
+        }
+    }
+
+    byte_of(change work: Work::Tables, value: u32, shift: u64) = u32 {
+        full = Wide::subtract(Wide::power_of_two(64), Wide::one)
+        by = Builder::number(work, shift)
+        moved = Builder::binary(work, ShiftRight, value, by, Wide::zero, full)
+        mask = Builder::number(work, 255)
+
+        Builder::binary(work, AndBits, moved, mask, Wide::zero, Wide::from_unsigned(255))
+    }
+
+    store_bits(change work: Work::Tables, term: Terms::Term, value: u32, first: u64) = none {
+        bit: u64 = term.offset % 8
+
+        when bit +% term.count > 8 {
+            true -> {
+                Report::simple(
+                    work,
+                    910,
+                    work.building.node,
+                    "a field of a packet that crosses a byte starts and ends at whole bytes",
+                )
+
+                ret
+            }
+            false -> none
+        }
+
+        place = byte_place(term, first)
+        old = Places::load(work, place)
+        kept: u64 = 0xFF ^ (RegisterWrites::bit_mask(bit, term.count) & 0xFF)
+        mask = Builder::number(work, kept)
+        rest = Builder::binary(work, AndBits, old, mask, Wide::zero, Wide::from_unsigned(kept))
+        by = Builder::number(work, bit)
+        top = Wide::from_unsigned(255)
+        placed = Builder::binary(work, ShiftLeft, value, by, Wide::zero, top)
+        whole = Builder::binary(work, OrBits, rest, placed, Wide::zero, top)
+        Places::store(work, place, whole)
+    }
+}

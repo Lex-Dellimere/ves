@@ -1,0 +1,417 @@
+@module """
+Turns an unknown motor slowly there and back and measures it: the resistance of a winding, its pairs
+of poles, and how the encoder sits. The shaft has to be free, and turns twice at most.
+"""
+module Motor::Survey {
+    use Math::Fixed32
+    use Math::Turn
+    use Motor::Bridge
+    use Motor::Drive
+    use Motor::Field
+    use Motor::Guard
+    use Motor::Plate
+    use Motor::Rotor
+
+    @type """
+    What a survey has measured, for the settings of a drive.
+    """
+    type Found: record {
+        resistance: Plate::Resistance
+        pole_pairs: Plate::PolePairs
+        mounting: Rotor::Mounting
+    } $ {
+        public
+    }
+
+    @doc """
+    What a survey has found before it begins.
+    """
+    nothing_found: Found = Found {
+        resistance = 1.0,
+        pole_pairs = 1,
+        mounting = Rotor::Mounting { offset = 0, is_reversed = false },
+    } $ {
+        public
+    }
+
+    @type """
+    NoCurrent stands for a loose wire or a bridge that is off, WrongSensor for a second current
+    sensor that does not fit the first, NotTurning for a shaft that is held or an encoder that sits
+    loose, and NotFree for a belt or a load on the shaft, or an encoder that loses counts.
+    """
+    type Trouble: choice -> u8 {
+        NoCurrent
+        WrongSensor
+        NotTurning
+        NotFree
+        Refused: Guard::Reason
+    } $ {
+        public
+    }
+
+    @type """
+    What the survey has brought so far: nothing yet, the numbers of the motor, or what went wrong.
+    """
+    type Outcome: choice -> u8 {
+        Waiting
+        Measured: Found
+        Failed: Trouble
+    } $ {
+        public
+    }
+
+    type Stage: choice -> u8 {
+        Pressing
+        Holding
+        Turning
+        Settling
+        Returning
+        Resting
+        Easing
+        Ended
+    }
+
+    @type """
+    The field presses along its own angle with voltage until current flows. moved adds up what the
+    encoder has turned, and step counts the steps of the stage. reason is why the motor has no
+    power.
+    """
+    type Survey: record {
+        guard: Guard::Guard
+        current: Field::Current
+        steps_of_second: u32
+        stage: Stage
+        step: u32
+        voltage: Field::Voltage
+        field: Turn::Turn16
+        last: Turn::Turn16
+        moved: i32
+        sum: i64
+        second_sum: i64
+        there: Turn::Turn16
+        found: Found
+        outcome: Outcome
+        reason: Maybe<Guard::Reason>
+    } $ {
+        public
+    }
+
+    @doc """
+    So many electric turns let the shaft of a motor with one pair of poles turn twice.
+    """
+    turns: u32 = 2
+
+    @doc """
+    How far the turn of the shaft may be off, as an electric angle: 11 degrees of the 720.
+    """
+    most_missing: i32 = 2000
+
+    @doc """
+    Friction bends the angle there and back in different ways, by 30 degrees at most.
+    """
+    most_friction: i32 = 5461
+
+    @doc """
+    A load bends it more when the current is halved. A free shaft moves by less than 6 degrees.
+    """
+    most_bending: i32 = 1092
+
+    @function """
+    current is what the windings get, such as a third of what they bear for long.
+    """
+    make_survey(limits: Guard::Limits, current: Field::Current, period: Drive::Period) = Survey {
+        Survey {
+            guard = Guard::make_guard(limits),
+            current = current,
+            steps_of_second = 1_000_000_000 / period,
+            stage = Pressing,
+            step = 0,
+            voltage = 0.0,
+            field = 0,
+            last = 0,
+            moved = 0,
+            sum = 0,
+            second_sum = 0,
+            there = 0,
+            found = nothing_found,
+            reason = Some(SwitchWasOn),
+            outcome = Waiting,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Call it once in each period of the PWM until outcome is no longer Waiting. It takes about six
+    seconds. is_wanted has to be false first and then true, as for a drive.
+    """
+    step(
+        change survey: Survey,
+        measured: Drive::Measured,
+        is_wanted: bool,
+    ) = Maybe<[Bridge::Share; 3]> {
+        checks = Guard::Checks {
+            is_wanted = is_wanted and survey.stage != Ended,
+            has_angle = when measured.angle {
+                Some(_) -> true
+                Nothing -> false
+            },
+            is_sound = true,
+            held = 0,
+            currents = measured.currents,
+            supply = measured.supply,
+        }
+
+        when Guard::look(survey.guard, checks) {
+            MayDrive(permission) -> {
+                survey.reason = Nothing
+                go_on(survey, measured)
+                pressed = Field::Pair { along = survey.voltage, across = 0.0 }
+                voltages = Field::turn_to_windings(pressed, survey.field)
+
+                Some(Bridge::find_shares(permission, voltages, measured.supply))
+            }
+            MustRest(reason) -> {
+                survey.reason = Some(reason)
+
+                when reason {
+                    SwitchedOff -> none
+                    SwitchWasOn -> none
+                    _ -> fail(survey, Refused(reason))
+                }
+
+                Nothing
+            }
+        }
+    } $ {
+        public
+    }
+
+    fail(change survey: Survey, trouble: Trouble) = none {
+        when survey.stage {
+            Ended -> none
+            _ -> {
+                survey.outcome = Failed(trouble)
+                survey.stage = Ended
+            }
+        }
+    }
+
+    begin(change survey: Survey, stage: Stage) = none {
+        survey.stage = stage
+        survey.step = 0
+    }
+
+    go_on(change survey: Survey, measured: Drive::Measured) = none {
+        angle = when measured.angle {
+            Some(angle) -> angle
+            Nothing -> survey.last
+        }
+
+        turned: i16 = wrap(angle -% survey.last, i16)
+        survey.last = angle
+        survey.step = survey.step +| 1
+        along = Field::turn_to_rotor(measured.currents, survey.field).along
+
+        when survey.stage {
+            Pressing -> press(survey, along, measured.supply)
+            Holding -> hold(survey, along, measured.currents[1])
+            Turning -> turn(survey, turned)
+            Settling -> settle(survey, turned)
+            Returning -> turn_back(survey, turned)
+            Resting -> rest(survey, turned)
+            Easing -> ease(survey)
+            Ended -> none
+        }
+    }
+
+    @function """
+    Raises the voltage by a volt in a quarter of a second until the current is there.
+    """
+    press(change survey: Survey, along: Field::Level, supply: Field::Voltage) = none {
+        when along >= survey.current {
+            true -> {
+                begin(survey, Holding)
+
+                ret
+            }
+            false -> none
+        }
+
+        volt: u64 = survey.steps_of_second / 4
+        raised: fixed32 = bits(clamp(survey.step as u64 * 65_536 / max([volt, 1]), i32), fixed32)
+        survey.voltage = clamp(raised, Field::Voltage)
+
+        when survey.voltage > supply / 2 {
+            true -> fail(survey, NoCurrent)
+            false -> none
+        }
+    }
+
+    @function """
+    Lets the rotor come to rest for half a second, and measures the currents over another half.
+    """
+    hold(change survey: Survey, along: Field::Level, second: Field::Current) = none {
+        half: u32 = survey.steps_of_second / 2
+
+        when survey.step > half {
+            true -> {
+                survey.sum = survey.sum +| bits(along, i32)
+                survey.second_sum = survey.second_sum +| bits(second, i32)
+            }
+            false -> none
+        }
+
+        when survey.step >= half * 2 {
+            true -> none
+            false -> ret
+        }
+
+        amperes: f32 = (survey.sum as f32) / 65_536.0 / (max([half, 1]) as f32)
+        ohms: f32 = (survey.voltage as f32) / max([amperes, 0.01])
+        survey.found.resistance = clamp(ohms, Plate::Resistance)
+        survey.moved = 0
+
+        when is_second_right(survey) {
+            true -> begin(survey, Turning)
+            false -> fail(survey, WrongSensor)
+        }
+    }
+
+    @function """
+    While the field stands at 0, the second winding carries half of the first current back.
+    """
+    is_second_right(survey: Survey) = bool {
+        off = survey.second_sum *| 2 +| survey.sum
+        size = max([off, 0 -| off])
+
+        size < survey.sum / 5
+    }
+
+    @function """
+    Turns the field forward, one electric turn in each three quarters of a second.
+    """
+    turn(change survey: Survey, turned: i16) = none {
+        steps: u32 = survey.steps_of_second * 3 / 4
+        survey.moved = survey.moved +| turned
+        survey.field = wrap(survey.step as u64 * 65_536 / max([steps, 1]), u16)
+
+        when survey.step >= steps * turns {
+            true -> {
+                survey.field = 0
+                begin(survey, Settling)
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    The rotor comes to rest at the electric angle 0 again, and what the encoder has turned by then
+    tells the pairs of poles.
+    """
+    settle(change survey: Survey, turned: i16) = none {
+        survey.moved = survey.moved +| turned
+
+        when survey.step >= survey.steps_of_second / 2 {
+            true -> none
+            false -> ret
+        }
+
+        size: i32 = max([survey.moved, 0 -| survey.moved])
+        way: i32 = turns * 65_536
+
+        when size < way / 60 {
+            true -> {
+                fail(survey, NotTurning)
+
+                ret
+            }
+            false -> none
+        }
+
+        pole_pairs = clamp((way + size / 2) / max([size, 1]), Plate::PolePairs)
+        missing: i32 = (size *| (pole_pairs as i32)) -| way
+        survey.found.pole_pairs = pole_pairs
+        survey.found.mounting.is_reversed = survey.moved < 0
+        survey.there = find_electric(survey)
+
+        when missing > most_missing or missing < 0 - most_missing {
+            true -> fail(survey, NotFree)
+            false -> begin(survey, Returning)
+        }
+    }
+
+    @function """
+    The electric angle of the encoder, before anybody knows its offset.
+    """
+    find_electric(survey: Survey) = Turn::Turn16 {
+        shaft = when survey.found.mounting.is_reversed {
+            true -> 0 -% survey.last
+            false -> survey.last
+        }
+
+        shaft *% survey.found.pole_pairs
+    }
+
+    turn_back(change survey: Survey, turned: i16) = none {
+        steps: u32 = survey.steps_of_second * 3 / 4
+        survey.moved = survey.moved +| turned
+        survey.field = 0 -% wrap(survey.step as u64 * 65_536 / max([steps, 1]), u16)
+
+        when survey.step >= steps * turns {
+            true -> {
+                survey.field = 0
+                begin(survey, Resting)
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Back where it began, the encoder has to say nearly the same. The middle of both is the offset.
+    """
+    rest(change survey: Survey, turned: i16) = none {
+        survey.moved = survey.moved +| turned
+
+        when survey.step >= survey.steps_of_second / 2 {
+            true -> none
+            false -> ret
+        }
+
+        back = find_electric(survey)
+        bent: i32 = wrap(back -% survey.there, i16)
+        missing: i32 = survey.moved *| (survey.found.pole_pairs as i32)
+        survey.found.mounting.offset = 0 -% (survey.there +% wrap(bent / 2, u16))
+        survey.there = back
+        is_bent = bent > most_friction or bent < 0 - most_friction
+        is_lost = missing > most_friction or missing < 0 - most_friction
+
+        when is_bent or is_lost {
+            true -> fail(survey, NotFree)
+            false -> {
+                survey.voltage = survey.voltage / 2
+                begin(survey, Easing)
+            }
+        }
+    }
+
+    @function """
+    With half of the current a load would pull the shaft further away.
+    """
+    ease(change survey: Survey) = none {
+        when survey.step >= survey.steps_of_second / 2 {
+            true -> none
+            false -> ret
+        }
+
+        bent: i32 = wrap(find_electric(survey) -% survey.there, i16)
+
+        when bent > most_bending or bent < 0 - most_bending {
+            true -> fail(survey, NotFree)
+            false -> {
+                survey.outcome = Measured(survey.found)
+                survey.stage = Ended
+            }
+        }
+    }
+}

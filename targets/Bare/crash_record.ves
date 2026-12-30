@@ -1,0 +1,263 @@
+@module """
+The record of a fault, kept through a reset. It takes the last 64 bytes of the region noinit of
+build.ves, and without that region nothing is kept. The general registers stay out of it, since they
+can hold part of a key.
+"""
+module CrashRecord {
+    use FaultWords
+
+    size: usize = 64
+
+    mark: usize = 0x5AFE_FA17
+
+    @doc """
+    What a record tells of: a check of the program, a fault of the core, an NMI, a stack that ran
+    over the end of its memory, or a watchdog that ran out.
+    """
+    failed_check: usize = 1
+
+    core_fault: usize = 2
+
+    nmi: usize = 3
+
+    stack_end: usize = 4
+
+    watchdog: usize = 5
+
+    @doc """
+    The words of a record, by number. The last of its 16 words is the CRC of the others.
+    """
+    times: usize = 1
+
+    kind: usize = 2
+
+    address: usize = 3
+
+    link: usize = 4
+
+    core_status: usize = 5
+
+    fault_status: usize = 6
+
+    hard_status: usize = 7
+
+    memory_address: usize = 8
+
+    bus_address: usize = 9
+
+    checksum: usize = 15
+
+    word(place: usize, number: usize) = usize -> Native::load_32(place +% number *% 4)
+
+    set(place: usize, number: usize, value: usize) = none {
+        Native::store_32(place +% number *% 4, value)
+    }
+
+    @doc """
+    How often a record was written since the start. A fault that comes in while another one writes
+    the record moves it on, and then the other one looks at the record again.
+    """
+    writes: usize $ {
+        zeroed
+    }
+
+    @doc """
+    What each value of 4 bits adds to the CRC. The loop takes 8 steps for a word, since the pins of
+    the reactor wait until the record is written.
+    """
+    steps_of_four: [u32; 16] = [
+        0x0000_0000, 0x1DB7_1064, 0x3B6E_20C8, 0x26D9_30AC,
+        0x76DC_4190, 0x6B6B_51F4, 0x4DB2_6158, 0x5005_713C,
+        0xEDB8_8320, 0xF00F_9344, 0xD6D6_A3E8, 0xCB61_B38C,
+        0x9B64_C2B0, 0x86D3_D2D4, 0xA00A_E278, 0xBDBD_F21C,
+    ]
+
+    add_word(total: usize, value: usize) = usize {
+        reduce(1..8, total ^ value, (rest, _) -> (rest >> 4) ^ steps_of_four[rest & 15])
+    }
+
+    checksum_of(place: usize) = usize {
+        reduce(0..14, 0xFFFF_FFFF, (total, number) -> add_word(total, word(place, number)))
+    }
+
+    @function """
+    Says whether a region ends with a whole record. After power on its bits are random, and the CRC
+    tells them from a record.
+    """
+    is_in(records: Region) = bool {
+        place = Native::crash_record()
+        is_here = place != 0 and records.start +| records.size == place +| size
+
+        is_here and is_whole(place)
+    }
+
+    @function """
+    A word of a new record. where is the address of a check, or the place where the core saved its
+    registers.
+    """
+    fresh_word(what: usize, where: usize, number: usize) = usize {
+        when number {
+            0 -> mark
+            ^kind -> what
+            _ -> when what {
+                ^core_fault -> FaultWords::saved(where, number)
+                ^nmi -> FaultWords::saved(where, number)
+                _ -> when number {
+                    ^address -> where
+                    _ -> 0
+                }
+            }
+        }
+    }
+
+    is_whole(place: usize) = bool {
+        word(place, 0) == mark and word(place, checksum) == checksum_of(place)
+    }
+
+    word_after(place: usize, what: usize, where: usize, number: usize, count: usize) = usize {
+        when number {
+            ^times -> count
+            _ -> when what {
+                0 -> word(place, number)
+                _ -> fresh_word(what, where, number)
+            }
+        }
+    }
+
+    checksum_after(place: usize, what: usize, where: usize, count: usize) = usize {
+        for number in 0..14, reduce total: usize = 0xFFFF_FFFF {
+            add_word(total, word_after(place, what, where, number, count))
+        }
+    }
+
+    count_after(place: usize) = usize {
+        when is_whole(place) {
+            true -> word(place, times) +| 1
+            false -> 1
+        }
+    }
+
+    @function """
+    Writes the record of a first fault, or counts a later one, whose what is 0. It gives false when
+    another fault wrote the record meanwhile. Only the stores run with the interrupts held.
+    """
+    try_keep(place: usize, what: usize, where: usize) = bool {
+        seen = Native::load_32(bits(ref writes, usize))
+        count = count_after(place)
+        total = checksum_after(place, what, where, count)
+        held = Native::hold_interrupts()
+        is_same = Native::load_32(bits(ref writes, usize)) == seen
+
+        when is_same {
+            true -> {
+                for number in 0..14 {
+                    set(place, number, word_after(place, what, where, number, count))
+                }
+
+                set(place, checksum, total)
+                Native::store_32(bits(ref writes, usize), (seen +% 1) as usize)
+            }
+            false -> none
+        }
+
+        _ = Native::let_interrupts(held)
+
+        is_same
+    }
+
+    @function """
+    Keeps a fault. For a fault of the core and an NMI where is the place at which the core saved its
+    registers, and for any other fault it is the address. A record that waits already stays, and
+    only its count goes up, since the first fault says most about the cause. A fault that found no
+    record is the first one, also when a more urgent reactor faults before its record is written.
+    """
+    keep(what: usize, where: usize) = none {
+        place = Native::crash_record()
+
+        when place {
+            0 -> ret
+            _ -> none
+        }
+
+        told: usize = when is_whole(place) {
+            true -> 0
+            false -> what
+        }
+
+        for _ in 1..100 {
+            when try_keep(place, told, where) {
+                true -> ret
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Forgets the record, so the next fault is kept again.
+    """
+    clear() = none {
+        when Native::crash_record() {
+            0 -> none
+            place -> set(place, 0, 0)
+        }
+    }
+
+    add_text(change line: Bounded<u8, 256>, message: [u8; ..64]) = none {
+        for byte in message {
+            when length(line) < 256 {
+                true -> Bounded::append(line, byte)
+                false -> none
+            }
+        }
+    }
+
+    add_number(change line: Bounded<u8, 256>, value: usize) = none {
+        for index in 0..7 {
+            shift: u32 = (7 - index) * 4
+            digit = (value >> shift) & 15
+
+            letter: u8 = when digit {
+                0..9 -> (0x30 + digit) as u8
+                _ -> (0x57 + digit) as u8
+            }
+
+            when length(line) < 256 {
+                true -> Bounded::append(line, letter)
+                false -> none
+            }
+        }
+    }
+
+    add_named(change line: Bounded<u8, 256>, name: [u8; ..64], number: usize) = none {
+        add_text(line, name)
+        add_number(line, word(Native::crash_record(), number))
+    }
+
+    @function """
+    Writes the record as one line of text. Every number has 8 hexadecimal digits.
+    """
+    line_of() = Bounded<u8, 256> {
+        var line: Bounded<u8, 256> = Bounded()
+        add_text(line, "crash: ")
+
+        when word(Native::crash_record(), kind) {
+            ^failed_check -> add_text(line, "a check failed")
+            ^core_fault -> add_text(line, "the core stopped")
+            ^nmi -> add_text(line, "an NMI came")
+            ^watchdog -> add_text(line, "the watchdog ran out")
+            _ -> add_text(line, "the stack ran over")
+        }
+
+        add_named(line, " at 0x", address)
+        add_named(line, " times 0x", times)
+        add_named(line, " link 0x", link)
+        add_named(line, " status 0x", core_status)
+        add_named(line, " faults 0x", fault_status)
+        add_named(line, " 0x", hard_status)
+        add_named(line, " addresses 0x", memory_address)
+        add_named(line, " 0x", bus_address)
+        add_text(line, "\r\n")
+
+        line
+    }
+}

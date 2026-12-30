@@ -1,0 +1,221 @@
+module Improve::Rounds::LimitEnds {
+    use Base::Wide
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::Threading
+    use Improve::Rounds::Unrolling
+    use Improve::WordWalks::WordParts
+    use Improve::WordWalks::WordRounds
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    most_depth: u32 = 6 $ {
+        public
+    }
+
+    type Decided: record {
+        choice_number: u32
+        arm: u32
+    } $ {
+        public
+    }
+
+    type Ends: record {
+        head: u32
+        counter: u32
+        first: u32
+        last: u32
+        decided: Bounded<Decided, 6>
+    } $ {
+        public
+    }
+
+    type Span: record {
+        low: Wide::Wide
+        high: Wide::Wide
+        rises: bool
+        is_known: bool
+    } $ {
+        public
+    }
+
+    unknown: Span = Span { low = Wide::zero, high = Wide::zero, rises = false, is_known = false }
+
+    read(work: Work::Tables, round: Unrolling::Round) = Maybe<Ends> {
+        end = work.program.operations[work.program.blocks[round.head].last]
+        test = Folding::plain_source(work, end.first)
+        held = work.program.operations[test]
+        _ = (held.kind == Compare and held.condition == NotEqual) or ret Nothing
+        counter = Folding::plain_source(work, held.first)
+        merge = work.program.operations[counter]
+        is_ours = merge.kind == Merge and Graph::home_of(work, counter) == round.head
+        _ = is_ours or ret Nothing
+        step = Folding::plain_source(work, Threading::way_value(work, merge, round.latch))
+        made = work.program.operations[step]
+        is_step = made.kind == Add and made.third == 0 and WordRounds::is_step(work, counter, step)
+        first = Threading::way_value(work, merge, round.front)
+        last = WordRounds::limit_of(work, round.head, test)
+        _ = (is_step and first != 0 and last != 0) or ret Nothing
+
+        ends = Ends {
+            head = round.head,
+            counter = counter,
+            first = first,
+            last = last,
+            decided = Bounded(),
+        }
+
+        when last_span(work, ends).is_known and first_span(work, ends).is_known {
+            true -> Some(ends)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    arm_of(ends: Ends, value: u32) = u32 {
+        for held in ends.decided {
+            when held.choice_number == value {
+                true -> ret held.arm
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    source_of(work: Work::Tables, ends: Ends, value: u32) = u32 {
+        _ = for _ in 0..length(ends.decided), reduce at: u32 = value {
+            source = Folding::plain_source(work, at)
+
+            when arm_of(ends, source) {
+                0 -> ret source
+                arm -> arm
+            }
+        }
+
+        Folding::plain_source(work, value)
+    } $ {
+        public
+    }
+
+    span_between(low: Wide::Wide, high: Wide::Wide, rises: bool) = Span {
+        Span {
+            low = low,
+            high = high,
+            rises = rises,
+            is_known = Wide::is_at_most(low, high) and Program::fits(low, high),
+        }
+    }
+
+    first_span(work: Work::Tables, ends: Ends) = Span {
+        held = work.program.operations[ends.first]
+        _ = not (held.is_secret or held.is_float) or ret unknown
+
+        span_between(Program::low_of(held), Program::high_of(held), true)
+    } $ {
+        public
+    }
+
+    last_span(work: Work::Tables, ends: Ends) = Span {
+        first = work.program.operations[ends.first]
+        last = work.program.operations[ends.last]
+        _ = not (last.is_secret or last.is_float) or ret unknown
+        low = Wide::larger(Program::low_of(last), Program::low_of(first))
+
+        span_between(low, Program::high_of(last), true)
+    } $ {
+        public
+    }
+
+    joined(held: Program::Operation, one: Span, two: Span) = Span {
+        falls = held.kind == Subtract and two.rises
+        _ = (one.is_known and two.is_known and not falls) or ret unknown
+
+        (low, high) = when held.kind {
+            Add -> (Wide::add(one.low, two.low), Wide::add(one.high, two.high))
+            _ -> (Wide::subtract(one.low, two.high), Wide::subtract(one.high, two.low))
+        }
+
+        _ = Program::fits(low, high) or ret unknown
+        has_sign = low.negative == held.negative
+        _ = (has_sign and Program::width_for(low, high) <= held.width) or ret unknown
+
+        span_between(low, high, one.rises or two.rises)
+    }
+
+    is_plain_sum(held: Program::Operation) = bool {
+        is_sum = held.kind == Add or held.kind == Subtract
+
+        is_sum and held.third == 0 and not (held.is_secret or held.is_float)
+    }
+
+    span_of(work: Work::Tables, ends: Ends, round: Span, value: u32, depth: u32) = Span {
+        source = source_of(work, ends, value)
+        _ = source != ends.counter or ret round
+        held = work.program.operations[source]
+
+        when Graph::home_of(work, source) == ends.head {
+            true -> none
+            false -> {
+                _ = not (held.is_secret or held.is_float) or ret unknown
+
+                ret span_between(Program::low_of(held), Program::high_of(held), false)
+            }
+        }
+
+        _ = (depth > 0 and is_plain_sum(held)) or ret unknown
+        one = span_of(work, ends, round, held.first, depth -| 1)
+        two = span_of(work, ends, round, held.second, depth -| 1)
+
+        joined(held, one, two)
+    } $ {
+        public
+        depth 8
+    }
+
+    write_last(change work: Work::Tables, ends: Ends, block: u32) = u32 {
+        span = last_span(work, ends)
+        var made: Program::Operation = Builder::ranged(Known, span.low, span.high)
+        made.first = ends.last
+
+        WordParts::emit(work, block, made)
+    } $ {
+        public
+    }
+
+    write_value(
+        change work: Work::Tables,
+        ends: Ends,
+        places: (u32, u32),
+        value: u32,
+        depth: u32,
+    ) = u32 {
+        (block, round) = places
+        source = source_of(work, ends, value)
+        _ = source != ends.counter or ret round
+        _ = Graph::home_of(work, source) == ends.head or ret source
+        held = work.program.operations[source]
+        _ = depth > 0 or ret source
+        first = write_value(work, ends, places, held.first, depth -| 1)
+        second = write_value(work, ends, places, held.second, depth -| 1)
+        one = plain_span(work, first)
+        two = plain_span(work, second)
+        span = joined(held, one, two)
+        var made: Program::Operation = Builder::ranged(held.kind, span.low, span.high)
+        made.first = first
+        made.second = second
+
+        WordParts::emit(work, block, made)
+    } $ {
+        public
+        depth 8
+    }
+
+    plain_span(work: Work::Tables, value: u32) = Span {
+        held = work.program.operations[value]
+
+        span_between(Program::low_of(held), Program::high_of(held), false)
+    }
+}

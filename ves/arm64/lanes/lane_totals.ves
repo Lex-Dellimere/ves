@@ -1,0 +1,226 @@
+module Arm64::Lanes::LaneTotals {
+    use Arm64::Lanes::LaneChoices
+    use Arm64::Lanes::LaneCodes
+    use Arm64::Lanes::LaneOperations
+    use Arm64::Lanes::LanePatterns
+    use Arm64::Selection::Operands
+    use Arm64::Lanes::VectorNumbers
+    use Arm64::Lanes::VectorState
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    find_all(change work: Work::Tables) = none {
+        for index in 0..7 {
+            work.arm64_vectors.totals[index] = VectorState::no_total
+        }
+
+        for number in 1..work.arm64_vectors.step_count {
+            step = VectorState::step_of(work, number)
+
+            when VectorSteps::is_total(step.kind) {
+                true -> find(work, step)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    find(change work: Work::Tables, step: VectorSteps::Step) = none {
+        index = step.constant & 7
+        total = work.arm64_vectors.totals[index]
+        is_one_to_one = step.from == step.width
+
+        kind: VectorSteps::StepKind = when step.kind {
+            TotalSubtract -> TotalAdd
+            TotalProducts -> TotalAdd
+            _ -> step.kind
+        }
+
+        parts = when work.arm64_vectors.is_once {
+            true -> 1
+            false -> VectorState::parts_of(work, step.from)
+        }
+
+        work.arm64_vectors.totals[index].kind = kind
+        work.arm64_vectors.totals[index].width = step.width
+        work.arm64_vectors.totals[index].is_signed = step.is_signed and is_one_to_one
+        work.arm64_vectors.totals[index].parts = max([total.parts, parts])
+        work.arm64_vectors.totals[index].bytes = max([total.bytes, bytes_for(work, step)])
+        work.arm64_vectors.totals[index].start = step.operand
+        work.arm64_vectors.totals[index].index = index as u32
+    }
+
+    bytes_for(work: Work::Tables, step: VectorSteps::Step) = u32 {
+        whole = when step.kind {
+            TotalProducts -> VectorState::bytes_of(work, 4)
+            _ -> VectorState::bytes_of(work, step.from)
+        }
+
+        max([whole, step.width])
+    }
+
+    open_all(change work: Work::Tables) = none {
+        for index in 0..7 {
+            total = work.arm64_vectors.totals[index]
+            is_empty = total.parts != 0 and starts_empty(work, total)
+            work.arm64_vectors.totals[index].is_empty = is_empty
+
+            for part in 1..total.parts {
+                register = VectorState::new_register(work)
+                work.arm64_vectors.totals[index].registers[(part - 1) & 7] = register
+
+                when is_empty {
+                    true -> none
+                    false -> open(work, total, register, part == 1)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    starts_empty(work: Work::Tables, total: VectorState::Total) = bool {
+        takes_first = total.kind == TotalAdd or total.kind == TotalOr or total.kind == TotalXor
+
+        when fixed_start(work, total) {
+            Some(value) -> takes_first and value == 0 and work.arm64_vectors.is_once
+            Nothing -> false
+        }
+    }
+
+    spreads_start(kind: VectorSteps::StepKind) = bool {
+        when kind {
+            TotalAnd -> true
+            TotalLeast -> true
+            TotalMost -> true
+            _ -> false
+        }
+    }
+
+    open(
+        change work: Work::Tables,
+        total: VectorState::Total,
+        register: u8,
+        is_first: bool,
+    ) = none {
+        when (spreads_start(total.kind), is_first) {
+            (true, _) -> open_spread(work, total, register)
+            (false, true) -> open_first(work, total, register)
+            (false, false) -> clear(work, register)
+        }
+    }
+
+    clear(change work: Work::Tables, register: u8) = none {
+        LaneOperations::put(work, LaneCodes::clear_lanes, register, 0, 0)
+    } $ {
+        public
+    }
+
+    fixed_start(work: Work::Tables, total: VectorState::Total) = Maybe<u64> {
+        operand = when work.arm64_vectors.is_trial {
+            true -> work.vectors.carried[total.index].start
+            false -> VectorNumbers::operand_at(work, total.start)
+        }
+
+        Operands::number_of(work, operand)
+    }
+
+    open_spread(change work: Work::Tables, total: VectorState::Total, register: u8) = none {
+        when fixed_start(work, total) {
+            Some(value) -> {
+                pattern = LanePatterns::pattern_of(value, total.width)
+                VectorNumbers::load_pattern(work, register, pattern)
+            }
+            Nothing -> {
+                from = VectorNumbers::general(work, total.start)
+                VectorNumbers::spread(work, register, from, total.width)
+            }
+        }
+    }
+
+    open_first(change work: Work::Tables, total: VectorState::Total, register: u8) = none {
+        when fixed_start(work, total) {
+            Some(0) -> {
+                clear(work, register)
+
+                ret
+            }
+            Some(value) if value != 0 and shares_start(total, value) -> {
+                VectorNumbers::load_pattern(work, register, share_of(total, value))
+
+                ret
+            }
+            _ -> none
+        }
+
+        from = VectorNumbers::general(work, total.start)
+
+        when total.width {
+            4 -> LaneOperations::put(work, LaneCodes::from_general(false), register, from, 0)
+            8 -> LaneOperations::put(work, LaneCodes::from_general(true), register, from, 0)
+            _ -> {
+                clear(work, register)
+                LaneOperations::put(work, LaneCodes::put_first(total.width), register, from, 0)
+            }
+        }
+    }
+
+    type Lanes: i64 ? 1..16
+
+    lanes_of(total: VectorState::Total) = Lanes -> clamp(total.bytes / max([total.width, 1]), Lanes)
+
+    share_of(total: VectorState::Total, value: u64) = u64 {
+        whole = bits(LanePatterns::whole_value(value, total.width), i64)
+        share: i64 = whole / lanes_of(total)
+
+        LanePatterns::pattern_of(bits(share, u64), total.width)
+    }
+
+    shares_start(total: VectorState::Total, value: u64) = bool {
+        whole = bits(LanePatterns::whole_value(value, total.width), i64)
+        is_even = whole % lanes_of(total) == 0
+
+        is_even and total.kind == TotalAdd and LanePatterns::is_quick(share_of(total, value))
+    }
+
+    register_for(work: Work::Tables, step: VectorSteps::Step, part: u32) = u8 {
+        total = work.arm64_vectors.totals[step.constant & 7]
+
+        place: u32 = when total.parts {
+            0..1 -> 0
+            _ -> part
+        }
+
+        total.registers[place & 7]
+    } $ {
+        public
+    }
+
+    combine(
+        change work: Work::Tables,
+        total: VectorState::Total,
+        kind: VectorSteps::StepKind,
+        to: u8,
+        source: u8,
+    ) = none {
+        when kind {
+            TotalAdd -> LaneOperations::put(
+                work,
+                LaneCodes::whole(Add, total.width),
+                to,
+                to,
+                source,
+            )
+            TotalSubtract -> {
+                LaneOperations::put(work, LaneCodes::whole(Subtract, total.width), to, to, source)
+            }
+            TotalAnd -> LaneOperations::put(work, LaneCodes::logic(AndLanes), to, to, source)
+            TotalOr -> LaneOperations::put(work, LaneCodes::logic(OrLanes), to, to, source)
+            TotalXor -> LaneOperations::put(work, LaneCodes::logic(XorLanes), to, to, source)
+            _ -> LaneChoices::join(work, total, to, source)
+        }
+    } $ {
+        public
+    }
+}

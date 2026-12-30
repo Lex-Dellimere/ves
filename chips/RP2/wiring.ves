@@ -1,0 +1,511 @@
+@module """
+What the build writes into the registers of the chip before any reactor starts: which devices leave
+their reset, what each pin does and which edges interrupt. It runs at build time, and the program
+holds only the writes. Registers::write_all carries them out.
+"""
+module Wiring {
+    @type """
+    One thing a program uses. The build makes a list of them. A pin is its number, and a device its
+    address.
+    """
+    type Use: record {
+        action: u32
+        pin: u32
+        device: u32
+    } $ {
+        public
+    }
+
+    use_device: u32 = 1
+    use_output: u32 = 2
+    use_input: u32 = 3
+    use_analog: u32 = 4
+    use_joined: u32 = 5
+    use_edges: u32 = 6
+    use_stream: u32 = 7
+    use_pin: u32 = 8
+    use_pulses: u32 = 9
+    use_pulse_pin: u32 = 10
+    use_output_high: u32 = 11
+    use_open_drain: u32 = 15
+    use_two_way: u32 = 16
+
+    @type """
+    One step: an address, the bits to clear and the bits to set. With every bit cleared the register
+    is written and never read. An address with bit 0 set waits: clear says which bits count, and set
+    what they must become.
+    """
+    type Write: record {
+        address: u32
+        clear: u32
+        set: u32
+    } $ {
+        public
+    }
+
+    @type """
+    The steps in their order, and the number of the first use that this chip can't serve, counted
+    from 1.
+    """
+    type Plan: record {
+        writes: Bounded<Write, 200>
+        refused: u32
+    } $ {
+        public
+    }
+
+    all: u32 = 0xFFFF_FFFF
+
+    @doc """
+    A store at 0x2000 more sets bits of a register, and at 0x3000 more clears them.
+    """
+    to_set: u32 = 0x2000
+
+    to_clear: u32 = 0x3000
+
+    release_register: u32 = Places::resets + 0x3000
+    released_register: u32 = Places::resets + 8
+
+    serial_clock: u32 = Places::clocks + 0x48
+    serial_clock_divider: u32 = Places::clocks + 0x4C
+
+    type Place: u32 ? 0..31
+
+    shifted(value: u32, by: u32) = u32 {
+        place: Place = by & 31
+
+        value << place
+    }
+
+    pin_mask(pin: u32) = u32 -> shifted(1, pin)
+
+    @function """
+    The bank of a pin as a distance: registers for pins 32 to 47 lie 4 bytes on.
+    """
+    bank(pin: u32) = u32 -> ((pin >> 5) & 1) *% 4
+
+    same_place(plan: Plan, first: u32, address: u32) = usize {
+        for (index, held) in enumerate(plan.writes) {
+            when index >= first and held.address == address {
+                true -> ret index
+                false -> none
+            }
+        }
+
+        length(plan.writes)
+    }
+
+    @function """
+    Adds a step, or joins it with an earlier one for the same address in the same stage.
+    """
+    add(change plan: Plan, first: u32, write: Write) = none {
+        place = same_place(plan, first, write.address)
+
+        when place < length(plan.writes) {
+            true -> {
+                held = plan.writes[place]
+                plan.writes[place].clear = held.clear | write.clear
+                plan.writes[place].set = held.set | write.set
+            }
+            false -> when length(plan.writes) < 200 {
+                true -> Bounded::append(plan.writes, write)
+                false -> none
+            }
+        }
+    }
+
+    put(change plan: Plan, first: u32, address: u32, value: u32) = none {
+        add(plan, first, Write { address = address, clear = all, set = value })
+    }
+
+    @function """
+    The address at which the registers of a device begin.
+    """
+    home_of(device: u32) = u32 -> device & Places::home_mask
+
+    reset_of(device: u32) = Maybe<u32> {
+        when find(DeviceResets::list, (entry) -> entry.device == home_of(device)) {
+            Some(entry) -> Some(shifted(1, entry.bit))
+            Nothing -> Nothing
+        }
+    }
+
+    @function """
+    Says whether a device takes its clock from the serial clock: both UARTs and both SPI buses.
+    """
+    is_serial(device: u32) = bool {
+        home = home_of(device)
+
+        is_port(home) or home == Places::spi0 or home == Places::spi1
+    }
+
+    is_port(home: u32) = bool -> home == Places::uart0 or home == Places::uart1
+
+    is_two_wires(home: u32) = bool -> home == Places::i2c0 or home == Places::i2c1
+
+    release(change plan: Plan, bits: u32) = none {
+        put(plan, 0, release_register, bits)
+        add(plan, 0, Write { address = released_register +% 1, clear = bits, set = bits })
+    }
+
+    sets_pin(given: Use) = bool {
+        when given.action {
+            ^use_output -> true
+            ^use_output_high -> true
+            ^use_open_drain -> true
+            ^use_two_way -> true
+            ^use_input -> true
+            ^use_analog -> true
+            ^use_joined -> true
+            ^use_pulse_pin -> true
+            ^use_edges -> true
+            _ -> false
+        }
+    }
+
+    has_device(given: Use) = bool {
+        when given.action {
+            ^use_device -> true
+            ^use_joined -> true
+            ^use_pulse_pin -> true
+            ^use_pulses -> true
+            _ -> false
+        }
+    }
+
+    power(change plan: Plan, given: Use) = bool {
+        when sets_pin(given) {
+            true -> release(plan, Places::pins_and_pads)
+            false -> none
+        }
+
+        when given.action {
+            ^use_stream -> release(plan, 4)
+            _ -> none
+        }
+
+        when has_device(given) {
+            true -> when reset_of(given.device) {
+                Some(bit) -> {
+                    release(plan, bit)
+                    true
+                }
+                Nothing -> DeviceResets::is_always_on(given.device)
+            }
+            false -> true
+        }
+    }
+
+    start_serial_clock(change plan: Plan, first: u32) = none {
+        when Places::divides_serial_clock {
+            true -> put(plan, first, serial_clock_divider, Places::divided_by_one)
+            false -> none
+        }
+
+        put(plan, first, serial_clock, 0x800)
+    }
+
+    converter_clock: u32 = Places::converter_clock
+
+    @function """
+    Starts the second PLL with 48 MHz, 12 MHz times 100 and divided by 5 and by 5, and gives that
+    clock to the converter.
+    """
+    start_converter_clock(change plan: Plan, first: u32) = none {
+        for index in 1..(length(USBPLL::steps) / 3) {
+            step: usize = (index - 1) * 3
+            address = USBPLL::steps[step]
+            clear = USBPLL::steps[step + 1]
+            write = Write { address = address, clear = clear, set = USBPLL::steps[step + 2] }
+            add(plan, length(plan.writes) as u32, write)
+        }
+
+        put(plan, first, converter_clock +% 4, Places::divided_by_one)
+        put(plan, first, converter_clock, 0x800)
+    }
+
+    @function """
+    Gives a pair of pins with pulses its speed: 16 kHz with 1000 steps.
+    """
+    start_pulses(change plan: Plan, first: u32, slice: u32) = none {
+        put(plan, first, slice +% 4, Places::pulse_divider)
+        put(plan, first, slice +% 16, 999)
+        put(plan, first, slice, 1)
+    }
+
+    @function """
+    Gives the number of the function that joins a pin to a device. The pattern repeats over the
+    pins, and all 48 agree with the vendor's description of the chip.
+    """
+    function_of(given: Use) = Maybe<u32> {
+        pin = given.pin
+        group: u32 = (pin / 4) % 4
+
+        serial_port: u32 = when group {
+            1..2 -> Places::uart1
+            _ -> Places::uart0
+        }
+
+        slice: u32 = when pin {
+            0..31 -> (pin / 2) % 8
+            _ -> 8 +% ((pin / 2) % 4)
+        }
+
+        bus: u32 = when (pin / 8) % 2 {
+            0 -> Places::spi0
+            _ -> Places::spi1
+        }
+
+        two_wires: u32 = when (pin / 2) % 2 {
+            0 -> Places::i2c0
+            _ -> Places::i2c1
+        }
+
+        device = given.device
+
+        when device {
+            ^serial_port -> ret Some(2)
+            _ -> none
+        }
+
+        when device {
+            ^bus -> ret Some(1)
+            _ -> none
+        }
+
+        when device {
+            ^two_wires -> ret Some(3)
+            _ -> none
+        }
+
+        when home_of(device) {
+            ^Places::pulses if device == Places::pulses +% (slice *% 0x14) -> Some(4)
+            0x5020_0000 -> Some(6)
+            0x5030_0000 -> Some(7)
+            0x5040_0000 -> Some(8)
+            _ -> Nothing
+        }
+    }
+
+    @doc """
+    What the pad of a pin gets: the input on and 4 mA. An output has the pull down of a reset, and
+    an input the pull up, because the pull down of the first RP2350 is too weak (its erratum E9). An
+    analog pin has its input off and no pull. The bit that cuts a pin off stays set for a while.
+    """
+    output_pad: u32 = 0x56 | Places::cut_off
+
+    input_pad: u32 = 0x5A | Places::cut_off
+    analog_pad: u32 = 0x12 | Places::cut_off
+
+    pad_of(given: Use) = u32 {
+        home = home_of(given.device)
+        is_receiver = is_port(home) and given.pin % 4 == 1
+
+        when given.action {
+            ^use_input -> input_pad
+            ^use_open_drain -> input_pad
+            ^use_two_way -> input_pad
+            ^use_edges -> input_pad
+            ^use_analog -> analog_pad
+            ^use_joined -> when is_two_wires(home) or is_receiver {
+                true -> input_pad
+                false -> output_pad
+            }
+            _ -> output_pad
+        }
+    }
+
+    pads: u32 = Places::pads + 4
+    functions: u32 = Places::pin_controls + 4
+    shared_function: u32 = 5
+
+    @doc """
+    The same function with its output low for ever, whatever level the program sets.
+    """
+    low_function: u32 = shared_function | Places::output_stays_low
+
+    no_function: u32 = 31
+
+    choose_function(change plan: Plan, first: u32, given: Use) = bool {
+        number = when given.action {
+            ^use_analog -> no_function
+            ^use_open_drain -> low_function
+            _ -> when has_device(given) {
+                true -> when function_of(given) {
+                    Some(found) -> found
+                    Nothing -> ret false
+                }
+                false -> shared_function
+            }
+        }
+
+        put(plan, first, functions +% (given.pin *% 8), number)
+
+        true
+    }
+
+    high_outputs: u32 = Places::outputs_high
+    low_outputs: u32 = Places::outputs_low
+    output_directions: u32 = Places::drivers_on
+    edges_seen: u32 = Places::edges_seen
+    edges_heard: u32 = Places::edges_heard
+
+    open_edges(change plan: Plan, first: u32, given: Use, is_open: bool) = none {
+        fell_and_rose: u32 = when given.device {
+            1 -> 8
+            2 -> 4
+            _ -> 12
+        }
+
+        place: u32 = (given.pin / 8) * 4
+        by: u32 = (given.pin % 8) *% 4
+
+        when is_open {
+            true -> put(plan, first, edges_heard +% to_set +% place, shifted(fell_and_rose, by))
+            false -> put(plan, first, edges_seen +% place, shifted(12, by))
+        }
+    }
+
+    @function """
+    Says whether a pin hears the other side, so an interrupt can follow its edges.
+    """
+    is_heard(given: Use) = bool {
+        when given.action {
+            ^use_input -> true
+            ^use_edges -> true
+            ^use_open_drain -> true
+            ^use_two_way -> true
+            _ -> false
+        }
+    }
+
+    is_clash(one: Use, other: Use) = bool {
+        same_pin = sets_pin(one) and sets_pin(other) and one.pin == other.pin
+
+        goes_with_edges = ((is_heard(one) and other.action == use_edges) or
+            (one.action == use_edges and is_heard(other)))
+
+        same_pin and one != other and not goes_with_edges
+    }
+
+    let_in(change plan: Plan, first: u32, pin: u32) = none {
+        when Places::cut_off {
+            0 -> none
+            bit -> put(plan, first, pads +% to_clear +% (pin *% 4), bit)
+        }
+    }
+
+    clashes(uses: [Use; ..256], index: usize) = bool {
+        for earlier in 0..(index - 1) {
+            is_before = earlier < index and earlier < length(uses) and index < length(uses)
+
+            when is_before {
+                true -> when is_clash(uses[earlier], uses[index]) {
+                    true -> ret true
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Gives the steps for a list of uses. Devices leave their reset first and get their clock. Then
+    come the level and the direction of each output, the pads, the functions, the end of each pad's
+    isolation, and last the interrupts of pins. That order gives no short wrong level on a pin.
+    """
+    plan(uses: [Use; ..256]) = Plan {
+        var made: Plan = Plan { writes = Bounded(), refused = 0 }
+
+        for (index, given) in enumerate(uses) {
+            when power(made, given) and not clashes(uses, index) {
+                true -> none
+                false -> {
+                    made.refused = (index + 1) as u32
+
+                    ret made
+                }
+            }
+        }
+
+        clocks: u32 = length(made.writes)
+
+        for given in uses {
+            when is_serial(given.device) {
+                true -> start_serial_clock(made, clocks)
+                false -> none
+            }
+        }
+
+        when any(uses, (given) -> given.device == Places::converter and has_device(given)) {
+            true -> start_converter_clock(made, clocks)
+            false -> none
+        }
+
+        outputs: u32 = length(made.writes)
+
+        for given in uses {
+            is_high = given.action == use_output_high
+            side = bank(given.pin)
+
+            when is_high or given.action == use_output {
+                true -> {
+                    level = when is_high {
+                        true -> high_outputs
+                        false -> low_outputs
+                    }
+
+                    put(made, outputs, level +% side, pin_mask(given.pin))
+                    put(made, outputs, output_directions +% side, pin_mask(given.pin))
+                }
+                false -> none
+            }
+        }
+
+        pins: u32 = length(made.writes)
+
+        for (index, given) in enumerate(uses) {
+            when sets_pin(given) {
+                true -> {
+                    put(made, pins, pads +% (given.pin *% 4), pad_of(given))
+
+                    when choose_function(made, pins, given) {
+                        true -> let_in(made, pins, given.pin)
+                        false -> {
+                            made.refused = (index + 1) as u32
+
+                            ret made
+                        }
+                    }
+                }
+                false -> none
+            }
+        }
+
+        pulses: u32 = length(made.writes)
+
+        for given in uses {
+            when given.action {
+                ^use_pulses -> start_pulses(made, pulses, given.device)
+                _ -> none
+            }
+        }
+
+        for is_open in [false, true] {
+            edges: u32 = length(made.writes)
+
+            for given in uses {
+                when given.action {
+                    ^use_edges -> open_edges(made, edges, given, is_open)
+                    _ -> none
+                }
+            }
+        }
+
+        made
+    } $ {
+        public
+    }
+}

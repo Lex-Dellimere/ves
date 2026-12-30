@@ -1,0 +1,256 @@
+module Check::Memory::Stacks {
+    use Check::Evaluation::Expressions
+    use Check::Calling::Functions
+    use Check::Calling::LibraryCalls
+    use Check::Naming::Lookup
+    use Check::Naming::Names
+    use Check::Calling::NativeCalls
+    use Check::Looping::Places
+    use Check::Memory::Regions
+    use Check::Memory::ReservedMemory
+    use Check::Choices::RowGuards
+    use Check::Evaluation::Terms
+    use Check::Typing::TypeReader
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    stack_align: u64 = 8
+
+    refuse(change work: Work::Tables, node: u32, reason: [u8; ..128]) = Terms::Term {
+        Report::simple(work, 510, node, reason)
+
+        Terms::broken
+    }
+
+    prelude_type(change work: Work::Tables, word: u32) = u32 {
+        when Names::find_in(work.names, work.names.prelude, 0, word) {
+            Some(number) -> TypeReader::plain_declared(work, number)
+            Nothing -> 0
+        }
+    }
+
+    repeats(work: Work::Tables, node: u32) = bool {
+        place = work.tree.nodes[node]
+        reaction = work.tree.nodes[work.making.reaction]
+
+        any(
+            1..(length(work.tree.nodes) - 1),
+            (index) -> is_around(work, work.tree.nodes[index], place, reaction),
+        )
+    }
+
+    is_around(
+        work: Work::Tables,
+        item: Tree::Node,
+        place: Tree::Node,
+        reaction: Tree::Node,
+    ) = bool {
+        is_loop = item.kind == ForNode or item.kind == LambdaNode
+        is_here = item.token >= reaction.token and item.last <= reaction.last
+
+        is_loop and is_here and item.token <= place.token and place.last <= item.last
+    }
+
+    region_word(work: Work::Tables, region: Terms::Term) = u32 {
+        number = region.root -% 0x4000_0000
+
+        when number < length(work.program.statics) {
+            true -> work.program.statics[number].word
+            false -> 0
+        }
+    }
+
+    carve(change work: Work::Tables, node: u32, item: Tree::Node) = Terms::Term {
+        when item.word == Words::word_carve {
+            true -> none
+            false -> {
+                Lookup::unknown(work, node, item.word)
+
+                ret Terms::broken
+            }
+        }
+
+        when LibraryCalls::has_arguments(work, node, item, 2) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        is_outside = work.making.declaration == 0 and work.making.reaction == 0
+        is_once = is_outside or (work.making.is_start and not repeats(work, node))
+
+        when is_once {
+            true -> none
+            false -> ret refuse(
+                work,
+                node,
+                "a stack is carved outside a function, or once in on start",
+            )
+        }
+
+        region = Expressions::place(work, Tree::child(work.tree, item, 0))
+        given = Tree::child(work.tree, item, 1)
+        size = Expressions::fitted(work, given, Types::size_type)
+
+        when region.form == BrokenTerm or size.form != ValueTerm {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        region_node = Tree::child(work.tree, item, 0)
+
+        when RowGuards::refuses_change(work, region_node, region) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        word = region_word(work, region)
+
+        when Regions::is_named(work, word) {
+            true -> none
+            false -> ret refuse(work, node, "a stack lies in a region named here, such as sram")
+        }
+
+        when Builder::is_constant(work, size.value) {
+            true -> none
+            false -> ret refuse(work, given, "the size of a stack is known at build time")
+        }
+
+        bytes = Types::round_up(Builder::low(work, size.value).low, stack_align)
+        home = Regions::home_of(work, word)
+        number = ReservedMemory::set_aside(work, node, bytes, stack_align, home)
+        kind = prelude_type(work, Words::name_stack)
+        place = Places::new_place(work, kind)
+        start = Types::member(work.types, kind, 0)
+        room = Types::member(work.types, kind, 1)
+        address = Builder::static_address(work, number)
+        Places::store(work, Places::part(place, start.kind, start.offset), address)
+        count = Builder::number(work, bytes)
+        Places::store(work, Places::part(place, room.kind, room.offset), count)
+
+        place
+    } $ {
+        public
+        depth 8
+    }
+
+    run_on(change work: Work::Tables, node: u32, item: Tree::Node) = Terms::Term {
+        when item.word == Words::word_on_stack {
+            true -> none
+            false -> {
+                Lookup::unknown(work, node, item.word)
+
+                ret Terms::broken
+            }
+        }
+
+        when LibraryCalls::has_arguments(work, node, item, 3) {
+            true -> none
+            false -> ret Terms::broken
+        }
+
+        when work.settings.machine {
+            ThumbMachine -> none
+            X86Machine -> none
+            RISCVMachine -> none
+            _ -> ret refuse(work, node, "this processor has no code to change its stack yet")
+        }
+
+        core_kind = TypeReader::handle_type(work, Words::name_core)
+        core = Expressions::fitted(work, Tree::child(work.tree, item, 0), core_kind)
+        kind = prelude_type(work, Words::name_stack)
+        stack = Expressions::fitted(work, Tree::child(work.tree, item, 1), kind)
+
+        when core.form == BrokenTerm or stack.form != PlaceTerm {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        function = called(work, Tree::child(work.tree, item, 2))
+
+        when function {
+            0 -> ret Terms::broken
+            _ -> none
+        }
+
+        when RowGuards::refuses_change(work, Tree::child(work.tree, item, 0), core) {
+            true -> ret Terms::broken
+            false -> none
+        }
+
+        start = Types::member(work.types, kind, 0)
+        room = Types::member(work.types, kind, 1)
+        address = Places::load(work, Places::part(stack, start.kind, start.offset))
+        size = Places::load(work, Places::part(stack, room.kind, room.offset))
+        end = Builder::address_end(work)
+        top = Builder::binary(work, Add, address, size, Builder::low(work, address), end)
+        Places::forget_all(work)
+        var made: Program::Operation = Program::empty
+        made.kind = Native
+        made.constant = NativeCalls::call_on
+        made.first = length(work.program.operands)
+        made.second = 1
+        made.third = function
+        Builder::add_operand(work, top)
+        _ = Builder::emit(work, made)
+
+        Terms::nothing
+    } $ {
+        public
+    }
+
+    called(change work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+        home = work.scope.module_number
+
+        number = when item.kind {
+            NameNode -> Lookup::find(work, home, item.word)
+            MemberNode -> Lookup::find_member(work, home, item.first, item.word)
+            _ -> 0
+        }
+
+        when work.names.list[number].kind == FunctionName {
+            true -> none
+            false -> {
+                _ = refuse(work, node, "a function declared by name runs on a stack")
+
+                ret 0
+            }
+        }
+
+        index = Functions::signature(work, number)
+        held = work.signatures.list[index]
+        is_plain = held.count == 0 and Functions::result_kind(work, index) == Types::nothing
+
+        when is_plain {
+            true -> none
+            false -> {
+                _ = refuse(work, node, "a function on its own stack takes and gives nothing")
+
+                ret 0
+            }
+        }
+
+        when work.program.functions[held.function].is_naked {
+            true -> {
+                Report::simple(
+                    work,
+                    1202,
+                    node,
+                    "a naked function never comes back, so it runs on no stack of its own",
+                )
+
+                ret 0
+            }
+            false -> none
+        }
+
+        Bounded::append(work.copies, index)
+
+        held.function
+    }
+}

@@ -1,0 +1,291 @@
+module Machine::Registers::Sinking {
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Registers::Liveness
+    use Machine::Registers::Shape
+    use Work
+
+    most_read: u32 = 64
+
+    may_move(kind: Program::OperationKind) = bool {
+        when kind {
+            Add -> true
+            Subtract -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            ShiftLeft -> true
+            ShiftRight -> true
+            ShiftRightSigned -> true
+            ExtendSign -> true
+            TurnBytes -> true
+            _ -> false
+        }
+    }
+
+    stays_behind(kind: Program::OperationKind) = bool {
+        when kind {
+            AddCarry -> true
+            SubtractBorrow -> true
+            CompareWide -> true
+            HighResult -> true
+            _ -> false
+        }
+    }
+
+    only_reader(work: Work::Tables, index: u32) = u32 {
+        held = work.shape.values[index]
+        first = work.shape.uses[held.uses]
+
+        when held.uses == 0 or first.next != 0 or first.user >= Liveness::way_mark {
+            true -> ret 0
+            false -> none
+        }
+
+        reader = work.shape.values[Shape::index_of(work, first.user)]
+
+        when reader.home == held.home {
+            true -> first.user
+            false -> 0
+        }
+    }
+
+    is_read_by(work: Work::Tables, value: u32, user: u32) = bool {
+        _ = for _ in 1..most_read, reduce at: u32 = work.shape.values[value].uses {
+            when at {
+                0 -> ret false
+                _ -> none
+            }
+
+            held = work.shape.uses[at]
+
+            when held.user == user {
+                true -> ret true
+                false -> none
+            }
+
+            held.next
+        }
+
+        true
+    }
+
+    may_leave(work: Work::Tables, operation: u32) = bool {
+        held = work.program.operations[operation]
+        next = work.program.operations[held.next]
+        is_plain = work.shape.values[Shape::index_of(work, operation)].role == Plain
+
+        is_plain and may_move(held.kind) and not stays_behind(next.kind)
+    }
+
+    cost_of_value(work: Work::Tables, value: u32, user: u32, end: u32, depth: u32) = u32 {
+        operation = work.shape.first +% value
+        goes_along = only_reader(work, value) == user and may_leave(work, operation)
+
+        when goes_along and depth > 0 {
+            true -> min([cost_of(work, operation, end, depth - 1), 1])
+            false -> 1
+        }
+    } $ {
+        depth 16
+    }
+
+    cost_at(work: Work::Tables, operation: u32, place: u32, end: u32, depth: u32) = u32 {
+        var cost: u32 = 0
+
+        _ = for _ in 1..most_read, reduce at: u32 = work.shape.deaths[place / 2] {
+            when at {
+                0 -> ret cost
+                _ -> none
+            }
+
+            link = work.shape.links[at]
+
+            when is_read_by(work, link.value, operation) {
+                true -> cost = cost +| cost_of_value(work, link.value, operation, end, depth)
+                false -> none
+            }
+
+            link.next
+        }
+
+        most_read
+    } $ {
+        depth 16
+    }
+
+    cost_of(work: Work::Tables, operation: u32, end: u32, depth: u32) = u32 {
+        start = work.shape.values[Shape::index_of(work, operation)].place
+
+        when end -| start > most_read *% 2 {
+            true -> ret most_read
+            false -> none
+        }
+
+        for step in 1..((end -| start) / 2), reduce cost: u32 = 0 {
+            place = start +% ((step -% 1) *% 2)
+            cost +| cost_at(work, operation, place, end, depth)
+        }
+    } $ {
+        depth 16
+    }
+
+    most_nested: u32 = 6
+
+    may_sink(work: Work::Tables, operation: u32, reader: u32) = bool {
+        keeps_flags = not stays_behind(work.program.operations[reader].kind)
+
+        when may_leave(work, operation) and keeps_flags {
+            true -> none
+            false -> ret false
+        }
+
+        end = work.shape.values[Shape::index_of(work, reader)].place
+
+        cost_of(work, operation, end, most_nested) == 0
+    }
+
+    link_backwards(change work: Work::Tables, block: u32) = u32 {
+        _ = for _ in 1..10_000_000, reduce ends: (u32, u32) = (
+            0,
+            work.program.blocks[block].first,
+        ) {
+            (before, at) = ends
+
+            when at {
+                0 -> ret before
+                _ -> none
+            }
+
+            work.shape.values[Shape::index_of(work, at)].hint = before
+            (at, work.program.operations[at].next)
+        }
+
+        0
+    }
+
+    join(change work: Work::Tables, block: u32, before: u32, next: u32) = none {
+        when before {
+            0 -> work.program.blocks[block].first = next
+            _ -> work.program.operations[before].next = next
+        }
+
+        work.shape.values[Shape::index_of(work, next)].hint = before
+    }
+
+    place_of(work: Work::Tables, operation: u32) = u32 {
+        work.shape.values[Shape::index_of(work, operation)].place
+    }
+
+    goes_to(work: Work::Tables, operation: u32, reader: u32) = bool {
+        operation != 0 and only_reader(work, Shape::index_of(work, operation)) == reader
+    }
+
+    first_beside(work: Work::Tables, reader: u32) = u32 {
+        for _ in 1..most_read, reduce at: u32 = reader {
+            before = work.shape.values[Shape::index_of(work, at)].hint
+            is_bound = stays_behind(work.program.operations[before].kind)
+
+            when goes_to(work, before, reader) and not is_bound {
+                true -> before
+                false -> ret at
+            }
+        }
+    }
+
+    stands_beside(work: Work::Tables, operation: u32, reader: u32) = bool {
+        _ = for _ in 1..most_read, reduce at: u32 = work.program.operations[operation].next {
+            when at == reader {
+                true -> ret true
+                false -> none
+            }
+
+            when goes_to(work, at, reader) {
+                true -> work.program.operations[at].next
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    sink(change work: Work::Tables, block: u32, operation: u32, reader: u32) = none {
+        index = Shape::index_of(work, operation)
+        first = first_beside(work, reader)
+        first_index = Shape::index_of(work, first)
+        next = work.program.operations[operation].next
+        join(work, block, work.shape.values[index].hint, next)
+        join(work, block, work.shape.values[first_index].hint, operation)
+        work.program.operations[operation].next = first
+        work.shape.values[first_index].hint = operation
+        work.shape.values[index].place = place_of(work, reader)
+    }
+
+    settle(change work: Work::Tables, block: u32, operation: u32, reader: u32) = bool {
+        is_there = stands_beside(work, operation, reader)
+        moves = not is_there and may_sink(work, operation, reader)
+
+        when moves {
+            true -> sink(work, block, operation, reader)
+            false -> none
+        }
+
+        moves
+    }
+
+    sink_in(change work: Work::Tables, block: u32) = bool {
+        last = link_backwards(work, block)
+
+        (_, has_moved) = for _ in 1..10_000_000, reduce state: (u32, bool) = (last, false) {
+            (at, was_moved) = state
+
+            when at {
+                0 -> ret was_moved
+                _ -> none
+            }
+
+            index = Shape::index_of(work, at)
+            before = work.shape.values[index].hint
+
+            reader = when work.shape.values[index].role {
+                Plain -> only_reader(work, index)
+                _ -> 0
+            }
+
+            moves = when reader {
+                0 -> false
+                _ -> settle(work, block, at, reader)
+            }
+
+            (before, was_moved or moves)
+        }
+
+        has_moved
+    }
+
+    lacks_registers(change work: Work::Tables, kept: u32, changed: u32) = bool {
+        Allocation::find(work, kept, changed)
+        has_spills = work.registers.spill_count > 0
+        Allocation::forget(work)
+
+        has_spills
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables) = bool {
+        has_moved = for number in 0..(length(work.shape.order) - 1), reduce moved: bool = false {
+            block = work.shape.order[number]
+            moves = sink_in(work, block)
+            moved or moves
+        }
+
+        for index in 0..(length(work.shape.values) - 1) {
+            work.shape.values[index].hint = 0
+        }
+
+        has_moved
+    } $ {
+        public
+    }
+}

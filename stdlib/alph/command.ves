@@ -1,0 +1,359 @@
+@module """
+Asks another board to do something once, also when either resets: a remote procedure call (RPC).
+"""
+module Alph::Command {
+    use Alph::Command::Label
+    use Alph::Command::Serving
+    use Alph::Command::StandingBytes
+    use Alph::Once
+    use Alph::Startup
+    use Link
+    use Time
+
+    @doc """
+    How many bytes an answer of the library itself takes. One of the program has 9 more than its
+    own.
+    """
+    answer_size: usize = 15 $ {
+        public
+    }
+
+    @type """
+    How far a command has come: none, one that is due to go out, or one that waits for its answer.
+    """
+    type Stage: choice -> u8 {
+        Idle
+        Due
+        Asked
+    } $ {
+        public
+    }
+
+    @type """
+    The board that asks. room is the longest message in bytes, and a command has 9 fewer. is_sure
+    says that the other board has told its standing, and is_out that the command may have been done.
+    """
+    type Asker<room: usize>: record {
+        run: u16
+        number: u16
+        mark: u32
+        is_sure: bool
+        is_out: bool
+        command: Bounded<u8, room>
+        stage: Stage
+        asked_at: Time::Moment
+        patience: Time::Span
+    } $ {
+        public
+    }
+
+    @type """
+    An asker has one command under way at a time.
+    """
+    type Given: choice -> u8 {
+        Taken
+        UnderWay
+        TooLong
+    } $ {
+        public
+    }
+
+    @type """
+    Answered leaves the answer in the message. InDoubt means that the command may have been done.
+    Refused means that the other board does not know the ticket any more, and will not do it.
+    """
+    type Reply: choice -> u8 {
+        NoReply
+        Answered
+        InDoubt
+        Refused
+    } $ {
+        public
+    }
+
+    @type """
+    For Act, the command is what is left of the message. For Answer, the message holds the answer to
+    send back.
+    """
+    type Task: choice -> u8 {
+        NoTask
+        Act: Once::Ticket
+        Answer
+    } $ {
+        public
+    }
+
+    @function """
+    Call it in on start, with another run at each start. A command with no answer goes again after
+    patience, so choose it well above the longest wait of the link.
+    """
+    open(change asker: Asker<room>, run: Link::Run, patience: Time::Span) = none {
+        asker.run = run
+        asker.number = 1
+        asker.mark = 0
+        asker.is_sure = false
+        asker.is_out = false
+        asker.stage = Idle
+        asker.patience = patience
+
+        Bounded::clear(asker.command)
+    } $ {
+        public
+    }
+
+    @function """
+    Hands over a command of up to 128 bytes, which transmit then sends until an answer comes. Gives
+    UnderWay while the command before has no answer yet, and TooLong when the command with its label
+    is longer than room.
+    """
+    ask(change asker: Asker<room>, command: [u8; ..128]) = Given {
+        when asker.stage {
+            Idle -> none
+            _ -> ret UnderWay
+        }
+
+        when length(command) + Label::size > room {
+            true -> ret TooLong
+            false -> none
+        }
+
+        Bounded::clear(asker.command)
+        Bounded::append_all(asker.command, command)
+        asker.stage = Due
+
+        Taken
+    } $ {
+        public
+    }
+
+    @function """
+    Gives true when it has put something to send into the message. The build stops when the message
+    has less room than the asker.
+    """
+    transmit(
+        change asker: Asker<room>,
+        change message: Bounded<u8, size>,
+        now: Time::Moment,
+    ) = bool {
+        when is_due(asker, now) {
+            true -> none
+            false -> ret false
+        }
+
+        accept_room(size, room)
+        asker.stage = Asked
+        asker.asked_at = now
+        Bounded::clear(message)
+
+        kind: Label::Kind = when asker.is_sure {
+            true -> {
+                asker.is_out = true
+                each(asker.command, (byte) -> Label::put(message, byte))
+                Asks
+            }
+            false -> AsksRun
+        }
+
+        Label::add(message, Label::Label { kind = kind, ticket = make_ticket(asker) })
+    } $ {
+        public
+    }
+
+    is_due(asker: Asker<room>, now: Time::Moment) = bool {
+        when asker.stage {
+            Idle -> false
+            Due -> true
+            Asked -> Time::is_over(asker.asked_at, now, asker.patience)
+        }
+    }
+
+    @function """
+    How long transmit has nothing to give.
+    """
+    find_sleep_time(asker: Asker<room>, now: Time::Moment) = Time::Span {
+        when asker.stage {
+            Idle -> Time::Span::high
+            Due -> 0
+            Asked -> Time::count_left(asker.asked_at, now, asker.patience)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Call it each time the link has opened, because the other board may have started again. The
+    command under way then goes once more.
+    """
+    renew(change asker: Asker<room>) = none {
+        asker.is_sure = false
+
+        when asker.stage {
+            Asked -> asker.stage = Due
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a message that may hold the answer. One that belongs to no command stays as it is, and
+    every other one but Answered leaves the message empty.
+    """
+    hear(change asker: Asker<room>, change message: Bounded<u8, size>) = Reply {
+        label = when Label::read(message) {
+            Some(label) if not Label::is_question(label.kind) -> label
+            _ -> ret NoReply
+        }
+
+        Label::remove(message)
+        is_expected = is_waiting(asker) and label.ticket == make_ticket(asker)
+
+        when (is_expected, label.kind) {
+            (true, IsDone) -> {
+                end_command(asker)
+
+                ret Answered
+            }
+            _ -> none
+        }
+
+        standing = StandingBytes::read(message)
+        Bounded::clear(message)
+
+        when (is_expected, label.kind) {
+            (true, IsStanding) -> take_standing(asker, standing)
+            (true, IsInDoubt) -> {
+                end_command(asker)
+                InDoubt
+            }
+            (true, IsRefused) -> {
+                end_command(asker)
+                Refused
+            }
+            _ -> NoReply
+        }
+    } $ {
+        public
+    }
+
+    end_command(change asker: Asker<room>) = none {
+        next = Once::make_next_ticket(make_ticket(asker))
+        asker.run = next.run
+        asker.number = next.number
+        asker.is_out = false
+        asker.stage = Idle
+    }
+
+    @function """
+    A mark of 0 comes from a ledger that nobody has cleared yet, and the asker waits.
+    """
+    take_standing(change asker: Asker<room>, standing: Once::Standing) = Reply {
+        when standing.mark {
+            0 -> ret NoReply
+            _ -> none
+        }
+
+        is_lost = asker.is_out and has_moved_on(asker, standing)
+
+        when is_lost {
+            true -> end_command(asker)
+            false -> asker.stage = Due
+        }
+
+        when may_keep_run(asker, standing) {
+            true -> none
+            false -> {
+                asker.run = Startup::count_on(standing.run)
+                asker.number = 1
+            }
+        }
+
+        asker.mark = standing.mark
+        asker.is_sure = true
+
+        when is_lost {
+            true -> InDoubt
+            false -> NoReply
+        }
+    }
+
+    @function """
+    With another ledger, or after a later run, nobody can tell whether a command was done.
+    """
+    has_moved_on(asker: Asker<room>, standing: Once::Standing) = bool {
+        standing.mark != asker.mark or not may_keep_run(asker, standing)
+    }
+
+    @function """
+    A board whose count of starts was lost or came back old goes on after the run that the ledger
+    has seen.
+    """
+    may_keep_run(asker: Asker<room>, standing: Once::Standing) = bool {
+        is_free = standing.run == 0 or Startup::is_later(asker.run, standing.run)
+        is_known_run = standing.run == asker.run and standing.mark == asker.mark
+
+        is_free or is_known_run
+    }
+
+    @function """
+    The ticket of the command under way, or of the next one.
+    """
+    make_ticket(asker: Asker<room>) = Once::Ticket {
+        Once::Ticket {
+            run = clamp(asker.run, Link::Run),
+            number = max([asker.number, 1]),
+            mark = asker.mark,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a command is under way.
+    """
+    is_waiting(asker: Asker<room>) = bool {
+        when asker.stage {
+            Idle -> false
+            _ -> true
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a message that may hold a command, and leaves any other message as it is. store writes the
+    ledger as Once::ask says. For Act, do the command in a later reaction, and call finish.
+    """
+    serve(
+        change ledger: Once::Ledger<Bounded<u8, size>, kept>,
+        change message: Bounded<u8, room>,
+        store: (Once::Ledger<Bounded<u8, size>, kept>) -> bool,
+    ) = Task {
+        Serving::serve(ledger, message, store)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes a message the answer to send back. Gives false when the ledger no longer knows the
+    command. The build stops when the message has less room than the answer and 9 bytes.
+    """
+    finish(
+        change ledger: Once::Ledger<Bounded<u8, size>, kept>,
+        ticket: Once::Ticket,
+        answer: Bounded<u8, size>,
+        change message: Bounded<u8, room>,
+    ) = bool {
+        is_known = Once::finish(ledger, ticket, answer)
+        Serving::write_answer(message, ticket, answer)
+
+        is_known
+    } $ {
+        public
+    }
+
+    @function """
+    Stops the build when a message has less room than it needs.
+    """
+    accept_room(room: usize, least: usize) = none ? room >= least -> none
+}

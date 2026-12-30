@@ -1,0 +1,240 @@
+@module """
+Collects the bytes of one MQTT packet as they come.
+"""
+module MQTT::Reader {
+    @type """
+    The kinds of packets that a broker sends to a client.
+    """
+    type Kind: choice -> u8 {
+        Welcome
+        Publish
+        PublishTaken
+        SubscribeTaken
+        PingAnswer
+        Other
+    } $ {
+        public
+    }
+
+    @type """
+    Which byte comes next.
+    """
+    type Step: choice -> u8 {
+        First
+        Length
+        TopicHigh
+        TopicLow
+        Topic
+        NumberHigh
+        NumberLow
+        Rest
+        Spoilt
+    }
+
+    @type """
+    left counts the bytes that are still to come, and topic_left those of the topic. body holds the
+    message, or the rest of a packet of another kind. is_cut says that there was too little room.
+    """
+    type Reader<room: usize>: record {
+        step: Step
+        first: u8
+        left: u32
+        shift: u32
+        topic_left: u16
+        number: u16
+        topic: Bounded<u8, room>
+        body: Bounded<u8, room>
+        is_cut: bool
+    } $ {
+        public
+    }
+
+    @type """
+    Broken means that no packet looks like that, and nothing after it can be trusted.
+    """
+    type Progress: choice -> u8 {
+        Going
+        Complete
+        Broken
+    } $ {
+        public
+    }
+
+    @doc """
+    The last byte of a length may stand this many bits up, since a length has four at most.
+    """
+    last_shift: u32 = 21
+
+    @function """
+    Begins again with the first byte of a packet.
+    """
+    clear(change reader: Reader<room>) = none {
+        reader.step = First
+        reader.first = 0
+        reader.left = 0
+        reader.shift = 0
+        reader.topic_left = 0
+        reader.number = 0
+        Bounded::clear(reader.topic)
+        Bounded::clear(reader.body)
+        reader.is_cut = false
+    } $ {
+        public
+    }
+
+    @function """
+    The flags of all kinds but Publish are fixed, and a packet with others is Other.
+    """
+    find_kind(first: u8) = Kind {
+        when first {
+            0x20 -> Welcome
+            0x30..0x3F -> Publish
+            0x40 -> PublishTaken
+            0x90 -> SubscribeTaken
+            0xD0 -> PingAnswer
+            _ -> Other
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    0 for a message that wants no answer, 1 for one that does.
+    """
+    find_quality(first: u8) = u8 {
+        (first >> 1) & 3
+    } $ {
+        public
+    }
+
+    @function """
+    Takes one byte. After Complete the packet stays until the next byte.
+    """
+    receive(change reader: Reader<room>, byte: u8) = Progress {
+        when reader.step {
+            First -> {
+                clear(reader)
+                reader.first = byte
+                reader.step = Length
+                Going
+            }
+            Length -> take_length(reader, byte)
+            Spoilt -> Broken
+            _ -> {
+                reader.left = reader.left -| 1
+                take_rest(reader, byte)
+
+                when reader.step {
+                    Spoilt -> Broken
+                    _ -> finish(reader)
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Each byte has seven bits of the length, the lowest ones first, and its highest bit says that
+    another byte follows (MQTT 3.1.1, 2.2.3).
+    """
+    take_length(change reader: Reader<room>, byte: u8) = Progress {
+        reader.left = reader.left | (((byte & 0x7F) as u32) << (reader.shift & 31))
+
+        when (byte & 0x80, reader.shift) {
+            (0, _) -> none
+            (0x80, ^last_shift) -> ret spoil(reader)
+            _ -> {
+                reader.shift = reader.shift +| 7
+
+                ret Going
+            }
+        }
+
+        begin_rest(reader)
+    }
+
+    begin_rest(change reader: Reader<room>) = Progress {
+        when find_kind(reader.first) {
+            Publish -> when find_quality(reader.first) {
+                0..1 -> reader.step = TopicHigh
+                _ -> ret spoil(reader)
+            }
+            Other -> ret spoil(reader)
+            _ -> reader.step = Rest
+        }
+
+        finish(reader)
+    }
+
+    spoil(change reader: Reader<room>) = Progress {
+        reader.step = Spoilt
+
+        Broken
+    }
+
+    @function """
+    A message whose topic or number is cut off is broken.
+    """
+    finish(change reader: Reader<room>) = Progress {
+        when (reader.left == 0, reader.step == Rest) {
+            (true, true) -> {
+                reader.step = First
+                Complete
+            }
+            (true, false) -> spoil(reader)
+            (false, _) -> Going
+        }
+    }
+
+    take_rest(change reader: Reader<room>, byte: u8) = none {
+        when reader.step {
+            TopicHigh -> {
+                reader.topic_left = (byte as u16) << 8
+                reader.step = TopicLow
+            }
+            TopicLow -> {
+                reader.topic_left = reader.topic_left | byte
+
+                reader.step = when reader.topic_left {
+                    0 -> Spoilt
+                    _ -> Topic
+                }
+            }
+            Topic -> take_letter(reader, byte)
+            NumberHigh -> {
+                reader.number = (byte as u16) << 8
+                reader.step = NumberLow
+            }
+            NumberLow -> {
+                reader.number = reader.number | byte
+
+                reader.step = when reader.number {
+                    0 -> Spoilt
+                    _ -> Rest
+                }
+            }
+            _ -> keep(reader.body, reader.is_cut, byte)
+        }
+    }
+
+    take_letter(change reader: Reader<room>, byte: u8) = none {
+        keep(reader.topic, reader.is_cut, byte)
+        reader.topic_left = reader.topic_left -| 1
+
+        when reader.topic_left {
+            0 -> reader.step = when find_quality(reader.first) {
+                0 -> Rest
+                _ -> NumberHigh
+            }
+            _ -> none
+        }
+    }
+
+    keep(change list: Bounded<u8, room>, change is_cut: bool, byte: u8) = none {
+        when length(list) < room {
+            true -> Bounded::append(list, byte)
+            false -> is_cut = true
+        }
+    }
+}

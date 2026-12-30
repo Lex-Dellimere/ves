@@ -1,0 +1,534 @@
+module Improve::Rounds::TailCalls {
+    use Check::Helps::ClaimHelps
+    use Check::Helps::Rewrites
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Improve::Storage::TailPlaces
+    use Improve::Storage::TailState
+    use Work
+
+    calls_itself(work: Work::Tables, function: u32) = bool {
+        first = work.program.functions[function].first_operation
+
+        any(first..(length(work.program.operations) - 1), (at) -> is_own_call(work, function, at))
+    } $ {
+        public
+    }
+
+    is_own_call(work: Work::Tables, function: u32, at: usize) = bool {
+        held = work.program.operations[at]
+
+        held.kind == Call and held.constant == function
+    }
+
+    start(change work: Work::Tables) = none {
+        Bounded::clear(work.tails.given)
+    } $ {
+        public
+    }
+
+    add(change work: Work::Tables, given: TailState::Given) = none {
+        Bounded::append(work.tails.given, given)
+    } $ {
+        public
+    }
+
+    plain: TailState::Given = TailState::Given {
+        shape = PlainValue,
+        size = 0,
+        align = 1,
+        is_secret = false,
+        is_homed = false,
+        home = 0,
+        number = 0,
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables, function: u32) = none {
+        work.building = Builder::nowhere
+        work.building.function = function
+
+        when find_calls(work, function) {
+            true -> none
+            false -> ret
+        }
+
+        TailPlaces::find_homes(work)
+
+        when can_keep_all(work) {
+            true -> none
+            false -> ret
+        }
+
+        TailPlaces::make_homes(work)
+        header = work.program.functions[function].first_block
+        Bounded::clear(work.tails.ways)
+        entry = open_entry(work, function, header)
+        each(work.tails.calls, (call) -> jump_back(work, header, call))
+        make_merges(work, header, entry)
+        drop_unreached(work, function)
+    } $ {
+        public
+    }
+
+    find_calls(change work: Work::Tables, function: u32) = bool {
+        Bounded::clear(work.tails.calls)
+        first = work.program.functions[function].first_block
+
+        _ = for _ in 0..1_000_000, reduce block: u32 = first {
+            when block {
+                0 -> ret length(work.tails.calls) > 0
+                _ -> none
+            }
+
+            when find_calls_in(work, function, block) {
+                true -> work.program.blocks[block].next
+                false -> ret false
+            }
+        }
+
+        false
+    }
+
+    find_calls_in(change work: Work::Tables, function: u32, block: u32) = bool {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret true
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+
+            when is_own_call(work, function, at) {
+                true -> when is_last_act(work, block, at) {
+                    true -> {
+                        Bounded::append(
+                            work.tails.calls,
+                            TailState::TailCall { block = block, number = at },
+                        )
+
+                        ret true
+                    }
+                    false -> {
+                        refuse(work, held.node, " leaves a check or a copy to make after it")
+
+                        ret false
+                    }
+                }
+                false -> held.next
+            }
+        }
+
+        true
+    }
+
+    refuse(change work: Work::Tables, node: u32, reason: [u8; ..200]) = none {
+        Report::start(work, 804, node)
+        Report::source(work, node)
+        Report::add(work, reason)
+        Report::add(work, ", so it needs a stack")
+        Report::end_title(work)
+        function = Rewrites::item_of(work, node)
+
+        when work.tree.nodes[function].kind {
+            FunctionItem -> ClaimHelps::offer(
+                work,
+                function,
+                "at most 100 of these calls are open at once",
+                "depth 100",
+            )
+            _ -> none
+        }
+
+        Helps::say(work, "a parameter carries the result so far, and the call comes last")
+        Report::finish(work)
+    }
+
+    can_keep_all(change work: Work::Tables) = bool {
+        for call in work.tails.calls {
+            for index in 0..(length(work.tails.given) - 1) {
+                when TailPlaces::can_keep(work, call, index) {
+                    true -> none
+                    false -> {
+                        node = work.program.operations[call.number].node
+                        refuse(work, node, " lends a place of this round to the next one")
+
+                        ret false
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    is_last_act(work: Work::Tables, block: u32, call: u32) = bool {
+        var given: u32 = call
+        var at: u32 = work.program.operations[call].next
+        var here: u32 = block
+
+        for _ in 0..100_000 {
+            held = work.program.operations[at]
+
+            when held.kind {
+                Return -> ret held.first == 0 or Builder::source_of(work, held.first) == given
+                Jump -> {
+                    given = way_through(work, held.first, here, given)
+                    here = held.first
+                    at = after_merges(work, here)
+                }
+                _ -> when at == 0 or is_seen_later(work, held) {
+                    true -> ret false
+                    false -> at = held.next
+                }
+            }
+        }
+
+        false
+    }
+
+    is_seen_later(work: Work::Tables, held: Program::Operation) = bool {
+        writes = held.kind == Store or held.kind == CopyMemory or held.kind == ClearMemory
+
+        when held.device or not writes {
+            true -> held.device or Program::has_effect(held.kind)
+            false -> TailPlaces::trace(work, held.first).kind != FrameRoot
+        }
+    }
+
+    way_through(work: Work::Tables, block: u32, from: u32, given: u32) = u32 {
+        _ = for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[block].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret given
+            }
+
+            for way in 1..held.second {
+                place = held.first +% ((way -% 1) *% 2)
+                value = Builder::source_of(work, work.program.operands[place +% 1])
+
+                when work.program.operands[place] == from and value == given {
+                    true -> ret at
+                    false -> none
+                }
+            }
+
+            held.next
+        }
+
+        given
+    }
+
+    after_merges(work: Work::Tables, block: u32) = u32 {
+        for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[block].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> held.next
+                false -> ret at
+            }
+        }
+    }
+
+    open_entry(change work: Work::Tables, function: u32, header: u32) = u32 {
+        entry = Builder::new_block(work)
+        work.building.block = entry
+        first = work.program.functions[function].first_operation
+        last: u32 = length(work.program.operations)
+
+        for index in 0..(length(work.tails.given) - 1) {
+            work.tails.given[index].number = 0
+        }
+
+        for at in first..(last - 1) {
+            held = work.program.operations[at]
+
+            when held.kind {
+                Parameter -> {
+                    work.building.node = held.node
+                    work.building.word = held.word
+                    var made: Program::Operation = held
+                    made.next = 0
+                    _ = Builder::emit(work, made)
+                    work.tails.given[held.constant].number = at
+                }
+                _ -> none
+            }
+        }
+
+        jump_to(work, header)
+        work.program.blocks[entry].next = header
+        work.program.blocks[entry].is_target = false
+        work.program.blocks[header].is_target = true
+        work.program.functions[function].first_block = entry
+
+        entry
+    }
+
+    jump_to(change work: Work::Tables, block: u32) = none {
+        var made: Program::Operation = Program::empty
+        made.kind = Jump
+        made.first = block
+        _ = Builder::emit(work, made)
+    }
+
+    jump_back(change work: Work::Tables, header: u32, call: TailState::TailCall) = none {
+        cut_block(work, call)
+        work.building.block = call.block
+        work.building.node = work.program.operations[call.number].node
+        work.building.word = 0
+        TailPlaces::keep_arguments(work, call)
+        jump_to(work, header)
+
+        for index in 0..(length(work.tails.given) - 1) {
+            value = work.tails.values[index]
+            Bounded::append(work.tails.ways, value)
+        }
+    }
+
+    cut_block(change work: Work::Tables, call: TailState::TailCall) = none {
+        _ = for _ in 0..10_000_000, reduce state: (u32, u32) = (
+            0,
+            work.program.blocks[call.block].first,
+        ) {
+            (before, at) = state
+
+            when at == call.number or at == 0 {
+                true -> {
+                    work.program.blocks[call.block].last = before
+
+                    when before {
+                        0 -> work.program.blocks[call.block].first = 0
+                        _ -> work.program.operations[before].next = 0
+                    }
+
+                    ret
+                }
+                false -> (at, work.program.operations[at].next)
+            }
+        }
+    }
+
+    make_merges(change work: Work::Tables, header: u32, entry: u32) = none {
+        lift_parameters(work)
+        count: u32 = length(work.tails.given)
+        each(1..count, (back) -> make_merge(work, header, entry, count -% back))
+    }
+
+    make_merge(change work: Work::Tables, header: u32, entry: u32, index: u32) = none {
+        at = work.tails.given[index].number
+
+        when at {
+            0 -> ret
+            _ -> none
+        }
+
+        count: u32 = length(work.tails.given)
+        first: u32 = length(work.program.operands)
+        Bounded::append(work.program.operands, entry)
+        Bounded::append(work.program.operands, taken_in(work, entry, index))
+
+        for number in 1..length(work.tails.calls) {
+            call = work.tails.calls[number -% 1]
+            value = work.tails.ways[((number -% 1) *% count) +% index]
+            Bounded::append(work.program.operands, call.block)
+            Bounded::append(work.program.operands, value)
+
+            when work.program.operations[value].is_secret {
+                true -> work.program.operations[at].is_secret = true
+                false -> none
+            }
+        }
+
+        work.program.operations[at].kind = Merge
+        work.program.operations[at].first = first
+        work.program.operations[at].second = wrap(length(work.tails.calls) +% 1, u32)
+        work.program.operations[at].third = 0
+        work.program.operations[at].constant = 0
+        work.program.operations[at].next = work.program.blocks[header].first
+        work.program.blocks[header].first = at
+    }
+
+    taken_in(work: Work::Tables, entry: u32, index: u32) = u32 {
+        for _ in 0..4096, reduce at: u32 = work.program.blocks[entry].first {
+            held = work.program.operations[at]
+            is_found = held.kind == Parameter and held.constant == index
+
+            when is_found or at == 0 {
+                true -> ret at
+                false -> held.next
+            }
+        }
+    }
+
+    lift_parameters(change work: Work::Tables) = none {
+        entry = work.program.functions[work.building.function].first_block
+
+        _ = for _ in 0..1_000_000, reduce block: u32 = work.program.blocks[entry].next {
+            when block {
+                0 -> ret
+                _ -> none
+            }
+
+            lift_from(work, block)
+            work.program.blocks[block].next
+        }
+    }
+
+    lift_from(change work: Work::Tables, block: u32) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..10_000_000, reduce state: (u32, u32) = (0, first) {
+            (before, at) = state
+
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+
+            when held.kind {
+                Parameter -> {
+                    when before {
+                        0 -> work.program.blocks[block].first = held.next
+                        _ -> work.program.operations[before].next = held.next
+                    }
+
+                    (before, held.next)
+                }
+                _ -> (at, held.next)
+            }
+        }
+    }
+
+    reach(change work: Work::Tables, first: u32, block: u32) = none {
+        index = block -% first
+
+        when block == 0 or work.tails.reached[index] {
+            true -> none
+            false -> {
+                work.tails.reached[index] = true
+                Bounded::append(work.tails.pending, block)
+            }
+        }
+    }
+
+    drop_unreached(change work: Work::Tables, function: u32) = none {
+        first = work.program.functions[function].block_start
+        entry = work.program.functions[function].first_block
+        Bounded::clear(work.tails.reached)
+        Bounded::clear(work.tails.pending)
+
+        for _ in first..(length(work.program.blocks) - 1) {
+            Bounded::append(work.tails.reached, false)
+        }
+
+        reach(work, first, entry)
+
+        for _ in 0..10_000_000 {
+            count = length(work.tails.pending)
+
+            when count {
+                0 -> {
+                    keep_reached(work, function, first, entry)
+
+                    ret
+                }
+                _ -> none
+            }
+
+            block = work.tails.pending[count - 1]
+            Bounded::shorten(work.tails.pending, count - 1)
+            end = work.program.operations[work.program.blocks[block].last]
+
+            when end.kind {
+                Jump -> reach(work, first, end.first)
+                Branch -> {
+                    reach(work, first, end.second)
+                    reach(work, first, end.third)
+                }
+                _ -> none
+            }
+        }
+    }
+
+    keep_reached(change work: Work::Tables, function: u32, first: u32, entry: u32) = none {
+        last = for _ in 0..1_000_000, reduce state: (u32, u32) = (0, entry) {
+            (before, block) = state
+
+            when block {
+                0 -> {
+                    work.program.functions[function].last_block = before
+
+                    ret
+                }
+                _ -> none
+            }
+
+            next = work.program.blocks[block].next
+
+            when work.tails.reached[block -% first] {
+                true -> {
+                    keep_ways(work, first, block)
+                    (block, next)
+                }
+                false -> {
+                    work.program.blocks[before].next = next
+                    (before, next)
+                }
+            }
+        }
+
+        _ = last
+    }
+
+    keep_ways(change work: Work::Tables, first: u32, block: u32) = none {
+        _ = for _ in 0..1_000_000, reduce at: u32 = work.program.blocks[block].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret
+            }
+
+            kept = for way in 1..held.second, reduce kept: u32 = 0 {
+                place = held.first +% ((way -% 1) *% 2)
+                from = work.program.operands[place]
+
+                when goes_to(work, first, from, block) {
+                    true -> {
+                        to = held.first +% (kept *% 2)
+                        work.program.operands[to] = from
+                        work.program.operands[to +% 1] = work.program.operands[place +% 1]
+                        kept +% 1
+                    }
+                    false -> kept
+                }
+            }
+
+            work.program.operations[at].second = kept
+            held.next
+        }
+    }
+
+    goes_to(work: Work::Tables, first: u32, from: u32, block: u32) = bool {
+        when from != 0 and work.tails.reached[from -% first] {
+            true -> none
+            false -> ret false
+        }
+
+        end = work.program.operations[work.program.blocks[from].last]
+
+        when end.kind {
+            Jump -> end.first == block
+            Branch -> end.second == block or end.third == block
+            _ -> false
+        }
+    }
+}

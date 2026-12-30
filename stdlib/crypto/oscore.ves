@@ -1,0 +1,346 @@
+@module """
+One side of an OSCORE link, RFC 8613: sealed requests and responses for CoAP.
+"""
+module Crypto::OSCORE {
+    use Crypto::CCM
+    use Crypto::Counters
+    use Crypto::HKDF
+    use Crypto::Nonces
+    use Crypto::OSCOREKeys
+    use Crypto::Replay
+
+    @type """
+    What one side keeps of a link. is_proven is false after a reset, until a request has shown that
+    it is no repeat.
+    """
+    type Link: record {
+        name: Bounded<u8, 7>
+        peer: Bounded<u8, 7>
+        common: [u8; 13]
+        sending: CCM::Key<16>
+        receiving: CCM::Key<16>
+        counter: Counters::Counter
+        window: Replay::Window
+        is_proven: bool
+    } $ {
+        public
+        sealed
+        linear
+        release close
+    }
+
+    @type """
+    A request that was sent. Keep it to open the responses. number goes into the option, and tag
+    follows the sealed message.
+    """
+    type Asked: record {
+        number: OSCOREKeys::Number
+        tag: [u8; 8]
+        latest: u64
+    } $ {
+        public
+        sealed
+    }
+
+    @type """
+    A request that arrived. It can be answered once with its own number, since a second answer would
+    repeat a nonce. When is_proven is false, it may be a repeat from before a reset.
+    """
+    type Request: record {
+        number: OSCOREKeys::Number
+        is_proven: bool
+    } $ {
+        public
+        sealed
+        linear
+        release ignore
+    }
+
+    @type """
+    A response with a number of its own, as notifications have.
+    """
+    type Notice: record {
+        number: OSCOREKeys::Number
+        tag: [u8; 8]
+    } $ {
+        public
+    }
+
+    derive_key(root: HKDF::Root, name: Bounded<u8, 7>, group: Bounded<u8, 16>) = CCM::Key<16> {
+        var bytes: secret [u8; 16] = map(0..15, (_) -> 0)
+        OSCOREKeys::fill_key(root, name, group, bytes)
+        key = CCM::make_key(bytes)
+        bytes = map(0..15, (_) -> 0)
+
+        key
+    }
+
+    open_with(
+        root: HKDF::Root,
+        name: Bounded<u8, 7>,
+        peer: Bounded<u8, 7>,
+        group: Bounded<u8, 16>,
+        take counter: Counters::Counter,
+        is_proven: bool,
+    ) = Maybe<Link> {
+        when name == peer {
+            true -> {
+                Counters::retire(counter)
+                Nothing
+            }
+            false -> Some(Link {
+                name = name,
+                peer = peer,
+                common = OSCOREKeys::derive_common_bytes(root, group),
+                sending = derive_key(root, name, group),
+                receiving = derive_key(root, peer, group),
+                counter = counter,
+                window = Replay::start(),
+                is_proven = is_proven,
+            })
+        }
+    }
+
+    @function """
+    Opens a link whose root was never used before. Gives Nothing when both sides have one name.
+    """
+    open(
+        root: HKDF::Root,
+        name: Bounded<u8, 7>,
+        peer: Bounded<u8, 7>,
+        group: Bounded<u8, 16>,
+        step: Counters::Step,
+    ) = Maybe<Link> {
+        open_with(root, name, peer, group, Counters::start_for_new_key(0, step), true)
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a link again after a reset, from the limit that was stored last. Gives Nothing when that
+    limit is lost.
+    """
+    reopen(
+        root: HKDF::Root,
+        name: Bounded<u8, 7>,
+        peer: Bounded<u8, 7>,
+        group: Bounded<u8, 16>,
+        step: Counters::Step,
+        stored: u64,
+    ) = Maybe<Link> {
+        when Counters::resume(stored, step) {
+            Some(counter) -> open_with(root, name, peer, group, counter, false)
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a link and erases its keys.
+    """
+    close(take link: Link) = none {
+        CCM::forget(link.sending)
+        CCM::forget(link.receiving)
+        Counters::retire(link.counter)
+
+        Replay::close(link.window)
+    } $ {
+        public
+    }
+
+    @function """
+    Gives up a request without an answer.
+    """
+    ignore(take request: Request) = none {
+        request.is_proven = false
+    } $ {
+        public
+    }
+
+    seal_as(
+        link: Link,
+        maker: Bounded<u8, 7>,
+        number: OSCOREKeys::Number,
+        covered: Bounded<u8, 128>,
+        change message: secret [u8; ..65_535],
+    ) = [u8; 8] {
+        nonce = Nonces::make_from_protocol(OSCOREKeys::make_nonce(link.common, maker, number))
+
+        CCM::seal_with_8_byte_tag(link.sending, nonce, covered, message).tag
+    }
+
+    open_as(
+        link: Link,
+        maker: Bounded<u8, 7>,
+        number: OSCOREKeys::Number,
+        covered: Bounded<u8, 128>,
+        change message: secret [u8; ..65_535],
+        tag: [u8; 8],
+    ) = bool {
+        seal: CCM::Seal<13, 8> = CCM::Seal {
+            nonce = OSCOREKeys::make_nonce(link.common, maker, number),
+            tag = tag,
+        }
+
+        CCM::open(link.receiving, seal, covered, message)
+    }
+
+    @function """
+    Makes numbers ready for the next messages. store writes a limit to flash, reads it back and
+    tells whether it is there. Call it in quiet time. Gives false when the flash fails.
+    """
+    prepare(change link: Link, store: (u64) -> bool) = bool {
+        Counters::prepare(link.counter, store)
+    } $ {
+        public
+    }
+
+    take_next_number(change link: Link) = Maybe<OSCOREKeys::Number> {
+        when Counters::take_prepared(link.counter) {
+            Some(number) -> when Counters::spend(number) {
+                value if value <= 0xFF_FFFF_FFFF -> Some(value)
+                _ -> Nothing
+            }
+            Nothing -> Nothing
+        }
+    }
+
+    @function """
+    Seals a request in place. Gives Nothing and changes nothing when prepare has not kept up.
+    """
+    ask(change link: Link, change message: secret [u8; ..65_535]) = Maybe<Asked> {
+        when take_next_number(link) {
+            Some(number) -> {
+                covered = OSCOREKeys::write_covered_data(link.name, number)
+                tag = seal_as(link, link.name, number, covered, message)
+                Some(Asked { number = number, tag = tag, latest = 0 })
+            }
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a request in place. Gives Nothing and changes nothing when it is forged or a repeat.
+    """
+    receive(
+        change link: Link,
+        number: OSCOREKeys::Number,
+        change message: secret [u8; ..65_535],
+        tag: [u8; 8],
+    ) = Maybe<Request> {
+        when not link.is_proven or Replay::would_accept(link.window, number) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        covered = OSCOREKeys::write_covered_data(link.peer, number)
+
+        when open_as(link, link.peer, number, covered, message, tag) {
+            true -> when not link.is_proven or Replay::accept(link.window, number) {
+                true -> Some(Request { number = number, is_proven = link.is_proven })
+                false -> Nothing
+            }
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a request as new after a reset, and every number below it as old. Call it only when the
+    request carries the Echo value that this side has just sent, RFC 8613 Appendix B.1.2.
+    """
+    prove(change link: Link, change request: Request) = none {
+        when link.is_proven {
+            true -> none
+            false -> {
+                Replay::forget_below(link.window, request.number)
+                link.is_proven = true
+                request.is_proven = true
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Seals the one answer to a request in place, and gives the tag that follows it. The option of the
+    response is empty.
+    """
+    answer(link: Link, take request: Request, change message: secret [u8; ..65_535]) = [u8; 8] {
+        number = request.number
+        covered = OSCOREKeys::write_covered_data(link.peer, number)
+
+        seal_as(link, link.peer, number, covered, message)
+    } $ {
+        public
+    }
+
+    @function """
+    Seals a response in place under a number of its own, for notifications and for answers after the
+    first.
+    """
+    notify(
+        change link: Link,
+        request: OSCOREKeys::Number,
+        change message: secret [u8; ..65_535],
+    ) = Maybe<Notice> {
+        when take_next_number(link) {
+            Some(number) -> {
+                covered = OSCOREKeys::write_covered_data(link.peer, request)
+                tag = seal_as(link, link.name, number, covered, message)
+                Some(Notice { number = number, tag = tag })
+            }
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the answer to a request in place. Gives false when it is forged, and then changes nothing.
+    """
+    open_answer(
+        link: Link,
+        asked: Asked,
+        change message: secret [u8; ..65_535],
+        tag: [u8; 8],
+    ) = bool {
+        covered = OSCOREKeys::write_covered_data(link.name, asked.number)
+
+        open_as(link, link.name, asked.number, covered, message, tag)
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a notice for a request in place. Gives false when it is forged or older than one before.
+    """
+    open_notice(
+        link: Link,
+        change asked: Asked,
+        notice: Notice,
+        change message: secret [u8; ..65_535],
+    ) = bool {
+        covered = OSCOREKeys::write_covered_data(link.name, asked.number)
+        after: u64 = notice.number + 1
+
+        when after > asked.latest {
+            true -> none
+            false -> ret false
+        }
+
+        when open_as(link, link.peer, notice.number, covered, message, notice.tag) {
+            true -> {
+                asked.latest = after
+                true
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+}

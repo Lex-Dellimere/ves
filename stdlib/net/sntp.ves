@@ -1,0 +1,229 @@
+@module """
+Gets the time of day from a server (RFC 4330), to about the time that a message takes.
+"""
+module Net::SNTP {
+    use Net::IP
+    use Net::SNTP::Message
+    use Net::SNTP::Stamps
+    use Net::UDP
+    use Time
+
+    @type """
+    A time of day: the seconds since the beginning of 1970 in UTC, and the thousandths behind them.
+    """
+    type Stamp: record {
+        seconds: u64
+        thousandths: Part
+    } $ {
+        public
+    }
+
+    @type """
+    The thousandths of a second.
+    """
+    type Part: u16 ? 0..999 $ {
+        public
+    }
+
+    @type """
+    heard is the time of day at the moment heard_at, and silent_for is how many seconds before that
+    moment the server spoke last.
+    """
+    type Clock: record {
+        is_set: bool
+        is_asking: bool
+        heard: Stamp
+        heard_at: Time::Moment
+        silent_for: u64
+        number: u64
+        port: u16
+        asked_at: Time::Moment
+        pause: Time::Span
+        tries: u8
+    } $ {
+        public
+    }
+
+    @doc """
+    The port where a server for the time listens.
+    """
+    server_port: u16 = 123 $ {
+        public
+    }
+
+    @doc """
+    The ports from which questions go out are those from here on.
+    """
+    first_port: u16 = 0xC000
+
+    @doc """
+    The first pause between two questions without an answer, the longest one, and the one after an
+    answer. RFC 4330 forbids to ask more often than every 15 seconds (section 10).
+    """
+    first_pause: Time::Span = 16_000
+
+    last_pause: Time::Span = 1_024_000
+
+    hour: Time::Span = 3_600_000
+
+    day: Time::Span = 86_400_000
+
+    @doc """
+    How often the pause doubles until it is the longest one.
+    """
+    doublings: u8 = 6
+
+    @function """
+    Forgets the time and all questions for it.
+    """
+    clear(change clock: Clock) = none {
+        clock.is_set = false
+        clock.silent_for = 0
+        clock.is_asking = false
+        clock.pause = 0
+        clock.tries = 0
+    } $ {
+        public
+    }
+
+    @function """
+    Nothing until a server has told the time. It holds for 49 days without a call of transmit.
+    """
+    find_time(clock: Clock, now: Time::Moment) = Maybe<Stamp> {
+        when clock.is_set {
+            true -> Some(Stamps::add_time(clock.heard, Time::count_passed(clock.heard_at, now)))
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The seconds since the server spoke last. A crystal drifts by up to some seconds in a day.
+    """
+    find_age(clock: Clock, now: Time::Moment) = Maybe<u64> {
+        when clock.is_set {
+            true -> Some(clock.silent_for +| Time::count_passed(clock.heard_at, now) / 1000)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Moves the kept time on once a day, since a moment looks new again after 49 days.
+    """
+    keep_up(change clock: Clock, now: Time::Moment) = none {
+        when clock.is_set and Time::is_over(clock.heard_at, now, day) {
+            true -> none
+            false -> ret
+        }
+
+        whole_seconds: u32 = Time::count_passed(clock.heard_at, now) / 1000
+        clock.heard.seconds = clock.heard.seconds +| whole_seconds
+        clock.heard_at = clock.heard_at +% whole_seconds *% 1000
+        clock.silent_for = clock.silent_for +| whole_seconds
+    }
+
+    @function """
+    Gives true when packet, which needs room for 76 bytes, holds a question. Call it often, also
+    when no server answers. seed is a number that nobody can guess, another one each time.
+    """
+    transmit(
+        change clock: Clock,
+        change host: IP::Host,
+        server: IP::Address,
+        seed: u64,
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        keep_up(clock, now)
+
+        when Time::is_over(clock.asked_at, now, clock.pause) {
+            true -> none
+            false -> ret false
+        }
+
+        port = first_port | wrap(seed >> 48, u16)
+        question = Message::write_question(seed)
+        is_sent = UDP::write(host, packet, server, server_port, port, question)
+
+        when is_sent {
+            true -> note_question(clock, port, seed, now)
+            false -> none
+        }
+
+        is_sent
+    } $ {
+        public
+    }
+
+    note_question(change clock: Clock, port: u16, number: u64, now: Time::Moment) = none {
+        clock.is_asking = true
+        clock.asked_at = now
+        clock.pause = first_pause << min([clock.tries, doublings])
+        clock.tries = clock.tries +| 1
+        clock.number = number
+        clock.port = port
+    }
+
+    @function """
+    Gives true when the message has set the clock. A server that isn't sure of the time sets
+    nothing, and one that wants to be left alone is asked as seldom as can be.
+    """
+    receive(
+        change clock: Clock,
+        server: IP::Address,
+        packet: [u8; ..1500],
+        message: UDP::Message,
+        now: Time::Moment,
+    ) = bool {
+        when clock.is_asking and is_for(clock, server, packet, message) {
+            true -> none
+            false -> ret false
+        }
+
+        when Message::read_answer(packet, message.first) {
+            Strange -> false
+            Unsure -> {
+                clock.is_asking = false
+                false
+            }
+            GoAway -> {
+                clock.is_asking = false
+                clock.pause = last_pause
+                clock.tries = doublings
+                false
+            }
+            Tells(stamp) -> {
+                set(clock, stamp, now)
+                true
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_for(clock: Clock, server: IP::Address, packet: [u8; ..1500], message: UDP::Message) = bool {
+        is_from = message.from == server and message.from_port == server_port
+        end = message.first +| message.count
+        is_long = message.count >= Message::size and end <= length(packet)
+        number = Message::read_number(packet, message.first)
+
+        is_from and is_long and message.to_port == clock.port and number == clock.number
+    }
+
+    @function """
+    Adds half of the time that the question and its answer took.
+    """
+    set(change clock: Clock, sent: Stamp, now: Time::Moment) = none {
+        way = Time::count_passed(clock.asked_at, now)
+        clock.is_set = true
+        clock.is_asking = false
+        clock.heard = Stamps::add_time(sent, way / 2)
+        clock.heard_at = now
+        clock.silent_for = 0
+        clock.pause = hour
+        clock.tries = 0
+    }
+}

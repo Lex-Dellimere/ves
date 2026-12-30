@@ -1,0 +1,310 @@
+use Crypto::HKDF
+use Crypto::OSCORE
+use Crypto::OSCOREKeys
+use Crypto::Secrets
+use Questions
+
+add_all(change given: Bounded<u8, 65536>, bytes: [u8; ..256]) = none {
+    each(bytes, (byte) -> Bounded::append(given, byte))
+}
+
+name_in(field: Bounded<u8, 65536>) = Bounded<u8, 7> {
+    var name: Bounded<u8, 7> = Bounded()
+
+    for byte in field {
+        when length(name) < 7 {
+            true -> Bounded::append(name, byte)
+            false -> none
+        }
+    }
+
+    name
+}
+
+read_group(field: Bounded<u8, 65536>) = Bounded<u8, 16> {
+    var group: Bounded<u8, 16> = Bounded()
+
+    for byte in field {
+        when length(group) < 16 {
+            true -> Bounded::append(group, byte)
+            false -> none
+        }
+    }
+
+    group
+}
+
+read_number(field: Bounded<u8, 65536>) = OSCOREKeys::Number {
+    value = for byte in field, reduce number: u64 = 0 {
+        (number << 8) | byte
+    }
+
+    clamp(value, OSCOREKeys::Number)
+}
+
+derive(change question: Questions::Question) = none {
+    root = HKDF::extract(question.second, question.first)
+    name = name_in(question.third)
+    group = read_group(question.fourth)
+    number = read_number(question.fifth)
+    var key: secret [u8; 16] = map(0..15, (_) -> 0)
+    OSCOREKeys::fill_key(root, name, group, key)
+    common = OSCOREKeys::derive_common_bytes(root, group)
+    add_all(question.sixth, declassify(key))
+    add_all(question.sixth, common)
+    add_all(question.sixth, OSCOREKeys::make_nonce(common, name, number))
+
+    add_all(question.sixth, OSCOREKeys::write_covered_data(name, number))
+}
+
+make_link(
+    question: Questions::Question,
+    name: Bounded<u8, 7>,
+    peer: Bounded<u8, 7>,
+    stored: u64,
+) = Maybe<OSCORE::Link> {
+    root = HKDF::extract(question.second, question.first)
+    group = read_group(question.fourth)
+
+    when stored {
+        0 -> OSCORE::open(root, name, peer, group, 100)
+        _ -> OSCORE::reopen(root, name, peer, group, 100, stored)
+    }
+}
+
+add_truth(change given: Bounded<u8, 65536>, value: bool) = none {
+    Bounded::append(given, bits(value, u8))
+}
+
+answer_all(
+    change given: Bounded<u8, 65536>,
+    change client: OSCORE::Link,
+    change server: OSCORE::Link,
+    question: Bounded<u8, 65536>,
+    reply: [u8; 14],
+) = none {
+    var message: secret [u8; 5] = map(0..4, (index) -> question[index])
+    add_truth(given, OSCORE::prepare(client, (_) -> true) and OSCORE::prepare(server, (_) -> true))
+
+    when OSCORE::ask(client, message) {
+        Some(asked) -> {
+            add_all(given, declassify(message))
+            add_all(given, asked.tag)
+
+            when OSCORE::receive(server, asked.number, message, asked.tag) {
+                Some(request) -> {
+                    add_all(given, declassify(message))
+                    reply_twice(given, client, server, asked, request, reply)
+                }
+                Nothing -> add_truth(given, false)
+            }
+        }
+        Nothing -> add_truth(given, false)
+    }
+}
+
+reply_twice(
+    change given: Bounded<u8, 65536>,
+    client: OSCORE::Link,
+    change server: OSCORE::Link,
+    copy asked: OSCORE::Asked,
+    take request: OSCORE::Request,
+    reply: [u8; 14],
+) = none {
+    var first: secret [u8; 14] = reply
+    tag = OSCORE::answer(server, request, first)
+    add_all(given, declassify(first))
+    add_all(given, tag)
+    add_truth(given, OSCORE::open_answer(client, asked, first, tag))
+    add_all(given, declassify(first))
+    var second: secret [u8; 14] = reply
+
+    when OSCORE::notify(server, asked.number, second) {
+        Some(notice) -> {
+            add_all(given, declassify(second))
+            add_all(given, notice.tag)
+            var again = second
+            var damaged = second
+            damaged[0] = damaged[0] ^ 1
+            add_truth(given, OSCORE::open_notice(client, asked, notice, damaged))
+            add_truth(given, OSCORE::open_notice(client, asked, notice, second))
+            add_all(given, declassify(second))
+            add_truth(given, OSCORE::open_notice(client, asked, notice, again))
+        }
+        Nothing -> add_truth(given, false)
+    }
+}
+
+exchange(change question: Questions::Question) = none {
+    name = name_in(question.third)
+    var peer: Bounded<u8, 7> = Bounded()
+    Bounded::append(peer, 1)
+    number = read_number(question.fifth)
+    reply: [u8; 14] = [0x45, 0xFF, 72, 101, 108, 108, 111, 32, 87, 111, 114, 108, 100, 33]
+    message = question.sixth
+    Bounded::clear(question.sixth)
+
+    when make_link(question, name, peer, number) {
+        Some(client) -> when make_link(question, peer, name, 0) {
+            Some(server) -> run_both(question, client, server, message, reply)
+            Nothing -> OSCORE::close(client)
+        }
+        Nothing -> add_truth(question.sixth, false)
+    }
+}
+
+run_both(
+    change question: Questions::Question,
+    take client: OSCORE::Link,
+    take server: OSCORE::Link,
+    message: Bounded<u8, 65536>,
+    reply: [u8; 14],
+) = none {
+    answer_all(question.sixth, client, server, message, reply)
+}
+
+arrive(
+    question: Questions::Question,
+    change server: OSCORE::Link,
+    name: Bounded<u8, 7>,
+    peer: Bounded<u8, 7>,
+    kind: u8,
+    number: u64,
+) = u8 {
+    when make_link(question, name, peer, number) {
+        Some(client) -> deliver(client, server, kind)
+        Nothing -> 9
+    }
+}
+
+deliver(take client: OSCORE::Link, change server: OSCORE::Link, kind: u8) = u8 {
+    var message: secret [u8; 3] = [1, 2, 3]
+    _ = OSCORE::prepare(client, (_) -> true)
+
+    when OSCORE::ask(client, message) {
+        Some(asked) -> {
+            when kind {
+                1 -> message[1] = message[1] ^ 1
+                _ -> none
+            }
+
+            sent = message
+
+            when OSCORE::receive(server, asked.number, message, asked.tag) {
+                Some(request) -> judge(server, request, kind)
+                Nothing -> when Secrets::is_equal(sent, message) {
+                    true -> 0
+                    false -> 8
+                }
+            }
+        }
+        Nothing -> 9
+    }
+}
+
+judge(change server: OSCORE::Link, take request: OSCORE::Request, kind: u8) = u8 {
+    when kind {
+        2 -> OSCORE::prove(server, request)
+        _ -> none
+    }
+
+    1 + bits(request.is_proven, u8)
+}
+
+receive_all(change question: Questions::Question, take server: OSCORE::Link) = none {
+    name = name_in(question.third)
+    var peer: Bounded<u8, 7> = Bounded()
+    Bounded::append(peer, 1)
+
+    for event in 0..((length(question.fifth) / 6) - 1) {
+        at: usize = event * 6
+        kind = question.fifth[at]
+
+        number = for index in 1..5, reduce value: u64 = 0 {
+            (value << 8) | question.fifth[at + index]
+        }
+
+        result = arrive(question, server, name, peer, kind, number)
+        Bounded::append(question.sixth, result)
+    }
+}
+
+listen(change question: Questions::Question, is_new: bool) = none {
+    name = name_in(question.third)
+    var peer: Bounded<u8, 7> = Bounded()
+    Bounded::append(peer, 1)
+    root = HKDF::extract(question.second, question.first)
+
+    opened = when is_new {
+        true -> OSCORE::open(root, peer, name, read_group(question.fourth), 10)
+        false -> OSCORE::reopen(root, peer, name, read_group(question.fourth), 10, 1)
+    }
+
+    when opened {
+        Some(server) -> receive_all(question, server)
+        Nothing -> add_truth(question.sixth, false)
+    }
+}
+
+ask_often(change given: Bounded<u8, 65536>, take client: OSCORE::Link) = none {
+    for _ in 1..4 {
+        var message: secret [u8; 3] = [1, 2, 3]
+        _ = OSCORE::prepare(client, (_) -> true)
+
+        when OSCORE::ask(client, message) {
+            Some(_) -> add_truth(given, true)
+            Nothing -> add_truth(given, false)
+        }
+    }
+}
+
+run_out(change question: Questions::Question) = none {
+    var peer: Bounded<u8, 7> = Bounded()
+    Bounded::append(peer, 1)
+
+    when make_link(question, name_in(question.third), peer, read_number(question.fifth)) {
+        Some(client) -> ask_often(question.sixth, client)
+        Nothing -> add_truth(question.sixth, false)
+    }
+}
+
+solve(change question: Questions::Question, change out: Stdout) = none {
+    when question.work {
+        1 -> derive(question)
+        2 -> exchange(question)
+        3 -> listen(question, true)
+        4 -> listen(question, false)
+        5 -> run_out(question)
+        _ -> Linux::exit(2)
+    }
+
+    Questions::answer(out, question.sixth)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> solve(question, out)
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

@@ -1,0 +1,344 @@
+@module """
+Looks through folders for the parts of a path, or for one name after the other.
+"""
+module FAT::Folder {
+    use FAT
+    use FAT::Contents
+    use FAT::Entry
+    use FAT::Letters
+    use FAT::LongName
+    use FAT::Making
+    use FAT::Shape
+    use FAT::ShortName
+    use FAT::Stage
+    use FAT::Table
+
+    @type """
+    A place in a cluster, or in the first folder of FAT16, whose cluster is 0. first and size are
+    the part of the path in volume.text, and passed counts the blocks of the folder.
+    """
+    type Search: record {
+        cluster: u32
+        step: u32
+        passed: u32
+        slot: u8 ? 0..16
+        first: Place
+        size: Place
+        name: LongName::Reader
+        is_listing: bool
+    } $ {
+        public
+    }
+
+    @doc """
+    A folder has at most 65,536 places, 16 in each block.
+    """
+    most_blocks: u32 = 4096
+
+    type Place: usize ? 0..512
+
+    @function """
+    Goes along a path to a file or a folder.
+    """
+    begin_path(change volume: FAT::Volume, path: [u8; ..255], aim: Stage::Aim) = none {
+        _ = Stage::begin(volume, aim) or ret
+        volume.search.is_listing = false
+        volume.search.first = 0
+        volume.search.size = 0
+        Bounded::clear(volume.text)
+        Bounded::append_all(volume.text, path)
+
+        volume.job.want = enter(volume, 0)
+    } $ {
+        public
+    }
+
+    begin_name(change volume: FAT::Volume) = none {
+        _ = Stage::begin(volume, Naming) or ret
+
+        volume.job.want = Stage::go(volume, InFolder, Load(find_block(volume)))
+    } $ {
+        public
+    }
+
+    @function """
+    Looks in a folder for the next part of the path. Without one the path ends at this folder. A
+    folder that names cluster 0 is the outermost one.
+    """
+    enter(change volume: FAT::Volume, cluster: u32) = Stage::Want {
+        volume.search.cluster = when (cluster, volume.shape.kind) {
+            (0, FAT32) -> volume.shape.root
+            _ -> cluster
+        }
+
+        volume.search.step = 0
+        volume.search.passed = 0
+        volume.search.slot = 0
+        LongName::forget(volume.search.name)
+        find_next_part(volume)
+        Making::prepare(volume)
+
+        when volume.search.size {
+            0 -> end_path(volume)
+            _ -> Stage::go(volume, InFolder, Load(find_block(volume)))
+        }
+    }
+
+    @function """
+    Ends a path at a folder.
+    """
+    end_path(change volume: FAT::Volume) = Stage::Want {
+        when volume.job.aim {
+            Listing -> {
+                volume.search.is_listing = true
+
+                Finish(Finished)
+            }
+            _ -> Finish(WrongKind)
+        }
+    }
+
+    find_next_part(change volume: FAT::Volume) = none {
+        first = skip_marks(volume.text, volume.search.first + volume.search.size)
+        end = find_mark(volume.text, first)
+
+        volume.search.first = first
+        volume.search.size = clamp(end -| first, Place)
+    }
+
+    @function """
+    Gives the place of the first / from a place on, or the length of the text.
+    """
+    find_mark(text: [u8; ..512], place: usize) = Place {
+        for index in place..(length(text) - 1) {
+            when text[index] {
+                0x2F -> ret index
+                _ -> none
+            }
+        }
+
+        length(text)
+    }
+
+    @function """
+    Gives the place of the first letter from a place on that is no /.
+    """
+    skip_marks(text: [u8; ..512], place: usize) = Place {
+        for index in place..(length(text) - 1) {
+            when text[index] {
+                0x2F -> none
+                _ -> ret index
+            }
+        }
+
+        length(text)
+    }
+
+    is_last_part(volume: FAT::Volume) = bool {
+        skip_marks(volume.text, volume.search.first + volume.search.size) == length(volume.text)
+    } $ {
+        public
+    }
+
+    is_wanted(volume: FAT::Volume, name: [u8; ..512]) = bool {
+        first = volume.search.first
+        size = volume.search.size
+        _ = (size == length(name) and first + size <= length(volume.text)) or ret false
+
+        Letters::is_same(name, volume.text[first..(first + size - 1)])
+    }
+
+    find_block(volume: FAT::Volume) = u32 {
+        first = when volume.search.cluster {
+            0 -> volume.shape.root
+            cluster -> Shape::find_cluster(volume.shape, cluster)
+        }
+
+        first +% volume.search.step
+    } $ {
+        public
+    }
+
+    @function """
+    Looks at the places of a block. It ends at a name that is wanted, and begins behind it when the
+    next one is asked for.
+    """
+    look(change volume: FAT::Volume) = Stage::Want {
+        for index in volume.search.slot..15 {
+            slot = clamp(index, Entry::Slot)
+            volume.search.slot = slot + 1
+
+            found: Maybe<Stage::Want> = when Entry::look(volume.block, slot) {
+                End -> {
+                    Making::note_end(volume, slot)
+
+                    Some(end_folder(volume, true))
+                }
+                Free -> {
+                    Making::note_free(volume, slot)
+                    LongName::forget(volume.search.name)
+
+                    Nothing
+                }
+                Label -> {
+                    Making::note_taken(volume)
+                    LongName::forget(volume.search.name)
+
+                    Nothing
+                }
+                Part(part) -> {
+                    Making::note_taken(volume)
+                    LongName::take_part(volume.search.name, part)
+
+                    Nothing
+                }
+                Held(entry) -> {
+                    Making::note_taken(volume)
+                    met = meet(volume, entry, slot)
+                    LongName::forget(volume.search.name)
+
+                    met
+                }
+            }
+
+            when found {
+                Some(want) -> ret want
+                Nothing -> none
+            }
+        }
+
+        go_on(volume)
+    } $ {
+        public
+    }
+
+    meet(change volume: FAT::Volume, entry: Entry::Entry, slot: Entry::Slot) = Maybe<Stage::Want> {
+        short = ShortName::show(entry.name, entry.small)
+        has_long = LongName::is_whole(volume.search.name, ShortName::add_up(entry.name))
+
+        when volume.job.aim {
+            Naming -> {
+                volume.found = Entry::find_details(entry, volume.shape.kind)
+                put_name(volume, short, has_long)
+
+                ret Some(Finish(Finished))
+            }
+            _ -> none
+        }
+
+        is_long = (has_long and
+            is_wanted(volume, volume.search.name.letters[volume.search.name.first..254]))
+
+        when is_long or is_wanted(volume, short) {
+            true -> Some(arrive(volume, entry, slot))
+            false -> {
+                Making::note_name(volume, entry.name)
+
+                Nothing
+            }
+        }
+    }
+
+    @function """
+    Puts the long name of an entry into volume.text, or the short one when it has no other.
+    """
+    put_name(change volume: FAT::Volume, short: [u8; ..512], has_long: bool) = none {
+        Bounded::clear(volume.text)
+
+        when has_long {
+            true -> Bounded::append_all(
+                volume.text,
+                volume.search.name.letters[volume.search.name.first..254],
+            )
+            false -> Bounded::append_all(volume.text, short)
+        }
+    }
+
+    @function """
+    Goes on into a folder, or ends the search at what the path names.
+    """
+    arrive(change volume: FAT::Volume, entry: Entry::Entry, slot: Entry::Slot) = Stage::Want {
+        details = Entry::find_details(entry, volume.shape.kind)
+
+        is_sound = when details.cluster {
+            0 -> details.is_folder or details.size == 0
+            cluster -> Shape::has_cluster(volume.shape, cluster)
+        }
+
+        may_open = is_last_part(volume) and volume.job.aim != Listing
+
+        when (is_sound, details.is_folder, may_open) {
+            (false, _, _) -> Finish(Damaged)
+            (true, true, _) -> enter(volume, details.cluster)
+            (true, false, true) -> Contents::open(volume, details, slot)
+            (true, false, false) -> Finish(WrongKind)
+        }
+    }
+
+    @function """
+    Goes to the next block of the folder.
+    """
+    go_on(change volume: FAT::Volume) = Stage::Want {
+        blocks = when volume.search.cluster {
+            0 -> volume.shape.root_blocks
+            _ -> Shape::count_blocks(volume.shape)
+        }
+
+        volume.search.passed = volume.search.passed +| 1
+
+        when volume.search.step +| 1 < blocks {
+            true -> {
+                volume.search.step = volume.search.step +| 1
+
+                begin_block(volume)
+            }
+            false -> when volume.search.cluster {
+                0 -> end_folder(volume, false)
+                cluster -> {
+                    block = Table::find_block(volume.shape, cluster)
+
+                    Stage::go(volume, FolderLink, Load(block))
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    begin_block(change volume: FAT::Volume) = Stage::Want {
+        volume.search.slot = 0
+
+        Stage::go(volume, InFolder, Load(find_block(volume)))
+    }
+
+    follow(change volume: FAT::Volume) = Stage::Want {
+        when Table::follow(volume.shape, volume.block, volume.search.cluster) {
+            Next(cluster) if volume.search.passed < most_blocks -> {
+                volume.search.cluster = cluster
+                volume.search.step = 0
+
+                begin_block(volume)
+            }
+            Last -> end_folder(volume, false)
+            _ -> Finish(Damaged)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a search that found nothing. has_end says that the folder has free places left.
+    """
+    end_folder(change volume: FAT::Volume, has_end: bool) = Stage::Want {
+        when volume.job.aim {
+            Naming -> {
+                volume.search.is_listing = false
+                Bounded::clear(volume.text)
+
+                Finish(AtEnd)
+            }
+            OpeningToAppend if is_last_part(volume) -> Making::find_room(volume, has_end)
+            _ -> Finish(NotFound)
+        }
+    }
+}

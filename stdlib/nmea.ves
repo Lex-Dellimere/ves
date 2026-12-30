@@ -1,0 +1,229 @@
+@module """
+Reads the sentences of satellite receivers and of instruments on boats (NMEA 0183).
+"""
+module NMEA {
+    use NMEA::Fields
+    use NMEA::Position
+    use NMEA::Track
+
+    @doc """
+    The most letters between $ and *. The standard has 79, and many receivers send more.
+    """
+    longest: usize = 120 $ {
+        public
+    }
+
+    type Stage: choice -> u8 {
+        Waits
+        Text
+        FirstDigit
+        LastDigit
+    }
+
+    @type """
+    text holds the newest sentence without its $ and its sum, until the next one begins. Zeroed
+    memory is a receiver that waits for its first sentence.
+    """
+    type Receiver: record {
+        text: Bounded<u8, 120>
+        stage: Stage
+        sum: u8
+        told_sum: u8
+    } $ {
+        public
+    }
+
+    @type """
+    Other stands for a whole sentence of another kind, whose fields NMEA::Fields reads.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Located: Position::Position
+        Moved: Track::Track
+        Other
+        Damaged
+    } $ {
+        public
+    }
+
+    @function """
+    Gives a receiver that has heard nothing yet.
+    """
+    make_empty() = Receiver {
+        Receiver { text = Bounded(), stage = Waits, sum = 0, told_sum = 0 }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes one byte from the line. A sentence without a sum counts as damaged, and so does one with a
+    field that can't be read.
+    """
+    receive(change receiver: Receiver, byte: untrusted u8) = News {
+        letter = validate(byte)
+        was_open = receiver.stage != Waits
+
+        when letter == 0x24 {
+            true -> {
+                begin(receiver)
+
+                ret when was_open {
+                    true -> Damaged
+                    false -> NoNews
+                }
+            }
+            false -> none
+        }
+
+        when receiver.stage {
+            Waits -> NoNews
+            Text -> take_letter(receiver, letter)
+            FirstDigit -> take_first_digit(receiver, letter)
+            LastDigit -> take_last_digit(receiver, letter)
+        }
+    } $ {
+        public
+    }
+
+    begin(change receiver: Receiver) = none {
+        Bounded::clear(receiver.text)
+        receiver.sum = 0
+
+        receiver.stage = Text
+    }
+
+    drop(change receiver: Receiver) = News {
+        receiver.stage = Waits
+
+        Damaged
+    }
+
+    take_letter(change receiver: Receiver, letter: u8) = News {
+        when letter {
+            0x2A -> {
+                receiver.stage = FirstDigit
+
+                NoNews
+            }
+            0x20..0x29 -> add_letter(receiver, letter)
+            0x2B..0x7E -> add_letter(receiver, letter)
+            _ -> drop(receiver)
+        }
+    }
+
+    add_letter(change receiver: Receiver, letter: u8) = News {
+        when length(receiver.text) < 120 {
+            true -> {
+                Bounded::append(receiver.text, letter)
+                receiver.sum = receiver.sum ^ letter
+
+                NoNews
+            }
+            false -> drop(receiver)
+        }
+    }
+
+    take_first_digit(change receiver: Receiver, letter: u8) = News {
+        when read_digit(letter) {
+            Some(digit) -> {
+                receiver.told_sum = digit << 4
+                receiver.stage = LastDigit
+
+                NoNews
+            }
+            Nothing -> drop(receiver)
+        }
+    }
+
+    take_last_digit(change receiver: Receiver, letter: u8) = News {
+        is_whole = when read_digit(letter) {
+            Some(digit) -> (receiver.told_sum | digit) == receiver.sum
+            Nothing -> false
+        }
+
+        receiver.stage = Waits
+
+        when is_whole {
+            true -> read_sentence(receiver.text)
+            false -> Damaged
+        }
+    }
+
+    type Digit: u8 ? 0..15
+
+    read_digit(letter: u8) = Maybe<Digit> {
+        when letter {
+            0x30..0x39 -> Some(letter - 0x30)
+            0x41..0x46 -> Some(letter - 0x37)
+            0x61..0x66 -> Some(letter - 0x57)
+            _ -> Nothing
+        }
+    }
+
+    @function """
+    The first two letters name the kind of satellites, and the next three the sentence.
+    """
+    read_sentence(text: [u8; ..120]) = News {
+        when (Fields::is_kind(text, "GGA"), Fields::is_kind(text, "RMC")) {
+            (true, _) -> when Position::read(text) {
+                Some(position) -> Located(position)
+                Nothing -> Damaged
+            }
+            (false, true) -> when Track::read(text) {
+                Some(track) -> Moved(track)
+                Nothing -> Damaged
+            }
+            (false, false) -> Other
+        }
+    }
+
+    @function """
+    Adds a sentence to a line, with its $, its sum and the end of the line. text stands between $
+    and *. Gives false, and adds nothing, when it does not fit or holds a letter that it may not.
+    """
+    write(change line: Bounded<u8, room>, text: [u8; ..120]) = bool {
+        has_room = length(line) +| length(text) +| 6 <= room
+        is_plain = all(text, (letter) -> may_stand(letter))
+
+        when has_room and is_plain {
+            true -> none
+            false -> ret false
+        }
+
+        sum = reduce(text, 0, (sum, letter) -> sum ^ letter)
+        put(line, 0x24)
+        each(text, (letter) -> put(line, letter))
+        put(line, 0x2A)
+        put(line, find_digit(sum >> 4))
+        put(line, find_digit(sum & 0x0F))
+        put(line, 0x0D)
+        put(line, 0x0A)
+
+        true
+    } $ {
+        public
+    }
+
+    may_stand(letter: u8) = bool {
+        when letter {
+            0x20..0x23 -> true
+            0x25..0x29 -> true
+            0x2B..0x7E -> true
+            _ -> false
+        }
+    }
+
+    find_digit(value: Digit) = u8 {
+        when value {
+            0..9 -> 0x30 +% value
+            _ -> 0x37 +% value
+        }
+    }
+
+    put(change line: Bounded<u8, room>, byte: u8) = none {
+        when length(line) < room {
+            true -> Bounded::append(line, byte)
+            false -> none
+        }
+    }
+}

@@ -1,0 +1,833 @@
+module RISCV::Selection::Calculations {
+    use Base::Wide
+    use IR::Program
+    use Machine::Registers::Shape
+    use Machine::Halves::NeededBits
+    use RISCV::Selection::Branches
+    use RISCV::Selection::Encoder
+    use RISCV::Calls::Frame
+    use RISCV::Selection::Numbers
+    use RISCV::Selection::Operands
+    use RISCV::Selection::Pairs
+    use RISCV::Selection::SecretChoices
+    use RISCV::Selection::Spares
+    use Work
+
+    target(change work: Work::Tables, number: u32) = u8 {
+        place = Frame::location(work, number)
+
+        when place.is_memory {
+            true -> Spares::reuse(work)
+            false -> place.register
+        }
+    } $ {
+        public
+    }
+
+    register_of(work: Work::Tables, number: u32) = u8 {
+        place = Frame::location(work, number)
+
+        when place.is_memory {
+            true -> Encoder::no_register
+            false -> place.register
+        }
+    } $ {
+        public
+    }
+
+    keep(change work: Work::Tables, number: u32, register: u8) = none {
+        Operands::store_place(work, register, Frame::location(work, number))
+    } $ {
+        public
+    }
+
+    cut(change work: Work::Tables, to: u8, from: u8, width: u32, negative: bool) = none {
+        bits = Encoder::word_bits(work)
+
+        when width * 8 >= bits {
+            true -> {
+                Encoder::move(work, to, from)
+
+                ret
+            }
+            false -> none
+        }
+
+        lost: u32 = bits -% (width *% 8)
+
+        when (width, negative) {
+            (1, false) -> Encoder::with_number(work, Encoder::and_number, to, from, 0xFF)
+            (4, true) -> Encoder::with_number(work, Encoder::add_word_number, to, from, 0)
+            _ -> shift_twice(work, (to, from), lost, lost, negative)
+        }
+    } $ {
+        public
+    }
+
+    shift_twice(
+        change work: Work::Tables,
+        registers: (u8, u8),
+        left: u32,
+        right: u32,
+        negative: bool,
+    ) = none {
+        (to, from) = registers
+
+        back = when negative {
+            true -> Encoder::shift_right_signed_number
+            false -> Encoder::shift_right_number
+        }
+
+        Encoder::with_number(work, Encoder::shift_left_number, to, from, left)
+        Encoder::with_number(work, back, to, to, right)
+    }
+
+    write(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when operation.kind {
+            Add -> add(work, number, operation)
+            Subtract -> subtract(work, number, operation)
+            Multiply -> multiply(work, number, operation)
+            MultiplyHigh -> multiply_high(work, number, operation, Encoder::multiply_high)
+            MultiplyHighSigned -> {
+                multiply_high(work, number, operation, Encoder::multiply_high_signed)
+            }
+            AndBits -> bitwise(work, number, operation, Encoder::and_bits)
+            OrBits -> bitwise(work, number, operation, Encoder::or_bits)
+            XorBits -> bitwise(work, number, operation, Encoder::xor_bits)
+            ShiftLeft -> shift_left(work, number, operation)
+            ShiftRight -> shift_right(work, number, operation)
+            ShiftRightSigned -> shift_right(work, number, operation)
+            _ -> divide(work, number, operation)
+        }
+    } $ {
+        public
+    }
+
+    is_word_form(work: Work::Tables, operation: Program::Operation) = bool {
+        wraps = operation.third == 1 and operation.width == 4
+
+        wraps and operation.negative and Encoder::is_wide(work)
+    }
+
+    word_code(work: Work::Tables, operation: Program::Operation, code: u32) = u32 {
+        when is_word_form(work, operation) {
+            true -> code | Encoder::word_form
+            false -> code
+        }
+    }
+
+    finish(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        register: u8,
+    ) = none {
+        wraps = operation.third == 1 and not is_word_form(work, operation)
+
+        when wraps and not NeededBits::reads_only(work, number, operation.width) {
+            true -> cut(work, register, register, operation.width, operation.negative)
+            false -> none
+        }
+
+        keep(work, number, register)
+    }
+
+    in_order(work: Work::Tables, operation: Program::Operation) = (u32, u32) {
+        when Operands::is_number(work, operation.first) {
+            true -> (operation.second, operation.first)
+            false -> (operation.first, operation.second)
+        }
+    }
+
+    wrapped_number(operation: Program::Operation, value: u64) = u64 {
+        half: u64 = when (operation.third, operation.width) {
+            (1, 1) -> 0x80
+            (1, 2) -> 0x8000
+            (1, 4) -> 0x8000_0000
+            _ -> ret value
+        }
+
+        ((value & ((half *% 2) -% 1)) ^ half) -% half
+    }
+
+    add(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        (first, second) = in_order(work, operation)
+
+        when Operands::number_of(work, second) {
+            Some(value) -> {
+                more = wrapped_number(operation, value)
+                add_constant(work, number, operation, (first, second), more)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        left = Operands::in_register(work, first)
+        right = Operands::in_register(work, second)
+        to = target(work, number)
+        code = word_code(work, operation, Encoder::add)
+        Encoder::between(work, code, to, left, right)
+        finish(work, number, operation, to)
+    }
+
+    add_constant(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        operands: (u32, u32),
+        value: u64,
+    ) = none {
+        (first, second) = operands
+        left = Operands::in_register(work, first)
+
+        when Numbers::fits_twelve(value) {
+            true -> {
+                to = target(work, number)
+                code = word_code(work, operation, Encoder::add_number)
+                Encoder::with_number(work, code, to, left, wrap(value, u32))
+                finish(work, number, operation, to)
+            }
+            false -> {
+                right = Operands::with_value(work, second, value)
+                to = target(work, number)
+                code = word_code(work, operation, Encoder::add)
+                Encoder::between(work, code, to, right, left)
+                finish(work, number, operation, to)
+            }
+        }
+    }
+
+    subtract(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when Operands::number_of(work, operation.second) {
+            Some(value) -> {
+                less = wrapped_number(operation, 0 -% value)
+                add_constant(work, number, operation, (operation.first, operation.second), less)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        left = Operands::in_register(work, operation.first)
+        right = Operands::in_register(work, operation.second)
+        to = target(work, number)
+        code = word_code(work, operation, Encoder::subtract)
+        Encoder::between(work, code, to, left, right)
+        finish(work, number, operation, to)
+    }
+
+    bitwise(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        code: u32,
+    ) = none {
+        (first, second) = in_order(work, operation)
+
+        when Operands::number_of(work, second) {
+            Some(value) -> {
+                to = with_constant(work, number, (first, second), value, code)
+                cut_mixed(work, number, operation, to)
+                keep(work, number, to)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        left = Operands::in_register(work, first)
+        right = Operands::in_register(work, second)
+        to = target(work, number)
+        Encoder::between(work, code, to, left, right)
+        cut_mixed(work, number, operation, to)
+        keep(work, number, to)
+    }
+
+    cut_mixed(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        register: u8,
+    ) = none {
+        left = work.program.operations[Shape::source(work, operation.first)]
+        right = work.program.operations[Shape::source(work, operation.second)]
+        one_inside = is_inside(left, operation)
+        two_inside = is_inside(right, operation)
+
+        is_safe = when operation.kind == AndBits and not operation.negative {
+            true -> one_inside or two_inside
+            false -> one_inside and two_inside
+        }
+
+        when is_safe or NeededBits::reads_only(work, number, operation.width) {
+            true -> none
+            false -> cut(work, register, register, operation.width, operation.negative)
+        }
+    }
+
+    is_inside(value: Program::Operation, whole: Program::Operation) = bool {
+        (Wide::is_at_most(Program::low_of(whole), Program::low_of(value)) and
+            Wide::is_at_most(Program::high_of(value), Program::high_of(whole)))
+    }
+
+    fits_low_word(work: Work::Tables, operand: u32) = bool {
+        held = work.program.operations[Shape::source(work, operand)]
+
+        not held.negative and held.high <= 0xFFFF_FFFF
+    }
+
+    with_constant(
+        change work: Work::Tables,
+        number: u32,
+        operands: (u32, u32),
+        given: u64,
+        code: u32,
+    ) = u8 {
+        (first, second) = operands
+        is_mask = code == Encoder::and_bits
+
+        value = when is_mask and fits_low_word(work, first) {
+            true -> shorter(work, given)
+            false -> given
+        }
+
+        left = Operands::in_register(work, first)
+
+        keeps_all = (Numbers::canonical(work, value) == 0xFFFF_FFFF_FFFF_FFFF or
+            NeededBits::keeps_needed(work, number, given))
+
+        when is_mask and keeps_all {
+            true -> {
+                to = target(work, number)
+                Encoder::move(work, to, left)
+
+                ret to
+            }
+            false -> none
+        }
+
+        when Numbers::fits_twelve(value) {
+            true -> {
+                to = target(work, number)
+                Encoder::with_number(work, code ^ 0x20, to, left, wrap(value, u32))
+
+                ret to
+            }
+            false -> none
+        }
+
+        when is_mask and Numbers::size_of(work, value) > 2 {
+            true -> {
+                to = target(work, number)
+
+                when mask_by_shifts(work, to, left, value) {
+                    true -> ret to
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        right = Operands::with_value(work, second, value)
+        to = target(work, number)
+        Encoder::between(work, code, to, right, left)
+
+        to
+    }
+
+    shorter(work: Work::Tables, value: u64) = u64 {
+        extended = Numbers::extended(value)
+
+        when Numbers::size_of(work, extended) < Numbers::size_of(work, value) {
+            true -> extended
+            false -> value
+        }
+    }
+
+    mask_by_shifts(change work: Work::Tables, to: u8, left: u8, value: u64) = bool {
+        ones = Numbers::power_of(value +% 1)
+        gap = Numbers::power_of(0 -% value)
+
+        when (ones, gap) {
+            (1..63, _) -> {
+                lost: u32 = Encoder::word_bits(work) -% ones
+                shift_twice(work, (to, left), lost, lost, false)
+                true
+            }
+            (64, 1..63) -> {
+                down = Encoder::shift_right_number
+                Encoder::with_number(work, down, to, left, gap)
+                Encoder::with_number(work, Encoder::shift_left_number, to, to, gap)
+                true
+            }
+            _ -> false
+        }
+    }
+
+    multiply_high(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        code: u32,
+    ) = none {
+        left = Operands::in_register(work, operation.first)
+        right = Operands::in_register(work, operation.second)
+        to = target(work, number)
+        Encoder::between(work, code, to, left, right)
+        finish(work, number, operation, to)
+    }
+
+    multiply(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        (first, second) = in_order(work, operation)
+
+        power: u32 = when Operands::number_of(work, second) {
+            Some(value) -> Numbers::power_of(value)
+            Nothing -> 64
+        }
+
+        left = Operands::in_register(work, first)
+
+        when power {
+            0..63 -> {
+                to = target(work, number)
+                code = word_code(work, operation, Encoder::shift_left_number)
+                Encoder::with_number(work, code, to, left, power)
+                finish(work, number, operation, to)
+            }
+            _ -> {
+                right = Operands::in_register(work, second)
+                to = target(work, number)
+                code = word_code(work, operation, Encoder::multiply)
+                Encoder::between(work, code, to, left, right)
+                finish(work, number, operation, to)
+            }
+        }
+    }
+
+    divide(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        code = when operation.kind {
+            DivideSigned -> Encoder::divide
+            RemainderSigned -> Encoder::remainder
+            RemainderUnsigned -> Encoder::remainder_unsigned
+            _ -> Encoder::divide_unsigned
+        }
+
+        power: u32 = when Operands::number_of(work, operation.second) {
+            Some(value) -> Numbers::power_of(value)
+            Nothing -> 64
+        }
+
+        when (operation.kind, power) {
+            (DivideUnsigned, 0..63) -> {
+                left = Operands::in_register(work, operation.first)
+                to = target(work, number)
+                down = Encoder::shift_right_number
+                Encoder::with_number(work, down, to, left, power)
+                keep(work, number, to)
+            }
+            (RemainderUnsigned, 0..63) -> {
+                one: u64 = 1
+                mask: u64 = (one << (power & 63)) -% 1
+                value = Numbers::canonical(work, mask)
+                code_for = Encoder::and_bits
+                pair = (operation.first, operation.second)
+                to = with_constant(work, number, pair, value, code_for)
+                keep(work, number, to)
+            }
+            _ -> {
+                left = Operands::in_register(work, operation.first)
+                right = Operands::in_register(work, operation.second)
+                to = target(work, number)
+                Encoder::between(work, code, to, left, right)
+                keep(work, number, to)
+            }
+        }
+    }
+
+    may_pass_word(work: Work::Tables, operand: u32) = bool {
+        by = work.program.operations[Shape::source(work, operand)]
+
+        not Encoder::is_wide(work) and by.high > 31
+    }
+
+    shift_right(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        is_signed = operation.kind == ShiftRightSigned
+
+        code = when is_signed {
+            true -> Encoder::shift_right_signed
+            false -> Encoder::shift_right
+        }
+
+        when may_pass_word(work, operation.second) {
+            true -> {
+                Pairs::shift_far(work, number, operation, code)
+
+                ret
+            }
+            false -> none
+        }
+
+        left = Operands::in_register(work, operation.first)
+
+        when Operands::number_of(work, operation.second) {
+            Some(by) -> {
+                to = target(work, number)
+
+                form: u32 = when NeededBits::is_word_shift(work, operation) {
+                    true -> Encoder::word_form
+                    false -> 0
+                }
+
+                Encoder::with_number(work, (code ^ 0x20) | form, to, left, wrap(by, u32))
+                keep(work, number, to)
+            }
+            Nothing -> {
+                right = Operands::in_register(work, operation.second)
+                to = target(work, number)
+                Encoder::between(work, code, to, left, right)
+                keep(work, number, to)
+            }
+        }
+    }
+
+    loses_bits(work: Work::Tables, operation: Program::Operation) = bool {
+        value = work.program.operations[Shape::source(work, operation.first)]
+        by = work.program.operations[Shape::source(work, operation.second)]
+        is_narrow = operation.width *% 8 < Encoder::word_bits(work)
+
+        operation.kind == ShiftLeft and is_narrow and drops_bits(value, by, operation)
+    }
+
+    cut_left(change work: Work::Tables, operation: Program::Operation, register: u8) = none {
+        when loses_bits(work, operation) {
+            true -> cut(work, register, register, operation.width, operation.negative)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    shift_left(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        by = work.program.operations[Shape::source(work, operation.second)]
+        width: u32 = operation.width
+        bits = Encoder::word_bits(work)
+        is_unread = NeededBits::reads_only(work, number, width)
+        drops = loses_bits(work, operation) and not is_unread
+
+        lost: u32 = when drops {
+            true -> bits -% (width *% 8)
+            false -> 0
+        }
+
+        when may_pass_word(work, operation.second) {
+            true -> {
+                Pairs::shift_far(work, number, operation, Encoder::shift_left)
+
+                ret
+            }
+            false -> none
+        }
+
+        left = Operands::in_register(work, operation.first)
+
+        when by.kind == Constant {
+            true -> {
+                to = target(work, number)
+                step: u32 = wrap(by.constant, u32) +% lost
+
+                when step < bits {
+                    true -> shift_and_cut(work, (to, left), step, lost, operation.negative)
+                    false -> Encoder::move(work, to, Encoder::zero)
+                }
+
+                keep(work, number, to)
+            }
+            false -> {
+                right = Operands::in_register(work, operation.second)
+                to = target(work, number)
+                Encoder::between(work, Encoder::shift_left, to, left, right)
+
+                when drops {
+                    true -> cut(work, to, to, width, operation.negative)
+                    false -> none
+                }
+
+                keep(work, number, to)
+            }
+        }
+    }
+
+    shift_and_cut(
+        change work: Work::Tables,
+        registers: (u8, u8),
+        step: u32,
+        lost: u32,
+        negative: bool,
+    ) = none {
+        (to, from) = registers
+
+        when lost {
+            0 -> Encoder::with_number(work, Encoder::shift_left_number, to, from, step)
+            _ -> shift_twice(work, registers, step, lost, negative)
+        }
+    }
+
+    drops_bits(
+        value: Program::Operation,
+        by: Program::Operation,
+        operation: Program::Operation,
+    ) = bool {
+        factor = Wide::power_of_two(clamp(by.high, u32))
+        most = Wide::multiply(Program::high_of(value), factor)
+        least = Wide::multiply(Program::low_of(value), factor)
+
+        fits = (Wide::is_at_most(most, Program::high_of(operation)) and
+            Wide::is_at_most(Program::low_of(operation), least))
+
+        not fits
+    }
+
+    extend_sign(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        from = Operands::in_register(work, operation.first)
+        to = target(work, number)
+        width: u32 = clamp(operation.constant / 8, u32)
+
+        when NeededBits::reads_only(work, number, width) {
+            true -> Encoder::move(work, to, from)
+            false -> cut(work, to, from, width, true)
+        }
+
+        keep(work, number, to)
+    } $ {
+        public
+    }
+
+    compare(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        settled = Branches::settle(work, operation)
+        left = Operands::in_register(work, settled.left)
+        is_plain = settled.is_number and Numbers::fits_twelve(settled.number)
+
+        when is_plain {
+            true -> compare_number(work, number, settled, left)
+            false -> {
+                right = when settled.is_number {
+                    true -> Operands::with_value(work, settled.right, settled.number)
+                    false -> Operands::in_register(work, settled.right)
+                }
+
+                compare_registers(work, number, settled.condition, left, right)
+            }
+        }
+    } $ {
+        public
+    }
+
+    invert(change work: Work::Tables, to: u8) = none {
+        Encoder::with_number(work, Encoder::xor_number, to, to, 1)
+    } $ {
+        public
+    }
+
+    compare_number(
+        change work: Work::Tables,
+        number: u32,
+        given: Branches::Comparison,
+        left: u8,
+    ) = none {
+        value: u32 = wrap(given.number, u32)
+        next: u64 = given.number +% 1
+        to = target(work, number)
+
+        when given.condition {
+            Equal -> {
+                from = less_number(work, to, left, value)
+                Encoder::with_number(work, Encoder::set_below_number, to, from, 1)
+            }
+            NotEqual -> {
+                from = less_number(work, to, left, value)
+                Encoder::between(work, Encoder::set_below, to, Encoder::zero, from)
+            }
+            Below -> Encoder::with_number(work, Encoder::set_below_number, to, left, value)
+            Less -> Encoder::with_number(work, Encoder::set_less_number, to, left, value)
+            AboveOrEqual -> {
+                Encoder::with_number(work, Encoder::set_below_number, to, left, value)
+                invert(work, to)
+            }
+            GreaterOrEqual -> {
+                Encoder::with_number(work, Encoder::set_less_number, to, left, value)
+                invert(work, to)
+            }
+            _ -> compare_past(work, given, to, left, next)
+        }
+
+        keep(work, number, to)
+    }
+
+    compare_past(
+        change work: Work::Tables,
+        given: Branches::Comparison,
+        to: u8,
+        left: u8,
+        next: u64,
+    ) = none {
+        has_next = Numbers::fits_twelve(next) and next != 0
+        is_above = given.condition == Above or given.condition == Greater
+        is_signed = given.condition == Greater or given.condition == LessOrEqual
+
+        when (given.number == 0 and is_above, has_next or is_signed) {
+            (true, _) -> set_registers(work, is_signed, (to, Encoder::zero, left))
+            (false, true) -> {
+                code = when is_signed {
+                    true -> Encoder::set_less_number
+                    false -> Encoder::set_below_number
+                }
+
+                when Numbers::fits_twelve(next) {
+                    true -> Encoder::with_number(work, code, to, left, wrap(next, u32))
+                    false -> {
+                        right = Operands::with_value(work, given.right, next)
+                        set_registers(work, is_signed, (to, left, right))
+                    }
+                }
+
+                when is_above {
+                    true -> invert(work, to)
+                    false -> none
+                }
+            }
+            (false, false) -> {
+                right = Operands::with_value(work, given.right, given.number)
+                set_registers(work, is_signed, (to, right, left))
+
+                when is_above {
+                    true -> none
+                    false -> invert(work, to)
+                }
+            }
+        }
+    }
+
+    set_registers(change work: Work::Tables, is_signed: bool, registers: (u8, u8, u8)) = none {
+        (to, left, right) = registers
+
+        code = when is_signed {
+            true -> Encoder::set_less
+            false -> Encoder::set_below
+        }
+
+        Encoder::between(work, code, to, left, right)
+    }
+
+    less_number(change work: Work::Tables, to: u8, left: u8, value: u32) = u8 {
+        less: u32 = 0 -% value
+
+        when (value, Encoder::fits_twelve(less)) {
+            (0, _) -> left
+            (1..0xFFFF_FFFF, true) -> {
+                Encoder::with_number(work, Encoder::add_number, to, left, less)
+                to
+            }
+            _ -> {
+                Encoder::with_number(work, Encoder::xor_number, to, left, value)
+                to
+            }
+        }
+    }
+
+    compare_registers(
+        change work: Work::Tables,
+        number: u32,
+        condition: Program::Condition,
+        left: u8,
+        right: u8,
+    ) = none {
+        to = target(work, number)
+
+        when condition {
+            Equal -> {
+                Encoder::between(work, Encoder::subtract, to, left, right)
+                Encoder::with_number(work, Encoder::set_below_number, to, to, 1)
+            }
+            NotEqual -> {
+                Encoder::between(work, Encoder::subtract, to, left, right)
+                Encoder::between(work, Encoder::set_below, to, Encoder::zero, to)
+            }
+            Below -> set_registers(work, false, (to, left, right))
+            Above -> set_registers(work, false, (to, right, left))
+            Less -> set_registers(work, true, (to, left, right))
+            Greater -> set_registers(work, true, (to, right, left))
+            AboveOrEqual -> set_registers(work, false, (to, left, right))
+            BelowOrEqual -> set_registers(work, false, (to, right, left))
+            GreaterOrEqual -> set_registers(work, true, (to, left, right))
+            LessOrEqual -> set_registers(work, true, (to, right, left))
+        }
+
+        inverts = when condition {
+            AboveOrEqual -> true
+            BelowOrEqual -> true
+            GreaterOrEqual -> true
+            LessOrEqual -> true
+            _ -> false
+        }
+
+        when inverts {
+            true -> invert(work, to)
+            false -> none
+        }
+
+        keep(work, number, to)
+    }
+
+    select(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when operation.is_secret {
+            true -> {
+                SecretChoices::select(work, number, operation)
+
+                ret
+            }
+            false -> none
+        }
+
+        Spares::keep_target(work)
+        test = Branches::test(work, number, operation.first)
+        to = select_target(work, number)
+        holds_second = Operands::is_held(work, operation.second, to)
+        holds_third = Operands::is_held(work, operation.third, to)
+        is_tested = test.first == to or test.second == to
+
+        when (holds_second, holds_third, is_tested) {
+            (true, _, _) -> load_unless(work, test, operation.third, to)
+            (false, true, _) -> load_unless(work, Branches::opposite(test), operation.second, to)
+            (false, false, false) -> {
+                Operands::load(work, operation.second, to)
+                load_unless(work, test, operation.third, to)
+            }
+            (false, false, true) -> {
+                chosen = Spares::next_apart(work)
+                Operands::load(work, operation.second, chosen)
+                load_unless(work, test, operation.third, chosen)
+                Encoder::move(work, to, chosen)
+            }
+        }
+
+        keep(work, number, to)
+    } $ {
+        public
+    }
+
+    select_target(change work: Work::Tables, number: u32) = u8 {
+        place = Frame::location(work, number)
+
+        when place.is_memory {
+            true -> Spares::next_apart(work)
+            false -> place.register
+        }
+    }
+
+    load_unless(change work: Work::Tables, test: Branches::Test, operand: u32, to: u8) = none {
+        at = Branches::open_skip(work, test)
+        Operands::load(work, operand, to)
+        Branches::close_skip(work, at)
+    }
+}

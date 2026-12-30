@@ -1,0 +1,322 @@
+module Assembly::Processors::X86Writing {
+    use Assembly::Reading::Matching
+    use Assembly::Reading::Orders
+    use Assembly::Reading::Output
+    use Assembly::Reading::State
+    use Assembly::Processors::X86Operands
+    use Work
+
+    beside_code_form: u8 = 1
+
+    type Parts: record {
+        at: u32
+        wide: u32
+    }
+
+    letter_at(entry: State::Entry, at: u32) = u8 {
+        when at {
+            0..63 -> entry.pattern[at]
+            _ -> 0
+        }
+    }
+
+    digit(letter: u8) = Maybe<u32> {
+        when letter {
+            0x30..0x39 -> Some(letter - 0x30)
+            0x41..0x46 -> Some(letter - 0x37)
+            _ -> Nothing
+        }
+    }
+
+    field(found: Matching::Match, letter: u8) = u32 -> found.fields[Matching::place_of(letter)]
+
+    write_prefixes(change work: Work::Tables, entry: State::Entry) = Parts {
+        var parts: Parts = Parts { at = 0, wide = 0 }
+
+        for index in 0..3 {
+            letter = letter_at(entry, index)
+
+            when letter {
+                0x50 -> Output::write_byte(work, 0x66)
+                0x51 -> Output::write_byte(work, 0xF3)
+                0x52 -> Output::write_byte(work, 0xF2)
+                0x57 -> parts.wide = 8
+                _ -> ret parts
+            }
+
+            parts.at = index + 1
+        }
+
+        parts
+    }
+
+    has_register_field(entry: State::Entry) = bool {
+        any(1..63, (at) -> entry.pattern[at] == 0x72 and entry.pattern[at -| 1] == 0x2F)
+    }
+
+    has_added_register(entry: State::Entry) = bool -> any(entry.pattern, (letter) -> letter == 0x2B)
+
+    has_address(entry: State::Entry) = bool -> any(entry.pattern, (letter) -> letter == 0x2F)
+
+    byte_class(change work: Work::Tables, found: Matching::Match, letter: u8) = bool {
+        place = Matching::place_of(letter)
+        is_byte = found.written_class[place] == X86Operands::register_class(work, 8)
+
+        is_byte and found.fields[place] >= 4 and found.fields[place] <= 7
+    }
+
+    write_extension(
+        change work: Work::Tables,
+        entry: State::Entry,
+        found: Matching::Match,
+        wide: u32,
+    ) = none {
+        memory = work.assembly.memory
+        has_both = has_address(entry)
+
+        first = when has_register_field(entry) {
+            true -> field(found, 0x72)
+            false -> 0
+        }
+
+        base = when (has_added_register(entry), has_both, memory.is_memory) {
+            (true, _, _) -> field(found, 0x72)
+            (false, true, true) -> when memory.base {
+                0..15 -> memory.base
+                _ -> 0
+            }
+            (false, true, false) -> field(found, 0x6D)
+            (false, false, _) -> 0
+        }
+
+        index = when has_both and memory.is_memory and memory.index < 16 {
+            true -> memory.index
+            false -> 0
+        }
+
+        takes_first = has_register_field(entry) or has_added_register(entry)
+        needs_first = takes_first and byte_class(work, found, 0x72)
+        needs_other = has_both and not memory.is_memory and byte_class(work, found, 0x6D)
+        bits_used = wide | ((first >> 3) *% 4) | ((index >> 3) *% 2) | (base >> 3)
+
+        when bits_used != 0 or needs_first or needs_other {
+            true -> Output::write_byte(work, wrap(0x40 | bits_used, u8))
+            false -> none
+        }
+    }
+
+    size_after(entry: State::Entry, from: u32) = u32 {
+        for at in from..63, reduce total: u32 = 0 {
+            when letter_at(entry, at) {
+                0x62 -> total +% 1
+                0x77 -> total +% 2
+                0x64 -> total +% 4
+                _ -> total
+            }
+        }
+    }
+
+    write_address(
+        change work: Work::Tables,
+        found: Matching::Match,
+        middle: u32,
+        after: u32,
+    ) = none {
+        memory = work.assembly.memory
+
+        when memory.is_memory {
+            true -> none
+            false -> {
+                other = field(found, 0x6D)
+                Output::write_byte(work, wrap(0xC0 | ((middle & 7) *% 8) | (other & 7), u8))
+
+                ret
+            }
+        }
+
+        when memory.base {
+            ^X86Operands::beside_code -> write_beside_code(work, middle, after)
+            _ -> write_plain_address(work, middle)
+        }
+    }
+
+    write_beside_code(change work: Work::Tables, middle: u32, after: u32) = none {
+        Output::write_byte(work, wrap(5 | ((middle & 7) *% 8), u8))
+        value = work.assembly.memory.distance
+        end: u64 = 4 +% after
+
+        when value.form {
+            LabelPlace -> {
+                here: u64 = work.assembly.place
+                distance = value.number -% here -% end
+                Output::write_number(work, distance, 4)
+            }
+            _ -> {
+                var moved: State::Value = value
+                moved.number = value.number -% end
+
+                when work.assembly.writes_out {
+                    true -> Output::add_fixup(work, beside_code_form, moved, 0)
+                    false -> none
+                }
+
+                Output::write_number(work, 0, 4)
+            }
+        }
+    }
+
+    is_short(value: u64) = bool -> value < 0x80 or value >= 0xFFFF_FFFF_FFFF_FF80
+
+    write_plain_address(change work: Work::Tables, middle: u32) = none {
+        memory = work.assembly.memory
+        number = memory.distance.number
+        has_base = memory.base < 16
+        has_index = memory.index < 16
+
+        low_base: u32 = when has_base {
+            true -> memory.base & 7
+            false -> 5
+        }
+
+        mode: u32 = when (has_base, number == 0 and low_base != 5, is_short(number)) {
+            (false, _, _) -> 0
+            (true, true, _) -> 0
+            (true, false, true) -> 1
+            (true, false, false) -> 2
+        }
+
+        needs_index = has_index or not has_base or low_base == 4
+
+        second: u32 = when needs_index {
+            true -> 4
+            false -> low_base
+        }
+
+        Output::write_byte(work, wrap((mode *% 64) | ((middle & 7) *% 8) | second, u8))
+
+        when needs_index {
+            true -> {
+                index: u32 = when has_index {
+                    true -> memory.index & 7
+                    false -> 4
+                }
+
+                Output::write_byte(work, wrap((memory.scale *% 64) | (index *% 8) | low_base, u8))
+            }
+            false -> none
+        }
+
+        size: u32 = when (has_base, mode) {
+            (false, _) -> 4
+            (true, 0) -> 0
+            (true, 1) -> 1
+            _ -> 4
+        }
+
+        Output::write_number(work, number, size)
+    }
+
+    write_long(change work: Work::Tables, found: Matching::Match, size: u32) = none {
+        Orders::write_value(work, found.fixup.value, size)
+    }
+
+    write_distance(change work: Work::Tables, found: Matching::Match) = none {
+        is_outside = found.fixup.has_fixup and work.assembly.writes_out
+
+        when is_outside {
+            true -> Output::add_fixup(work, 0, found.fixup.value, 0)
+            false -> none
+        }
+
+        Output::write_number(work, field(found, 0x6C), 4)
+    }
+
+    write_opcode(
+        change work: Work::Tables,
+        entry: State::Entry,
+        found: Matching::Match,
+        at: u32,
+        value: u32,
+    ) = u32 {
+        mark = letter_at(entry, at)
+
+        added = when mark {
+            0x2A -> entry.chosen *% 8
+            0x26 -> entry.chosen
+            0x2B -> field(found, 0x72) & 7
+            _ -> 0
+        }
+
+        Output::write_byte(work, wrap(value | added, u8))
+
+        when mark {
+            0x2A -> at +% 1
+            0x26 -> at +% 1
+            0x2B -> at +% 1
+            _ -> at
+        }
+    }
+
+    write_one(
+        change work: Work::Tables,
+        entry: State::Entry,
+        found: Matching::Match,
+        at: u32,
+    ) = u32 {
+        letter = letter_at(entry, at)
+
+        when digit(letter) {
+            Some(high) -> when digit(letter_at(entry, at +% 1)) {
+                Some(low) -> ret write_opcode(work, entry, found, at +% 2, (high *% 16) | low)
+                Nothing -> none
+            }
+            Nothing -> none
+        }
+
+        number: u64 = field(found, 0x69)
+
+        when letter {
+            0x2F -> {
+                named = letter_at(entry, at +% 1)
+
+                middle = when named {
+                    0x72 -> field(found, 0x72)
+                    0x6F -> entry.chosen
+                    _ -> named -| 0x30
+                }
+
+                write_address(work, found, middle, size_after(entry, at +% 2))
+
+                ret at +% 2
+            }
+            0x62 -> Output::write_number(work, number, 1)
+            0x77 -> Output::write_number(work, number, 2)
+            0x64 -> Output::write_number(work, number, 4)
+            0x71 -> write_long(work, found, 8)
+            0x6A -> Output::write_number(work, field(found, 0x6C), 1)
+            0x6B -> write_distance(work, found)
+            _ -> none
+        }
+
+        at +% 1
+    }
+
+    write(change work: Work::Tables, entry: State::Entry, found: Matching::Match) = none {
+        when work.assembly.prefix {
+            0 -> none
+            prefix -> Output::write_byte(work, wrap(prefix, u8))
+        }
+
+        parts = write_prefixes(work, entry)
+        write_extension(work, entry, found, parts.wide)
+
+        _ = for _ in 1..64, reduce at: u32 = parts.at {
+            when letter_at(entry, at) {
+                0 -> ret
+                _ -> write_one(work, entry, found, at)
+            }
+        }
+    } $ {
+        public
+    }
+}

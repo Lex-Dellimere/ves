@@ -1,0 +1,314 @@
+module Thumb::Lanes::VectorPlaces {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorSteps
+    use Thumb::Encoding::Encoder
+    use Thumb::Lanes::LaneCodes
+    use Thumb::Lanes::LaneTotals
+    use Thumb::Selection::MemoryAccess
+    use Thumb::Selection::Moves
+    use Thumb::Selection::Numbers
+    use Thumb::Calls::State
+    use Thumb::Selection::Sums
+    use Thumb::Lanes::VectorState
+    use Work
+
+    farthest: u32 = 2048
+    lowest: u32 = 0xFFFF_FF80
+    longest_step: u32 = 255
+    register_move: u32 = 0x4600
+
+    is_place(kind: VectorSteps::StepKind) = bool -> kind == LoadLanes or kind == StoreLanes
+
+    operand_at(work: Work::Tables, operand: u32) = u32 {
+        work.program.operands[work.thumb_vectors.operands +% operand]
+    }
+
+    held_number(work: Work::Tables, operand: u32) = Maybe<u32> {
+        when work.thumb_vectors.is_trial {
+            true -> ret Nothing
+            false -> none
+        }
+
+        held = work.program.operations[Shape::source(work, operand_at(work, operand))]
+
+        when held.kind {
+            Constant -> Some(wrap(held.constant, u32))
+            _ -> Nothing
+        }
+    }
+
+    move_in(change work: Work::Tables, operand: u32, register: u8) = none {
+        when work.thumb_vectors.is_trial {
+            true -> Encoder::half(work, register_move)
+            false -> {
+                Moves::add(work, operand_at(work, operand), State::in_register(register))
+            }
+        }
+    } $ {
+        public
+    }
+
+    move_upper_in(change work: Work::Tables, operand: u32, register: u8) = none {
+        move_in(work, operand +% work.thumb_vectors.operand_count, register)
+    } $ {
+        public
+    }
+
+    find(work: Work::Tables, step: VectorSteps::Step) = u32 {
+        for index in 1..work.thumb_vectors.pointer_count {
+            pointer = work.thumb_vectors.pointers[(index -% 1) & 7]
+            apart = step.distance -% pointer.distance
+            is_near = apart <= farthest or apart >= lowest
+            is_same = pointer.operand == step.operand and pointer.size == step.width
+
+            when is_same and is_near {
+                true -> ret index -% 1
+                false -> none
+            }
+        }
+
+        VectorState::gone
+    }
+
+    add_pointer(change work: Work::Tables, step: VectorSteps::Step) = none {
+        count = work.thumb_vectors.pointer_count
+
+        when count {
+            0..7 -> none
+            _ -> {
+                work.thumb_vectors.lacks_registers = true
+                VectorState::fail(work)
+
+                ret
+            }
+        }
+
+        register = VectorState::take_target(work)
+        work.thumb_vectors.pointer_count = count +% 1
+
+        work.thumb_vectors.pointers[count & 7] = VectorState::Pointer {
+            operand = step.operand,
+            size = step.width,
+            distance = step.distance,
+            register = register,
+            is_moved = false,
+        }
+
+        move_in(work, step.operand, register)
+    }
+
+    open_all(change work: Work::Tables) = none {
+        for number in 1..work.thumb_vectors.step_count {
+            step = VectorState::step_of(work, number)
+            is_new = is_place(step.kind) and find(work, step) == VectorState::gone
+
+            when is_new and not work.thumb_vectors.failed {
+                true -> add_pointer(work, step)
+                false -> none
+            }
+        }
+
+        open_counter(work)
+        open_values(work)
+
+        when work.thumb_vectors.is_trial or work.thumb_vectors.failed {
+            true -> Bounded::clear(work.thumb.moves)
+            false -> Moves::run(work)
+        }
+
+        number: u32 = when held_number(work, 1) {
+            Some(value) -> value
+            Nothing -> 0
+        }
+
+        for index in 1..work.thumb_vectors.pointer_count {
+            pointer = work.thumb_vectors.pointers[(index -% 1) & 7]
+            settle_pointer(work, pointer, number)
+        }
+
+        settle_counter(work, number)
+        VectorState::free(work, work.thumb_vectors.begin)
+    } $ {
+        public
+    }
+
+    open_counter(change work: Work::Tables) = none {
+        needs_begin = when held_number(work, 1) {
+            Some(_) -> false
+            Nothing -> true
+        }
+
+        when needs_begin {
+            true -> {
+                register = VectorState::take_target(work)
+                work.thumb_vectors.begin = register
+                move_in(work, 1, register)
+            }
+            false -> none
+        }
+
+        when work.thumb_vectors.repeats or LaneTotals::has_bias(work) {
+            true -> {
+                register = VectorState::take_target(work)
+                work.thumb_vectors.counter = register
+
+                when work.thumb_vectors.repeats {
+                    true -> move_in(work, 0, register)
+                    false -> none
+                }
+            }
+            false -> none
+        }
+    }
+
+    open_values(change work: Work::Tables) = none {
+        for number in 1..work.thumb_vectors.step_count {
+            step = VectorState::step_of(work, number)
+
+            when step.kind == FillLanes and not step.is_constant {
+                true -> {
+                    register = VectorState::take_target(work)
+                    VectorState::set_part(work, number, 0, register)
+                    move_in(work, step.operand, register)
+                }
+                false -> none
+            }
+        }
+    }
+
+    settle_pointer(change work: Work::Tables, pointer: VectorState::Pointer, number: u32) = none {
+        begin = work.thumb_vectors.begin
+
+        when begin {
+            ^VectorState::gone -> {
+                move_by(work, pointer.register, pointer.distance +% (number *% pointer.size))
+
+                ret
+            }
+            _ -> none
+        }
+
+        add_scaled(work, pointer.register, begin, pointer.size)
+        move_by(work, pointer.register, pointer.distance)
+    }
+
+    settle_counter(change work: Work::Tables, number: u32) = none {
+        counter = work.thumb_vectors.counter
+        begin = work.thumb_vectors.begin
+
+        when counter {
+            ^VectorState::gone -> ret
+            _ -> none
+        }
+
+        when (work.thumb_vectors.repeats, begin == VectorState::gone) {
+            (false, _) -> Numbers::load(work, counter, work.thumb_vectors.items)
+            (true, true) -> move_by(work, counter, 0 -% number)
+            (true, false) -> Encoder::subtract_registers(work, counter, counter, begin)
+        }
+    }
+
+    add_scaled(change work: Work::Tables, register: u8, begin: u8, size: u8) = none {
+        by: u32 = when size {
+            1 -> 0
+            2 -> 1
+            4 -> 2
+            _ -> 3
+        }
+
+        when by {
+            0 -> Encoder::add_registers(work, register, register, begin)
+            _ -> Encoder::logic_shifted(
+                work,
+                AddLogic,
+                false,
+                register,
+                register,
+                begin,
+                LeftShift,
+                by,
+            )
+        }
+    }
+
+    move_by(change work: Work::Tables, register: u8, distance: u32) = none {
+        less = 0 -% distance
+
+        when distance {
+            0 -> ret
+            _ -> none
+        }
+
+        when distance < 4096 or less < 4096 {
+            true -> Sums::add_number(work, register, register, distance)
+            false -> {
+                held = VectorState::take_any(work)
+                Numbers::load(work, held, distance)
+                Encoder::add_registers(work, register, register, held)
+                VectorState::free(work, held)
+            }
+        }
+    }
+
+    stride_of(work: Work::Tables, size: u8) = u32 -> work.thumb_vectors.items *% size
+
+    access(is_load: bool) = MemoryAccess::Access {
+        MemoryAccess::Access { width = 4, is_signed = false, is_load = is_load }
+    }
+
+    reach(change work: Work::Tables, step: VectorSteps::Step, part: u32, register: u8) = none {
+        index = find(work, step)
+
+        when index {
+            0..7 -> none
+            _ -> {
+                VectorState::fail(work)
+
+                ret
+            }
+        }
+
+        pointer = work.thumb_vectors.pointers[index]
+        stride = stride_of(work, step.width)
+        start = (work.thumb_vectors.turn *% work.thumb_vectors.group) *% step.width
+        distance = ((step.distance -% pointer.distance) +% start) +% (part *% 4)
+        is_load = step.kind == LoadLanes
+
+        moves_now = (work.thumb_vectors.repeats and not pointer.is_moved and distance == 0 and
+            stride <= longest_step)
+
+        when moves_now {
+            true -> {
+                LaneCodes::word_after(work, is_load, register, pointer.register, stride)
+                work.thumb_vectors.pointers[index].is_moved = true
+
+                ret
+            }
+            false -> none
+        }
+
+        passed: u32 = when pointer.is_moved {
+            true -> stride
+            false -> 0
+        }
+
+        place = MemoryAccess::Place { base = pointer.register, distance = distance -% passed }
+        MemoryAccess::write_near(work, access(is_load), register, place)
+    } $ {
+        public
+    }
+
+    advance_all(change work: Work::Tables) = none {
+        for index in 1..work.thumb_vectors.pointer_count {
+            pointer = work.thumb_vectors.pointers[(index -% 1) & 7]
+
+            when pointer.is_moved {
+                true -> none
+                false -> move_by(work, pointer.register, stride_of(work, pointer.size))
+            }
+        }
+    } $ {
+        public
+    }
+}

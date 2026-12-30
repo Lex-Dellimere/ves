@@ -1,0 +1,163 @@
+use Appliance::Beeper
+use Appliance::Door
+use Appliance::Heater
+use Appliance::Mains
+use Levels
+use Oven
+use Panel
+use Relay
+use Wires
+
+@type """
+Outlives a loss of power, so an oven with a broken door stays off until somebody has mended it.
+"""
+type Faults: journal in flash version 1 {
+    is_door_broken: bool = false
+}
+
+@doc """
+Rises where the voltage of the mains crosses zero.
+"""
+crossing_pin: Pin = gp20 $ {
+    input
+    interrupt crossing rising
+}
+
+key_tone: Beeper::Tones = Beeper::Tones { count = 1, tone = 50, pause = 0 }
+
+end_tones: Beeper::Tones = Beeper::Tones { count = 3, tone = 500, pause = 500 }
+
+count_milliseconds() = u32 -> wrap(Bare::time_now() / 1_000_000, u32)
+
+@doc """
+A whole microwave oven on a Pico 2: keys, four digits, two door switches, the relay of the
+magnetron, which moves at the right place of the wave of the mains, a fan and a buzzer.
+"""
+reactor Main {
+    owns storage: Region = flash
+    owns lamp: Pin = Board::led
+    owns lines: [Pin; 4] = [Wires::line_0, Wires::line_1, Wires::line_2, Wires::line_3]
+
+    owns segments: [Pin; 8] = [
+        Wires::segment_a,
+        Wires::segment_b,
+        Wires::segment_c,
+        Wires::segment_d,
+        Wires::segment_e,
+        Wires::segment_f,
+        Wires::segment_g,
+        Wires::segment_point,
+    ]
+
+    owns columns: [Pin; 4] = [Wires::column_0, Wires::column_1, Wires::column_2, Wires::column_3]
+    owns upper: Pin = Wires::upper_switch
+    owns lower: Pin = Wires::lower_switch
+    owns relay_pin: Pin = Wires::relay_pin
+    owns buzzer: Pin = Wires::buzzer_pin
+    owns fan: Pin = Wires::fan_pin
+    var faults: Faults
+    var panel: Panel::Panel = Panel::make_panel()
+    var oven: Oven::Oven = Oven::first
+    var door: Door::Door = Door::make_door(false, 0)
+    var heater: Heater::Heater = Heater::make_heater()
+    var relay: Relay::Relay = Relay::Relay { is_on = false }
+    var mains: Mains::Mains = Mains::make_mains()
+    var beeper: Beeper::Beeper = Beeper::make_beeper()
+    var may_start: bool = false
+
+    on start {
+        faults = Faults::recover(storage)
+        door = Door::make_door(faults.is_door_broken, count_milliseconds())
+        Beeper::play(beeper, key_tone, count_milliseconds())
+        Log::info("the oven is ready")
+    }
+
+    on interrupt crossing {
+        _ = Mains::note_crossing(mains, wrap(Bare::time_now() / 1000, u32))
+    } $ {
+        priority 2
+    }
+
+    on every 1ms {
+        now = count_milliseconds()
+        Levels::set_level(buzzer, Beeper::update(beeper, now))
+        step = Panel::step(panel, Levels::read_columns(columns))
+        Levels::light_digit(lines, segments, step.lit)
+
+        when step.pressed {
+            Some(button) -> when Oven::press(oven, button, may_start) {
+                true -> Beeper::play(beeper, key_tone, now)
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        may_heat = Heater::update(heater, now)
+        Relay::update(relay, relay_pin, mains, may_heat, Oven::wants_heat(oven))
+    }
+
+    on every 10ms {
+        now = count_milliseconds()
+        has_mains = Mains::is_known(mains, wrap(Bare::time_now() / 1000, u32))
+
+        when Door::look(door, not GPIO::read(upper), not GPIO::read(lower), now) {
+            IsShut(shut) -> {
+                may_start = has_mains
+
+                when Oven::wants_heat(oven) and has_mains {
+                    true -> Heater::keep_on(heater, shut, now)
+                    false -> none
+                }
+            }
+            IsOpen -> {
+                may_start = false
+                Heater::turn_off(heater)
+                Oven::open_door(oven)
+            }
+            IsBroken -> {
+                may_start = false
+                Heater::turn_off(heater)
+                Oven::open_door(oven)
+            }
+        }
+
+        when has_mains {
+            true -> none
+            false -> Oven::pause(oven)
+        }
+
+        when Oven::pass_time(oven, 10) {
+            true -> {
+                Beeper::play(beeper, end_tones, now)
+                Log::info("the food is ready")
+            }
+            false -> none
+        }
+    }
+
+    on every 50ms {
+        now = count_milliseconds()
+        is_cooking = oven.stage == Cooking
+        Levels::set_level(fan, is_cooking)
+        Levels::set_level(lamp, is_cooking or GPIO::read(upper))
+        Panel::show(panel, oven, door.is_broken, now)
+
+        when now < 1000 and door.is_broken and Panel::holds_stop(panel) {
+            true -> Door::repair(door, now)
+            false -> none
+        }
+
+        when door.is_broken == faults.is_door_broken {
+            true -> none
+            false -> {
+                faults.is_door_broken = door.is_broken
+                _ = Faults::commit(faults, storage)
+
+                when door.is_broken {
+                    true -> Log::error("the switches of the door are broken")
+                    false -> Log::info("the switches of the door are mended")
+                }
+            }
+        }
+    }
+}

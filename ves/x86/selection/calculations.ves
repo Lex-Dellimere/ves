@@ -1,0 +1,854 @@
+module X86::Selection::Calculations {
+    use Base::Wide
+    use IR::Program
+    use Machine::Halves::NeededBits
+    use Machine::Registers::Shape
+    use Work
+    use X86::Selection::Branches
+    use X86::Selection::CountHomes
+    use X86::Selection::Encoder
+    use X86::Selection::FixedDivisions
+    use X86::Calls::Frame
+    use X86::Selection::JoinedLoads
+    use X86::Selection::Operands
+    use X86::Selection::Products
+    use X86::Selection::Rotations
+
+    target(work: Work::Tables, number: u32) = u8 {
+        place = Frame::location(work, number)
+
+        when place.is_memory {
+            true -> Encoder::rax
+            false -> place.register
+        }
+    } $ {
+        public
+    }
+
+    keep(change work: Work::Tables, number: u32, register: u8) = none {
+        place = Frame::location(work, number)
+
+        when place.is_memory {
+            true -> Encoder::instruction(work, 0x89, true, register, place, false)
+            false -> {
+                is_wide = not Operands::fits_unsigned(work, number)
+                Encoder::move(work, place.register, register, is_wide)
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep_used(change work: Work::Tables, number: u32) = none {
+        when work.shape.values[Shape::index_of(work, number)].use_count {
+            0 -> none
+            _ -> keep(work, number, Encoder::rax)
+        }
+    } $ {
+        public
+    }
+
+    cut(change work: Work::Tables, register: u8, width: u8, negative: bool) = none {
+        held = Encoder::in_register(register)
+
+        when (width, negative) {
+            (1, false) -> Encoder::instruction(work, 0x0FB6, false, register, held, true)
+            (2, false) -> Encoder::instruction(work, 0x0FB7, false, register, held, false)
+            (1, true) -> Encoder::instruction(work, 0x0FBE, true, register, held, true)
+            (2, true) -> Encoder::instruction(work, 0x0FBF, true, register, held, false)
+            (4, true) -> Encoder::instruction(work, 0x63, true, register, held, false)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    needs_wide(operation: Program::Operation) = bool -> JoinedLoads::needs_wide(operation)
+
+    write(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when operation.kind {
+            Add -> add(work, number, operation)
+            Subtract -> subtract(work, number, operation)
+            Multiply -> multiply(work, number, operation)
+            MultiplyHigh -> multiply_high(work, number, operation, 4)
+            MultiplyHighSigned -> multiply_high(work, number, operation, 5)
+            AndBits -> combine(work, number, operation, 4)
+            OrBits -> join_bits(work, number, operation, 1)
+            XorBits -> join_bits(work, number, operation, 6)
+            ShiftLeft -> shift(work, number, operation)
+            ShiftRight -> shift(work, number, operation)
+            ShiftRightSigned -> shift(work, number, operation)
+            _ -> divide(work, number, operation)
+        }
+    } $ {
+        public
+    }
+
+    join_bits(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        code: u8,
+    ) = none {
+        when Rotations::find(work, operation) {
+            Some(turn) -> when Rotations::is_joined(work, turn) {
+                true -> {
+                    register = target(work, number)
+                    load(work, turn.value, register)
+                    shift_by(work, 0, turn.is_wide, register, turn.by)
+                    keep(work, number, register)
+
+                    ret
+                }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        combine(work, number, operation, code)
+    }
+
+    finish(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        register: u8,
+    ) = none {
+        is_unread = NeededBits::reads_only(work, number, operation.width)
+
+        when operation.third == 1 and not is_unread {
+            true -> cut(work, register, operation.width, operation.negative)
+            false -> none
+        }
+
+        keep(work, number, register)
+    }
+
+    is_held(work: Work::Tables, operand: u32, register: u8) = bool {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> {
+                place = Frame::location(work, value)
+                not place.is_memory and place.register == register
+            }
+            _ -> false
+        }
+    }
+
+    lives_in_register(work: Work::Tables, operand: u32) = bool {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Plain -> not Frame::location(work, value).is_memory
+            _ -> false
+        }
+    }
+
+    joined_kind(work: Work::Tables, operand: u32) = Program::OperationKind {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> work.program.operations[value].kind
+            _ -> Empty
+        }
+    }
+
+    second_place(change work: Work::Tables, operand: u32) = Encoder::Operand {
+        when JoinedLoads::is_joined(work, operand) {
+            true -> {
+                held = work.program.operations[Shape::source(work, operand)]
+                Operands::address(work, held.first, held.constant, Encoder::rcx, Encoder::rdx)
+            }
+            false -> Operands::source(work, operand, Encoder::rcx)
+        }
+    }
+
+    reads_through(work: Work::Tables, operand: u32, register: u8) = bool {
+        _ = JoinedLoads::is_joined(work, operand) or ret false
+        address = Shape::source(work, work.program.operations[Shape::source(work, operand)].first)
+        _ = Shape::role_of(work, address) == Joined or ret is_held(work, address, register)
+        sum = work.program.operations[address]
+        right = Shape::source(work, sum.second)
+
+        index = when Shape::role_of(work, right) {
+            Joined -> work.program.operations[right].first
+            _ -> right
+        }
+
+        is_held(work, sum.first, register) or is_held(work, index, register)
+    }
+
+    add(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        register = target(work, number)
+        is_wide = needs_wide(operation)
+
+        when joined_kind(work, operation.second) {
+            Multiply -> {
+                spares = (Encoder::rax, Encoder::rcx)
+                place = Operands::sum_place(work, operation, 0, spares)
+                Encoder::instruction(work, 0x8D, is_wide, register, place, false)
+                finish(work, number, operation, register)
+
+                ret
+            }
+            _ -> none
+        }
+
+        in_place = (is_held(work, operation.first, register) or
+            is_held(work, operation.second, register))
+
+        both_held = (lives_in_register(work, operation.first) and
+            lives_in_register(work, operation.second))
+
+        constant = Operands::number_of(work, operation.second, is_wide)
+
+        when constant {
+            Some(distance) -> when lives_in_register(work, operation.first) and not in_place {
+                true -> {
+                    base = Operands::in_register(work, operation.first, Encoder::rax)
+                    sum = Encoder::in_memory(base, distance)
+                    Encoder::instruction(work, 0x8D, is_wide, register, sum, false)
+                    finish(work, number, operation, register)
+                }
+                false -> combine(work, number, operation, 0)
+            }
+            Nothing -> when both_held and not in_place {
+                true -> {
+                    base = Operands::in_register(work, operation.first, Encoder::rax)
+                    var sum: Encoder::Operand = Encoder::in_memory(base, 0)
+                    sum.index = Operands::in_register(work, operation.second, Encoder::rcx)
+                    Encoder::instruction(work, 0x8D, is_wide, register, sum, false)
+                    finish(work, number, operation, register)
+                }
+                false -> combine(work, number, operation, 0)
+            }
+        }
+    }
+
+    combine(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        code: u8,
+    ) = none {
+        register = target(work, number)
+        is_wide = needs_wide(operation)
+        swaps = is_held(work, operation.second, register)
+
+        (first, second) = when swaps {
+            true -> (operation.second, operation.first)
+            false -> (operation.first, operation.second)
+        }
+
+        constant = Operands::number_of(work, second, is_wide)
+
+        keeps_all = when Operands::whole_number(work, second) {
+            Some(mask) -> code == 4 and NeededBits::keeps_needed(work, number, mask)
+            Nothing -> false
+        }
+
+        when keeps_all {
+            true -> {
+                load(work, first, register)
+                keep(work, number, register)
+
+                ret
+            }
+            false -> none
+        }
+
+        when constant {
+            Some(value) -> {
+                when is_mask(work, first, value, code) {
+                    true -> {
+                        place = Operands::source(work, first, register)
+                        zero_extend(work, register, place, value)
+                        finish(work, number, operation, register)
+
+                        ret
+                    }
+                    false -> none
+                }
+
+                load(work, first, register)
+                Encoder::with_number(work, code, is_wide, Encoder::in_register(register), value)
+                note_flags(work, number, is_wide)
+            }
+            Nothing -> {
+                made = when reads_through(work, second, register) {
+                    true -> Encoder::rax
+                    false -> register
+                }
+
+                load(work, first, made)
+                place = second_place(work, second)
+                opcode: u32 = (code * 8) + 3
+                Encoder::instruction(work, opcode, is_wide, made, place, false)
+                finish(work, number, operation, made)
+
+                ret
+            }
+        }
+
+        finish(work, number, operation, register)
+    }
+
+    note_flags(change work: Work::Tables, number: u32, is_wide: bool) = none {
+        width = work.program.operations[number].width
+        is_exact = width == 8 or (width == 4 and not is_wide)
+
+        work.frame.flags_value = when is_exact {
+            true -> number
+            false -> 0
+        }
+
+        work.frame.flags_at = length(work.image.code)
+    }
+
+    is_mask(work: Work::Tables, first: u32, value: u32, code: u8) = bool {
+        is_low = value == 0xFF or value == 0xFFFF
+
+        is_low and code == 4 and Shape::role_of(work, Shape::source(work, first)) == Plain
+    }
+
+    zero_extend(
+        change work: Work::Tables,
+        register: u8,
+        place: Encoder::Operand,
+        mask: u32,
+    ) = none {
+        when mask {
+            0xFF -> Encoder::instruction(work, 0x0FB6, false, register, place, true)
+            _ -> Encoder::instruction(work, 0x0FB7, false, register, place, false)
+        }
+    }
+
+    load(change work: Work::Tables, operand: u32, register: u8) = none {
+        place = Operands::source(work, operand, register)
+        is_wide = not Operands::fits_unsigned(work, operand)
+
+        when place.is_memory {
+            true -> Encoder::instruction(work, 0x8B, is_wide, register, place, false)
+            false -> Encoder::move(work, register, place.register, is_wide)
+        }
+    } $ {
+        public
+    }
+
+    subtract(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        register = target(work, number)
+        is_wide = needs_wide(operation)
+        constant = Operands::number_of(work, operation.second, is_wide)
+
+        when constant {
+            Some(value) -> {
+                in_place = is_held(work, operation.first, register)
+                has_opposite = value != 0x8000_0000 or not is_wide
+                moves = lives_in_register(work, operation.first) and has_opposite
+
+                when moves and not in_place {
+                    true -> {
+                        base = Operands::in_register(work, operation.first, Encoder::rax)
+                        less = Encoder::in_memory(base, 0 -% value)
+                        Encoder::instruction(work, 0x8D, is_wide, register, less, false)
+                    }
+                    false -> {
+                        load(work, operation.first, register)
+                        held = Encoder::in_register(register)
+                        Encoder::with_number(work, 5, is_wide, held, value)
+                    }
+                }
+
+                finish(work, number, operation, register)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        overwrites = (is_held(work, operation.second, register) or
+            reads_through(work, operation.second, register))
+
+        made = when overwrites {
+            true -> Encoder::rax
+            false -> register
+        }
+
+        load(work, operation.first, made)
+        place = second_place(work, operation.second)
+        Encoder::instruction(work, 0x2B, is_wide, made, place, false)
+        finish(work, number, operation, made)
+    }
+
+    multiply_high(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        code: u8,
+    ) = none {
+        second = work.program.operations[Shape::source(work, operation.second)]
+
+        (in_rax, other) = when second.kind {
+            Constant -> (operation.second, operation.first)
+            _ -> (operation.first, operation.second)
+        }
+
+        load(work, in_rax, Encoder::rax)
+        place = Operands::source(work, other, Encoder::rcx)
+        Encoder::instruction(work, 0xF7, true, code, place, false)
+        keep(work, number, Encoder::rdx)
+    }
+
+    product_plan(held: Program::Operation) = Maybe<Products::Plan> {
+        when held.kind {
+            Constant -> Products::plan_of(held.constant)
+            _ -> Nothing
+        }
+    }
+
+    multiply(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        register = target(work, number)
+        is_wide = needs_wide(operation)
+        held = work.program.operations[Shape::source(work, operation.second)]
+
+        power: u8 = when held.kind {
+            Constant -> Products::power_of(held.constant)
+            _ -> 64
+        }
+
+        when power {
+            64 -> none
+            _ -> {
+                load(work, operation.first, register)
+                shift_by(work, 4, is_wide, register, power)
+                finish(work, number, operation, register)
+
+                ret
+            }
+        }
+
+        when product_plan(held) {
+            Some(plan) -> {
+                from = Operands::in_register(work, operation.first, Encoder::rax)
+                Products::write(work, plan, is_wide, register, from)
+                finish(work, number, operation, register)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        when Operands::number_of(work, operation.second, is_wide) {
+            Some(value) -> {
+                place = Operands::source(work, operation.first, register)
+
+                when Encoder::fits_byte(value) {
+                    true -> {
+                        Encoder::instruction(work, 0x6B, is_wide, register, place, false)
+                        Encoder::byte(work, wrap(value, u8))
+                    }
+                    false -> {
+                        Encoder::instruction(work, 0x69, is_wide, register, place, false)
+                        Encoder::word_32(work, value)
+                    }
+                }
+            }
+            Nothing -> {
+                swaps = is_held(work, operation.second, register)
+
+                (first, second) = when swaps {
+                    true -> (operation.second, operation.first)
+                    false -> (operation.first, operation.second)
+                }
+
+                load(work, first, register)
+                place = Operands::source(work, second, Encoder::rcx)
+                Encoder::instruction(work, 0x0FAF, is_wide, register, place, false)
+            }
+        }
+
+        finish(work, number, operation, register)
+    }
+
+    shift_by(change work: Work::Tables, code: u8, is_wide: bool, register: u8, by: u8) = none {
+        held = Encoder::in_register(register)
+
+        when by {
+            0 -> none
+            1 -> Encoder::instruction(work, 0xD1, is_wide, code, held, false)
+            _ -> {
+                Encoder::instruction(work, 0xC1, is_wide, code, held, false)
+                Encoder::byte(work, by)
+            }
+        }
+    } $ {
+        public
+    }
+
+    doubles(work: Work::Tables, number: u32, operation: Program::Operation) = bool {
+        by = work.program.operations[Shape::source(work, operation.second)]
+        is_double = operation.kind == ShiftLeft and by.constant == 1
+
+        (is_double and lives_in_register(work, operation.first) and
+            not is_held(work, operation.first, target(work, number)))
+    }
+
+    double(
+        change work: Work::Tables,
+        operation: Program::Operation,
+        register: u8,
+        is_wide: bool,
+    ) = none {
+        base = Operands::in_register(work, operation.first, Encoder::rax)
+        var sum: Encoder::Operand = Encoder::in_memory(base, 0)
+        sum.index = base
+        Encoder::instruction(work, 0x8D, is_wide, register, sum, false)
+    }
+
+    shift(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        by = work.program.operations[Shape::source(work, operation.second)]
+        value = work.program.operations[Shape::source(work, operation.first)]
+
+        code: u8 = when (operation.kind, value.negative) {
+            (ShiftLeft, _) -> 4
+            (ShiftRightSigned, true) -> 7
+            _ -> 5
+        }
+
+        is_small = when operation.kind {
+            ShiftLeft -> operation.width < 8 and not operation.negative
+            _ -> Operands::fits_unsigned(work, operation.first)
+        }
+
+        is_word = NeededBits::is_word_shift(work, operation)
+        is_wide = (not is_small and not is_word) or by.high > 31
+        register = target(work, number)
+
+        when by.kind == Constant {
+            true -> {
+                work.frame.shift_count = 0
+                shift_by_number(work, number, code, is_wide, register)
+            }
+            false -> {
+                load_count(work, operation.second, register)
+                load(work, operation.first, register)
+                held = Encoder::in_register(register)
+                Encoder::instruction(work, 0xD3, is_wide, code, held, false)
+            }
+        }
+
+        is_unread = NeededBits::reads_only(work, number, operation.width)
+        drops = operation.kind == ShiftLeft and drops_bits(value, by, operation)
+        loses_sign = is_word and code == 7 and not NeededBits::reads_only(work, number, 4)
+
+        when drops and not is_unread {
+            true -> cut_left(work, register, operation, is_wide)
+            false -> none
+        }
+
+        when loses_sign {
+            true -> cut(work, register, 4, true)
+            false -> none
+        }
+
+        when drops or loses_sign {
+            true -> work.frame.shift_count = 0
+            false -> none
+        }
+
+        keep(work, number, register)
+    }
+
+    load_count(change work: Work::Tables, operand: u32, target: u8) = none {
+        count = Shape::source(work, operand)
+
+        when CountHomes::has_home(work, count) {
+            true -> ret CountHomes::note_target(work, target)
+            false -> none
+        }
+
+        touches: u32 = length(work.count_homes.touches)
+
+        when count == work.frame.shift_count {
+            true -> none
+            false -> load(work, count, Encoder::rcx)
+        }
+
+        CountHomes::note_count(work, touches)
+        work.frame.shift_count = count
+    }
+
+    shift_by_number(
+        change work: Work::Tables,
+        number: u32,
+        code: u8,
+        is_wide: bool,
+        register: u8,
+    ) = none {
+        operation = work.program.operations[number]
+        by = work.program.operations[Shape::source(work, operation.second)]
+
+        when doubles(work, number, operation) {
+            true -> double(work, operation, register, is_wide)
+            false -> {
+                load(work, operation.first, register)
+                shift_by(work, code, is_wide, register, wrap(by.constant, u8))
+            }
+        }
+    }
+
+    drops_bits(
+        value: Program::Operation,
+        by: Program::Operation,
+        operation: Program::Operation,
+    ) = bool {
+        most = Wide::multiply(Program::high_of(value), Wide::power_of_two(clamp(by.high, u32)))
+        least = Wide::multiply(Program::low_of(value), Wide::power_of_two(clamp(by.high, u32)))
+
+        fits = (Wide::is_at_most(most, Program::high_of(operation)) and
+            Wide::is_at_most(Program::low_of(operation), least))
+
+        not fits
+    }
+
+    cut_left(
+        change work: Work::Tables,
+        register: u8,
+        operation: Program::Operation,
+        is_wide: bool,
+    ) = none {
+        is_word = operation.width == 4 and not operation.negative
+
+        when is_word and is_wide {
+            true -> {
+                held = Encoder::in_register(register)
+                Encoder::instruction(work, 0x89, false, register, held, false)
+            }
+            false -> cut(work, register, operation.width, operation.negative)
+        }
+    }
+
+    divide(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        divisor = work.program.operations[Shape::source(work, operation.second)]
+        is_signed = operation.kind == DivideSigned or operation.kind == RemainderSigned
+        gives_rest = operation.kind == RemainderUnsigned or operation.kind == RemainderSigned
+
+        power: u8 = when divisor.kind == Constant and not is_signed {
+            true -> Products::power_of(divisor.constant)
+            false -> 64
+        }
+
+        when power == 64 and FixedDivisions::write(work, number, operation) {
+            true -> ret
+            false -> none
+        }
+
+        when power {
+            64 -> divide_whole(work, number, operation, is_signed, gives_rest)
+            _ -> divide_by_power(work, number, operation, power, gives_rest)
+        }
+    }
+
+    divide_by_power(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        power: u8,
+        gives_rest: bool,
+    ) = none {
+        register = target(work, number)
+        is_wide = not Operands::fits_unsigned(work, operation.first) or power > 31
+        load(work, operation.first, register)
+
+        when gives_rest {
+            false -> shift_by(work, 5, is_wide, register, power)
+            true -> {
+                one: u64 = 1
+                mask: u64 = (one << power) -% 1
+                held = Encoder::in_register(register)
+
+                when mask {
+                    0..0x7FFF_FFFF -> {
+                        Encoder::with_number(work, 4, false, held, wrap(mask, u32))
+                    }
+                    _ -> {
+                        Encoder::load_number(work, Encoder::rcx, mask)
+                        Encoder::instruction(work, 0x21, true, Encoder::rcx, held, false)
+                    }
+                }
+            }
+        }
+
+        keep(work, number, register)
+    }
+
+    divide_whole(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        is_signed: bool,
+        gives_rest: bool,
+    ) = none {
+        is_small = (Operands::fits_unsigned(work, operation.first) and
+            Operands::fits_unsigned(work, operation.second))
+
+        is_wide = not is_small or is_signed
+        load(work, operation.first, Encoder::rax)
+        place = Operands::source(work, operation.second, Encoder::rcx)
+
+        when is_signed {
+            true -> {
+                when gives_rest and may_trap(work, operation) {
+                    true -> clear_before_minus_one(work, place)
+                    false -> none
+                }
+
+                Encoder::byte(work, 0x48)
+                Encoder::byte(work, 0x99)
+                Encoder::instruction(work, 0xF7, true, 7, place, false)
+            }
+            false -> {
+                held = Encoder::in_register(Encoder::rdx)
+                Encoder::instruction(work, 0x31, false, Encoder::rdx, held, false)
+                Encoder::instruction(work, 0xF7, is_wide, 6, place, false)
+            }
+        }
+
+        when gives_rest {
+            true -> keep(work, number, Encoder::rdx)
+            false -> keep(work, number, Encoder::rax)
+        }
+    }
+
+    may_trap(work: Work::Tables, operation: Program::Operation) = bool {
+        left = work.program.operations[operation.first]
+        right = work.program.operations[operation.second]
+        starts_least = left.negative and left.low == 0x8000_0000_0000_0000
+        minus_one: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        reaches_it = right.high == minus_one or right.high < 0x8000_0000_0000_0000
+
+        starts_least and right.negative and reaches_it
+    }
+
+    clear_before_minus_one(change work: Work::Tables, divisor: Encoder::Operand) = none {
+        minus_one: u32 = 0xFFFF_FFFF
+        rax = Encoder::in_register(Encoder::rax)
+        jump_if_not_equal: u8 = 0x75
+        size_of_clear: u8 = 2
+        Encoder::with_number(work, 7, true, divisor, minus_one)
+        Encoder::byte(work, jump_if_not_equal)
+        Encoder::byte(work, size_of_clear)
+        Encoder::instruction(work, 0x31, false, Encoder::rax, rax, false)
+    }
+
+    extend_sign(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        register = target(work, number)
+        load(work, operation.first, register)
+        bytes: u8 = clamp(operation.constant / 8, u8)
+
+        when NeededBits::reads_only(work, number, bytes) {
+            true -> none
+            false -> cut(work, register, bytes, true)
+        }
+
+        keep(work, number, register)
+    } $ {
+        public
+    }
+
+    turn_bytes(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        register = target(work, number)
+        load(work, operation.first, register)
+
+        when operation.constant {
+            2 -> turn_half(work, operation.first, register)
+            4 -> Encoder::turn_bytes(work, false, register)
+            _ -> Encoder::turn_bytes(work, true, register)
+        }
+
+        keep(work, number, register)
+    } $ {
+        public
+    }
+
+    turn_half(change work: Work::Tables, operand: u32, register: u8) = none {
+        held = work.program.operations[operand]
+        is_clean = not held.negative and held.high <= 0xFFFF
+        turn_half_left: u32 = 0x6600_00C1
+        byte_size: u8 = 8
+
+        when is_clean {
+            true -> none
+            false -> cut(work, register, 2, false)
+        }
+
+        Encoder::instruction(work, turn_half_left, false, 0, Encoder::in_register(register), false)
+        Encoder::byte(work, byte_size)
+    }
+
+    compare(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        code = Branches::compare(work, operation)
+        register = target(work, number)
+        held = Encoder::in_register(register)
+        opcode: u32 = 0x0F90 + code
+        Encoder::instruction(work, opcode, false, 0, held, true)
+        Encoder::instruction(work, 0x0FB6, false, register, held, true)
+        keep(work, number, register)
+    } $ {
+        public
+    }
+
+    test_reads(work: Work::Tables, test: u32, register: u8) = bool {
+        value = Shape::source(work, test)
+        held = work.program.operations[value]
+
+        when Shape::role_of(work, value) {
+            Joined -> (is_held(work, Branches::tested_value(work, held), register) or
+                is_held(work, held.second, register))
+            _ -> is_held(work, value, register)
+        }
+    }
+
+    turned(work: Work::Tables, operation: Program::Operation, wanted: u8) = bool {
+        is_held(work, operation.second, wanted) and not is_held(work, operation.third, wanted)
+    }
+
+    put_number(change work: Work::Tables, number: u32) = none {
+        register = target(work, number)
+        Operands::make(work, number, register)
+        keep(work, number, register)
+    } $ {
+        public
+    }
+
+    select(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        wanted = target(work, number)
+        is_plain = not Frame::location(work, number).is_memory
+
+        is_turned = is_plain and turned(work, operation, wanted)
+
+        (picked, other) = when is_turned {
+            true -> (operation.third, operation.second)
+            false -> (operation.second, operation.third)
+        }
+
+        is_free = is_held(work, other, wanted) or not test_reads(work, operation.first, wanted)
+
+        register = when is_plain and is_free and not is_held(work, picked, wanted) {
+            true -> wanted
+            false -> Encoder::rdx
+        }
+
+        load(work, other, register)
+        code = Branches::test(work, operation.first) ^ bits(is_turned, u8)
+        work.frame.keeps_flags = true
+        place = Operands::source(work, picked, Encoder::rax)
+        work.frame.keeps_flags = false
+        opcode: u32 = 0x0F40 + code
+        Encoder::instruction(work, opcode, true, register, place, false)
+        keep(work, number, register)
+    } $ {
+        public
+    }
+}

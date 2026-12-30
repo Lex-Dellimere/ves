@@ -1,0 +1,252 @@
+@module """
+Carries messages in order between two boards over a line that loses and damages bytes.
+"""
+module Link {
+    use Link::Frame
+    use Link::Greeting
+    use Link::Incoming
+    use Link::Outgoing
+    use Link::Receiving
+    use Link::Transmitting
+    use Time
+
+    @type """
+    The two boards on a line need different numbers.
+    """
+    type Board: u8 $ {
+        public
+    }
+
+    @type """
+    Each start of a board needs another run. Startup counts them.
+    """
+    type Run: u16 ? 1..65535 $ {
+        public
+    }
+
+    @type """
+    A message goes out again after patience, its timeout, which doubles up to longest. longest is
+    well above the time there and back. A silent board sends a receipt every idle milliseconds.
+    """
+    type Pace: record {
+        patience: Time::Span
+        longest: Time::Span
+        idle: Time::Span
+    } ? patience > 0 and patience <= longest and idle > 0 $ {
+        public
+    }
+
+    @type """
+    What became of a message to send: kept until it goes out, no room for another one, or longer
+    than a frame can carry.
+    """
+    type Outcome: choice -> u8 {
+        Kept
+        Full
+        TooLong
+    } $ {
+        public
+    }
+
+    @type """
+    The bytes of a Message or an Update are in arrived.message until the next byte is received.
+    Opened tells how many messages from before may not have arrived.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Message
+        Update
+        Opened: u8
+    } $ {
+        public
+    }
+
+    @type """
+    refused counts frames of a board that does not fit this one. renewed counts the talks that began
+    again because the numbers of the two boards no longer agreed.
+    """
+    type Counts: record {
+        damaged: u32
+        resent: u32
+        refused: u32
+        renewed: u32
+    } $ {
+        public
+    }
+
+    @type """
+    room is the longest frame in bytes, the same on both boards, and a message has 7 fewer. kept is
+    how many messages can wait until the other board has them.
+    """
+    type End<room: Room, kept: Places>: record {
+        arrived: Frame::Reader<room>
+        talk: Greeting::Talk
+        outgoing: Outgoing::Outgoing<room, kept>
+        newest: Bounded<u8, room>
+        incoming: Incoming::Incoming
+        has_newest: bool
+        newest_waits: bool
+        was_greeting: bool
+        has_misfit: bool
+        misfit_at: Time::Moment
+        patience: Time::Span
+        longest: Time::Span
+        idle: Time::Span
+        transmitted_at: Time::Moment
+        heard_at: Time::Moment
+        greeted_at: Time::Moment
+        counts: Counts
+    } $ {
+        public
+    }
+
+    @doc """
+    The bytes that the frame of a greeting takes.
+    """
+    smallest_room: usize = 14 $ {
+        public
+    }
+
+    type Room: usize ? smallest_room..128
+
+    type Places: usize ? 1..31
+
+    @function """
+    Call it in on start, before anything else here.
+    """
+    open(
+        change end: End<room, kept>,
+        board: Board,
+        run: Run,
+        pace: Pace,
+        now: Time::Moment,
+    ) = none {
+        Frame::clear(end.arrived)
+        Greeting::begin(end.talk, board, run)
+        Outgoing::clear(end.outgoing, pace.patience)
+        Incoming::clear(end.incoming)
+        end.incoming.is_paused = false
+        end.has_newest = false
+        end.newest_waits = false
+        end.was_greeting = false
+        end.has_misfit = false
+        end.misfit_at = now
+        end.patience = pace.patience
+        end.longest = pace.longest
+        end.idle = pace.idle
+        end.transmitted_at = now
+        end.heard_at = now
+        end.greeted_at = now
+        end.counts = Counts { damaged = 0, resent = 0, refused = 0, renewed = 0 }
+    } $ {
+        public
+    }
+
+    @function """
+    Keeps a message of up to room less 7 bytes until the other board has it.
+    """
+    send(change end: End<room, kept>, message: [u8; ..128]) = Outcome {
+        Outgoing::add(end.outgoing, message)
+    } $ {
+        public
+    }
+
+    @function """
+    Sends a value of which only the newest matters. It takes the place of one that still waits, and
+    it may be lost.
+    """
+    update(change end: End<room, kept>, message: [u8; ..128]) = Outcome {
+        when length(message) + Frame::overhead > room {
+            true -> ret TooLong
+            false -> none
+        }
+
+        Outgoing::fill(end.newest, message)
+        end.has_newest = true
+
+        Kept
+    } $ {
+        public
+    }
+
+    @function """
+    Turns new messages away while is_paused is true. The other board keeps them.
+    """
+    pause(change end: End<room, kept>, is_paused: bool) = none {
+        Incoming::pause(end.incoming, is_paused)
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether both ends have agreed to talk, so that messages go through.
+    """
+    is_open(end: End<room, kept>) = bool {
+        when end.talk.stage {
+            Open -> true
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    How many messages the other board is not yet known to have.
+    """
+    count_waiting(end: End<room, kept>) = usize {
+        end.outgoing.count
+    } $ {
+        public
+    }
+
+    @function """
+    Ask it before sealing a message, because a sealed one has used up its number.
+    """
+    has_room(end: End<room, kept>) = bool {
+        Outgoing::has_room(end.outgoing)
+    } $ {
+        public
+    }
+
+    @function """
+    The milliseconds since the other board was last heard, up to 24 days.
+    """
+    measure_silence(end: End<room, kept>, now: Time::Moment) = u32 {
+        Time::count_passed(end.heard_at, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a byte that came in on the wire, and says what it brought. now is the moment it came.
+    """
+    receive(change end: End<room, kept>, byte: untrusted u8, now: Time::Moment) = News {
+        Receiving::receive(end, byte, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the next frame that is due, and gives true when it added one. Call it at least every few
+    milliseconds, with a line that has room free bytes.
+    """
+    transmit(
+        change end: End<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        Transmitting::transmit(end, now, line)
+    } $ {
+        public
+    }
+
+    @function """
+    How long transmit has nothing to do when no byte arrives and nothing is sent, or 0 when a frame
+    is due.
+    """
+    find_sleep_time(end: End<room, kept>, now: Time::Moment) = Time::Span {
+        Transmitting::find_sleep_time(end, now)
+    } $ {
+        public
+    }
+}

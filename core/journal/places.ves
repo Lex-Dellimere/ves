@@ -1,0 +1,303 @@
+@module """
+Reads the sectors and places of a journal's flash, and judges what they hold.
+"""
+module Journal::Places {
+    use Journal::Format
+    use Journal::Sum
+
+    @type """
+    Where the sectors stand. All of them have one size.
+    """
+    type Plan: record {
+        start: usize
+        sector_size: usize
+    } $ {
+        public
+    }
+
+    @type """
+    Whether a sector has copies of all that the sector before it held, so that no older one counts
+    beside it. Doubtful is a sector whose only sign of it has no seal. The end of its copies was
+    written whole all the same, or it reads so by chance and the sector before it still stands.
+    """
+    type Copies: choice -> u8 {
+        Unfinished
+        Doubtful
+        Complete
+    } $ {
+        public
+    }
+
+    @type """
+    What is known of a sector. Its generation is 0 when its head can't be read, and used counts the
+    places up to the last one that is not blank. An open sector takes more records.
+    """
+    type Sector: record {
+        generation: u32
+        place_size: usize
+        used: usize
+        is_open: bool
+        copies: Copies
+    } $ {
+        public
+    }
+
+    @type """
+    What a place holds. Harmed is a record that was sealed and no longer fits its check, which no
+    loss of power can cause.
+    """
+    type Look: choice -> u8 {
+        Torn
+        Harmed
+        Whole
+        Sealed
+    } $ {
+        public
+    }
+
+    @function """
+    Where a sector starts.
+    """
+    sector_start(plan: Plan, sector: usize) = usize {
+        plan.start +% (sector *% plan.sector_size)
+    } $ {
+        public
+    }
+
+    @function """
+    Where a place starts.
+    """
+    place_start(plan: Plan, sector: usize, place_size: usize, place: usize) = usize {
+        sector_start(plan, sector) +% Format::first_place +% (place *% place_size)
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether a word is erased.
+    """
+    is_blank(address: usize) = bool -> Flash::read(address) == Format::blank
+
+    @function """
+    Says whether count words from an address on are all erased.
+    """
+    are_blank(address: usize, count: usize) = bool {
+        for index in 1..count {
+            when is_blank(address +% ((index -% 1) *% 4)) {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    differing_bits(address: usize, head: Format::Head) = u32 {
+        var words: [u32; Format::head_words] = map(1..Format::head_words, (_) -> 0 as u32)
+        Format::write_head(words, head)
+
+        for index in 0..(Format::head_words - 1), reduce total: u32 = 0 {
+            wrong = words[index] ^ Flash::read(address +% (index *% 4))
+
+            for bit in 0..31, reduce count: u32 = total {
+                count +% ((wrong >> bit) & 1)
+            }
+        }
+    }
+
+    head_at(address: usize) = Format::Head {
+        var words: [u32; Format::head_words] = map(1..Format::head_words, (_) -> 0 as u32)
+
+        for index in 0..(Format::head_words - 1) {
+            words[index] = Flash::read(address +% (index *% 4))
+        }
+
+        Format::read_head(words)
+    }
+
+    count_used(plan: Plan, sector: usize, place_size: usize) = usize {
+        count = Format::places(plan.sector_size, place_size)
+
+        for back in 1..count {
+            place = count -% back
+
+            when is_blank(place_start(plan, sector, place_size, place)) {
+                true -> none
+                false -> ret place +% 1
+            }
+        }
+
+        0
+    }
+
+    @doc """
+    How many bits of a head may be wrong for its records to vouch for it. A head that was cleared
+    for an erase differs in far more.
+    """
+    most_wrong_bits: u32 = 4
+
+    @function """
+    The head of a sector as its sealed records tell it, for a head that has a few wrong bits.
+    """
+    mended_head(plan: Plan, sector: usize, place_size: usize) = Format::Head {
+        address = sector_start(plan, sector)
+        used = count_used(plan, sector, place_size)
+
+        for index in 1..used {
+            place = index -% 1
+            at = place_start(plan, sector, place_size, place)
+            generation = Format::generation_of(Flash::read(at))
+            var words: [u32; 1] = [0]
+
+            when generation {
+                0 -> none
+                _ -> {
+                    head = Format::Head { generation = generation, place_size = place_size }
+                    seen = load(at, place_size, generation, place, words)
+
+                    when seen == Sealed and differing_bits(address, head) <= most_wrong_bits {
+                        true -> ret head
+                        false -> none
+                    }
+                }
+            }
+        }
+
+        Format::Head { generation = 0, place_size = place_size }
+    }
+
+    @function """
+    Looks for the record that ends the copies, or for one that came after it.
+    """
+    find_copies(plan: Plan, sector: usize, head: Format::Head, used: usize) = Copies {
+        var words: [u32; Format::label_end] = map(1..Format::label_end, (_) -> 0 as u32)
+
+        for back in 1..used, reduce so_far: Copies = Unfinished {
+            place = used -% back
+            address = place_start(plan, sector, head.place_size, place)
+            seen = load(address, head.place_size, head.generation, place, words)
+            label = Format::read_label(words)
+            is_ending = label.state == Format::is_ending
+
+            when seen == Torn or label.is_copy {
+                true -> so_far
+                false -> when seen == Whole and is_ending {
+                    true -> Doubtful
+                    false -> ret Complete
+                }
+            }
+        }
+    }
+
+    @function """
+    Says whether a sector holds something that a loss of power can't leave in flash where nothing
+    was kept before: anything but the end of no copies, or a place that was only begun.
+    """
+    has_remains(plan: Plan, number: usize, sector: Sector) = bool {
+        for index in 1..sector.used {
+            place = index -% 1
+            address = place_start(plan, number, sector.place_size, place)
+            first = Flash::read(address)
+            opening = Format::opening(sector.generation)
+            var words: [u32; Format::label_end] = map(1..Format::label_end, (_) -> 0 as u32)
+            seen = load(address, sector.place_size, sector.generation, place, words)
+            is_ending = Format::read_label(words).state == Format::is_ending
+            is_begun = sector.generation > 0 and (first & opening) == opening
+
+            is_explained: bool = when seen {
+                Torn -> is_begun
+                Harmed -> false
+                _ -> is_ending
+            }
+
+            when is_explained {
+                true -> none
+                false -> ret true
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Finds out what a sector is. own_size is the size of a place that this program writes.
+    """
+    look_at(plan: Plan, sector: usize, own_size: usize) = Sector {
+        address = sector_start(plan, sector)
+        read = head_at(address)
+        is_right = read.generation > 0
+
+        head = when is_right {
+            true -> read
+            false -> mended_head(plan, sector, own_size)
+        }
+
+        used = count_used(plan, sector, head.place_size)
+        seal = Flash::read(address +% Format::head_seal)
+        is_sealed = seal == Format::head_seal_word(head.generation)
+        is_kept = is_blank(address +% Format::retired)
+        is_own = is_right and head.place_size >= own_size
+
+        Sector {
+            generation = head.generation,
+            place_size = head.place_size,
+            used = used,
+            is_open = is_own and is_kept and (is_sealed or used > 0),
+            copies = when head.generation {
+                0 -> Unfinished
+                _ -> when find_copies(plan, sector, head, used) {
+                    Complete -> Complete
+                    Doubtful if is_kept -> Doubtful
+                    _ -> Unfinished
+                }
+            },
+        }
+    }
+
+    @function """
+    Copies the record of a place into words and judges the copy, since a place that a power cut left
+    half written may read differently the next time.
+    """
+    load(
+        address: usize,
+        place_size: usize,
+        generation: u32,
+        place: usize,
+        change words: [u32; ..1024],
+    ) = Look {
+        body: usize = (place_size / 4) -| Format::unit_words
+
+        sum = for index in 1..(body -| 1), reduce total: u32 = Format::place_sum(
+            generation,
+            place,
+        ) {
+            at = index -% 1
+            word = Flash::read(address +% (at *% 4))
+
+            when at < length(words) {
+                true -> words[at] = word
+                false -> none
+            }
+
+            Sum::add(total, word)
+        }
+
+        stored = Flash::read(address +% ((body -% 1) *% 4))
+        seal = Flash::read(address +% (body *% 4))
+        opening = Flash::read(address)
+        is_whole = stored == Sum::finish(sum) and opening == Format::opening(generation)
+
+        when is_whole {
+            true -> when seal == Format::seal(stored) {
+                true -> Sealed
+                false -> Whole
+            }
+            false -> when seal == Format::blank {
+                true -> Torn
+                false -> Harmed
+            }
+        }
+    } $ {
+        public
+    }
+}

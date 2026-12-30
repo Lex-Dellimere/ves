@@ -1,0 +1,220 @@
+module Translate::Source::Sources {
+    use Source::Words
+    use Translate::Source::CLexer
+    use Translate::Comments::Notes
+    use Translate::Store
+
+    ends_with(letters: [u8; ..4096], ending: [u8; ..8]) = bool {
+        size = length(letters)
+        count = length(ending)
+
+        when size > count {
+            true -> all(0..(count - 1), (at) -> letters[(size -| count) +| at] == ending[at])
+            false -> false
+        }
+    }
+
+    add_file(change store: Store::Table, path: [u8; ..4096], is_header: bool) = none {
+        word = Words::add_text(store.words, path)
+
+        when length(store.files) < 4096 {
+            true -> Bounded::append(
+                store.files,
+                Store::SourceFile {
+                    path = word,
+                    first_token = 0,
+                    last_token = 0,
+                    first_note = 0,
+                    last_note = 0,
+                    module_number = 0,
+                    is_header = is_header,
+                    is_read = false,
+                },
+            )
+            false -> store.is_full = true
+        }
+    } $ {
+        public
+    }
+
+    add_entry(
+        change store: Store::Table,
+        disk: Files,
+        folder: Bounded<u8, 4096>,
+        start: u32,
+        end: u32,
+    ) = none {
+        var path: Bounded<u8, 4096> = folder
+
+        for at in start..(end - 1) {
+            letter = store.listing[at]
+
+            when length(path) < 4096 {
+                true -> Bounded::append(path, letter)
+                false -> none
+            }
+        }
+
+        when ends_with(path, "/") {
+            true -> {
+                find_files(store, disk, path)
+
+                ret
+            }
+            false -> none
+        }
+
+        when (ends_with(path, ".c"), ends_with(path, ".h")) {
+            (true, _) -> add_file(store, path, false)
+            (false, true) -> add_file(store, path, true)
+            (false, false) -> none
+        }
+    }
+
+    find_files(change store: Store::Table, disk: Files, folder: Bounded<u8, 4096>) = none {
+        first: u32 = length(store.listing)
+        var place: Bounded<u8, 4096> = store.root
+
+        for at in 0..(length(folder) - 1) {
+            letter = folder[at]
+
+            when length(place) < 4096 {
+                true -> Bounded::append(place, letter)
+                false -> none
+            }
+        }
+
+        _ = Linux::list_folder(disk, place, store.listing)
+        end: u32 = length(store.listing)
+
+        _ = for at in first..(end - 1), reduce start: u32 = first {
+            when store.listing[at] {
+                0x0A -> {
+                    add_entry(store, disk, folder, start, at)
+                    at +| 1
+                }
+                _ -> start
+            }
+        }
+    } $ {
+        public
+        depth 32
+    }
+
+    join_path(change store: Store::Table, file: u16) = none {
+        span = store.words.spans[store.files[file].path]
+        store.path = store.root
+
+        for at in 0..(span.count - 1) {
+            letter = store.words.letters[span.start + at]
+
+            when length(store.path) < 4096 {
+                true -> Bounded::append(store.path, letter)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    load(change store: Store::Table, disk: Files, file: u16) = bool {
+        store.files[file].is_read = true
+        join_path(store, file)
+        start: u32 = length(store.letters)
+
+        when Linux::read_file(disk, store.path, store.letters) {
+            true -> none
+            false -> ret false
+        }
+
+        first_note = length(store.notes)
+        store.files[file].first_token = length(store.tokens)
+        CLexer::read_tokens(store, start, file)
+        store.files[file].last_token = length(store.tokens)
+        Notes::settle_file(store, file, first_note)
+
+        true
+    } $ {
+        public
+    }
+
+    folder_size(store: Store::Table, path: u32) = u32 {
+        span = store.words.spans[path]
+
+        for back in 1..span.count {
+            when store.words.letters[span.start + (span.count - back)] {
+                0x2F -> ret (span.count -| back) +| 1
+                _ -> none
+            }
+        }
+
+        0
+    }
+
+    is_path(store: Store::Table, path: u32, folder: u32, folder_count: u32, name: u32) = bool {
+        whole = store.words.spans[path]
+        front = store.words.spans[folder]
+        part = store.words.spans[name]
+
+        when whole.count == folder_count +| part.count {
+            true -> none
+            false -> ret false
+        }
+
+        same_front = all(
+            0..(folder_count - 1),
+            (at) -> store.words.letters[whole.start + at] == store.words.letters[front.start + at],
+        )
+
+        (same_front and
+            all(
+                0..(part.count - 1),
+                (at) -> (store.words.letters[whole.start + folder_count + at] ==
+                    store.words.letters[part.start + at]),
+            ))
+    }
+
+    ends_path(store: Store::Table, path: u32, name: u32) = bool {
+        whole = store.words.spans[path]
+        part = store.words.spans[name]
+
+        when whole.count > part.count {
+            true -> none
+            false -> ret false
+        }
+
+        front: u32 = whole.count - part.count
+
+        (store.words.letters[(whole.start + front) - 1] == 0x2F and
+            all(
+                0..(part.count - 1),
+                (at) -> (store.words.letters[whole.start + front + at] ==
+                    store.words.letters[part.start + at]),
+            ))
+    }
+
+    find_header(store: Store::Table, name: u32, file: u16) = u32 {
+        own = store.files[file].path
+        size = folder_size(store, own)
+
+        for number in 1..(length(store.files) - 1) {
+            when is_path(store, store.files[number].path, own, size, name) {
+                true -> ret number as u32
+                false -> none
+            }
+        }
+
+        for number in 1..(length(store.files) - 1) {
+            path = store.files[number].path
+
+            when path == name or ends_path(store, path, name) {
+                true -> ret number as u32
+                false -> none
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+}

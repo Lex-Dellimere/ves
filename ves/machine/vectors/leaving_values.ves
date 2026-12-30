@@ -1,0 +1,229 @@
+module Machine::Vectors::LeavingValues {
+    use Base::Wide
+    use IR::Builder
+    use IR::Program
+    use IR::Reading
+    use Machine::Vectors::LanePlaces
+    use Machine::Vectors::LoopShapes
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Work
+
+    find(change work: Work::Tables, shape: LoopShapes::CountedLoop) = none {
+        Bounded::clear(work.vectors.leaving)
+        visit_all(work, false)
+
+        for value in work.vectors.leaving {
+            when has_final_value(work, shape, value) {
+                true -> none
+                false -> VectorReasons::refuse(
+                    work,
+                    UsesLastItem,
+                    work.program.operations[value].node,
+                )
+            }
+        }
+    } $ {
+        public
+    }
+
+    replace(change work: Work::Tables) = none {
+        visit_all(work, true)
+    } $ {
+        public
+    }
+
+    visit_all(change work: Work::Tables, replaces: bool) = none {
+        for index in 0..(length(work.shape.order) - 1) {
+            block = work.shape.order[index]
+
+            when LoopShapes::is_inside(work, block) {
+                true -> none
+                false -> visit_block(work, block, replaces)
+            }
+        }
+    }
+
+    visit_block(change work: Work::Tables, block: u32, replaces: bool) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            visit(work, at, replaces)
+            work.program.operations[at].next
+        }
+    }
+
+    visit(change work: Work::Tables, number: u32, replaces: bool) = none {
+        held = work.program.operations[number]
+        reads = Reading::reads(held.kind)
+
+        when held.kind {
+            Merge -> visit_list(work, held.first +% 1, held.second, 2, replaces)
+            _ -> none
+        }
+
+        when reads.many {
+            true -> visit_list(work, held.first, held.second, 1, replaces)
+            false -> none
+        }
+
+        first = when reads.first {
+            true -> settled(work, held.first, replaces)
+            false -> held.first
+        }
+
+        second = when reads.second or held.kind == Known {
+            true -> settled(work, held.second, replaces)
+            false -> held.second
+        }
+
+        third = when reads.third {
+            true -> settled(work, held.third, replaces)
+            false -> held.third
+        }
+
+        when replaces {
+            true -> {
+                work.program.operations[number].first = first
+                work.program.operations[number].second = second
+                work.program.operations[number].third = third
+            }
+            false -> none
+        }
+    }
+
+    visit_list(
+        change work: Work::Tables,
+        first: u32,
+        count: u32,
+        distance: u32,
+        replaces: bool,
+    ) = none {
+        for index in 1..count {
+            place = first +% ((index -% 1) *% distance)
+            value = settled(work, work.program.operands[place], replaces)
+
+            when replaces {
+                true -> work.program.operands[place] = value
+                false -> none
+            }
+        }
+    }
+
+    settled(change work: Work::Tables, value: u32, replaces: bool) = u32 {
+        is_leaving = value != 0 and is_moving(work, value)
+
+        when is_leaving {
+            true -> none
+            false -> ret value
+        }
+
+        when replaces {
+            true -> work.vectors.joined[Shape::index_of(work, value)]
+            false -> {
+                add(work, value)
+                value
+            }
+        }
+    }
+
+    is_moving(work: Work::Tables, value: u32) = bool {
+        when work.program.operations[value].kind {
+            Constant -> false
+            StaticAddress -> false
+            FrameAddress -> false
+            _ -> LoopShapes::is_made_inside(work, value)
+        }
+    }
+
+    add(change work: Work::Tables, value: u32) = none {
+        for held in work.vectors.leaving {
+            when held == value {
+                true -> ret
+                false -> none
+            }
+        }
+
+        when length(work.vectors.leaving) < 60_000 {
+            true -> Bounded::append(work.vectors.leaving, value)
+            false -> VectorReasons::refuse(work, IsTooLarge, work.vectors.reason_node)
+        }
+    }
+
+    total_of(work: Work::Tables, value: u32) = u32 {
+        source = Builder::source_of(work, value)
+
+        for index in 1..length(work.vectors.carried) {
+            held = work.vectors.carried[index - 1]
+
+            when Builder::source_of(work, held.next) == source {
+                true -> ret index as u32
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    has_final_value(change work: Work::Tables, shape: LoopShapes::CountedLoop, value: u32) = bool {
+        when total_of(work, value) != 0 {
+            true -> ret true
+            false -> none
+        }
+
+        held = work.program.operations[value]
+        is_other_merge = held.kind == Merge and value != shape.counter
+
+        when held.kind == Load or is_other_merge {
+            true -> ret false
+            false -> none
+        }
+
+        place = LanePlaces::place_of(work, shape, value)
+
+        when place.is_good and place.step <= 1 {
+            true -> LanePlaces::settled(work, place) != 0
+            false -> false
+        }
+    }
+
+    final_value(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        value: u32,
+        whole: u32,
+    ) = u32 {
+        held = work.program.operations[value]
+        low = Program::low_of(held)
+        high = Program::high_of(held)
+        total = total_of(work, value)
+
+        when total {
+            0 -> none
+            _ -> {
+                made = work.vectors.carried[total -% 1].total
+
+                ret Builder::narrowed(work, made, low, high)
+            }
+        }
+
+        place = LanePlaces::place_of(work, shape, value)
+        first = LanePlaces::settled(work, place)
+
+        when place.step {
+            0 -> first
+            _ -> {
+                one = Builder::number(work, 1)
+                most = Builder::high(work, whole)
+                last = Builder::binary(work, Subtract, whole, one, Wide::zero, most)
+                Builder::binary(work, Add, first, last, low, high)
+            }
+        }
+    } $ {
+        public
+    }
+}

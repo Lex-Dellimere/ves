@@ -1,0 +1,185 @@
+module Check::Contracts::Recoveries {
+    use Check::Calling::LibraryCalls
+    use Check::Naming::Names
+    use Check::Reactions::Overruns
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Check::Memory::Wiring
+    use IR::Builder
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Recovery: record {
+        pins: Wiring::Writes
+        devices: Wiring::Writes
+    } $ {
+        public
+    }
+
+    nothing: Recovery = Recovery { pins = Wiring::no_writes, devices = Wiring::no_writes } $ {
+        public
+    }
+
+    plan(change work: Work::Tables, owner: u32) = Recovery {
+        home = when Names::find_library(work.names, Words::name_resets) {
+            Some(number) -> number
+            Nothing -> ret nothing
+        }
+
+        pins = plan_part(work, home, owner, (true, false))
+        devices = plan_part(work, home, owner, (false, true))
+
+        Recovery { pins = pins, devices = devices }
+    } $ {
+        public
+    }
+
+    plan_end(change work: Work::Tables) = Wiring::Writes {
+        when Names::find_library(work.names, Words::name_resets) {
+            Some(home) -> plan_part(work, home, every_owner, (true, true))
+            Nothing -> Wiring::no_writes
+        }
+    } $ {
+        public
+    }
+
+    every_owner: u32 = 0
+
+    plan_part(
+        change work: Work::Tables,
+        home: u32,
+        owner: u32,
+        parts: (bool, bool),
+    ) = Wiring::Writes {
+        (takes_pins, takes_devices) = parts
+        first: u32 = length(work.wiring.uses)
+
+        for index in 0..(length(work.owned) - 1) {
+            held = work.owned[index]
+            entry = work.types.list[held.kind]
+
+            is_taken = when entry.word == Words::name_pin {
+                true -> takes_pins
+                false -> takes_devices
+            }
+
+            when (owner == every_owner or held.owner == owner) and is_taken {
+                true -> add_use(work, first, held.value, (entry.word, entry.is_device))
+                false -> none
+            }
+        }
+
+        writes = when length(work.wiring.uses) > first {
+            true -> Wiring::plan_with(work, home, Words::word_recover, first)
+            false -> Wiring::no_writes
+        }
+
+        Bounded::shorten(work.wiring.uses, first)
+
+        writes
+    }
+
+    add_use(change work: Work::Tables, first: u32, value: u64, kind: (u32, bool)) = none {
+        (word, is_device) = kind
+
+        action: u32 = when word {
+            ^Words::name_pin -> level_of(work, first, value)
+            ^Words::name_pwm -> Wiring::use_pulses
+            _ -> when is_device {
+                true -> Wiring::use_device
+                false -> 0
+            }
+        }
+
+        (pin, device) = when word {
+            ^Words::name_pin -> (value, 0 as u64)
+            _ -> (0 as u64, value)
+        }
+
+        when action {
+            0 -> none
+            _ -> Bounded::append(
+                work.wiring.uses,
+                Wiring::Use {
+                    action = action,
+                    pin = wrap(pin, u32),
+                    device = wrap(device, u32),
+                    node = 0,
+                },
+            )
+        }
+    }
+
+    level_of(work: Work::Tables, first: u32, pin: u64) = u32 {
+        for index in 0..(first - 1), reduce level: u32 = 0 {
+            given = work.wiring.uses[index]
+
+            when given.pin == pin {
+                true -> when given.action {
+                    ^Wiring::use_output -> max([level, Wiring::use_output])
+                    ^Wiring::use_output_high -> Wiring::use_output_high
+                    ^Wiring::use_open_drain -> Wiring::use_open_drain
+                    ^Wiring::use_two_way -> Wiring::use_two_way
+                    ^Wiring::use_fault_low -> ret Wiring::use_output
+                    ^Wiring::use_fault_high -> ret Wiring::use_output_high
+                    _ -> level
+                }
+                false -> level
+            }
+        }
+    }
+
+    write(change work: Work::Tables, owner: u32, recovery: Recovery) = none {
+        Wiring::write_steps(work, recovery.pins)
+        stop_streams(work, owner)
+        Wiring::write_steps(work, recovery.devices)
+
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+
+            has_device = (reaction.trigger == Tree::on_interrupt and reaction.is_wired and
+                reaction.pin == 0)
+
+            when has_device and reaction.owner == owner {
+                true -> Overruns::clear_line(work, reaction.line)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    stop_streams(change work: Work::Tables, owner: u32) = none {
+        has_stop = when Names::find_library(work.names, Words::name_dma) {
+            Some(home) -> when Names::find_in(work.names, home, 0, Words::word_stop) {
+                Some(_) -> true
+                Nothing -> false
+            }
+            Nothing -> false
+        }
+
+        when has_stop {
+            true -> none
+            false -> ret
+        }
+
+        for index in 0..(length(work.owned) - 1) {
+            held = work.owned[index]
+            is_stream = work.types.list[held.kind].word == Words::name_dma_channel
+
+            when is_stream and held.owner == owner {
+                true -> {
+                    mark: u32 = length(work.terms)
+                    channel = Builder::number(work, held.value)
+                    Bounded::append(work.terms, Terms::value_of(held.kind, channel))
+                    word = Words::word_stop
+                    lost = LibraryCalls::call_library(work, 0, Words::name_dma, word, mark)
+                    Bounded::shorten(work.terms, mark)
+                    Bounded::append(work.guards.lost, lost.value)
+                }
+                false -> none
+            }
+        }
+    }
+}

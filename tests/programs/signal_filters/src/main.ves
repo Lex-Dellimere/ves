@@ -1,0 +1,234 @@
+use Dice
+use Math::Fraction16
+use Math::Turn
+use Signal::Biquad
+use Signal::Design
+use Signal::Level
+use Signal::Thinner
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+@function """
+What a filter gives in the end when every sample is the same.
+"""
+find_rest(filter: Biquad::Biquad, sample: i16) = i16 {
+    var state: Biquad::State = Biquad::begin_at_rest()
+    var last: i16 = 0
+
+    for _ in 1..20_000 {
+        last = Biquad::step(state, filter, sample)
+    }
+
+    last
+}
+
+@function """
+The strength of a tone with the height 10,000, which is 7071, once it went through a filter.
+"""
+measure_strength(filter: Biquad::Biquad, frequency: u32) = u16 {
+    pitch = Design::find_pitch(frequency, 8000)
+    var state: Biquad::State = Biquad::begin_at_rest()
+    var angle: Turn::Turn32 = 0
+    var last: [i16; 800] = map(0..799, (_) -> 0)
+
+    for _ in 0..7 {
+        for index in 0..799 {
+            cosine: i32 = bits(Fraction16::cosine(Turn::shorter_32(angle)), i16)
+            last[index] = Biquad::step(state, filter, clamp((cosine * 10_000) >> 15, i16))
+            angle = angle +% pitch
+        }
+    }
+
+    when Level::measure(last) {
+        Some(level) -> level.effective
+        Nothing -> 0
+    }
+}
+
+is_near(value: u16, wanted: u16, slack: u16) = bool {
+    value >= wanted -| slack and value <= wanted +| slack
+}
+
+@function """
+How far a filter strays from a level once it has settled.
+"""
+find_largest_error(filter: Biquad::Biquad, level: i16) = u32 {
+    var state: Biquad::State = Biquad::begin_at_rest()
+    var largest: u32 = 0
+
+    for _ in 1..30_000 {
+        _ = Biquad::step(state, filter, level)
+    }
+
+    for _ in 1..5000 {
+        away = (Biquad::step(state, filter, level) as i32) -% level
+        largest = max([largest, wrap(max([away, 0 -% away]), u32)])
+    }
+
+    largest
+}
+
+try_levels(change out: Stdout) = none {
+    pitch = Design::find_pitch(100, 8000)
+    slow = Design::design_low_pass(Design::find_pitch(1, 8000), Design::flattest)
+    low = Design::design_low_pass(pitch, Design::flattest)
+    notch = Design::design_notch(pitch, 10.0)
+    is_whole = find_rest(low, 1234) == 1234 and find_rest(low, -32_768) == -32_768
+    is_slow = find_rest(slow, 1) == 1 and find_rest(slow, -7) == -7
+    say(out, "a low pass reaches its level ", is_whole and is_slow)
+    say(out, "a notch lets the level through ", find_rest(notch, 32_767) == 32_767)
+    high = Design::design_high_pass(pitch, Design::flattest)
+    band = Design::design_band_pass(pitch, 5.0)
+    say(out, "a high pass takes it away ", find_rest(high, 30_000) == 0)
+    say(out, "and so does a band pass ", find_rest(band, 30_000) == 0)
+    var state: Biquad::State = Biquad::begin_at_level(-900)
+
+    is_near_one = Biquad::lower(128) == 1 and Biquad::lower(127) == 0
+    say(out, "a result is the nearest whole number ", is_near_one and Biquad::lower(-129) == -1)
+
+    fast = Design::design_low_pass(0x7FFD_A125, 14.74)
+    say(out, "one near half of the rate keeps its level ", find_largest_error(fast, 7001) <= 1)
+    say(out, "a filter can begin at a level ", Biquad::step(state, low, -900) == -900)
+}
+
+try_tones(change out: Stdout) = none {
+    pitch = Design::find_pitch(500, 8000)
+    low = Design::design_low_pass(pitch, Design::flattest)
+    is_low = is_near(measure_strength(low, 20), 7071, 8)
+    is_half = is_near(measure_strength(low, 500), 5000, 8)
+    is_gone = measure_strength(low, 3000) < 80
+    say(out, "a low pass lowers high tones ", is_low and is_half and is_gone)
+    high = Design::design_high_pass(pitch, Design::flattest)
+    is_high = is_near(measure_strength(high, 3900), 7071, 8)
+    is_level = is_near(measure_strength(high, 500), 5000, 8)
+
+    say(
+        out,
+        "a high pass lowers low ones ",
+        is_high and is_level and measure_strength(high, 20) < 15,
+    )
+
+    band = Design::design_band_pass(pitch, 10.0)
+    is_through = is_near(measure_strength(band, 500), 7071, 8)
+    is_narrow = measure_strength(band, 250) < 480 and measure_strength(band, 1000) < 480
+    say(out, "a band pass keeps its pitch ", is_through and is_narrow)
+    notch = Design::design_notch(pitch, 10.0)
+    is_taken = measure_strength(notch, 500) < 3
+    is_kept = measure_strength(notch, 250) > 7000 and measure_strength(notch, 1000) > 7000
+
+    say(out, "a notch takes only its pitch ", is_taken and is_kept)
+}
+
+try_limits(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 5 }
+    var is_stable: bool = true
+
+    for _ in 1..3000 {
+        pitch = clamp(Dice::take_next(dice) >> (Dice::take_next(dice) & 15), Design::Pitch)
+        quality = clamp(bits(wrap(Dice::take_next(dice) >> 6, i32), fixed32), Design::Quality)
+        low = Design::design_low_pass(pitch, quality)
+        notch = Design::design_notch(pitch, quality)
+        is_stable = is_stable and Biquad::is_stable(low.back) and Biquad::is_stable(notch.back)
+    }
+
+    is_wide = Biquad::is_stable([-1_600_000_000, 100_000_000])
+    is_late = Biquad::is_stable([1_600_000_000, 100_000_000])
+    say(out, "every filter comes to rest ", is_stable and not is_wide and not is_late)
+    wild = Biquad::make_nearest([0, 0, 1 << 40], [-5_000_000_000, 5_000_000_000])
+    is_nearest = wild.back == [-2_147_483_646, 1_073_741_823] and wild.ahead[2] == i32::high
+    say(out, "wild weights give the nearest one ", is_nearest and Biquad::is_stable(wild.back))
+    sharp = Design::design_low_pass(Design::find_pitch(1000, 8000), 1000.0)
+    var state: Biquad::State = Biquad::begin_at_rest()
+    var is_ringing: bool = false
+
+    for index in 0..4000 {
+        sample: i16 = when index & 4 {
+            0 -> 32_767
+            _ -> -32_768
+        }
+
+        result = Biquad::step(state, sharp, sample)
+        is_ringing = is_ringing or result == 32_767
+    }
+
+    for _ in 0..200_000 {
+        _ = Biquad::step(state, sharp, 0)
+    }
+
+    say(out, "one that rings stops at the end ", is_ringing)
+
+    say(out, "and comes to rest again ", Biquad::step(state, sharp, 0) == 0)
+}
+
+@function """
+The last result of a thinner for samples that are all the same.
+"""
+find_thinned(change thinner: Thinner::Thinner<factor>, sample: i16) = i16 {
+    var last: i16 = 0
+
+    for _ in 1..400 {
+        when Thinner::add(thinner, sample) {
+            Some(result) -> last = result
+            Nothing -> none
+        }
+    }
+
+    last
+}
+
+try_thinner(change out: Stdout) = none {
+    var wide: Thinner::Thinner<32> = Thinner::begin()
+    var narrow: Thinner::Thinner<2> = Thinner::begin()
+    is_low = find_thinned(wide, -32_768) == -32_768 and find_thinned(narrow, -32_768) == -32_768
+    is_high = find_thinned(wide, 32_767) == 32_767 and find_thinned(narrow, 32_767) == 32_767
+    say(out, "fewer samples have the same level ", is_low and is_high)
+    var last: i16 = 0
+
+    for index in 0..15 {
+        when Thinner::add(narrow, wrap(index & 1, i16)) {
+            Some(result) -> last = result
+            Nothing -> none
+        }
+    }
+
+    say(out, "a half becomes the next whole number ", last == 1)
+    var count: u32 = 0
+    var is_quiet: bool = true
+
+    for index in 0..639 {
+        sample: i16 = when index & 1 {
+            0 -> 20_000
+            _ -> -20_000
+        }
+
+        when Thinner::add(wide, sample) {
+            Some(result) -> {
+                count = count +| 1
+                is_quiet = is_quiet and (count < 4 or result == 0)
+            }
+            Nothing -> none
+        }
+    }
+
+    say(out, "one of 32 comes out ", count == 20)
+
+    say(out, "a tone that is too high is gone ", is_quiet)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+
+    on start {
+        try_levels(out)
+        try_tones(out)
+        try_limits(out)
+        try_thinner(out)
+
+        Linux::exit(0)
+    }
+}

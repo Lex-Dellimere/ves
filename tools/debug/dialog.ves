@@ -1,0 +1,870 @@
+module Debug::Dialog {
+    use Base::Text
+    use Debug::CommandWords
+    use Debug::Engine
+    use Debug::Target::Machine
+    use Debug::Symbols::Names
+    use Debug::Symbols::Naming
+    use Debug::Symbols::Programs
+    use Debug::Target::Remote
+    use Debug::Data::Showing
+    use Debug::State
+    use Debug::Stopping::StopCommands
+    use Debug::Runs::Telling
+    use Debug::Data::Values
+    use Linux::Children
+    use Linux::Connections
+    use Linux::Handles
+    use Linux::Tracing
+    use Live::Hardware::Boards
+    use Live::Telling::Explaining
+    use Live::Person
+    use Live::Running
+    use Live::Session
+    use Live::StartRefusals
+    use Live::Starting
+    use LSP::Looking::Index
+    use Work
+
+    is_wanted(given: Arguments) = bool {
+        var word: Bounded<u8, 4096> = Bounded()
+        found = Linux::argument(given, 1, word)
+
+        found and Session::is_same(word, "debug")
+    } $ {
+        public
+    }
+
+    flush(change work: Work::Tables, change errors: Stdout) = none {
+        Linux::write_bytes(errors, work.errors.bytes)
+        Bounded::clear(work.errors.bytes)
+    }
+
+    load_names(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        build: Session::Build,
+        disk: Files,
+        change errors: Stdout,
+    ) = bool {
+        debug.trace.mode = NoTrace
+        name = Running::name_of(build)
+        board = Boards::find_for(build)
+        debug.clock = board.counts
+
+        when Programs::can_hold(board) {
+            true -> none
+            false -> {
+                Text::write(work.errors, "ves debug can't hold a program for ")
+                Text::write(work.errors, name)
+                Text::write_line(work.errors, " on this computer.")
+                flush(work, errors)
+
+                ret false
+            }
+        }
+
+        when Programs::load(session, debug, disk) {
+            true -> none
+            false -> {
+                _ = Person::complain(work, errors, "The names of this program can't be read.")
+
+                ret false
+            }
+        }
+
+        true
+    }
+
+    run(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        change build: Session::Build,
+        change index: Index::Table,
+        disk: Files,
+        given: Arguments,
+        change errors: Stdout,
+    ) = u8 {
+        is_named = Person::take_folder(session, given)
+        _ = Person::make(work, session, build, index, disk, is_named, true, errors) or ret 1
+        _ = load_names(work, session, debug, build, disk, errors) or ret 1
+        board = Boards::find_for(build)
+        var address: Bounded<u8, 4096> = Bounded()
+        _ = Linux::argument(given, 3, address)
+
+        is_held = when board.way {
+            Here -> start(work, session, debug, board, given, errors)
+            OnBoard -> join_server(work, debug, address, errors)
+            _ -> start_machine(work, session, debug, board, disk, given, errors)
+        }
+
+        when is_held {
+            true -> talk(work, session, debug, index, errors)
+            false -> 1
+        }
+    } $ {
+        public
+    }
+
+    replay(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        index: Index::Table,
+        disk: Files,
+        change errors: Stdout,
+    ) = u8 {
+        when Programs::load(session, debug, disk) {
+            true -> none
+            false -> ret Person::complain(work, errors, "The names of this program can't be read.")
+        }
+
+        when begin(work, session, debug, errors) {
+            true -> talk(work, session, debug, index, errors)
+            false -> 1
+        }
+    } $ {
+        public
+    }
+
+    start(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        board: Boards::Entry,
+        given: Arguments,
+        change errors: Stdout,
+    ) = bool {
+        var plan: Children::Plan = Starting::empty_plan
+        _ = Starting::prepare_for_person(session, plan, board)
+        Person::add_words(session, board, given)
+
+        begin(work, session, debug, errors)
+    }
+
+    begin(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        change errors: Stdout,
+    ) = bool {
+        var plan: Children::Plan = Starting::empty_plan
+        plan.is_apart = false
+        plan.is_traced = true
+        plan.reads_from = 0
+        plan.writes_to = 1
+        plan.reports_to = 2
+        Children::hold_signals(true)
+
+        reason = Children::start(session.child, session.command, plan)
+
+        when reason {
+            0 -> none
+            _ -> {
+                sentence = StartRefusals::describe_for_person("program", reason)
+                _ = Person::complain(work, errors, sentence)
+
+                ret false
+            }
+        }
+
+        Engine::begin(debug, session.child.number)
+
+        when Engine::take_news(debug, true) {
+            StandsNow -> true
+            _ -> {
+                _ = Person::complain(work, errors, "The system does not let ves hold this program.")
+                Children::stop(session.child)
+                false
+            }
+        }
+    }
+
+    join_server(
+        change work: Work::Tables,
+        change debug: State::Table,
+        address: Bounded<u8, 4096>,
+        change errors: Stdout,
+    ) = bool {
+        when length(address) {
+            1..128 -> none
+            _ -> {
+                Text::write(work.errors, "A board needs a server for the protocol of GDB. ")
+                Text::write(work.errors, "Name its port or socket behind the folder, ")
+                _ = Person::complain(work, errors, "as localhost:3333.")
+
+                ret false
+            }
+        }
+
+        var name: Bounded<u8, 128> = Bounded()
+        Session::say(name, address)
+        line = Connections::open(name)
+        Children::hold_signals(true)
+        debug.keys = Tracing::open_keys()
+        debug.watches_keys = true
+
+        when line != Handles::none_open and Engine::begin_remote(debug, line) {
+            true -> true
+            false -> {
+                _ = Person::complain(work, errors, "No server answers there.")
+                false
+            }
+        }
+    } $ {
+        public
+    }
+
+    start_machine(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        board: Boards::Entry,
+        disk: Files,
+        given: Arguments,
+        change errors: Stdout,
+    ) = bool {
+        var plan: Children::Plan = Starting::empty_plan
+        ends = Handles::make_sockets()
+        keys = Handles::make_pipe()
+        session.is_held = true
+        session.holder = ends.writing
+        plan.reads_from = keys.reading
+        plan.writes_to = 1
+        plan.reports_to = 2
+        is_ready = Starting::prepare_for_person(session, plan, board)
+
+        when is_ready and ends.is_open and keys.is_open {
+            true -> none
+            false -> {
+                Text::write(work.errors, board.emulator)
+
+                Text::write(work.errors, " is not installed, and this program needs it to run; ")
+                Text::write(work.errors, Boards::how_to_add)
+                Text::write_line(work.errors, ".")
+
+                flush(work, errors)
+
+                ret false
+            }
+        }
+
+        _ = Person::finish_words(work, session, board, disk, given, errors) or ret false
+        Children::hold_signals(true)
+        reason = Children::start(session.child, session.command, plan)
+        Handles::close(session.holder)
+        debug.keys = Tracing::open_keys()
+        debug.watches_keys = true
+
+        when reason == 0 and Engine::begin_remote(debug, ends.reading) {
+            true -> true
+            false -> {
+                _ = Person::complain(work, errors, describe_silence(reason))
+                Children::stop(session.child)
+                false
+            }
+        }
+    }
+
+    describe_silence(reason: u8) = Bounded<u8, 4096> {
+        when reason {
+            0 -> Bounded("The emulator did not start the program.")
+            _ -> StartRefusals::describe_for_person("emulator", reason)
+        }
+    }
+
+    talk(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        index: Index::Table,
+        change errors: Stdout,
+    ) = u8 {
+        Bounded::clear(debug.stops)
+        var line: Bounded<u8, 4096> = Bounded()
+        var last: Bounded<u8, 4096> = Bounded()
+        Engine::go(debug, IntoCall)
+
+        for _ in 1..9_223_372_036_854_775_807 {
+            when debug.phase {
+                Stands -> when ask(work, debug, index, line, last, errors) {
+                    true -> none
+                    false -> ret leave(work, session, debug, errors)
+                }
+                _ -> {
+                    news = Engine::take_news(debug, true)
+                    outcome = settle_news(session, debug, news)
+                    code = tell(work, debug, index, outcome)
+                    flush(work, errors)
+
+                    when debug.phase {
+                        Off -> ret code
+                        _ -> none
+                    }
+                }
+            }
+        }
+
+        0
+    } $ {
+        public
+    }
+
+    settle_news(
+        change session: Session::Table,
+        debug: State::Table,
+        news: State::Outcome,
+    ) = State::Outcome {
+        when debug.phase == Off and debug.way == Remote {
+            true -> none
+            false -> ret news
+        }
+
+        found = Children::finish(session.child)
+        end = Session::end_of_program(session, found)
+
+        when (news, end) {
+            (Died(0), Exited(code)) -> Ended(code)
+            (Ended(_), Exited(code)) -> Ended(code)
+            _ -> news
+        }
+    }
+
+    ask(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        change line: Bounded<u8, 4096>,
+        change last: Bounded<u8, 4096>,
+        change errors: Stdout,
+    ) = bool {
+        Text::write(work.errors, "> ")
+        flush(work, errors)
+
+        when read_line(line) {
+            true -> none
+            false -> ret false
+        }
+
+        when length(line) {
+            0 -> line = last
+            _ -> last = line
+        }
+
+        goes_on = do_line(work, debug, index, line)
+        flush(work, errors)
+
+        goes_on
+    }
+
+    leave(
+        change work: Work::Tables,
+        change session: Session::Table,
+        change debug: State::Table,
+        change errors: Stdout,
+    ) = u8 {
+        flush(work, errors)
+
+        when debug.way == Remote and not session.child.is_running {
+            true -> Remote::let_go(debug)
+            false -> none
+        }
+
+        Children::stop(session.child)
+        _ = Children::finish(session.child)
+        Engine::clear(debug)
+
+        0
+    }
+
+    read_line(change line: Bounded<u8, 4096>) = bool {
+        Bounded::clear(line)
+
+        for _ in 1..4096 {
+            when Handles::read(0, line, 1) {
+                Bytes(_) -> when line[length(line) -| 1] {
+                    0x0A -> {
+                        Bounded::shorten(line, length(line) -| 1)
+
+                        ret true
+                    }
+                    _ -> none
+                }
+                NotNow -> none
+                Ended -> ret length(line) > 0
+            }
+        }
+
+        true
+    }
+
+    tell(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        outcome: State::Outcome,
+    ) = u8 {
+        when outcome {
+            StillGoing -> 0
+            Visited -> 0
+            HasStarted -> 0
+            HasJoined -> 0
+            StandsNow -> {
+                tell_reason(work, debug)
+                tell_frame(work, debug, index, debug.chosen)
+
+                when debug.moment.is_known and debug.reason != AtStart {
+                    true -> Telling::write_moment(work, debug.moment)
+                    false -> none
+                }
+
+                0
+            }
+            Ended(code) -> {
+                Text::write(work.errors, "The program ended with ")
+                Text::write_number(work.errors, code)
+                Text::write_line(work.errors, ".")
+                code
+            }
+            Died(signal) -> when Machine::is_trace_over(debug) {
+                true -> 0
+                false -> tell_death(work, signal)
+            }
+        }
+    }
+
+    tell_death(change work: Work::Tables, signal: u8) = u8 {
+        when signal {
+            0 -> {
+                Text::write_line(work.errors, "The connection to the program went away.")
+                1
+            }
+            _ -> {
+                var words: Bounded<u8, 1024> = Bounded()
+                Explaining::explain_signal(signal, words)
+                Text::write(work.errors, "The program stopped: ")
+                Text::write(work.errors, words)
+                Text::write_line(work.errors, ".")
+                clamp(128 + signal, u8)
+            }
+        }
+    }
+
+    tell_reason(change work: Work::Tables, debug: State::Table) = none {
+        var words: Bounded<u8, 1024> = Bounded()
+
+        when debug.reason {
+            AtFault -> {
+                Text::write(work.errors, "Fault: ")
+                Explaining::explain(debug.code, words)
+            }
+            AtSignal -> {
+                Text::write(work.errors, "Held: ")
+                Explaining::explain_signal(debug.signal, words)
+            }
+            AtLine -> when length(debug.condition_problem) {
+                0 -> ret
+                _ -> {
+                    Text::write(work.errors, "The condition of this stop can't be told: ")
+                    Text::write(work.errors, debug.condition_problem)
+
+                    ret Text::write_line(work.errors, ".")
+                }
+            }
+            AtTraceEnd -> {
+                size = length(debug.trace.problem)
+
+                when size {
+                    0 -> Text::write(work.errors, "The trace ends here.")
+                    _ -> Text::write_part(work.errors, debug.trace.problem, 0, size)
+                }
+
+                ret Text::write_byte(work.errors, 0x0A)
+            }
+            _ -> ret
+        }
+
+        Text::write(work.errors, words)
+        Text::write_line(work.errors, ".")
+    }
+
+    tell_frame(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        number: u32,
+    ) = none {
+        runs = number < length(debug.frames)
+        may_sleep = debug.reason == WhenAsked or debug.reason == AtTraceEnd
+        is_asleep = may_sleep and number == 0 and not Engine::runs_own(debug)
+
+        when runs and not is_asleep {
+            true -> none
+            false -> {
+                Text::write_line(work.errors, "No reaction runs at the moment.")
+
+                ret
+            }
+        }
+
+        frame = debug.frames[number]
+        range = Engine::find_shown_range(debug, frame)
+        row = debug.names.placed[frame.function].row
+
+        when frame.has_place {
+            true -> {
+                Telling::write_place(work, debug, range)
+                Text::write(work.errors, " in ")
+            }
+            false -> none
+        }
+
+        Telling::write_name(work, debug, Names::function_table, row)
+        Text::write_byte(work.errors, 0x0A)
+
+        when frame.has_place {
+            true -> Telling::write_source_line(work, debug, index, range)
+            false -> none
+        }
+    }
+
+    is_word(word: Bounded<u8, 4096>, long: [u8; ..32], short: [u8; ..32]) = bool {
+        Session::is_same(word, long) or Session::is_same(word, short)
+    }
+
+    do_line(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        line: Bounded<u8, 4096>,
+    ) = bool {
+        first = CommandWords::find_word_start(line, 0)
+        end = CommandWords::find_word_end(line, first)
+        word = CommandWords::take_part(line, first, end)
+        rest = CommandWords::take_part(line, CommandWords::find_word_start(line, end), length(line))
+
+        when length(word) == 0 or do_step(debug, word) {
+            true -> ret true
+            false -> none
+        }
+
+        when is_word(word, "end", "e") or is_word(word, "quit", "q") {
+            true -> ret false
+            false -> none
+        }
+
+        when is_word(word, "names", "a") {
+            true -> tell_names(work, debug)
+            false -> when is_word(word, "values", "v") {
+                true -> tell_values(work, debug)
+                false -> do_more(work, debug, index, word, rest)
+            }
+        }
+
+        true
+    }
+
+    do_step(change debug: State::Table, word: Bounded<u8, 4096>) = bool {
+        when is_word(word, "go", "g") or is_word(word, "continue", "c") {
+            true -> {
+                Engine::go(debug, GoOn)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when is_word(word, "next", "n") {
+            true -> {
+                Engine::go(debug, NextStatement)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when is_word(word, "into", "i") {
+            true -> {
+                Engine::go(debug, IntoCall)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when is_word(word, "out", "o") {
+            true -> {
+                Engine::go(debug, OutOfCall)
+                true
+            }
+            false -> false
+        }
+    }
+
+    do_more(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        word: Bounded<u8, 4096>,
+        rest: Bounded<u8, 4096>,
+    ) = none {
+        when is_word(word, "show", "s") {
+            true -> ret tell_name(work, debug, rest)
+            false -> none
+        }
+
+        when is_word(word, "stop", "b") {
+            true -> ret StopCommands::set_stop(work, debug, index, rest)
+            false -> none
+        }
+
+        when Session::is_same(word, "clear") {
+            true -> ret StopCommands::clear_stop(work, debug, rest)
+            false -> none
+        }
+
+        when is_word(word, "stops", "l") {
+            true -> ret StopCommands::tell_stops(work, debug)
+            false -> none
+        }
+
+        when is_word(word, "calls", "w") {
+            true -> ret tell_calls(work, debug)
+            false -> none
+        }
+
+        when is_word(word, "up", "u") {
+            true -> ret choose(work, debug, index, debug.chosen +| 1)
+            false -> none
+        }
+
+        when is_word(word, "down", "d") {
+            true -> ret choose(work, debug, index, debug.chosen -| 1)
+            false -> none
+        }
+
+        when is_word(word, "help", "h") or not tell_meant(work, word) {
+            true -> write_help(work)
+            false -> none
+        }
+    }
+
+    is_among(word: Bounded<u8, 4096>, words: [u8; ..64]) = bool {
+        size = length(word)
+
+        for start in 0..(length(words) - 1) {
+            is_start = start == 0 or words[start -| 1] == 0x20
+            end = start +| size
+            is_whole = is_start and end <= length(words) and size > 0
+
+            is_ended = when is_whole {
+                true -> end == length(words) or words[end] == 0x20
+                false -> false
+            }
+
+            when is_ended and all(0..(size - 1), (at) -> words[start + at] == word[at]) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    tell_own(
+        change work: Work::Tables,
+        word: Bounded<u8, 4096>,
+        others: [u8; ..64],
+        own: [u8; ..8],
+    ) = bool {
+        when is_among(word, others) {
+            true -> {
+                Text::write(work.errors, word)
+                Text::write(work.errors, " is ")
+                Text::write(work.errors, own)
+                Text::write_line(work.errors, " here.")
+                true
+            }
+            false -> false
+        }
+    }
+
+    tell_meant(change work: Work::Tables, word: Bounded<u8, 4096>) = bool {
+        is_told = (tell_own(work, word, "print p po inspect", "show") or
+            tell_own(work, word, "step stepi si", "into") or
+            tell_own(work, word, "break breakpoint br tbreak", "stop") or
+            tell_own(work, word, "backtrace bt where stack", "calls") or
+            tell_own(work, word, "info locals vars", "names") or
+            tell_own(work, word, "finish return", "out") or
+            tell_own(work, word, "run r start", "go") or
+            tell_own(work, word, "delete del", "clear") or tell_own(work, word, "exit", "end"))
+
+        when is_told {
+            true -> none
+            false -> Text::write_line(work.errors, "There is no such command. These are there:")
+        }
+
+        is_told
+    }
+
+    write_help(change work: Work::Tables) = none {
+        Text::write_line(work.errors, "go          goes on to a stop line, a fault or the end")
+        Text::write_line(work.errors, "next        goes to the next statement, past calls")
+        Text::write_line(work.errors, "into        goes into the call")
+        Text::write_line(work.errors, "out         goes out of this function")
+        Text::write_line(work.errors, "stop 12     holds at line 12 of this file")
+        Text::write_line(work.errors, "stop src/main.ves:12, stop NAME  the same elsewhere")
+        Text::write_line(work.errors, "stop 12 when turns == 5 and is_late  holds only then")
+        Text::write_line(work.errors, "stop 12 after 100  passes by 100 times first")
+        Text::write_line(work.errors, "stops       lists the stop lines")
+
+        Text::write_line(
+            work.errors,
+            "clear 12    takes a stop line away, and clear alone takes all",
+        )
+
+        Text::write_line(work.errors, "names       lists the names of this function")
+        Text::write_line(work.errors, "values      lists what the reactors keep")
+        Text::write_line(work.errors, "show NAME   shows one, as car.place.x or numbers[2]")
+        Text::write_line(work.errors, "calls       lists the calls that lead here")
+        Text::write_line(work.errors, "up, down    looks at the caller, and back")
+        Text::write_line(work.errors, "end         ends the program and leaves")
+        Text::write_line(work.errors, "Ctrl+C holds a program that runs. An empty line repeats.")
+    }
+
+    choose(
+        change work: Work::Tables,
+        change debug: State::Table,
+        index: Index::Table,
+        number: u32,
+    ) = none {
+        when number < length(debug.frames) {
+            true -> {
+                debug.chosen = number
+                tell_frame(work, debug, index, number)
+            }
+            false -> Text::write_line(work.errors, "Nothing calls this function.")
+        }
+    }
+
+    tell_calls(change work: Work::Tables, change debug: State::Table) = none {
+        for number in 0..(length(debug.frames) - 1) {
+            frame = debug.frames[number]
+
+            Text::write(
+                work.errors,
+                when number == debug.chosen {
+                    true -> "* "
+                    false -> "  "
+                },
+            )
+
+            Telling::write_name(
+                work,
+                debug,
+                Names::function_table,
+                debug.names.placed[frame.function].row,
+            )
+
+            when frame.has_place {
+                true -> {
+                    Text::write(work.errors, " at ")
+                    Telling::write_place(work, debug, Engine::find_shown_range(debug, frame))
+                }
+                false -> none
+            }
+
+            Text::write_byte(work.errors, 0x0A)
+        }
+
+        when debug.is_cut {
+            true -> Text::write_line(work.errors, "  and more")
+            false -> none
+        }
+    }
+
+    write_value(
+        change work: Work::Tables,
+        change debug: State::Table,
+        held: State::Handle,
+        room: u32,
+    ) = none {
+        Text::write(work.errors, ": ")
+        Telling::write_name(work, debug, Names::type_table, held.kind)
+        Text::write(work.errors, " = ")
+        Bounded::clear(debug.text)
+        Naming::write(debug, held, room)
+        Text::write(work.errors, debug.text)
+        Text::write_byte(work.errors, 0x0A)
+    }
+
+    tell_names(change work: Work::Tables, change debug: State::Table) = none {
+        when debug.chosen < length(debug.frames) {
+            true -> none
+            false -> ret
+        }
+
+        frame = debug.frames[debug.chosen]
+        placed = debug.names.placed[frame.function]
+        var is_empty: bool = placed.first_local < placed.last_local
+
+        for row in placed.first_local..(placed.last_local - 1) {
+            is_there = Naming::is_visible(debug, frame, row)
+
+            when is_there and not Naming::is_hidden(debug, frame, row) {
+                true -> {
+                    is_empty = false
+                    Text::write(work.errors, "  ")
+                    Telling::write_name(work, debug, Names::local_table, row)
+
+                    when Naming::hold_local(debug, frame, row) {
+                        Some(held) -> write_value(work, debug, held, 200)
+                        Nothing -> Text::write_line(work.errors, " can't be read")
+                    }
+                }
+                false -> none
+            }
+        }
+
+        when is_empty {
+            true -> Text::write_line(work.errors, "  no name of this function has a value here")
+            false -> none
+        }
+    }
+
+    tell_values(change work: Work::Tables, change debug: State::Table) = none {
+        for index in 1..Names::count_rows(debug.names, Names::value_table) {
+            row = index -| 1
+
+            when Names::get_word(debug.names, Names::value_table, row, 5) & 6 {
+                2 -> {
+                    Text::write(work.errors, "  ")
+                    Telling::write_name(work, debug, Names::value_table, row)
+                    write_value(work, debug, Naming::hold_current(debug, row), 200)
+                }
+                _ -> none
+            }
+        }
+    }
+
+    tell_name(
+        change work: Work::Tables,
+        change debug: State::Table,
+        given: Bounded<u8, 4096>,
+    ) = none {
+        when Naming::find_to_show(debug, given) {
+            Holds(held) -> {
+                Text::write(work.errors, "  ")
+                Text::write(work.errors, given)
+                write_value(work, debug, held, 4000)
+            }
+            Fails(problem) -> {
+                Text::write(work.errors, "  ")
+                Text::write(work.errors, Showing::explain_problem(problem))
+                Text::write_byte(work.errors, 0x0A)
+            }
+        }
+    }
+}

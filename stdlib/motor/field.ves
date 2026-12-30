@@ -1,0 +1,244 @@
+@module """
+Holds the current in the windings of a brushless motor as its turning rotor sees it, which is called
+field oriented control.
+"""
+module Motor::Field {
+    use Math::Fixed32
+    use Math::Turn
+    use Motor::Plate
+    use PID
+
+    @type """
+    In amperes.
+    """
+    type Current: fixed32 ? -200.0..200.0 $ {
+        public
+    }
+
+    @type """
+    In volts.
+    """
+    type Voltage: fixed32 ? -60.0..60.0 $ {
+        public
+    }
+
+    @type """
+    Amperes or volts inside a sum, with room for what a step adds before it is held to its range.
+    """
+    type Level: fixed32 ? -800.0..800.0 $ {
+        public
+    }
+
+    @type """
+    Amperes or volts. along lies along the magnet of the rotor and makes no torque, and across makes
+    all of it.
+    """
+    type Pair: record {
+        along: Level
+        across: Level
+    } $ {
+        public
+    }
+
+    @type """
+    seen is the current of the last step, given the voltage that it led to, and angle where the
+    rotor stood.
+    """
+    type Field: record {
+        along: PID::Loop<Voltage>
+        across: PID::Loop<Voltage>
+        proportional: fixed32
+        limit: Voltage
+        angle: Turn::Turn16
+        seen: Pair
+        given: Pair
+    } $ {
+        public
+    }
+
+    third_root: fixed32 = 0.57735026
+
+    half_root: fixed32 = 0.8660254
+
+    @doc """
+    How much of an error goes in one step. The voltage acts a step later than the measurement, and
+    with more than this the current would swing.
+    """
+    briskness: f32 = 0.35
+
+    @doc """
+    The loops count sixteenths of an ampere, so the gain of a winding with much resistance fits.
+    """
+    fineness: i32 = 16
+
+    @function """
+    period is the time from one step to the next. No gain has to be tuned, since the motor says them
+    all.
+    """
+    make_field(plate: Plate::Plate, period: PID::Period) = Field {
+        seconds: f32 = (period as f32) / 1_000_000_000.0
+        rate: f32 = briskness / seconds
+
+        gains = PID::Gains {
+            proportional = clamp(plate.inductance * rate / 16.0, PID::Gain),
+            integral = clamp(plate.resistance * rate / 16.0, PID::Gain),
+            derivative = 0.0,
+        }
+
+        Field {
+            along = PID::start(gains, period, Voltage::low, Voltage::high),
+            across = PID::start(gains, period, Voltage::low, Voltage::high),
+            proportional = clamp(plate.inductance * rate, fixed32),
+            limit = 0.0,
+            angle = 0,
+            seen = still,
+            given = still,
+        }
+    } $ {
+        public
+    }
+
+    @doc """
+    No current and no voltage.
+    """
+    still: Pair = Pair { along = 0.0, across = 0.0 } $ {
+        public
+    }
+
+    @function """
+    Takes the currents into the first two windings, and turning, the voltage that Model finds for a
+    motor that turns. Gives the voltages of the three windings around their middle.
+    """
+    step(
+        change field: Field,
+        currents: [Current; 2],
+        angle: Turn::Turn16,
+        wanted: Pair,
+        turning: Pair,
+        supply: Voltage,
+    ) = [Level; 3] {
+        field.seen = turn_to_rotor(currents, angle)
+        field.limit = clamp(supply * third_root, Voltage)
+        moved: i16 = wrap(angle -% field.angle, i16)
+        field.angle = angle
+        field.given = find_voltages(field, wanted, turning, find_radians(moved))
+        ahead = angle +% find_advance(moved)
+
+        turn_to_windings(field.given, ahead)
+    } $ {
+        public
+    }
+
+    @function """
+    Forgets what the loops have gathered. Call it while the motor gets no power.
+    """
+    forget_sums(change field: Field, angle: Turn::Turn16) = none {
+        PID::restart(field.along)
+        PID::restart(field.across)
+        field.angle = angle
+    } $ {
+        public
+    }
+
+    @function """
+    The voltage acts on average one and a half steps after the measurement, and the rotor turns on
+    until then.
+    """
+    find_advance(moved: i16) = Turn::Turn16 -> wrap((moved as i32) * 3 / 2, u16)
+
+    find_radians(moved: i16) = fixed32 -> clamp(bits(moved as i32, fixed32) * 6.283_185_3, fixed32)
+
+    @function """
+    The magnet has the first claim on the voltage, and the torque gets what is left of the circle.
+    """
+    find_voltages(change field: Field, wanted: Pair, turning: Pair, moved: fixed32) = Pair {
+        limit = field.limit
+        asked_along = regulate(field.along, wanted.along, field.seen.along)
+        along = keep_within(clamp(asked_along + turning.along, fixed32), limit)
+
+        rest: fixed32 = clamp(limit * limit - along * along, fixed32)
+        room: Level = clamp(Fixed32::square_root(max([rest, 0.0])), Level)
+        regulated = regulate(field.across, wanted.across, field.seen.across)
+        asked_across: fixed32 = clamp(regulated + turning.across, fixed32)
+        across = keep_within(asked_across, room)
+        is_reached = across == asked_across
+
+        keep_sums(
+            field,
+            wanted,
+            Pair {
+                along = clamp(along - turning.along, Level),
+                across = clamp(across - turning.across, Level),
+            },
+            when is_reached {
+                true -> moved
+                false -> 0.0
+            },
+        )
+
+        Pair { along = along, across = across }
+    }
+
+    regulate(change loop: PID::Loop<Voltage>, wanted: Level, seen: Level) = Voltage {
+        goal: fixed32 = wanted * fineness
+        place: fixed32 = seen * fineness
+
+        PID::step(loop, goal, place)
+    }
+
+    keep_within(value: fixed32, limit: Level) = Level {
+        clamp(min([max([value, 0.0 -| limit]), limit]), Level)
+    }
+
+    @function """
+    Each sum follows what its loop could give, or the current would overshoot later. The sums stand
+    in the turning rotor and the windings do not, so each takes a part of the other error too, but
+    for moved = 0. Where the supply is used up, that part would weaken the magnet and let the motor
+    run away.
+    """
+    keep_sums(change field: Field, wanted: Pair, given: Pair, moved: fixed32) = none {
+        along: fixed32 = find_share(field, wanted.along, field.seen.along)
+        across: fixed32 = find_share(field, wanted.across, field.seen.across)
+        PID::take_over(field.along, clamp(given.along - along - across * moved, Voltage))
+        PID::take_over(field.across, clamp(given.across - across + along * moved, Voltage))
+    }
+
+    @function """
+    What the error adds to the voltage at once.
+    """
+    find_share(field: Field, wanted: Level, seen: Level) = fixed32 {
+        clamp((wanted - seen) * field.proportional, fixed32)
+    }
+
+    @function """
+    The third current is what the first two leave, since the windings meet in the middle.
+    """
+    turn_to_rotor(currents: [Current; 2], angle: Turn::Turn16) = Pair {
+        first = currents[0]
+        beside: fixed32 = clamp((first + currents[1] * 2) * third_root, fixed32)
+        (sine, cosine) = Fixed32::sine_and_cosine(Turn::longer_16(angle))
+
+        Pair {
+            along = clamp(first * cosine + beside * sine, Level),
+            across = clamp(beside * cosine - first * sine, Level),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Turns a pair that turns along with the rotor into the levels of the three windings. angle is
+    where the magnet stands.
+    """
+    turn_to_windings(pair: Pair, angle: Turn::Turn16) = [Level; 3] {
+        (sine, cosine) = Fixed32::sine_and_cosine(Turn::longer_16(angle))
+        first: Level = clamp(pair.along * cosine - pair.across * sine, Level)
+        beside: fixed32 = clamp(pair.along * sine + pair.across * cosine, fixed32)
+        part: fixed32 = clamp(beside * half_root, fixed32)
+        half: fixed32 = clamp(first * 0.5, fixed32)
+
+        [first, clamp(part - half, Level), clamp(0.0 - half - part, Level)]
+    } $ {
+        public
+    }
+}

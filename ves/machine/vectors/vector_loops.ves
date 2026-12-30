@@ -1,0 +1,287 @@
+module Machine::Vectors::VectorLoops {
+    use Base::Wide
+    use Diagnostics::Report
+    use Figures::Counting::VectorRounds
+    use IR::Builder
+    use IR::Program
+    use Machine::Vectors::LanePlaces
+    use Machine::Vectors::LaneReading
+    use Machine::Vectors::LaneSteps
+    use Machine::Vectors::LaneTotals
+    use Machine::Vectors::LaneWidths
+    use Machine::Vectors::LeavingValues
+    use Machine::Vectors::LoopEnds
+    use Machine::Vectors::LoopShapes
+    use Machine::Registers::PrivateCopies
+    use Machine::Secrecy::SecretCalls
+    use Machine::Secrecy::SecretTypes
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorChoice
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Machine::Vectors::VectorTargets
+    use Machine::Vectors::VectorWriting
+    use Work
+
+    has_loops(work: Work::Tables, held: Program::Function) = bool {
+        when held.block_count > 1 and not held.is_naked {
+            true -> any(
+                0..(held.block_count - 1),
+                (index) -> goes_back(work, wrap(held.block_start + index, u32)),
+            )
+            false -> false
+        }
+    }
+
+    goes_back(work: Work::Tables, block: u32) = bool {
+        last = work.program.blocks[block].last
+        end = work.program.operations[last]
+
+        when end.kind {
+            Jump -> end.first <= block
+            Branch -> end.second <= block or end.third <= block
+            _ -> false
+        }
+    }
+
+    run(change work: Work::Tables, function: u32) = none {
+        Bounded::clear(work.vectors.steps)
+        Bounded::clear(work.vectors.loops)
+        VectorRounds::clear_rests(work)
+        has_vectors = VectorTargets::has_vectors(work)
+        held = work.program.functions[function]
+        is_asked = has_vectors or length(work.vectors.claims) != 0
+
+        when is_asked and has_loops(work, held) {
+            true -> none
+            false -> ret
+        }
+
+        is_holder = SecretCalls::holds(work, function) or holds_secrets(work, held)
+
+        when (has_vectors, is_holder) {
+            (true, false) -> {
+                PrivateCopies::open(work, function)
+                find(work, function)
+            }
+            (true, true) -> refuse_all(work, function, HoldsSecrets)
+            (false, _) -> refuse_all(work, function, HasNoVectors)
+        }
+    } $ {
+        public
+    }
+
+    holds_secrets(change work: Work::Tables, held: Program::Function) = bool {
+        for index in 1..held.operation_count {
+            when work.program.operations[(held.first_operation +% index) -% 1].is_secret {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        for index in 1..held.slot_count {
+            slot = work.program.slots[(held.first_slot +% index) -% 1]
+
+            when SecretTypes::holds(work, slot.shown_type) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    refuse_all(change work: Work::Tables, function: u32, reason: VectorReasons::Reason) = none {
+        Shape::read(work, function)
+
+        for index in 0..(length(work.shape.order) - 1) {
+            block = work.shape.order[index]
+
+            when LoopShapes::latch_of(work, block) {
+                0 -> none
+                _ -> {
+                    work.vectors.reason = reason
+                    work.vectors.reason_node = loop_node(work, block)
+                    tell(work)
+                }
+            }
+        }
+    }
+
+    loop_node(work: Work::Tables, header: u32) = u32 {
+        work.program.operations[work.program.blocks[header].last].node
+    }
+
+    find(change work: Work::Tables, function: u32) = none {
+        prepare(work, function)
+
+        for index in 0..(length(work.shape.order) - 1) {
+            block = work.shape.order[index]
+
+            when LoopShapes::latch_of(work, block) != 0 and is_wanted(work, block) {
+                true -> Bounded::append(work.vectors.headers, block)
+                false -> none
+            }
+        }
+
+        for index in 0..(length(work.vectors.headers) - 1) {
+            header = work.vectors.headers[index]
+
+            when change_loop(work, function, header) {
+                true -> prepare_again(work, function)
+                false -> none
+            }
+
+            tell(work)
+        }
+    }
+
+    is_wanted(work: Work::Tables, header: u32) = bool {
+        place = loop_node(work, header)
+
+        (not work.settings.saves_bytes or
+            any(
+                work.vectors.claims,
+                (claim) -> place >= claim.first_node and place <= claim.last_node,
+            ))
+    }
+
+    prepare(change work: Work::Tables, function: u32) = none {
+        Bounded::clear(work.vectors.headers)
+        Bounded::clear(work.vectors.node_of)
+        Bounded::clear(work.vectors.joined)
+        Bounded::clear(work.vectors.touched)
+        prepare_again(work, function)
+    }
+
+    prepare_again(change work: Work::Tables, function: u32) = none {
+        first = work.program.functions[function].first_operation
+        count: u32 = (length(work.program.operations) -| first) as u32
+        work.program.functions[function].operation_count = count
+        first_block = work.program.functions[function].block_start
+        blocks: u32 = (length(work.program.blocks) -| first_block) as u32
+        work.program.functions[function].block_count = blocks
+        Shape::read(work, function)
+
+        for _ in length(work.vectors.node_of)..count {
+            Bounded::append(work.vectors.node_of, 0)
+            Bounded::append(work.vectors.joined, 0)
+        }
+    }
+
+    change_loop(change work: Work::Tables, function: u32, header: u32) = bool {
+        work.vectors.reason = NoReason
+        work.vectors.reason_node = loop_node(work, header)
+        shape = LoopShapes::find(work, header)
+
+        when VectorReasons::is_refused(work) {
+            true -> ret false
+            false -> none
+        }
+
+        work.building = Builder::nowhere
+        work.building.function = function
+        work.building.first_known = length(work.known)
+        work.building.node = shape.node
+        setup = Builder::new_block(work)
+        work.building.block = setup
+        changed = read_loop(work, shape, setup)
+        Bounded::shorten(work.known, work.building.first_known)
+        VectorNodes::forget(work)
+
+        changed
+    }
+
+    read_loop(change work: Work::Tables, shape: LoopShapes::CountedLoop, setup: u32) = bool {
+        LaneReading::read(work, shape)
+
+        when VectorReasons::is_refused(work) {
+            true -> ret false
+            false -> none
+        }
+
+        work.vectors.reason_node = shape.node
+        LanePlaces::compare_all(work)
+        LaneTotals::find(work)
+        LaneWidths::find(work)
+        LeavingValues::find(work, shape)
+        count = LoopEnds::find_count(work, shape)
+
+        makes_nothing = (length(work.vectors.carried) == 0 and
+            not any(work.vectors.accesses, (access) -> access.is_store))
+
+        when makes_nothing {
+            true -> VectorReasons::refuse(work, HasNoWork, shape.node)
+            false -> none
+        }
+
+        when count.is_good {
+            true -> none
+            false -> VectorReasons::refuse(work, UnknownCount, shape.node)
+        }
+
+        when VectorReasons::is_refused(work) {
+            true -> ret false
+            false -> none
+        }
+
+        loop_number = LaneSteps::make(work)
+
+        when VectorReasons::is_refused(work) {
+            true -> ret false
+            false -> none
+        }
+
+        sizes = VectorChoice::choose(work, loop_number, count)
+
+        when sizes.items {
+            0 -> {
+                Bounded::shorten(work.vectors.loops, loop_number)
+                false
+            }
+            _ -> {
+                VectorWriting::write(work, shape, loop_number, sizes, count, setup)
+                true
+            }
+        }
+    }
+
+    tell(change work: Work::Tables) = none {
+        reason = work.vectors.reason
+
+        when reason == NoReason or reason == HoldsLoop {
+            true -> ret
+            false -> none
+        }
+
+        place = work.vectors.reason_node
+
+        for index in 1..length(work.vectors.claims) {
+            claim = claim_at(work, index - 1)
+
+            when place >= claim.first_node and place <= claim.last_node {
+                true -> tell_claim(work, claim, place)
+                false -> none
+            }
+        }
+    }
+
+    claim_at(work: Work::Tables, index: usize) = VectorNodes::Claim -> work.vectors.claims[index]
+
+    tell_claim(change work: Work::Tables, claim: VectorNodes::Claim, place: u32) = none {
+        when Report::is_repeated(work, 421, claim.claim) {
+            true -> ret
+            false -> none
+        }
+
+        work.messages.quiet = false
+        Report::start(work, 421, claim.claim)
+        Report::add(work, "vectorized in the $ block of ")
+        Report::word(work, claim.word)
+        Report::add(work, ", but on line ")
+        Report::line_of(work, place)
+        Report::add(work, " ")
+        VectorReasons::write(work, work.vectors.reason)
+        Report::finish(work)
+    }
+}

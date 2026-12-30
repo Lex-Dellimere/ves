@@ -1,0 +1,120 @@
+@module """
+What the build writes into the registers of the chip after a fault, before on start runs again. It
+runs at build time, and the program holds only the writes. Registers::write_all carries them out.
+"""
+module Resets {
+    use Wiring
+
+    set_high: u32 = Places::outputs_high
+    set_low: u32 = Places::outputs_low
+
+    @doc """
+    A bit written here puts a device into its reset.
+    """
+    hold_register: u32 = Places::resets + 0x2000
+
+    @function """
+    Says whether others use what the reset bit of this device resets: the DMA controller, the
+    pulses, the timer behind time_now, the blocks of state machines, and the USB that carries the
+    log.
+    """
+    is_shared(device: u32) = bool {
+        when Wiring::home_of(device) {
+            0x5000_0000 -> true
+            ^Places::pulses -> true
+            ^Places::timer -> true
+            0x5011_0000 -> true
+            0x5020_0000..0x504F_FFFF -> true
+            _ -> false
+        }
+    }
+
+    @function """
+    Gives the reset bit of the device that holds an address, or 0 where a fault resets nothing. The
+    build lets one reactor own what one bit resets.
+    """
+    reset_bit(address: u32) = u32 {
+        when is_shared(address) {
+            true -> ret 0
+            false -> none
+        }
+
+        when Wiring::reset_of(address) {
+            Some(bit) -> bit
+            Nothing -> 0
+        }
+    }
+
+    own_reset(given: Wiring::Use) = u32 {
+        when given.action == Wiring::use_device and not is_shared(given.device) {
+            true -> when Wiring::reset_of(given.device) {
+                Some(bit) -> bit
+                Nothing -> 0
+            }
+            false -> 0
+        }
+    }
+
+    clear_drivers: u32 = Places::drivers_off
+
+    let_go(change plan: Wiring::Plan, pin: u32) = none {
+        Wiring::put(plan, 0, clear_drivers +% Wiring::bank(pin), Wiring::pin_mask(pin))
+    }
+
+    @function """
+    Turns a pair of pins with pulses off: its control, its counter and both levels become 0.
+    """
+    stop_pulses(change plan: Wiring::Plan, slice: u32) = none {
+        Wiring::put(plan, 0, slice, 0)
+        Wiring::put(plan, 0, slice +% 8, 0)
+        Wiring::put(plan, 0, slice +% 12, 0)
+    }
+
+    @function """
+    Gives the steps for the pins and devices of one reactor: each output to its level, the pulses
+    off, each device through its reset, and last the start of the pulses.
+    """
+    recover(uses: [Wiring::Use; ..256]) = Wiring::Plan {
+        var made: Wiring::Plan = Wiring::Plan { writes = Bounded(), refused = 0 }
+
+        for given in uses {
+            place = Wiring::bank(given.pin)
+
+            when given.action {
+                ^Wiring::use_output -> {
+                    Wiring::put(made, 0, set_low +% place, Wiring::pin_mask(given.pin))
+                }
+                ^Wiring::use_output_high -> {
+                    Wiring::put(made, 0, set_high +% place, Wiring::pin_mask(given.pin))
+                }
+                ^Wiring::use_open_drain -> let_go(made, given.pin)
+                ^Wiring::use_two_way -> let_go(made, given.pin)
+                ^Wiring::use_pulses -> stop_pulses(made, given.device)
+                _ -> none
+            }
+        }
+
+        bits = for given in uses, reduce held: u32 = 0 {
+            held | own_reset(given)
+        }
+
+        when bits {
+            0 -> none
+            _ -> {
+                Wiring::put(made, 0, hold_register, bits)
+                Wiring::release(made, bits)
+            }
+        }
+
+        last: u32 = length(made.writes)
+
+        for given in uses {
+            when given.action {
+                ^Wiring::use_pulses -> Wiring::start_pulses(made, last, given.device)
+                _ -> none
+            }
+        }
+
+        made
+    }
+}

@@ -1,0 +1,310 @@
+module Check::Sharing::DecidedWrites {
+    use Check::Sharing::KeptPlaces
+    use Check::Sharing::KeptReads
+    use Check::Sharing::LostUpdates
+    use Check::Reactions::Urgency
+    use Diagnostics::Report
+    use Improve::Flow::Graph
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    reaches_write: u64 = 1
+
+    reaches_end: u64 = 2
+
+    note(change work: Work::Tables, number: u32) = none {
+        Bounded::clear(work.kept_reads.writers)
+        Bounded::clear(work.kept_reads.deciders)
+        Bounded::clear(work.kept_reads.decided)
+
+        for _ in 1..length(work.program.functions) {
+            Bounded::append(work.kept_reads.decided, KeptPlaces::nothing)
+        }
+
+        for function in 1..(length(work.program.functions) -| 1) {
+            is_done = work.program.functions[function].is_done
+
+            when is_done and has_write(work, wrap(function, u32), number) {
+                true -> note_function(work, wrap(function, u32), number)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_write(change work: Work::Tables, function: u32, number: u32) = bool {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            when LostUpdates::writes_at(work, (held.first_operation +% index) -% 1, number) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    note_function(change work: Work::Tables, function: u32, number: u32) = none {
+        held = work.program.functions[function]
+        work.improve.function = function
+        work.improve.first_block = held.block_start
+        work.improve.block_count = held.block_count
+        Graph::read(work)
+        Bounded::clear(work.kept_reads.masks)
+        each(1..held.block_count, (_) -> Bounded::append(work.kept_reads.masks, 0))
+
+        for index in 0..(length(work.improve.order) - 1) {
+            block = work.improve.order[index]
+            end = work.program.operations[work.program.blocks[block].last]
+
+            when end.kind {
+                Return -> mark_back(work, block, reaches_end)
+                _ -> none
+            }
+        }
+
+        for index in 0..(length(work.improve.order) - 1) {
+            note_block(work, function, work.improve.order[index], number)
+        }
+    }
+
+    note_block(change work: Work::Tables, function: u32, block: u32, number: u32) = none {
+        start = work.program.blocks[block].first
+
+        _ = for _ in 1..10_000_000, reduce at: u32 = start {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            when LostUpdates::writes_at(work, at, number) {
+                true -> note_writer(work, function, block, at)
+                false -> none
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    mask_at(work: Work::Tables, block: u32) = u64 {
+        work.kept_reads.masks[Graph::index_of(work, block)]
+    }
+
+    mark_back(change work: Work::Tables, block: u32, mark: u64) = none {
+        first: u32 = length(work.pending)
+        add_mark(work, block, mark)
+
+        for _ in 1..10_000_000 {
+            count: u32 = length(work.pending)
+
+            when count <= first {
+                true -> ret
+                false -> none
+            }
+
+            at = work.pending[count - 1]
+            Bounded::shorten(work.pending, count - 1)
+            place = work.improve.places[Graph::index_of(work, at)]
+
+            _ = for _ in 1..place.way_count, reduce way: u32 = place.ways {
+                from = work.improve.ways[way].from
+
+                when is_forward(work, from, at) {
+                    true -> add_mark(work, from, mark)
+                    false -> none
+                }
+
+                work.improve.ways[way].next
+            }
+        }
+    }
+
+    add_mark(change work: Work::Tables, block: u32, mark: u64) = none {
+        index = Graph::index_of(work, block)
+        held = work.kept_reads.masks[index]
+
+        when held & mark {
+            0 -> {
+                work.kept_reads.masks[index] = held | mark
+                Bounded::append(work.pending, block)
+            }
+            _ -> none
+        }
+    }
+
+    is_forward(work: Work::Tables, from: u32, to: u32) = bool {
+        before = work.improve.places[Graph::index_of(work, from)].order
+
+        before < work.improve.places[Graph::index_of(work, to)].order
+    }
+
+    note_writer(change work: Work::Tables, function: u32, block: u32, at: u32) = none {
+        for index in 0..(length(work.kept_reads.masks) - 1) {
+            work.kept_reads.masks[index] = work.kept_reads.masks[index] & reaches_end
+        }
+
+        mark_back(work, block, reaches_write)
+        first: u32 = length(work.kept_reads.deciders)
+
+        for index in 0..(length(work.improve.order) - 1) {
+            from = work.improve.order[index]
+            end = work.program.operations[work.program.blocks[from].last]
+
+            when end.kind {
+                Branch -> note_branch(work, from, end)
+                _ -> none
+            }
+        }
+
+        when length(work.kept_reads.writers) < 65_536 {
+            true -> Bounded::append(
+                work.kept_reads.writers,
+                KeptPlaces::Writer {
+                    function = function,
+                    at = at,
+                    first = first,
+                    end = length(work.kept_reads.deciders),
+                },
+            )
+            false -> none
+        }
+    }
+
+    note_branch(change work: Work::Tables, from: u32, end: Program::Operation) = none {
+        when is_forward(work, from, end.second) and is_forward(work, from, end.third) {
+            true -> none
+            false -> ret
+        }
+
+        one = mask_at(work, end.second)
+        two = mask_at(work, end.third)
+        is_one = (one & reaches_write) != 0
+        is_two = (two & reaches_write) != 0
+
+        decides = when (is_one, is_two) {
+            (true, false) -> (two & reaches_end) != 0
+            (false, true) -> (one & reaches_end) != 0
+            _ -> false
+        }
+
+        has_room = length(work.kept_reads.deciders) < KeptPlaces::most_deciders
+
+        when (decides, has_room) {
+            (true, true) -> Bounded::append(work.kept_reads.deciders, end.first)
+            (true, false) -> Report::no_room(
+                work,
+                work.program.operations[end.first].node,
+                "program",
+                "conditions before writes",
+                KeptPlaces::most_deciders,
+            )
+            (false, _) -> none
+        }
+    }
+
+    follow(change work: Work::Tables) = none {
+        for index in 0..(length(work.kept_reads.writers) - 1) {
+            writer = work.kept_reads.writers[index]
+            follow_writer(work, writer)
+        }
+    } $ {
+        public
+    }
+
+    follow_writer(change work: Work::Tables, writer: KeptPlaces::Writer) = none {
+        called = Program::called_by(work.program.operations[writer.at])
+
+        inside = when called {
+            0 -> KeptPlaces::nothing
+            _ -> {
+                needed = work.kept_reads.decided[called]
+                KeptReads::given_to(work, writer.function, writer.at, needed)
+            }
+        }
+
+        var source: KeptPlaces::Source = plain_read(work, inside, false)
+
+        for index in 1..(writer.end -| writer.first) {
+            condition = work.kept_reads.deciders[(writer.first +% index) -% 1]
+            given = KeptPlaces::of_value(work, condition)
+            is_compared = given.has_fresh and given.has_met
+
+            when is_compared and not Urgency::is_pressed(work, writer.function) {
+                true -> none
+                false -> {
+                    counts = not gives_back(work, condition, writer.at)
+                    source = KeptPlaces::joined(source, plain_read(work, given, counts))
+                }
+            }
+        }
+
+        KeptPlaces::decide(work, writer.function, source, writer.at)
+    }
+
+    gives_back(work: Work::Tables, condition: u32, at: u32) = bool {
+        tested = work.program.operations[condition]
+        written = work.program.operations[at]
+
+        is_equality = (tested.kind == Compare and
+            (tested.condition == Equal or tested.condition == NotEqual))
+
+        when (is_equality, written.kind) {
+            (false, _) -> false
+            (true, Store) -> is_same_number(work, tested, written.second)
+            (true, Call) -> when written.second {
+                2 -> is_same_number(work, tested, work.program.operands[written.first +% 1])
+                _ -> true
+            }
+            _ -> true
+        }
+    }
+
+    counts_on(work: Work::Tables, read: u32) = bool {
+        operation = work.program.operations[read]
+        called = Program::called_by(operation)
+        _ = called != 0 or ret operation.kind == AtomicAdd
+
+        has_step(work, called, AtomicAdd) and not has_step(work, called, AtomicSwap)
+    }
+
+    has_step(work: Work::Tables, function: u32, kind: Program::OperationKind) = bool {
+        held = work.program.functions[function]
+
+        for index in 1..held.operation_count {
+            at = (held.first_operation +% index) -% 1
+            _ = work.program.operations[at].kind != kind or ret true
+        }
+
+        false
+    }
+
+    is_same_number(work: Work::Tables, tested: Program::Operation, written: u32) = bool {
+        _ = Builder::is_constant(work, written) or ret true
+        number = Builder::low(work, written)
+
+        any(
+            [tested.first, tested.second],
+            (side) -> Builder::is_constant(work, side) and Builder::low(work, side) == number,
+        )
+    }
+
+    plain_read(work: Work::Tables, source: KeptPlaces::Source, counts: bool) = KeptPlaces::Source {
+        var held: KeptPlaces::Source = source
+
+        is_read = work.program.operations[source.read].kind == Load
+
+        when is_read or (counts and counts_on(work, source.read)) {
+            true -> none
+            false -> {
+                held.read = 0
+                held.keeper = 0
+                held.is_old = false
+            }
+        }
+
+        held
+    }
+}

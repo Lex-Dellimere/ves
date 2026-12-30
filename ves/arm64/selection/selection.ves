@@ -1,0 +1,235 @@
+module Arm64::Selection::Selection {
+    use Arm64::Plans::AddressPlans
+    use Arm64::Selection::Constants
+    use Arm64::Selection::Frame
+    use Arm64::Selection::Operands
+    use Arm64::Plans::Plans
+    use Arm64::Selection::State
+    use Check::Calling::NativeCalls
+    use IR::Program
+    use Machine::Registers::Dominators
+    use Machine::Registers::Liveness
+    use Machine::Secrecy::SecretCalls
+    use Machine::Registers::Shape
+    use Work
+
+    find(change work: Work::Tables) = none {
+        work.arm64.saves_link = false
+        work.arm64.failed = false
+        Dominators::find(work)
+        Plans::find(work)
+        Constants::find(work)
+        each(work.shape.order, (block) -> list_block(work, block))
+    } $ {
+        public
+    }
+
+    list_block(change work: Work::Tables, block: u32) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            when Shape::role_of(work, at) {
+                Plain -> list_operation(work, at)
+                _ -> none
+            }
+
+            work.program.operations[at].next
+        }
+    }
+
+    list_operation(change work: Work::Tables, number: u32) = none {
+        operation = work.program.operations[number]
+
+        when operation.kind {
+            Constant -> none
+            StaticAddress -> none
+            FrameAddress -> none
+            Parameter -> none
+            Jump -> none
+            Unreachable -> none
+            VectorTotal -> none
+            Merge -> list_merge(work, operation)
+            Return -> {
+                list_moved(work, operation.first, number)
+                list_moved(work, operation.second, number)
+            }
+            Call -> list_call(work, number, operation)
+            Native -> list_native(work, number, operation)
+            Instruction -> list_moves(work, number, operation)
+            VectorLoop -> list_moves(work, number, operation)
+            Branch -> list_test(work, operation.first, number)
+            FaultWhen -> list_test(work, operation.first, number)
+            AtomicAdd -> list_shared(work, number, operation)
+            AtomicSwap -> list_shared(work, number, operation)
+            CopyMemory -> list_block_move(work, number, operation)
+            ClearMemory -> list_block_move(work, number, operation)
+            _ -> list_plan(work, number, number)
+        }
+    }
+
+    list(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+
+        when operand != 0 and Shape::role_of(work, value) == Plain {
+            true -> Shape::add_use(work, value, user)
+            false -> none
+        }
+    }
+
+    list_plan(change work: Work::Tables, number: u32, user: u32) = none {
+        plan = work.arm64.plans[Shape::index_of(work, number)]
+
+        when plan.form {
+            BothTest -> {
+                list_test(work, plan.first, user)
+                list_test(work, plan.second, user)
+            }
+            EitherTest -> {
+                list_test(work, plan.first, user)
+                list_test(work, plan.second, user)
+            }
+            ChooseOne -> {
+                list_test(work, plan.first, user)
+                list(work, plan.second, user)
+                list(work, plan.third, user)
+            }
+            _ -> {
+                list(work, plan.first, user)
+                list(work, plan.second, user)
+                list(work, plan.third, user)
+            }
+        }
+    } $ {
+        depth 200
+    }
+
+    list_test(change work: Work::Tables, operand: u32, user: u32) = none {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> list_plan(work, value, user)
+            _ -> list(work, value, user)
+        }
+    } $ {
+        depth 200
+    }
+
+    list_moved(change work: Work::Tables, operand: u32, user: u32) = none {
+        when operand {
+            0 -> none
+            _ -> list(work, operand, user)
+        }
+    }
+
+    list_merge(change work: Work::Tables, operation: Program::Operation) = none {
+        for way in 1..operation.second {
+            place = operation.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+            value = work.program.operands[place +% 1]
+
+            when block != 0 and work.shape.places[Shape::block_index(work, block)].reached {
+                true -> list_moved(work, value, Liveness::way_mark +% block)
+                false -> none
+            }
+        }
+    }
+
+    note_call(change work: Work::Tables, number: u32) = none {
+        place = work.shape.values[Shape::index_of(work, number)].place
+        Bounded::append(work.shape.calls, place)
+    }
+
+    list_block_move(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        when AddressPlans::is_called(work, operation) {
+            true -> {
+                list_moved(work, operation.first, number)
+
+                when operation.kind {
+                    CopyMemory -> list_moved(work, operation.second, number)
+                    _ -> none
+                }
+
+                note_call(work, number)
+                work.arm64.saves_link = true
+            }
+            false -> list_plan(work, number, number)
+        }
+    }
+
+    list_shared(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        list_moved(work, operation.first, number)
+        list_moved(work, operation.second, number)
+        note_call(work, number)
+    }
+
+    list_moves(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        for index in 1..operation.second {
+            value = work.program.operands[(index -% 1) +% operation.first]
+            list_moved(work, value, number)
+        }
+    }
+
+    list_native(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        list_moves(work, number, operation)
+        note_call(work, number)
+
+        when operation.constant {
+            ^NativeCalls::caller -> work.arm64.saves_link = true
+            _ -> none
+        }
+    }
+
+    list_call(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        list_moves(work, number, operation)
+        after = after_call(work, number)
+
+        ends_here = when work.program.operations[after].kind {
+            Return -> gives_back(work, number, operation, after)
+            _ -> false
+        }
+
+        when (ends_here, work.program.operations[after].kind) {
+            (true, _) -> work.shape.values[Shape::index_of(work, after)].role = Joined
+            (false, Unreachable) -> none
+            _ -> {
+                note_call(work, number)
+                work.arm64.saves_link = true
+            }
+        }
+    }
+
+    after_call(work: Work::Tables, number: u32) = u32 {
+        for _ in 1..1000, reduce at: u32 = work.program.operations[number].next {
+            is_needed = at == 0 or Shape::role_of(work, at) == Plain
+            is_joined = at != 0 and Shape::role_of(work, at) == Joined
+
+            when is_needed or (is_joined and work.program.operations[at].kind == Return) {
+                true -> ret at
+                false -> work.program.operations[at].next
+            }
+        }
+    }
+
+    gives_back(work: Work::Tables, number: u32, operation: Program::Operation, after: u32) = bool {
+        given = work.program.operations[after].first
+        is_result = given == 0 or Shape::source(work, given) == number
+        held = work.program.functions[work.shape.function]
+        may_leave = is_result and not SecretCalls::is_boundary(work, operation)
+
+        may_leave and held.slot_count == 0 and operation.second <= Frame::most_in_registers
+    }
+
+    is_last(work: Work::Tables, number: u32) = bool {
+        after = after_call(work, number)
+        operation = work.program.operations[after]
+
+        operation.kind == Return and Shape::role_of(work, after) == Joined
+    } $ {
+        public
+    }
+}

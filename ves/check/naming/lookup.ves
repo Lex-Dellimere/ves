@@ -1,0 +1,862 @@
+module Check::Naming::Lookup {
+    use Check::Naming::BuiltModules
+    use Check::Naming::ClosedNames
+    use Check::Evaluation::Destinations
+    use Check::Ownership::LeftGaps
+    use Check::Helps::NameHelps
+    use Check::Naming::Names
+    use Check::Naming::PublicNames
+    use Check::Helps::Suggestions
+    use Diagnostics::CodeLines
+    use Diagnostics::Fixes
+    use Diagnostics::Helps
+    use Diagnostics::LineHelps
+    use Diagnostics::Report
+    use Kept::TestList
+    use Project::Loading
+    use Source::CWords
+    use Source::Foreign
+    use Source::KnownFunctions
+    use Source::Tree
+    use Source::TypeParser
+    use Source::Words
+    use Work
+
+    find(work: Work::Tables, module_number: u32, word: u32) = u32 {
+        project = when work.names.modules[module_number].is_library {
+            true -> 0
+            false -> work.names.project
+        }
+
+        chip = work.names.chip
+        names = [module_number, project, chip, work.names.family, work.names.prelude]
+
+        for place in names {
+            when place {
+                0 -> none
+                _ -> when Names::find_in(work.names, place, 0, word) {
+                    Some(number) -> ret number
+                    Nothing -> none
+                }
+            }
+        }
+
+        board_type(work, word)
+    } $ {
+        public
+    }
+
+    board_type(work: Work::Tables, word: u32) = u32 {
+        when work.names.board {
+            0 -> 0
+            _ -> when Names::find_in(work.names, work.names.board, 0, word) {
+                Some(number) -> when work.names.list[number].kind == TypeName {
+                    true -> number
+                    false -> 0
+                }
+                Nothing -> 0
+            }
+        }
+    }
+
+    module_of(change work: Work::Tables, module_number: u32, whole: u32) = u32 {
+        target = named_module(work, module_number, whole)
+        asker = work.names.modules[module_number]
+
+        when target != 0 and (asker.is_used or not asker.is_library) {
+            true -> work.names.modules[target].is_used = true
+            false -> none
+        }
+
+        target
+    } $ {
+        public
+    }
+
+    named_module(work: Work::Tables, module_number: u32, whole: u32) = u32 {
+        when Names::find_alias(work.names, module_number, whole) {
+            Some(target) -> ret when target {
+                ^Names::several -> 0
+                _ -> target
+            }
+            Nothing -> none
+        }
+
+        when whole == Words::name_board and work.names.board != 0 {
+            true -> ret work.names.board
+            false -> none
+        }
+
+        when Names::find_from(work.names, module_number, whole) {
+            Some(target) -> target
+            Nothing -> 0
+        }
+    }
+
+    takes_library_name(change work: Work::Tables, node: u32, path: u32) = bool {
+        when Report::is_own(work, node) or path == 0 {
+            true -> ret false
+            false -> none
+        }
+
+        file = work.tokens.list[work.tree.nodes[node].token].file
+
+        home = when Names::find_module(work.names, path) {
+            Some(target) -> target
+            Nothing -> 0
+        }
+
+        (home != 0 and file != work.names.modules[home].file and
+            Report::is_own_file(work, work.names.modules[home].file))
+    }
+
+    prefix_word(change work: Work::Tables, path: u32) = u32 {
+        node = work.tree.nodes[path]
+        start: u32 = length(work.listing)
+
+        for index in 0..(node.count - 1) {
+            when index {
+                0 -> none
+                _ -> {
+                    Bounded::append(work.listing, 0x3A)
+                    Bounded::append(work.listing, 0x3A)
+                }
+            }
+
+            Loading::add_word(work, Tree::child(work.tree, node, index))
+        }
+
+        size = (length(work.listing) - start) as u32
+        word = Words::add(work.words, work.listing, start, size)
+        Bounded::shorten(work.listing, start)
+
+        word
+    } $ {
+        public
+    }
+
+    find_path(change work: Work::Tables, module_number: u32, path: u32) = u32 {
+        node = work.tree.nodes[path]
+
+        when node.count {
+            0 -> ret find(work, module_number, node.word)
+            _ -> none
+        }
+
+        target = module_of(work, module_number, prefix_word(work, path))
+
+        when target {
+            0 -> 0
+            _ -> reach(work, module_number, target, 0, node.word, path)
+        }
+    } $ {
+        public
+    }
+
+    reach(
+        change work: Work::Tables,
+        from: u32,
+        target: u32,
+        owner: u32,
+        word: u32,
+        node: u32,
+    ) = u32 {
+        when Names::find_in(work.names, target, owner, word) {
+            Some(number) -> {
+                declaration = work.names.list[number]
+                calls_tests = work.settings.is_test and from == work.names.entry
+
+                hidden = (target != from and not declaration.is_public and not calls_tests and
+                    not is_shared(work, from, target) and not tests_module(work, from, target))
+
+                when hidden and declaration.kind != CaseName {
+                    true -> ClosedNames::refuse(work, node, number)
+                    false -> none
+                }
+
+                number
+            }
+            Nothing -> 0
+        }
+    } $ {
+        public
+    }
+
+    tests_module(work: Work::Tables, from: u32, target: u32) = bool {
+        one = work.names.modules[from].path
+        two = work.names.modules[target].path
+        size = Words::size_of(work.words, two)
+        is_longer = Words::size_of(work.words, one) == size +| 7
+        _ = is_longer or ret false
+        _ = TestList::names_tests(work.words, one) or ret false
+        _ = not work.names.modules[target].is_library or ret false
+
+        all(
+            0..(size - 1),
+            (at) -> Words::letter(work.words, one, at) == Words::letter(work.words, two, at),
+        )
+    }
+
+    is_shared(work: Work::Tables, from: u32, module_number: u32) = bool {
+        both_library = (work.names.modules[from].is_library and
+            work.names.modules[module_number].is_library)
+
+        (module_number == work.names.project or module_number == work.names.chip or
+            module_number == work.names.family or both_library)
+    }
+
+    own_member(change work: Work::Tables, module_number: u32, path: u32, word: u32) = u32 {
+        node = work.tree.nodes[path]
+
+        kind = when node.count {
+            0 -> find(work, module_number, node.word)
+            _ -> 0
+        }
+
+        declaration = work.names.list[kind]
+        home = declaration.module_number
+
+        is_own = (kind != 0 and declaration.kind == TypeName and
+            not work.names.modules[home].is_library)
+
+        when is_own {
+            true -> reach(work, module_number, home, declaration.word, word, path)
+            false -> 0
+        }
+    }
+
+    find_member(change work: Work::Tables, module_number: u32, path: u32, word: u32) = u32 {
+        node = work.tree.nodes[path]
+
+        when own_member(work, module_number, path, word) {
+            0 -> none
+            own -> ret own
+        }
+
+        whole = when node.count {
+            0 -> node.word
+            _ -> Loading::join_path(work, path)
+        }
+
+        target = module_of(work, module_number, whole)
+
+        when target {
+            0 -> none
+            _ -> {
+                item = reach(work, module_number, target, 0, word, path)
+
+                when item {
+                    0 -> none
+                    _ -> ret item
+                }
+            }
+        }
+
+        kind = find_path(work, module_number, path)
+
+        when kind {
+            0 -> 0
+            _ -> {
+                declaration = work.names.list[kind]
+                home = declaration.module_number
+
+                when declaration.kind == TypeName {
+                    true -> reach(work, module_number, home, declaration.word, word, path)
+                    false -> 0
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    path_of_type(change work: Work::Tables, node: u32) = u32 {
+        when work.tree.nodes[node].count {
+            0 -> 0
+            _ -> prefix_word(work, node)
+        }
+    }
+
+    path_of(change work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind == TypeName {
+            true -> ret path_of_type(work, node)
+            false -> none
+        }
+
+        path = work.tree.nodes[item.first]
+        is_member = item.kind == MemberNode or item.kind == CallNode
+
+        when item.first {
+            0 -> ret 0
+            _ -> none
+        }
+
+        when (path.count == 0, is_member, item.kind == CaseNode) {
+            (true, true, _) -> path.word
+            (false, true, _) -> path_of_module(work, item.first)
+            (false, false, true) -> prefix_word(work, item.first)
+            _ -> 0
+        }
+    }
+
+    path_of_module(change work: Work::Tables, path: u32) = u32 {
+        home = work.scope.module_number
+        whole = Loading::join_path(work, path)
+        is_module = module_of(work, home, whole) != 0 or names_several(work, whole)
+        holder = module_of(work, home, prefix_word(work, path))
+
+        when is_module or holder == 0 {
+            true -> whole
+            false -> 0
+        }
+    }
+
+    names_broken_type(change work: Work::Tables, path: u32) = bool {
+        when path {
+            0 -> ret false
+            _ -> none
+        }
+
+        declaration = work.names.list[find(work, work.scope.module_number, path)]
+        is_made = declaration.kind == TypeName and declaration.progress == Finished
+        is_plain = work.tree.nodes[declaration.node].count == 0
+
+        is_made and is_plain and declaration.kind_number == 0
+    }
+
+    module_at(work: Work::Tables, node: u32) = u32 {
+        file = work.tokens.list[work.tree.nodes[node].token].file
+
+        for (index, held) in enumerate(work.names.modules) {
+            when held.file == file {
+                true -> ret index as u32
+                false -> none
+            }
+        }
+
+        work.scope.module_number
+    }
+
+    module_holding(work: Work::Tables, node: u32) = u32 {
+        file = work.tokens.list[work.tree.nodes[node].token].file
+
+        for held in work.names.modules {
+            when held.file == file and held.path != 0 {
+                true -> ret held.path
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    refuse_module(change work: Work::Tables, user: u32, name: u32, path: u32, word: u32) = none {
+        when Report::is_repeated(work, 201, user) {
+            true -> {
+                work.messages.quiet = true
+
+                ret
+            }
+            false -> none
+        }
+
+        home = when path {
+            0 -> 0
+            _ -> module_of(work, work.scope.module_number, path)
+        }
+
+        Report::start(work, 201, user)
+        Report::word(work, name)
+        Report::add(work, " needs ")
+
+        when path {
+            0 -> Report::word(work, word)
+            _ -> Report::word(work, path)
+        }
+
+        when home {
+            0 -> Report::add(work, ", which this target does not have")
+            _ -> {
+                Report::add(work, "::")
+                Report::word(work, word)
+                Report::add(work, ", and ")
+                Report::word(work, work.names.modules[home].path)
+                Report::add(work, " has no such name")
+            }
+        }
+
+        Report::finish(work)
+    }
+
+    use_of(change work: Work::Tables, node: u32) = u32 {
+        wanted = module_holding(work, node)
+
+        when Report::is_own(work, node) or wanted == 0 {
+            true -> ret 0
+            false -> none
+        }
+
+        for place in 1..(length(work.tree.nodes) - 1) {
+            item = work.tree.nodes[place]
+
+            names_module = (item.kind == UseNode or item.kind == MemberNode or
+                (item.kind == CallNode and item.first != 0))
+
+            when names_module and Report::is_own(work, place as u32) {
+                true -> when Loading::join_path(work, item.first) == wanted {
+                    true -> ret place as u32
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    names_type_parameter(work: Work::Tables, word: u32) = bool {
+        for number in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[number]
+            is_near = declaration.module_number == work.scope.module_number
+
+            when declaration.kind == TypeName and is_near {
+                true -> {
+                    item = work.tree.nodes[declaration.node]
+
+                    for index in 0..(item.count - 1) {
+                        parameter = work.tree.nodes[Tree::child(work.tree, item, index)]
+                        is_type = parameter.kind == TypeParameter and parameter.first == 0
+
+                        when is_type and parameter.word == word {
+                            true -> ret true
+                            false -> none
+                        }
+                    }
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    help_module(change work: Work::Tables, home: u32, node: u32) = none {
+        Report::add(work, "help: the module ")
+        Report::word(work, home)
+        Report::add(work, " has this function")
+        Helps::next_line(work, 0)
+        Report::word(work, home)
+        Report::add(work, "::")
+        CodeLines::add(work, node, 0)
+        Helps::close(work)
+    }
+
+    unknown_function(change work: Work::Tables, node: u32, word: u32) = none {
+        home = when work.tree.nodes[node].kind == NameNode {
+            true -> KnownFunctions::module_word(work, word)
+            false -> 0
+        }
+
+        when home {
+            0 -> unknown(work, node, word)
+            _ -> {
+                Report::start(work, 201, node)
+                Report::word(work, word)
+                Report::add(work, " is declared nowhere")
+                Report::end_title(work)
+                help_module(work, home, word)
+                Report::finish(work)
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_owner(change work: Work::Tables, node: u32, path: u32, word: u32) = bool {
+        when path {
+            0 -> none
+            _ -> ret false
+        }
+
+        is_call = work.tree.nodes[node].kind == CallNode
+
+        home = when is_call {
+            true -> KnownFunctions::module_word(work, word)
+            false -> reactor_with(work, word)
+        }
+
+        when home {
+            0 -> ret false
+            _ -> none
+        }
+
+        Report::end_title(work)
+
+        when is_call {
+            true -> help_module(work, home, node)
+            false -> NameHelps::help_reactor_value(work, node, home, word)
+        }
+
+        true
+    }
+
+    reactor_with(work: Work::Tables, word: u32) = u32 {
+        for number in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[number]
+
+            when declaration.kind == ReactorName and number != work.making.owner {
+                true -> {
+                    item = work.tree.nodes[declaration.node]
+
+                    holds = any(
+                        0..(item.count - 1),
+                        (index) -> is_member(
+                            work,
+                            Tree::child(work.tree, item, index as u32),
+                            word,
+                        ),
+                    )
+
+                    when holds {
+                        true -> ret declaration.word
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    is_member(work: Work::Tables, node: u32, word: u32) = bool {
+        held = work.tree.nodes[node]
+        is_named = held.kind == ValueItem or held.kind == OwnsNode or held.kind == PortNode
+
+        is_named and held.word == word
+    }
+
+    names_nothing(change work: Work::Tables, path: u32) = bool {
+        home = work.scope.module_number
+
+        path != 0 and module_of(work, home, path) == 0 and find(work, home, path) == 0
+    }
+
+    stands_in_a_type(work: Work::Tables, node: u32) = bool {
+        here = work.tree.nodes[node]
+
+        for number in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[number]
+
+            when declaration.kind == TypeName {
+                true -> {
+                    item = work.tree.nodes[declaration.node]
+
+                    when item.token <= here.token and here.last <= item.last {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    names_its_field(work: Work::Tables, node: u32, word: u32) = bool {
+        here = work.tree.nodes[node]
+
+        for step in 1..64 {
+            at: u64 = node as u64 + step as u64
+
+            when at < length(work.tree.nodes) as u64 {
+                true -> {
+                    item = work.tree.nodes[wrap(at, u32)]
+                    holds = item.token <= here.token and here.last <= item.last
+
+                    when item.kind == RecordField and item.word == word and holds {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    unknown(change work: Work::Tables, node: u32, word: u32) = none {
+        when LeftGaps::refuse(work, node) {
+            true -> ret
+            false -> none
+        }
+
+        outside = work.scope.module_number
+
+        work.scope.module_number = when work.tree.nodes[node].kind {
+            TypeName -> module_at(work, node)
+            _ -> outside
+        }
+
+        refuse_unknown(work, node, word)
+        work.scope.module_number = outside
+    } $ {
+        public
+    }
+
+    names_several(work: Work::Tables, path: u32) = bool {
+        when Names::find_alias(work.names, work.scope.module_number, path) {
+            Some(target) -> target == Names::several
+            Nothing -> false
+        }
+    }
+
+    ends_with(work: Work::Tables, whole: u32, ending: u32) = bool {
+        size = Words::size_of(work.words, ending)
+        before = Words::size_of(work.words, whole) -| size
+        _ = (before > 0 and size > 0) or ret false
+
+        all(
+            0..(size - 1),
+            (at) -> (Words::letter(work.words, whole, before +| at) ==
+                Words::letter(work.words, ending, at)),
+        )
+    }
+
+    refuse_several(change work: Work::Tables, node: u32, path: u32) = none {
+        Report::start(work, 201, node)
+        Report::word(work, path)
+        Report::add(work, " names more than one module that this file uses")
+        Report::end_title(work)
+        file = work.names.modules[work.scope.module_number].file
+        root = work.tree.nodes[work.files.list[file].tree]
+        var count: u32 = 0
+
+        for index in 0..(root.count - 1) {
+            item = work.tree.nodes[Tree::child(work.tree, root, index)]
+
+            whole = when item.kind {
+                UseNode -> Loading::join_path(work, item.first)
+                _ -> 0
+            }
+
+            when whole != 0 and count < 2 and ends_with(work, whole, path) {
+                true -> {
+                    NameHelps::help_whole_path(work, node, whole)
+                    count = count +% 1
+                }
+                false -> none
+            }
+        }
+
+        Report::finish(work)
+    }
+
+    stands_in_types(kind: Names::DeclarationKind) = bool {
+        when kind {
+            TypeName -> true
+            ReactorName -> true
+            FrameName -> true
+            UnitName -> true
+            _ -> false
+        }
+    }
+
+    names_no_type(work: Work::Tables, word: u32) = bool {
+        number = find(work, work.scope.module_number, word)
+
+        number != 0 and not stands_in_types(work.names.list[number].kind)
+    }
+
+    refuse_unknown(change work: Work::Tables, node: u32, word: u32) = none {
+        path = path_of(work, node)
+
+        when names_broken_type(work, path) {
+            true -> {
+                work.messages.quiet = true
+
+                ret
+            }
+            false -> none
+        }
+
+        user = use_of(work, node)
+
+        when user {
+            0 -> none
+            _ -> {
+                name = module_holding(work, node)
+
+                ret refuse_module(work, user, name, path, word)
+            }
+        }
+
+        when names_several(work, path) {
+            true -> ret refuse_several(work, node, path)
+            false -> none
+        }
+
+        when path != 0 and module_of(work, work.scope.module_number, path) == 0 {
+            true -> when Suggestions::module_called(work, path, word) {
+                0 -> none
+                other -> {
+                    Report::start(work, 201, node)
+                    Report::word(work, path)
+                    Report::add(work, " is not used in this file")
+                    Report::end_title(work)
+                    Helps::show(work, "a line at the top of the file names the module")
+                    Fixes::start(work, NewUse, node)
+                    Report::add(work, "use ")
+                    Report::word(work, work.names.modules[other].path)
+                    Fixes::finish(work)
+                    Helps::close(work)
+                    Report::finish(work)
+
+                    ret
+                }
+            }
+            false -> none
+        }
+
+        when work.names.board != 0 and word == Words::name_board and path == 0 {
+            true -> {
+                Report::start(work, 201, node)
+                Report::add(work, "Board is a module, so its names follow ::")
+                Report::end_title(work)
+                Helps::example(work, "the led of this board", "Board::led")
+                Report::finish(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        when takes_library_name(work, node, path) {
+            true -> {
+                Report::start(work, 201, node)
+                Report::add(work, "the library needs ")
+                Report::word(work, path)
+                Report::add(work, "::")
+                Report::word(work, word)
+                Report::add(work, ", and this project has a module of the same name")
+                Report::end_title(work)
+                Helps::say(work, "another name for the module of the project ends the clash")
+                Report::finish(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        when names_nothing(work, path) {
+            true -> {
+                BuiltModules::refuse(work, node, path, word)
+
+                ret
+            }
+            false -> none
+        }
+
+        Report::start(work, 201, node)
+        Report::word(work, word)
+
+        when path == 0 and TypeParser::is_small_type(word) {
+            true -> Report::add(work, " is a type, and a value or a function goes here")
+            false -> Report::add(work, " is declared nowhere")
+        }
+
+        when add_owner(work, node, path, word) {
+            true -> {
+                Report::finish(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        when Foreign::explain_name(work, node, word) or CWords::explain_name(work, node) {
+            true -> {
+                Report::finish(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        is_parameter = names_type_parameter(work, word)
+
+        close: u32 = when is_parameter {
+            true -> 0
+            false -> when Suggestions::nearest(work, path, word) {
+                0 -> BuiltModules::nearest_name(work, path, word)
+                found -> found
+            }
+        }
+
+        holder = work.tree.nodes[Destinations::parent_of(work, node)]
+        is_type = work.tree.nodes[node].kind == TypeName
+        is_no_type = path == 0 and is_type and names_no_type(work, close)
+
+        near = when is_no_type or (path == 0 and holder.word == close) {
+            true -> 0
+            false -> close
+        }
+
+        when is_parameter {
+            true -> {
+                Report::end_title(work)
+
+                Helps::example(
+                    work,
+                    "one capital letter stands for any type",
+                    "same(value: T) = T -> value",
+                )
+            }
+            false -> none
+        }
+
+        when TypeParser::is_small_type(word) {
+            true -> {
+                Report::end_title(work)
+                NameHelps::help_cast(work, node, word)
+            }
+            false -> none
+        }
+
+        when word == Words::word_value and stands_in_a_type(work, node) {
+            true -> {
+                Report::end_title(work)
+                Helps::example(work, "a rule over a record names its fields", "? low <= high")
+            }
+            false -> none
+        }
+
+        when names_its_field(work, node, word) {
+            true -> {
+                Report::end_title(work)
+                Report::add(work, "help: in the rule behind a field, value stands for ")
+                Report::word(work, word)
+                Helps::next_line(work, 0)
+                Fixes::start_word(work, node, word)
+                Report::add(work, "value")
+                Fixes::finish(work)
+                Helps::close(work)
+            }
+            false -> none
+        }
+
+        when near {
+            0 -> PublicNames::list(work, node, path)
+            _ -> {
+                Report::end_title(work)
+                LineHelps::respell(work, node, word, near)
+            }
+        }
+
+        Report::finish(work)
+    }
+}

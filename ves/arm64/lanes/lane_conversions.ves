@@ -1,0 +1,218 @@
+module Arm64::Lanes::LaneConversions {
+    use Arm64::Lanes::LaneCodes
+    use Arm64::Lanes::LaneOperations
+    use Arm64::Lanes::LaneWaits
+    use Arm64::Lanes::VectorNumbers
+    use Arm64::Lanes::VectorState
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    type Span: record {
+        first: u32
+        count: u32
+        width: u8
+    }
+
+    needs_both(span: Span, widest: u8) = bool {
+        double: u32 = span.width * 2
+
+        span.count *% double >= widest *% 2
+    }
+
+    widen(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        sources = VectorState::parts_of(work, step.from)
+        count: u32 = max([VectorState::parts_of(work, step.width) / sources, 1])
+
+        for index in 1..sources {
+            place: u32 = index - 1
+            from = VectorNumbers::part(work, step.first, place)
+            span = Span { first = place *% count, count = count, width = step.from }
+            spread(work, number, step, from, span)
+        }
+    } $ {
+        public
+    }
+
+    spread(
+        change work: Work::Tables,
+        number: u32,
+        step: VectorSteps::Step,
+        from: u8,
+        span: Span,
+    ) = none {
+        when needs_both(span, step.width) {
+            true -> {
+                half: u32 = span.count / 2
+                low = Span { first = span.first, count = half, width = span.width }
+                high = Span { first = span.first +% half, count = half, width = span.width }
+                spread_half(work, number, step, from, low, false)
+                spread_half(work, number, step, from, high, true)
+            }
+            false -> spread_half(work, number, step, from, span, false)
+        }
+    } $ {
+        depth 8
+    }
+
+    spread_half(
+        change work: Work::Tables,
+        number: u32,
+        step: VectorSteps::Step,
+        from: u8,
+        span: Span,
+        is_high: bool,
+    ) = none {
+        to = VectorState::new_register(work)
+        code = LaneCodes::widen(span.width, step.is_signed, is_high)
+        LaneOperations::put(work, code, to, from, 0)
+        double: u8 = span.width *| 2
+
+        when double >= step.width {
+            true -> VectorState::set_home(work, number, span.first, to)
+            false -> {
+                next = Span { first = span.first, count = span.count, width = double }
+                spread(work, number, step, to, next)
+                VectorState::free(work, to)
+            }
+        }
+    } $ {
+        depth 8
+    }
+
+    type Held: record {
+        register: u8
+        is_owned: bool
+    }
+
+    narrow(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        parts = VectorState::parts_of(work, step.width)
+        count: u32 = max([VectorState::parts_of(work, step.from) / parts, 1])
+
+        for index in 1..parts {
+            place: u32 = index - 1
+            span = Span { first = place *% count, count = count, width = step.width }
+            VectorState::set_home(work, number, place, gathered(work, step, span).register)
+        }
+    } $ {
+        public
+    }
+
+    gathered(change work: Work::Tables, step: VectorSteps::Step, span: Span) = Held {
+        when span.width >= step.from {
+            true -> ret Held {
+                register = VectorNumbers::part(work, step.first, span.first),
+                is_owned = false,
+            }
+            false -> none
+        }
+
+        double: u8 = span.width *| 2
+        has_both = needs_both(span, step.from)
+
+        when double == step.from and LaneWaits::waits(work, step.first) {
+            true -> ret cut_shifted(work, step, span, has_both)
+            false -> none
+        }
+
+        half: u32 = when has_both {
+            true -> span.count / 2
+            false -> span.count
+        }
+
+        low = gathered(work, step, Span { first = span.first, count = half, width = double })
+
+        high = when has_both {
+            true -> {
+                first = span.first +% half
+                gathered(work, step, Span { first = first, count = half, width = double })
+            }
+            false -> low
+        }
+
+        to = when low.is_owned {
+            true -> low.register
+            false -> VectorState::new_register(work)
+        }
+
+        pack(work, step, span, to, (low.register, high.register), has_both)
+
+        when high.is_owned and has_both {
+            true -> VectorState::free(work, high.register)
+            false -> none
+        }
+
+        Held { register = to, is_owned = true }
+    } $ {
+        depth 8
+    }
+
+    cut_shifted(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        span: Span,
+        has_both: bool,
+    ) = Held {
+        held = VectorState::step_of(work, step.first)
+        by = wrap(held.constant, u32)
+
+        kind: LaneCodes::Shift = when (step.kind, holding_code(step, span)) {
+            (HoldLanes, HoldLow) -> HoldRightByNumber
+            (HoldLanes, HoldLowUnsigned) -> HoldRightUnsignedByNumber
+            _ -> CutRightByNumber
+        }
+
+        to = VectorState::new_register(work)
+        low = VectorNumbers::part(work, held.first, span.first)
+        low_code = LaneCodes::shift_of_half(kind, span.width, by, false)
+        LaneOperations::put(work, low_code, to, low, 0)
+
+        when has_both {
+            true -> {
+                high = VectorNumbers::part(work, held.first, span.first +% 1)
+                high_code = LaneCodes::shift_of_half(kind, span.width, by, true)
+                LaneOperations::put(work, high_code, to, high, 0)
+            }
+            false -> none
+        }
+
+        Held { register = to, is_owned = true }
+    }
+
+    pack(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        span: Span,
+        to: u8,
+        sources: (u8, u8),
+        has_both: bool,
+    ) = none {
+        (low, high) = sources
+
+        when (step.kind == HoldLanes, has_both) {
+            (true, _) -> {
+                kind = holding_code(step, span)
+                LaneOperations::put(work, LaneCodes::half(kind, span.width), to, low, 0)
+
+                when has_both {
+                    true -> {
+                        LaneOperations::put(work, LaneCodes::whole(kind, span.width), to, high, 0)
+                    }
+                    false -> none
+                }
+            }
+            (false, true) -> {
+                LaneOperations::put(work, LaneCodes::whole(TakeEven, span.width), to, low, high)
+            }
+            (false, false) -> {
+                LaneOperations::put(work, LaneCodes::half(CutLow, span.width), to, low, 0)
+            }
+        }
+    }
+
+    holding_code(step: VectorSteps::Step, span: Span) = LaneCodes::Code {
+        when step.is_signed or span.width > step.width {
+            true -> HoldLow
+            false -> HoldLowUnsigned
+        }
+    }
+}

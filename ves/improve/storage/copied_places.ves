@@ -1,0 +1,396 @@
+module Improve::Storage::CopiedPlaces {
+    use Improve::Flow::Graph
+    use Improve::Storage::Objects
+    use IR::Program
+    use IR::Reading
+    use Work
+
+    most_uses: usize = 65_536
+    most_slots: usize = 65_536
+    most_removed: u32 = 64
+
+    type Use: record {
+        operation: u32
+        block: u32
+        position: u32
+        slot: u32
+        is_write: bool
+        is_fixed: bool
+        offset: u64
+        size: u64
+    }
+
+    type Table: record {
+        uses: Bounded<Use, most_uses>
+        escapes: Bounded<bool, most_slots>
+        position: u32
+        is_lost: bool
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables) = none {
+        _ = has_slots(work) or ret
+        Graph::read_new(work)
+
+        for _ in 1..most_removed {
+            read_uses(work)
+
+            when remove_copy(work) {
+                true -> none
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_slots(work: Work::Tables) = bool {
+        work.program.functions[work.improve.function].slot_count > 1
+    }
+
+    read_uses(change work: Work::Tables) = none {
+        Bounded::clear(work.copied_places.uses)
+        Bounded::clear(work.copied_places.escapes)
+        work.copied_places.position = 0
+        work.copied_places.is_lost = false
+        count = work.program.functions[work.improve.function].slot_count
+
+        for _ in 1..count {
+            when length(work.copied_places.escapes) < most_slots {
+                true -> Bounded::append(work.copied_places.escapes, false)
+                false -> none
+            }
+        }
+
+        each(work.improve.order, (block) -> read_block(work, block))
+    }
+
+    read_block(change work: Work::Tables, block: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            work.copied_places.position = work.copied_places.position +% 1
+            held = work.program.operations[at]
+            read_operation(work, block, at, held)
+
+            held.next
+        }
+    }
+
+    slot_of(work: Work::Tables, value: u32) = Maybe<u32> {
+        held = work.program.operations[Objects::object_of(work, value)]
+        first = work.program.functions[work.improve.function].first_slot
+
+        when held.kind {
+            FrameAddress -> Some(wrap(held.constant -% first, u32))
+            _ -> Nothing
+        }
+    }
+
+    note_end(change work: Work::Tables, value: u32) = none {
+        when work.program.operations[Objects::object_of(work, value)].kind {
+            Add -> work.copied_places.is_lost = true
+            Known -> work.copied_places.is_lost = true
+            _ -> none
+        }
+    }
+
+    escape(change work: Work::Tables, value: u32) = none {
+        _ = value != 0 or ret
+        note_end(work, value)
+
+        when slot_of(work, value) {
+            Some(slot) -> when slot < length(work.copied_places.escapes) {
+                true -> work.copied_places.escapes[slot] = true
+                false -> none
+            }
+            Nothing -> none
+        }
+    }
+
+    note(
+        change work: Work::Tables,
+        place: (u32, u32),
+        address: u32,
+        distance: (u64, u64),
+        is_write: bool,
+    ) = none {
+        (block, at) = place
+        (offset, size) = distance
+        note_end(work, address)
+
+        slot = when slot_of(work, address) {
+            Some(slot) -> slot
+            Nothing -> ret
+        }
+
+        when length(work.copied_places.uses) < most_uses {
+            true -> none
+            false -> ret escape(work, address)
+        }
+
+        reach = Objects::reach_of(work, address, offset, size)
+
+        Bounded::append(
+            work.copied_places.uses,
+            Use {
+                operation = at,
+                block = block,
+                position = work.copied_places.position,
+                slot = slot,
+                is_write = is_write,
+                is_fixed = work.program.operations[reach.base].kind == FrameAddress,
+                offset = reach.offset,
+                size = size,
+            },
+        )
+    }
+
+    read_operation(
+        change work: Work::Tables,
+        block: u32,
+        at: u32,
+        held: Program::Operation,
+    ) = none {
+        place = (block, at)
+
+        when held.device {
+            true -> ret escape_all(work, held)
+            false -> none
+        }
+
+        when held.kind {
+            Known -> none
+            Add -> escape(work, held.second)
+            Load -> note(work, place, held.first, (held.constant, held.second), false)
+            Store -> {
+                note(work, place, held.first, (held.constant, held.width), true)
+                escape(work, held.second)
+            }
+            CopyMemory -> {
+                note(work, place, held.first, (0, held.constant), true)
+                note(work, place, held.second, (0, held.constant), false)
+            }
+            ClearMemory -> note(work, place, held.first, (0, held.constant), true)
+            Merge -> for way in 1..held.second {
+                escape(work, work.program.operands[(held.first +% (way *% 2)) -% 1])
+            }
+            _ -> escape_all(work, held)
+        }
+    }
+
+    escape_all(change work: Work::Tables, held: Program::Operation) = none {
+        reads = Reading::reads(held.kind)
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                escape(work, work.program.operands[(held.first +% index) -% 1])
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> escape(work, held.first)
+            false -> none
+        }
+
+        when reads.second {
+            true -> escape(work, held.second)
+            false -> none
+        }
+
+        when reads.third {
+            true -> escape(work, held.third)
+            false -> none
+        }
+    }
+
+    comes_before(work: Work::Tables, one: Use, two: Use) = bool {
+        when one.block == two.block {
+            true -> one.position < two.position
+            false -> Graph::dominates(work, one.block, two.block)
+        }
+    }
+
+    meets(held: Use, whole: Use) = bool {
+        starts = held.offset -% whole.offset < whole.size
+        covers = whole.offset -% held.offset < held.size
+
+        not held.is_fixed or starts or covers
+    }
+
+    slot_size(work: Work::Tables, slot: u32) = u64 {
+        first = work.program.functions[work.improve.function].first_slot
+
+        work.program.slots[first +% slot].size
+    }
+
+    lies_inside(work: Work::Tables, held: Use, whole: Use) = bool {
+        when held.is_fixed {
+            true -> {
+                start = held.offset -% whole.offset
+                start < whole.size and whole.size - start >= held.size
+            }
+            false -> whole.offset == 0 and whole.size >= slot_size(work, whole.slot)
+        }
+    }
+
+    remove_copy(change work: Work::Tables) = bool {
+        _ = not work.copied_places.is_lost or ret false
+
+        for index in 2..length(work.copied_places.uses) {
+            to = work.copied_places.uses[index - 2]
+            from = work.copied_places.uses[index - 1]
+
+            is_copy = (to.operation == from.operation and to.is_write and not from.is_write and
+                to.is_fixed and from.is_fixed and to.slot != from.slot)
+
+            when is_copy and may_go(work, to, from) {
+                true -> {
+                    read_at_source(work, to, from)
+
+                    ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    stays_apart(work: Work::Tables, slot: u32) = bool {
+        slot < length(work.copied_places.escapes) and not work.copied_places.escapes[slot]
+    }
+
+    may_go(work: Work::Tables, to: Use, from: Use) = bool {
+        _ = (stays_apart(work, to.slot) and stays_apart(work, from.slot)) or ret false
+
+        all(
+            work.copied_places.uses,
+            (held) -> keeps_copy(work, held, to, from) and keeps_source(work, held, to, from),
+        )
+    }
+
+    keeps_copy(work: Work::Tables, held: Use, to: Use, from: Use) = bool {
+        is_other = held.slot == to.slot and held.operation != to.operation and meets(held, to)
+        _ = is_other or ret true
+        is_read = not held.is_write and comes_before(work, to, held)
+
+        is_read and lies_inside(work, held, to) and may_move(work, held, to, from)
+    }
+
+    keeps_source(work: Work::Tables, held: Use, to: Use, from: Use) = bool {
+        is_change = held.slot == from.slot and held.is_write and meets(held, from)
+
+        not is_change or comes_before(work, held, to)
+    }
+
+    slot_align(work: Work::Tables, slot: u32) = u64 {
+        first = work.program.functions[work.improve.function].first_slot
+
+        work.program.slots[first +% slot].align
+    }
+
+    may_move(work: Work::Tables, held: Use, to: Use, from: Use) = bool {
+        operation = work.program.operations[held.operation]
+
+        moved = when held.is_fixed {
+            true -> (held.offset -% to.offset) +% from.offset
+            false -> from.offset
+        }
+
+        when operation.kind {
+            Load -> moved % max([held.size, 1]) == 0 and slot_align(work, from.slot) >= held.size
+            CopyMemory -> when held.is_fixed {
+                true -> held.offset == to.offset
+                false -> from.offset == 0
+            }
+            _ -> false
+        }
+    }
+
+    read_at_source(change work: Work::Tables, to: Use, from: Use) = none {
+        copying = work.program.operations[to.operation]
+        base = Objects::object_of(work, copying.second)
+
+        for index in 1..length(work.copied_places.uses) {
+            held = work.copied_places.uses[index - 1]
+
+            moves = (held.slot == to.slot and held.operation != to.operation and
+                not held.is_write and meets(held, to))
+
+            when moves {
+                true -> move_read(work, held, (to, from), copying, base)
+                false -> none
+            }
+        }
+
+        work.program.operations[to.operation].kind = Known
+        work.program.operations[to.operation].second = 0
+        work.program.operations[to.operation].third = 0
+        work.program.operations[to.operation].constant = 0
+    }
+
+    move_read(
+        change work: Work::Tables,
+        held: Use,
+        ends: (Use, Use),
+        copying: Program::Operation,
+        base: u32,
+    ) = none {
+        when work.program.operations[held.operation].kind {
+            Load -> move_load(work, held, ends, base)
+            _ -> move_copy(work, held, copying, base)
+        }
+    }
+
+    move_load(change work: Work::Tables, held: Use, ends: (Use, Use), base: u32) = none {
+        (to, from) = ends
+        at = held.operation
+        load = work.program.operations[at]
+
+        when held.is_fixed {
+            true -> {
+                work.program.operations[at].first = base
+                moved = (held.offset -% to.offset) +% from.offset
+                work.program.operations[at].constant = moved
+            }
+            false -> {
+                work.program.operations[at].first = with_base(work, load.first, base)
+                work.program.operations[at].constant = load.constant +% from.offset
+            }
+        }
+    }
+
+    move_copy(change work: Work::Tables, held: Use, copying: Program::Operation, base: u32) = none {
+        at = held.operation
+        moving = work.program.operations[at]
+
+        work.program.operations[at].second = when held.is_fixed {
+            true -> copying.second
+            false -> with_base(work, moving.second, base)
+        }
+
+        work.program.operations[at].width = min([moving.width, copying.width])
+    }
+
+    with_base(change work: Work::Tables, address: u32, base: u32) = u32 {
+        _ = for _ in 1..64, reduce state: (u32, u32) = (0, address) {
+            (above, at) = state
+            held = work.program.operations[at]
+
+            when held.kind {
+                Known -> (at, held.first)
+                Add -> (at, held.first)
+                _ -> {
+                    _ = above != 0 or ret base
+                    work.program.operations[above].first = base
+
+                    ret address
+                }
+            }
+        }
+
+        address
+    }
+}

@@ -1,0 +1,177 @@
+module Machine::Vectors::VectorChoice {
+    use IR::Builder
+    use IR::Program
+    use Machine::Vectors::LoopEnds
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorReasons
+    use Machine::Vectors::VectorSteps
+    use Machine::Vectors::VectorTargets
+    use Work
+
+    type Sizes: record {
+        items: u32
+        rest_items: u32
+    } $ {
+        public
+    }
+
+    type Cost: record {
+        is_good: bool
+        inside: u64
+        outside: u64
+        once: u64
+    }
+
+    type Plan: record {
+        cost: u64
+        sizes: Sizes
+    }
+
+    type Count: record {
+        items: u64
+        is_known: bool
+        has_tests: bool
+        scalar: u64
+    }
+
+    usual_items: u64 = 1024
+    stage_cost: u64 = 6
+
+    choose(change work: Work::Tables, loop_number: u32, count: LoopEnds::Count) = Sizes {
+        whole = work.program.operations[count.whole]
+        is_known = whole.kind == Constant
+
+        most: u64 = when whole.negative {
+            true -> usual_items
+            false -> whole.high
+        }
+
+        work.vectors.loops[loop_number].most_items = VectorTargets::most_items(whole)
+        VectorTargets::begin_trials(work)
+
+        given = Count {
+            items = when is_known {
+                true -> whole.constant
+                false -> min([most, usual_items])
+            },
+            is_known = is_known,
+            has_tests = length(work.vectors.tests) != 0,
+            scalar = VectorTargets::scalar_cost(work),
+        }
+
+        costs: [Cost; 10] = map(0..9, (power) -> cost_at(work, loop_number, wrap(power, u8), most))
+        nothing = Sizes { items = 0, rest_items = 0 }
+        plain = Plan { cost = given.items *% given.scalar, sizes = nothing }
+
+        best = for power in 1..9, reduce least: Plan = plain {
+            when costs[power].is_good {
+                true -> best_with(costs, power, given, least)
+                false -> least
+            }
+        }
+
+        when best.sizes.items {
+            0 -> refuse(work, most, any(costs, (cost) -> cost.is_good))
+            _ -> none
+        }
+
+        best.sizes
+    } $ {
+        public
+    }
+
+    cost_at(change work: Work::Tables, loop_number: u32, power: Power, most: u64) = Cost {
+        items: u32 = (1 as u32) << power
+        is_allowed = items > 1 and items <= work.vectors.most_items and items <= most
+
+        trial = when is_allowed {
+            true -> VectorTargets::try(work, loop_number, items)
+            false -> VectorTargets::no_trial
+        }
+
+        Cost {
+            is_good = trial.is_good,
+            inside = trial.inside,
+            outside = trial.outside,
+            once = trial.once,
+        }
+    }
+
+    cost_of(cost: Cost, passes: u64, runs_once: bool) = u64 {
+        when runs_once and cost.once != 0 {
+            true -> cost.once
+            false -> (passes *% cost.inside) +% cost.outside
+        }
+    }
+
+    type Power: u8 ? 0..9
+
+    best_with(costs: [Cost; 10], power: usize, count: Count, given: Plan) = Plan {
+        size: u64 = (1 as u64) << clamp(power, Power)
+        cost = costs[power]
+        passes: u64 = count.items / max([size, 1])
+        main = cost_of(cost, passes, count.is_known and passes == 1)
+
+        rest: u64 = when count.is_known {
+            true -> count.items % max([size, 1])
+            false -> size / 2
+        }
+
+        items: u32 = size as u32
+
+        alone = Plan {
+            cost = main +% (rest *% count.scalar),
+            sizes = Sizes { items = items, rest_items = 0 },
+        }
+
+        for smaller in 1..(power -| 1), reduce least: Plan = cheaper(alone, given) {
+            step: u64 = (1 as u64) << smaller as Power
+            is_useful = costs[smaller].is_good and step <= max([rest, 1])
+
+            when is_useful {
+                true -> {
+                    plan = Plan {
+                        cost = main +% rest_cost(costs[smaller], step, rest, count),
+                        sizes = Sizes { items = items, rest_items = step as u32 },
+                    }
+
+                    cheaper(plan, least)
+                }
+                false -> least
+            }
+        }
+    }
+
+    rest_cost(cost: Cost, step: u64, rest: u64, count: Count) = u64 {
+        passes: u64 = rest / max([step, 1])
+
+        left: u64 = when count.is_known {
+            true -> rest % max([step, 1])
+            false -> step / 2
+        }
+
+        runs_once = count.is_known and passes == 1 and not count.has_tests
+
+        cost_of(cost, passes, runs_once) +% (left *% count.scalar) +% stage_cost
+    }
+
+    cheaper(one: Plan, two: Plan) = Plan {
+        when one.cost < two.cost {
+            true -> one
+            false -> two
+        }
+    }
+
+    refuse(change work: Work::Tables, most: u64, found: bool) = none {
+        reason: VectorReasons::Reason = when (found, VectorTargets::has_few(work, most)) {
+            (true, _) -> CostsMore
+            (false, true) -> HasFewItems
+            (false, false) -> when VectorTargets::lacks_registers(work) {
+                true -> LacksRegisters
+                false -> LacksInstruction
+            }
+        }
+
+        VectorReasons::refuse(work, reason, work.vectors.reason_node)
+    }
+}

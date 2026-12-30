@@ -1,0 +1,135 @@
+@module """
+Keeps what has happened until the other end says that it has it.
+"""
+module Telemetry::Events {
+    use Queue
+    use Time
+
+    @type """
+    What happened, with its count and its time. oldest is the count of the first event that is still
+    kept, so a reader knows which ones will never come.
+    """
+    type Event<T>: record {
+        count: u16
+        oldest: u16
+        time: Time::Moment
+        value: T
+    } $ {
+        public
+    }
+
+    @type """
+    sent counts the events, from the first one on, that are on their way since waits_since. dropped
+    counts those that newer ones pushed out.
+    """
+    type Events<T, kept: usize>: record {
+        waiting: Bounded<Event<T>, kept>
+        next_count: u16
+        sent: usize
+        waits_since: Time::Moment
+        dropped: u32
+    } $ {
+        public
+    }
+
+    @function """
+    Forgets all events that wait.
+    """
+    clear(change events: Events<T, kept>) = none {
+        Bounded::clear(events.waiting)
+        events.next_count = 0
+        events.sent = 0
+        events.waits_since = 0
+        events.dropped = 0
+    } $ {
+        public
+    }
+
+    @function """
+    Adds an event. The oldest one is lost when there is no room.
+    """
+    add(change events: Events<T, kept>, value: T, now: Time::Moment) = none {
+        when length(events.waiting) < kept {
+            true -> none
+            false -> {
+                Queue::drop_first(events.waiting)
+                events.sent = events.sent -| 1
+                events.dropped = events.dropped +| 1
+            }
+        }
+
+        event: Event<T> = Event { count = events.next_count, oldest = 0, time = now, value = value }
+
+        _ = Queue::push(events.waiting, event)
+        events.next_count = events.next_count +% 1
+    } $ {
+        public
+    }
+
+    @function """
+    The event to send now. All that wait begin again when the other end has said nothing for as long
+    as patience.
+    """
+    take_next(
+        change events: Events<T, kept>,
+        patience: Time::Span,
+        now: Time::Moment,
+    ) = Maybe<Event<T>> {
+        when events.sent > 0 and Time::is_over(events.waits_since, now, patience) {
+            true -> events.sent = 0
+            false -> none
+        }
+
+        when events.sent {
+            0 -> events.waits_since = now
+            _ -> none
+        }
+
+        place = events.sent
+
+        when place < length(events.waiting) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        var event: Event<T> = events.waiting[place]
+        event.oldest = events.waiting[0].count
+        events.sent = place + 1
+
+        Some(event)
+    } $ {
+        public
+    }
+
+    @function """
+    Lets go of all events up to this count. A count of an event that was never sent changes nothing.
+    """
+    confirm(change events: Events<T, kept>, count: u16, now: Time::Moment) = none {
+        when events.waiting {
+            [] -> ret
+            [first, ..] -> when count -% first.count < events.sent {
+                true -> none
+                false -> ret
+            }
+        }
+
+        events.waits_since = now
+
+        for _ in 1..kept {
+            is_confirmed = when events.waiting {
+                [] -> false
+                [first, ..] -> count -% first.count < 0x8000
+            }
+
+            when is_confirmed {
+                true -> {
+                    Queue::drop_first(events.waiting)
+                    events.sent = events.sent -| 1
+                }
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+}

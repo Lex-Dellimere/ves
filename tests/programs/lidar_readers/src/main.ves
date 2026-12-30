@@ -1,0 +1,273 @@
+use Around
+use Claims
+use Dice
+use Lidar
+use Lidar::LD19
+use Lidar::TFLuna
+
+@doc """
+The packet that the manual of the LD19 explains.
+"""
+published: [u8; 47] = [
+    0x54, 0x2C, 0x68, 0x08, 0xAB, 0x7E, 0xE0, 0x00, 0xE4, 0xDC, 0x00, 0xE2, 0xD9, 0x00, 0xE5, 0xD5,
+    0x00, 0xE3, 0xD3, 0x00, 0xE4, 0xD0, 0x00, 0xE9, 0xCD, 0x00, 0xE4, 0xCA, 0x00, 0xE2, 0xC7, 0x00,
+    0xE9, 0xC5, 0x00, 0xE5, 0xC2, 0x00, 0xE5, 0xC0, 0x00, 0xE5, 0xBE, 0x82, 0x3A, 0x1A, 0x50,
+]
+
+type Heard: record {
+    sweeps: u32
+    damaged: u32
+    last: Maybe<LD19::Sweep>
+}
+
+listen(change reader: LD19::Reader, bytes: [u8; ..64]) = Heard {
+    var heard: Heard = Heard { sweeps = 0, damaged = 0, last = Nothing }
+
+    for byte in bytes {
+        when LD19::receive(reader, byte) {
+            Swept(sweep) -> {
+                heard.sweeps = heard.sweeps +% 1
+                heard.last = Some(sweep)
+            }
+            Damaged -> heard.damaged = heard.damaged +% 1
+            NoNews -> none
+        }
+    }
+
+    heard
+}
+
+is_seen(point: Lidar::Point, angle: u32, distance: u32) = bool {
+    when point.sight {
+        Seen(found) -> found == distance and point.angle == angle
+        Unseen -> false
+    }
+}
+
+try_published(change out: Stdout) = none {
+    var reader: LD19::Reader = LD19::make_reader()
+
+    is_right = when listen(reader, published).last {
+        Some(sweep) -> (sweep.speed == 2152 and is_seen(sweep.points[0], 32_427, 224) and
+            is_seen(sweep.points[1], 32_521, 220) and is_seen(sweep.points[11], 33_470, 192))
+        Nothing -> false
+    }
+
+    Claims::claim(out, "the packet of the manual says what the manual says ", is_right)
+
+    believed = for bit in 0..375, reduce believed: u32 = 0 {
+        var other: LD19::Reader = LD19::make_reader()
+        var bad: Bounded<u8, 64> = Bounded(published)
+        place: usize = bit / 8
+
+        when place < length(bad) {
+            true -> bad[place] = bad[place] ^ (1 << (bit % 8))
+            false -> none
+        }
+
+        believed +% listen(other, bad).sweeps
+    }
+
+    Claims::claim(out, "none with a wrong bit is believed ", believed == 0)
+}
+
+@function """
+A packet as the sensor would build it, with the same distance in each point.
+"""
+make_packet(first: u16, last: u16, distance: u16) = Bounded<u8, 64> {
+    var packet: Bounded<u8, 64> = Bounded([0x54, 0x2C, 0x10, 0x0E])
+    append_pair(packet, first)
+
+    for _ in 1..12 {
+        append_pair(packet, distance)
+        append_byte(packet, 200)
+    }
+
+    append_pair(packet, last)
+    append_pair(packet, 1234)
+    append_byte(packet, divide(packet))
+
+    packet
+}
+
+@function """
+What stays when the packet with a zero byte behind it is divided by the polynomial, bit by bit.
+"""
+divide(packet: Bounded<u8, 64>) = u8 {
+    rest = for bit in 0..375, reduce rest: u32 = 0 {
+        next = (rest << 1) | ((read_byte(packet, bit / 8) >> (7 - bit % 8)) & 1)
+
+        when next & 0x100 {
+            0 -> next
+            _ -> next ^ 0x14D
+        }
+    }
+
+    wrap(rest, u8)
+}
+
+read_byte(packet: Bounded<u8, 64>, index: usize) = u8 {
+    when index < length(packet) {
+        true -> packet[index]
+        false -> 0
+    }
+}
+
+append_pair(change packet: Bounded<u8, 64>, pair: u16) = none {
+    append_byte(packet, wrap(pair, u8))
+    append_byte(packet, wrap(pair >> 8, u8))
+}
+
+append_byte(change packet: Bounded<u8, 64>, byte: u8) = none {
+    when length(packet) < 64 {
+        true -> Bounded::append(packet, byte)
+        false -> none
+    }
+}
+
+try_places(change out: Stdout) = none {
+    var reader: LD19::Reader = LD19::make_reader()
+
+    is_round = when listen(reader, make_packet(35_500, 600, 1500)).last {
+        Some(sweep) -> (is_seen(sweep.points[0], 35_500, 1500) and
+            is_seen(sweep.points[5], 0, 1500) and is_seen(sweep.points[11], 600, 1500))
+        Nothing -> false
+    }
+
+    Claims::claim(out, "a packet that goes past the front goes on at 0 ", is_round)
+
+    is_empty = when listen(reader, make_packet(100, 900, 0)).last {
+        Some(sweep) -> all(sweep.points, (point) -> is_unseen(point.sight))
+        Nothing -> false
+    }
+
+    Claims::claim(out, "a distance of 0 is unseen ", is_empty)
+    is_refused = listen(reader, make_packet(36_000, 100, 500)).sweeps == 0
+    is_narrow = listen(reader, make_packet(100, 9000, 500)).sweeps == 0
+    Claims::claim(out, "angles that can't be are refused ", is_refused and is_narrow)
+}
+
+is_unseen(sight: Lidar::Sight) = bool {
+    when sight {
+        Unseen -> true
+        Seen(_) -> false
+    }
+}
+
+@function """
+The two first bytes stand in front of a packet once more, or inside a packet that was cut.
+"""
+try_false_starts(change out: Stdout) = none {
+    var reader: LD19::Reader = LD19::make_reader()
+    _ = listen(reader, [0x54, 0x2C])
+    first = listen(reader, published)
+    Claims::claim(out, "a false start costs no packet ", first.sweeps == 1 and first.damaged == 1)
+
+    whole = for cut in 1..45, reduce whole: u32 = 0 {
+        _ = listen(reader, published[0..cut])
+
+        whole +% listen(reader, published).sweeps
+    }
+
+    Claims::claim(out, "nor does a packet that was cut ", whole == 45)
+}
+
+@doc """
+1.23 metres with a strength of 500, and a chip at 25 degrees.
+"""
+near: [u8; 9] = [0x59, 0x59, 0x7B, 0x00, 0xF4, 0x01, 0xC8, 0x08, 0xF2]
+
+measure(change reader: TFLuna::Reader, bytes: [u8; ..32]) = Maybe<Lidar::Sight> {
+    var last: Maybe<Lidar::Sight> = Nothing
+
+    for byte in bytes {
+        when TFLuna::receive(reader, byte) {
+            Measured(sight) -> last = Some(sight)
+            _ -> none
+        }
+    }
+
+    last
+}
+
+@function """
+A frame with this distance in centimetres and this strength.
+"""
+make_frame(centimetres: u16, strength: u16) = [u8; 9] {
+    front: [u8; 8] = [
+        0x59,
+        0x59,
+        wrap(centimetres, u8),
+        wrap(centimetres >> 8, u8),
+        wrap(strength, u8),
+        wrap(strength >> 8, u8),
+        0xC8,
+        0x08,
+    ]
+
+    sum = for byte in front, reduce sum: u32 = 0 {
+        sum +% byte
+    }
+
+    for index in 0..8, collect {
+        when index {
+            0..7 -> front[index]
+            8 -> wrap(sum, u8)
+        }
+    }
+}
+
+sees(found: Maybe<Lidar::Sight>, distance: u32) = bool {
+    when found {
+        Some(Seen(other)) -> other == distance
+        _ -> false
+    }
+}
+
+is_blind(found: Maybe<Lidar::Sight>) = bool {
+    when found {
+        Some(Unseen) -> true
+        _ -> false
+    }
+}
+
+try_spot(change out: Stdout) = none {
+    var reader: TFLuna::Reader = TFLuna::make_reader()
+    Claims::claim(out, "a TF-Luna says 1230 millimetres ", sees(measure(reader, near), 1230))
+    is_weak = is_blind(measure(reader, make_frame(500, 99)))
+    is_blinded = is_blind(measure(reader, make_frame(500, 65_535)))
+    is_empty = is_blind(measure(reader, make_frame(0, 500)))
+
+    Claims::claim(
+        out,
+        "a weak echo and too much light are unseen ",
+        is_weak and is_blinded and is_empty,
+    )
+
+    is_strong = sees(measure(reader, make_frame(800, 100)), 8000)
+    Claims::claim(out, "an echo that is strong enough is seen ", is_strong)
+    _ = measure(reader, [0x59])
+    is_found = sees(measure(reader, make_frame(0x5959, 0x5959)), 65_535)
+    is_next = sees(measure(reader, near), 1230)
+    Claims::claim(out, "a false start costs no frame ", is_found and is_next)
+    var bad: [u8; 9] = near
+    bad[2] = 0x7C
+    is_refused = not sees(measure(reader, bad), 1240)
+    Claims::claim(out, "one with a wrong sum is refused ", is_refused)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+
+    on start {
+        try_published(out)
+        try_places(out)
+        try_false_starts(out)
+        try_spot(out)
+        Around::try_posts(out)
+        Around::try_dark_posts(out)
+        Around::try_losses(out)
+        Around::try_long_death(out)
+        Linux::exit(0)
+    }
+}

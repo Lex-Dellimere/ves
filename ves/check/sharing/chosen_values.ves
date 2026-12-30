@@ -1,0 +1,238 @@
+module Check::Sharing::ChosenValues {
+    use Check::Sharing::KeptPlaces
+    use Improve::Flow::Graph
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    most_blocks: u32 = 200_000
+
+    note(change work: Work::Tables) = none {
+        when work.kept_reads.has_choices {
+            true -> ret
+            false -> none
+        }
+
+        work.kept_reads.has_choices = true
+        Bounded::clear(work.kept_reads.choices)
+
+        for number in 1..(length(work.program.functions) -| 1) {
+            held = work.program.functions[number]
+
+            when held.is_done and held.block_count > 2 {
+                true -> note_function(work, wrap(number, u32))
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_function(change work: Work::Tables, function: u32) = none {
+        held = work.program.functions[function]
+        work.improve.function = function
+        work.improve.first_block = held.block_start
+        work.improve.block_count = held.block_count
+        Graph::read(work)
+        Bounded::clear(work.kept_reads.masks)
+        each(1..held.block_count, (_) -> Bounded::append(work.kept_reads.masks, 0))
+
+        for index in 0..(length(work.improve.order) - 1) {
+            block = work.improve.order[index]
+
+            when starts_with_merge(work, block) {
+                true -> note_meeting(work, block)
+                false -> none
+            }
+        }
+    }
+
+    starts_with_merge(work: Work::Tables, block: u32) = bool {
+        first = work.program.blocks[block].first
+
+        first != 0 and work.program.operations[first].kind == Merge
+    }
+
+    note_meeting(change work: Work::Tables, block: u32) = none {
+        first: u32 = length(work.pending)
+        list_between(work, block, first)
+
+        when length(work.pending) - first <= most_blocks {
+            true -> note_merges(work, block, first)
+            false -> none
+        }
+
+        Bounded::shorten(work.pending, first)
+    }
+
+    list_between(change work: Work::Tables, block: u32, first: u32) = none {
+        place = work.improve.places[Graph::index_of(work, block)]
+        add_ways(work, place.ways, first)
+
+        for number in first..0xFFFF_FFFE {
+            when number < length(work.pending) and length(work.pending) - first <= most_blocks {
+                true -> none
+                false -> ret
+            }
+
+            at = work.pending[number]
+
+            when at == place.above {
+                true -> none
+                false -> add_ways(work, work.improve.places[Graph::index_of(work, at)].ways, first)
+            }
+        }
+    }
+
+    add_ways(change work: Work::Tables, ways: u32, first: u32) = none {
+        _ = for _ in 1..1_000_000, reduce at: u32 = ways {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            way = work.improve.ways[at]
+
+            is_listed = any(
+                first..(length(work.pending) - 1),
+                (index) -> work.pending[index] == way.from,
+            )
+
+            when is_listed {
+                true -> none
+                false -> Bounded::append(work.pending, way.from)
+            }
+
+            way.next
+        }
+    }
+
+    note_merges(change work: Work::Tables, block: u32, first: u32) = none {
+        start = work.program.blocks[block].first
+
+        _ = for _ in 1..1_000_000, reduce at: u32 = start {
+            merge = work.program.operations[at]
+
+            when at != 0 and merge.kind == Merge {
+                true -> none
+                false -> ret
+            }
+
+            note_merge(work, block, at, first)
+            merge.next
+        }
+    }
+
+    note_merge(change work: Work::Tables, block: u32, at: u32, first: u32) = none {
+        merge = work.program.operations[at]
+        count: u32 = length(work.pending)
+        each(first..(count - 1), (index) -> clear_mask(work, work.pending[index]))
+
+        for _ in first..count {
+            changed = for index in first..(count - 1), reduce has_grown: bool = false {
+                settle(work, block, merge, work.pending[index]) or has_grown
+            }
+
+            when changed {
+                true -> none
+                false -> {
+                    note_branches(work, block, at, first)
+
+                    ret
+                }
+            }
+        }
+    }
+
+    clear_mask(change work: Work::Tables, block: u32) = none {
+        work.kept_reads.masks[Graph::index_of(work, block)] = 0
+    }
+
+    settle(change work: Work::Tables, block: u32, merge: Program::Operation, from: u32) = bool {
+        end = work.program.operations[work.program.blocks[from].last]
+
+        after = when end.kind {
+            Jump -> values_behind(work, block, merge, from, end.first)
+            Branch -> {
+                (values_behind(work, block, merge, from, end.second) |
+                    values_behind(work, block, merge, from, end.third))
+            }
+            _ -> 0
+        }
+
+        index = Graph::index_of(work, from)
+        before = work.kept_reads.masks[index]
+        work.kept_reads.masks[index] = after
+
+        before != after
+    }
+
+    values_behind(
+        work: Work::Tables,
+        block: u32,
+        merge: Program::Operation,
+        from: u32,
+        to: u32,
+    ) = u64 {
+        when to == block {
+            true -> value_bit(work, merge, from)
+            false -> work.kept_reads.masks[Graph::index_of(work, to)]
+        }
+    }
+
+    value_bit(work: Work::Tables, merge: Program::Operation, from: u32) = u64 {
+        one: u64 = 1
+        value = value_from(work, merge, from)
+
+        for way in 0..(merge.second - 1) {
+            given = work.program.operands[merge.first +% wrap(way *% 2, u32) +% 1]
+
+            when Builder::source_of(work, given) == value {
+                true -> ret one << min([way, 63])
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    value_from(work: Work::Tables, merge: Program::Operation, from: u32) = u32 {
+        for way in 0..(merge.second - 1) {
+            place: u32 = merge.first +% wrap(way *% 2, u32)
+
+            when work.program.operands[place] == from {
+                true -> ret Builder::source_of(work, work.program.operands[place +% 1])
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    note_branches(change work: Work::Tables, block: u32, at: u32, first: u32) = none {
+        merge = work.program.operations[at]
+
+        for index in first..(length(work.pending) - 1) {
+            from = work.pending[index]
+            end = work.program.operations[work.program.blocks[from].last]
+
+            (one, two) = when end.kind {
+                Branch -> (
+                    values_behind(work, block, merge, from, end.second),
+                    values_behind(work, block, merge, from, end.third),
+                )
+                _ -> (0, 0)
+            }
+
+            has_room = length(work.kept_reads.choices) < 200_000
+
+            when has_room and one != 0 and two != 0 and one != two {
+                true -> Bounded::append(
+                    work.kept_reads.choices,
+                    KeptPlaces::Choice { merge = at, condition = end.first },
+                )
+                false -> none
+            }
+        }
+    }
+}

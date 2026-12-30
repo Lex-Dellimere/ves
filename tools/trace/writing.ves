@@ -1,0 +1,190 @@
+module Trace::Writing {
+    use Base::Text
+    use Linux::Children
+    use Linux::Handles
+    use Linux::Tracing
+    use Trace::Traces
+
+    piece_size: usize = 256
+
+    flush(change trace: Traces::Table) = none {
+        size = length(trace.page)
+        var start: usize = 0
+
+        for _ in 1..size {
+            when Handles::write(trace.file, trace.page, start, size) {
+                Bytes(count) -> start = start +| count
+                NotNow -> when start < size {
+                    true -> none
+                    false -> ret Bounded::clear(trace.page)
+                }
+                Ended -> {
+                    trace.is_broken = true
+
+                    ret Bounded::clear(trace.page)
+                }
+            }
+        }
+
+        Bounded::clear(trace.page)
+    } $ {
+        public
+    }
+
+    add(change page: Bounded<u8, n>, letter: u8) = none {
+        when length(page) < n {
+            true -> Bounded::append(page, letter)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    say(change page: Bounded<u8, n>, letters: [u8; ..4096]) = none {
+        each(letters, (letter) -> add(page, letter))
+    } $ {
+        public
+    }
+
+    say_number(change page: Bounded<u8, n>, number: u64) = none {
+        when number {
+            0..9 -> add(page, 0x30 + number)
+            _ -> {
+                say_number(page, number / 10)
+                add(page, 0x30 + (number % 10))
+            }
+        }
+    } $ {
+        public
+        depth 160
+    }
+
+    make_hex_digit(nibble: u8) = u8 ? nibble <= 15 {
+        when nibble {
+            0..9 -> 0x30 + nibble
+            10..15 -> 0x57 + nibble
+        }
+    }
+
+    write_time(change page: Bounded<u8, n>, time: u64) = none {
+        say_number(page, time / 1_000_000_000)
+        add(page, 0x2E)
+        rest: u64 = time % 1_000_000_000
+        each(Traces::units, (unit) -> add(page, 0x30 + ((rest / unit) % 10)))
+    } $ {
+        public
+    }
+
+    begin(change trace: Traces::Table, time: u64, name: [u8; ..16]) = none {
+        write_time(trace.page, time)
+        add(trace.page, 0x20)
+        say(trace.page, name)
+    } $ {
+        public
+    }
+
+    write_number(change trace: Traces::Table, number: u64) = none {
+        add(trace.page, 0x20)
+        say_number(trace.page, number)
+    } $ {
+        public
+    }
+
+    write_letter(change page: Bounded<u8, n>, letter: u8) = none {
+        when letter {
+            0x00 -> say(page, "\\0")
+            0x09 -> say(page, "\\t")
+            0x0A -> say(page, "\\n")
+            0x0D -> say(page, "\\r")
+            0x22 -> say(page, "\\\"")
+            0x5C -> say(page, "\\\\")
+            0x20..0x21 -> add(page, letter)
+            0x23..0x5B -> add(page, letter)
+            0x5D..0x7E -> add(page, letter)
+            _ -> {
+                say(page, "\\x")
+                add(page, make_hex_digit(letter >> 4))
+                add(page, make_hex_digit(letter & 0x0F))
+            }
+        }
+    }
+
+    write_text(change page: Bounded<u8, n>, letters: [u8; ..4096]) = none {
+        add(page, 0x22)
+        each(letters, (letter) -> write_letter(page, letter))
+        add(page, 0x22)
+    } $ {
+        public
+    }
+
+    write_word(change trace: Traces::Table, command: Children::Command, start: usize) = none {
+        for at in start..(length(command.letters) - 1) {
+            when command.letters[at] {
+                0 -> ret
+                letter -> write_letter(trace.page, letter)
+            }
+        }
+    }
+
+    write_words(change trace: Traces::Table, command: Children::Command) = none {
+        say(trace.page, "words")
+
+        for number in 1..(length(command.starts) - 1) {
+            say(trace.page, " \"")
+            write_word(trace, command, command.starts[number])
+            add(trace.page, 0x22)
+        }
+
+        add(trace.page, 0x0A)
+    } $ {
+        public
+    }
+
+    write_memory(change trace: Traces::Table, process: usize, address: usize, size: usize) = none {
+        for number in 0..(size -| 1) / piece_size {
+            start: usize = number *| piece_size
+            count = min([size -| start, piece_size])
+            Bounded::clear(trace.memory)
+            is_read = Tracing::read_memory(process, address +% start, count, trace.memory)
+
+            when is_read {
+                true -> none
+                false -> trace.is_broken = true
+            }
+
+            when number {
+                0 -> add(trace.page, 0x20)
+                _ -> say(trace.page, "\n    ")
+            }
+
+            write_text(trace.page, trace.memory)
+
+            when length(trace.page) > 900_000 {
+                true -> flush(trace)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_result(change trace: Traces::Table, result: i64, usual: i64) = none {
+        when result == usual {
+            true -> none
+            false -> when result < 0 {
+                true -> {
+                    say(trace.page, " fails")
+                    write_number(trace, wrap(0 -% result, u64))
+                }
+                false -> {
+                    say(trace.page, " gives")
+                    write_number(trace, wrap(result, u64))
+                }
+            }
+        }
+
+        add(trace.page, 0x0A)
+    } $ {
+        public
+    }
+}

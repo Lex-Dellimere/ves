@@ -1,0 +1,422 @@
+@module """
+Sends messages to an MQTT 3.1.1 broker and gets those of others, over any line that keeps the order.
+"""
+module MQTT {
+    use MQTT::Greeting
+    use MQTT::Outbox
+    use MQTT::Packet
+    use MQTT::Publishing
+    use MQTT::Reader
+    use MQTT::Receipts
+    use MQTT::Receiving
+    use MQTT::Timer
+    use MQTT::Topic
+    use MQTT::Transmitting
+    use MQTT::Wishes
+    use Time
+
+    @type """
+    AtMostOnce goes out one time and may be lost. AtLeastOnce goes out again after each cut of the
+    line, until the broker confirms it, and may come twice.
+    """
+    type Quality: choice -> u8 {
+        AtMostOnce
+        AtLeastOnce
+    } $ {
+        public
+    }
+
+    @type """
+    BadTopic is one that MQTT forbids: an empty one, one with a zero or with bytes that are no
+    UTF-8, a message for a topic with + or #, and a wish with one of them beside a letter.
+    """
+    type Outcome: choice -> u8 {
+        Kept
+        Full
+        TooLong
+        BadTopic
+    } $ {
+        public
+    }
+
+    @type """
+    Joined says whether the broker still knew the client. The bytes of a Message are in reader.body
+    until the next byte. Subscribed says whether the broker took all wishes as they are.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Joined: bool
+        Refused: u8
+        Message
+        Missed
+        Delivered: u16
+        Subscribed: bool
+        Broken
+    } $ {
+        public
+    }
+
+    @type """
+    How far the client has come with its server: not joined, asking to join, or joined.
+    """
+    type Stage: choice -> u8 {
+        Closed
+        Knocking
+        Open
+    } $ {
+        public
+    }
+
+    @type """
+    A client whose packets have up to room bytes, and which keeps up to kept of them until the
+    broker confirms them.
+    """
+    type Client<room: usize, kept: usize>: record {
+        reader: Reader::Reader<room>
+        stage: Stage
+        hello: Bounded<u8, room>
+        outbox: Outbox::Outbox<room, kept>
+        wishes: Wishes::Wishes<room>
+        receipts: Receipts::Receipts
+        timer: Timer::Timer
+        last_number: u16
+    } $ {
+        public
+    }
+
+    @type """
+    Who the client is, where each client of a broker has another name. An empty user stands for
+    none. The broker sends last_words to last_topic when the client goes quiet.
+    """
+    type Card: record {
+        name: Bounded<u8, 32>
+        user: Bounded<u8, 32>
+        password: Bounded<u8, 64>
+        last_topic: Bounded<u8, 64>
+        last_words: Bounded<u8, 64>
+    } $ {
+        public
+    }
+
+    @type """
+    A time in seconds, up to 9 hours.
+    """
+    type KeepAlive: u16 ? 2..32_000 $ {
+        public
+    }
+
+    @function """
+    Gives the card with which a client shows itself to a server. Its name has up to 32 letters, and
+    user, password and last message are empty.
+    """
+    make_card(name: [u8; ..32]) = Card {
+        var card: Card = Card {
+            name = Bounded(),
+            user = Bounded(),
+            password = Bounded(),
+            last_topic = Bounded(),
+            last_words = Bounded(),
+        }
+
+        Packet::put_all(card.name, name)
+
+        card
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the card with a user of up to 32 letters and a password of up to 64.
+    """
+    add_password(card: Card, user: [u8; ..32], password: [u8; ..64]) = Card {
+        var full = card
+        fill(full.user, user)
+        fill(full.password, password)
+
+        full
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the card with the message that the broker sends to a topic when the client goes quiet.
+    """
+    add_last_words(card: Card, topic: [u8; ..64], words: [u8; ..64]) = Card {
+        var full = card
+        fill(full.last_topic, topic)
+        fill(full.last_words, words)
+
+        full
+    } $ {
+        public
+    }
+
+    fill(change list: Bounded<u8, room>, text: [u8; ..64]) = none {
+        Bounded::clear(list)
+
+        Packet::put_all(list, text)
+    }
+
+    @function """
+    Empties the client. keep_alive is the time after which the broker takes a quiet client for
+    gone. The client sends something at least every half of it.
+    """
+    open(change client: Client<room, kept>, keep_alive: KeepAlive) = none {
+        Reader::clear(client.reader)
+        Bounded::clear(client.hello)
+        Outbox::clear(client.outbox)
+        Wishes::clear(client.wishes)
+        Receipts::clear(client.receipts)
+        Timer::begin(client.timer, 0)
+        client.timer.keep_alive = (keep_alive as u32) * 1000
+        client.stage = Closed
+        client.last_number = 0
+    } $ {
+        public
+    }
+
+    @function """
+    Greets the broker. Call it each time that the line is new. Gives false when the card has no
+    name, a wrong topic, something else than text, or no room in a packet.
+    """
+    begin(change client: Client<room, kept>, card: Card, now: Time::Moment) = bool {
+        seconds = wrap(client.timer.keep_alive / 1000, u16)
+        client.stage = Closed
+
+        when Greeting::write(client.hello, card, seconds) {
+            true -> none
+            false -> ret false
+        }
+
+        Reader::clear(client.reader)
+        Receipts::clear(client.receipts)
+        Outbox::send_all_again(client.outbox)
+        Timer::begin(client.timer, now)
+        client.stage = Knocking
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether another message can be kept until the server has it.
+    """
+    has_room(client: Client<room, kept>) = bool {
+        Outbox::has_room(client.outbox)
+    } $ {
+        public
+    }
+
+    @function """
+    How many packets the broker has not confirmed yet, or that have not gone out.
+    """
+    count_waiting(client: Client<room, kept>) = usize {
+        when client.wishes.place {
+            Free -> Outbox::count_packets(client.outbox)
+            _ -> Outbox::count_packets(client.outbox) +| 1
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends a message to everybody who has subscribed to its topic. The broker keeps the last message
+    that is_kept_there for those who come later.
+    """
+    publish(
+        change client: Client<room, kept>,
+        topic: [u8; ..256],
+        message: [u8; ..16_000],
+        quality: Quality,
+        is_kept_there: bool,
+    ) = Outcome {
+        when Topic::is_for_message(topic) {
+            true -> none
+            false -> ret BadTopic
+        }
+
+        when Packet::fits(room, Publishing::count_bytes(topic, message, find_code(quality))) {
+            true -> none
+            false -> ret TooLong
+        }
+
+        place = when Outbox::free_place(client.outbox) {
+            Some(place) -> place
+            Nothing -> ret Full
+        }
+
+        number: u16 = when quality {
+            AtMostOnce -> 0
+            AtLeastOnce -> take_number(client)
+        }
+
+        Publishing::write(client.outbox.slots[place].bytes, topic, message, number, is_kept_there)
+
+        Outbox::hold(client.outbox, place, number)
+
+        Kept
+    } $ {
+        public
+    }
+
+    @function """
+    The number that stands for a quality in a packet.
+    """
+    find_code(quality: Quality) = u8 {
+        when quality {
+            AtMostOnce -> 0
+            AtLeastOnce -> 1
+        }
+    }
+
+    @function """
+    Takes the number for the next packet, which is never 0 and never one that still waits for an
+    answer (MQTT 3.1.1, 2.3.1).
+    """
+    take_number(change client: Client<room, kept>) = u16 {
+        for _ in 0..(kept + 1) {
+            client.last_number = when client.last_number {
+                0xFFFF -> 1
+                number -> number + 1
+            }
+
+            is_wish = client.wishes.place == Sent and client.wishes.number == client.last_number
+
+            when is_wish or Outbox::has_number(client.outbox, client.last_number) {
+                true -> none
+                false -> ret client.last_number
+            }
+        }
+
+        client.last_number
+    } $ {
+        public
+    }
+
+    @function """
+    Asks for all messages to a topic, where + stands for one part between two slashes and # for all
+    that follows. The client keeps its wishes. Full means that all of them don't fit in a packet.
+    """
+    subscribe(change client: Client<room, kept>, topic: [u8; ..256], quality: Quality) = Outcome {
+        when (Topic::is_for_wish(topic), Packet::fits(room, Wishes::count_bytes_with(topic))) {
+            (false, _) -> ret BadTopic
+            (true, false) -> ret TooLong
+            (true, true) -> none
+        }
+
+        when Wishes::add(client.wishes, topic, find_code(quality)) {
+            true -> Kept
+            false -> Full
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes one byte from the line and says what it brought. The client confirms a message that comes,
+    unless the program calls put_back. After Broken and Refused the line is of no use.
+    """
+    receive(change client: Client<room, kept>, byte: untrusted u8, now: Time::Moment) = News {
+        when client.stage {
+            Closed -> ret NoNews
+            _ -> none
+        }
+
+        Timer::note_heard(client.timer, now)
+
+        news = when Reader::receive(client.reader, validate(byte)) {
+            Going -> ret NoNews
+            Broken -> Broken
+            Complete -> Receiving::take_packet(client)
+        }
+
+        when news {
+            Broken -> client.stage = Closed
+            Refused(_) -> client.stage = Closed
+            _ -> none
+        }
+
+        news
+    } $ {
+        public
+    }
+
+    @function """
+    Leaves the message that came last without an answer, and takes no other one on this line, so
+    their order stays. A message that was sent AtMostOnce does not come again.
+    """
+    put_back(change client: Client<room, kept>) = none {
+        when Reader::find_quality(client.reader.first) {
+            0 -> none
+            _ -> Receipts::put_back(client.receipts, client.reader.number)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the next packet that is due to a line, when that has room free bytes. Gives true when it
+    added one. Call it until it gives false, and at least once a second.
+    """
+    transmit(
+        change client: Client<room, kept>,
+        now: Time::Moment,
+        change line: Bounded<u8, space>,
+    ) = bool {
+        when space -| length(line) >= room and Transmitting::write_next(client, now, line) {
+            true -> none
+            false -> ret false
+        }
+
+        Timer::note_sent(client.timer, now)
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the server has let the client in.
+    """
+    is_open(client: Client<room, kept>) = bool {
+        client.stage == Open
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the client needs a new line and another begin: it never began, the broker is gone
+    or has refused it, or a message has to come again and all others are confirmed.
+    """
+    is_lost(client: Client<room, kept>, now: Time::Moment) = bool {
+        is_told = client.receipts.is_closed and length(client.receipts.numbers) == 0
+
+        when client.stage {
+            Closed -> true
+            Knocking -> Timer::is_greeting_lost(client.timer, now)
+            Open -> {
+                wants_again = is_told and Outbox::is_half_free(client.outbox)
+
+                wants_again or Timer::is_ping_lost(client.timer, now)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says goodbye, so the broker does not send the last words. The line needs two free bytes. Send
+    it, and close it.
+    """
+    leave(change client: Client<room, kept>, change line: Bounded<u8, space>) = none {
+        when client.stage {
+            Open -> Transmitting::say_goodbye(line)
+            _ -> none
+        }
+
+        client.stage = Closed
+    } $ {
+        public
+    }
+}

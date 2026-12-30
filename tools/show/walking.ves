@@ -1,0 +1,330 @@
+module Show::Walking {
+    use Kept::Table
+    use Show::Branching
+    use Show::Describe
+    use Show::Facts
+    use Show::Lines
+    use Show::Names
+    use Show::Parts
+    use Show::SourceText
+    use Source::Tree
+    use Work
+
+    type Form: choice -> u8 {
+        Declare
+        Assign
+        Bind
+        Drop
+        Return
+        Gives
+        Total
+        Named
+        Plain
+    } $ {
+        public
+    }
+
+    type Tail: record {
+        form: Form
+        node: u32
+        word: u32
+        type_node: u32
+    } $ {
+        public
+    }
+
+    plain: Tail = Tail { form = Plain, node = 0, word = 0, type_node = 0 } $ {
+        public
+    }
+
+    returns: Tail = Tail { form = Return, node = 0, word = 0, type_node = 0 } $ {
+        public
+    }
+
+    body(change work: Work::Tables, node: u32, depth: u32, tail: Tail) = none {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            BlockNode -> for index in 0..(item.count - 1) {
+                last: Tail = when index +| 1 == item.count {
+                    true -> tail
+                    false -> plain
+                }
+
+                statement(work, Tree::child(work.tree, item, index as u32), depth, last)
+            }
+            _ -> statement(work, node, depth, tail)
+        }
+    } $ {
+        public
+        depth 256
+    }
+
+    statement(change work: Work::Tables, node: u32, depth: u32, tail: Tail) = none {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            LocalNode -> value(
+                work,
+                item.second,
+                depth,
+                Tail { form = Declare, node = node, word = item.word, type_node = item.first },
+                node,
+            )
+            AssignNode -> {
+                Parts::write(work, item.first, depth)
+                value(work, item.second, depth, assigned(work, node, item.first), node)
+            }
+            BindNode -> {
+                given = Tail { form = Bind, node = item.first, word = 0, type_node = 0 }
+                value(work, item.second, depth, given, node)
+            }
+            DropNode -> {
+                given = Tail { form = Drop, node = 0, word = 0, type_node = 0 }
+                value(work, item.first, depth, given, node)
+            }
+            RetNode -> when item.first {
+                0 -> write_word(work, node, depth)
+                _ -> value(work, item.first, depth, returns, node)
+            }
+            _ -> value(work, node, depth, tail, node)
+        }
+
+        Facts::consume(work, node)
+    } $ {
+        public
+        depth 256
+    }
+
+    assigned(work: Work::Tables, statement: u32, place: u32) = Tail {
+        item = work.tree.nodes[place]
+
+        when declares(work, statement, place) {
+            true -> Tail { form = Declare, node = statement, word = item.word, type_node = 0 }
+            false -> Tail { form = Assign, node = place, word = 0, type_node = 0 }
+        }
+    }
+
+    declares(work: Work::Tables, statement: u32, place: u32) = bool {
+        item = work.tree.nodes[place]
+
+        when item.kind {
+            NameNode -> when Names::find(work, item.word) {
+                Some(_) -> false
+                Nothing -> not work.showing.reads_notes or Describe::noted(work, statement)
+            }
+            _ -> false
+        }
+    }
+
+    write_word(change work: Work::Tables, node: u32, depth: u32) = none {
+        mark = Lines::start(work)
+        Lines::indent(work, depth, false)
+        item = work.tree.nodes[node]
+        Lines::add_source(work, item.token, item.last)
+        Lines::finish(work, mark, node)
+    }
+
+    value(change work: Work::Tables, node: u32, depth: u32, into: Tail, at: u32) = none {
+        plainly = Facts::ungrouped(work, node)
+        item = work.tree.nodes[plainly]
+
+        when item.kind {
+            WhenNode -> Branching::choose(work, plainly, depth, into)
+            ForNode -> Branching::repeat(work, plainly, depth, into)
+            BlockNode -> body(work, plainly, depth, into)
+            AsmNode -> write_word(work, plainly, depth)
+            _ -> {
+                inner(work, plainly, depth)
+                Parts::write(work, plainly, depth)
+                write_line(work, plainly, depth, into, at)
+            }
+        }
+    } $ {
+        public
+        depth 256
+    }
+
+    inner(change work: Work::Tables, node: u32, depth: u32) = none {
+        count = length(work.showing.blocks)
+
+        for step in 1..count {
+            block = work.showing.blocks[count - step]
+
+            when is_outermost(work, block, node) {
+                true -> {
+                    made = Names::make(work, block, Names::choice_of_row)
+                    given = Tail { form = Named, node = block, word = made.number, type_node = 0 }
+                    value(work, block, depth, given, block)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+        depth 256
+    }
+
+    is_outermost(work: Work::Tables, block: u32, node: u32) = bool {
+        when block != node and Facts::inside(work, block, node) {
+            true -> not any(
+                work.showing.blocks,
+                (other) -> (other != block and other != node and
+                    Facts::inside(work, block, other) and Facts::inside(work, other, node)),
+            )
+            false -> false
+        }
+    }
+
+    write_line(change work: Work::Tables, node: u32, depth: u32, into: Tail, at: u32) = none {
+        info: Table::Info = when into.form {
+            Declare -> declared_info(work, at, node)
+            _ -> Describe::of_node(work, node)
+        }
+
+        mark = Lines::start(work)
+        Lines::indent(work, depth, false)
+
+        when into.form {
+            Declare -> {
+                Lines::add_word(work, into.word)
+                Describe::after_colon(work, info, into.type_node)
+                Lines::add(work, " = ")
+                SourceText::write(work, node)
+                keep(work, into.word, node, into.type_node, info)
+            }
+            Assign -> write_assign(work, node, into, info)
+            Bind -> {
+                SourceText::write(work, into.node)
+                Lines::add(work, " = ")
+                SourceText::write(work, node)
+            }
+            Drop -> {
+                Lines::add(work, "_ = ")
+                SourceText::write(work, node)
+            }
+            Return -> {
+                Lines::add(work, "ret ")
+                SourceText::write(work, node)
+                Describe::after_colon(work, info, work.showing.result_node)
+            }
+            Gives -> {
+                Lines::add(work, "gives ")
+                SourceText::write(work, node)
+                Describe::after_colon(work, info, into.type_node)
+            }
+            Total -> {
+                write_version(work, into.word)
+                Describe::after_colon(work, info, into.type_node)
+                Lines::add(work, " = ")
+                SourceText::write(work, node)
+            }
+            Named -> {
+                Names::write(
+                    work,
+                    Table::Made { node = 0, base = Names::choice_of_row, number = into.word },
+                )
+
+                Describe::after_colon(work, info, 0)
+                Lines::add(work, " = ")
+                SourceText::write(work, node)
+            }
+            Plain -> SourceText::write(work, node)
+        }
+
+        Lines::finish(work, mark, at)
+    }
+
+    declared_info(work: Work::Tables, statement: u32, node: u32) = Table::Info {
+        when Describe::noted(work, statement) {
+            true -> Describe::of_note(work, statement)
+            false -> Describe::of_node(work, node)
+        }
+    }
+
+    is_literal(work: Work::Tables, node: u32) = bool {
+        when work.tree.nodes[Facts::ungrouped(work, node)].kind {
+            NumberNode -> true
+            BoolNode -> true
+            DecimalNode -> true
+            _ -> false
+        }
+    }
+
+    is_local(work: Work::Tables, node: u32) = bool {
+        place = work.tree.nodes[node]
+
+        when place.kind {
+            NameNode -> when Names::find(work, place.word) {
+                Some(_) -> true
+                Nothing -> false
+            }
+            _ -> false
+        }
+    }
+
+    write_assign(change work: Work::Tables, node: u32, into: Tail, info: Table::Info) = none {
+        place = work.tree.nodes[into.node]
+
+        when is_local(work, into.node) {
+            true -> {
+                type_node = when Names::find(work, place.word) {
+                    Some(index) -> work.showing.names[index].type_node
+                    Nothing -> 0
+                }
+
+                write_version(work, place.word)
+                Describe::after_colon(work, info, type_node)
+                Lines::add(work, " = ")
+                SourceText::write(work, node)
+                keep(work, place.word, node, type_node, info)
+            }
+            false -> {
+                SourceText::write(work, into.node)
+                Lines::add(work, " = ")
+                SourceText::write(work, node)
+
+                when is_literal(work, node) {
+                    true -> none
+                    false -> Describe::after_colon(work, info, 0)
+                }
+            }
+        }
+    }
+
+    write_version(change work: Work::Tables, word: u32) = none {
+        Lines::add_word(work, word)
+        version = Names::next_version(work, word)
+
+        when version {
+            0..1 -> none
+            _ -> {
+                Lines::add(work, ".")
+                Lines::add_number(work, version)
+            }
+        }
+    } $ {
+        public
+    }
+
+    keep(
+        change work: Work::Tables,
+        word: u32,
+        node: u32,
+        type_node: u32,
+        info: Table::Info,
+    ) = none {
+        Names::keep(
+            work,
+            Table::Name {
+                word = word,
+                value = Facts::main_of(work, Facts::ungrouped(work, node)),
+                type_node = type_node,
+                info = info,
+                versions = 1,
+            },
+        )
+    } $ {
+        public
+    }
+}

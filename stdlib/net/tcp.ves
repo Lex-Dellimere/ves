@@ -1,0 +1,377 @@
+@module """
+TCP: a stream of bytes to a port of another computer, in order and without gaps, after RFC 9293.
+"""
+module Net::TCP {
+    use Net::IP
+    use Net::IP::Header
+    use Net::IP::Trouble
+    use Net::TCP::Hearing
+    use Net::TCP::Incoming
+    use Net::TCP::Outgoing
+    use Net::TCP::Path
+    use Net::TCP::Refusal
+    use Net::TCP::Ring
+    use Net::TCP::Segment
+    use Net::TCP::Sending
+    use Net::TCP::Wishes
+    use Time
+
+    @type """
+    Joining and Answering wait for the other end to agree. Open carries bytes, also when one end
+    sends no more. Resting only answers for a while, and Cutting tells the other end of the end.
+    """
+    type Stage: choice -> u8 {
+        Closed
+        Listening
+        Joining
+        Answering
+        Open
+        Resting
+        Cutting
+    } $ {
+        public
+    }
+
+    @type """
+    The bytes that a stream keeps in each direction.
+    """
+    type Room: usize ? 64..65_535 $ {
+        public
+    }
+
+    @type """
+    heard_at is when the other end said something last while the stream waits for its end, or when
+    the stream began to rest.
+    """
+    type Stream<room: Room>: record {
+        stage: Stage
+        address: IP::Address
+        port: u16
+        own_port: u16
+        outgoing: Outgoing::Outgoing<room>
+        incoming: Incoming::Incoming<room>
+        was_ended_first: bool
+        opened_at: Time::Moment
+        heard_at: Time::Moment
+    } $ {
+        public
+    }
+
+    @type """
+    Wishes to open a stream that came while all streams of their port were busy.
+    """
+    type Backlog<count: usize>: record {
+        wishes: Bounded<Wishes::Wish, count>
+    } $ {
+        public
+    }
+
+    @doc """
+    How long a stream answers after its end.
+    """
+    rest: Time::Span = 10_000
+
+    @doc """
+    How long a stream that has sent its end waits for a word of the other side.
+    """
+    long_rest: Time::Span = 60_000
+
+    @function """
+    Makes a stream that is closed. Call it once before anything else here.
+    """
+    clear(change stream: Stream<room>) = none {
+        begin(stream, 0, 0)
+        stream.stage = Closed
+    } $ {
+        public
+    }
+
+    begin(change stream: Stream<room>, start: u32, now: Time::Moment) = none {
+        Outgoing::begin(stream.outgoing, start, now)
+        Incoming::begin(stream.incoming, 0)
+        stream.address = [0, 0, 0, 0]
+        stream.port = 0
+        stream.was_ended_first = false
+        stream.opened_at = now
+        stream.heard_at = now
+    }
+
+    @function """
+    Begins to open a stream. own_port is one that no other stream here has. start is the number of
+    the first byte: take a random one each time, so nobody can guess it (RFC 6528).
+    """
+    open(
+        change stream: Stream<room>,
+        address: IP::Address,
+        port: u16,
+        own_port: u16,
+        start: u32,
+        now: Time::Moment,
+    ) = none {
+        begin(stream, start, now)
+        stream.address = address
+        stream.port = port
+        stream.own_port = own_port
+        stream.stage = Joining
+    } $ {
+        public
+    }
+
+    @function """
+    Waits for somebody who opens a stream to own_port. start is as for open.
+    """
+    listen(change stream: Stream<room>, own_port: u16, start: u32, now: Time::Moment) = none {
+        begin(stream, start, now)
+        stream.own_port = own_port
+        stream.stage = Listening
+    } $ {
+        public
+    }
+
+    @function """
+    Says that no more bytes follow. Those that were written still go out, and bytes still come in
+    until the other end ends as well or says nothing for a minute.
+    """
+    close(change stream: Stream<room>) = none {
+        when stream.stage {
+            Listening -> stream.stage = Closed
+            Joining -> stream.stage = Closed
+            Closed -> none
+            Resting -> none
+            _ -> stream.outgoing.wants_end = true
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a stream at once. Bytes that are on their way are lost, and the other end is told.
+    """
+    cut(change stream: Stream<room>) = none {
+        when stream.stage {
+            Open -> stream.stage = Cutting
+            Answering -> stream.stage = Cutting
+            Cutting -> none
+            _ -> stream.stage = Closed
+        }
+
+        Ring::empty(stream.outgoing.ring)
+
+        Ring::empty(stream.incoming.ring)
+    } $ {
+        public
+    }
+
+    @function """
+    How long ago a stream was opened, as long as it is open, and 0 otherwise.
+    """
+    measure_open_time(stream: Stream<room>, now: Time::Moment) = Time::Span {
+        when stream.stage {
+            Open -> clamp(Time::count_passed(stream.opened_at, now), Time::Span)
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a stream can be used for a new one. The other end of one that rests has all bytes.
+    """
+    is_idle(stream: Stream<room>) = bool {
+        when stream.stage {
+            Closed -> true
+            Resting -> true
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the other end sends nothing more and all of its bytes were read.
+    """
+    has_ended(stream: Stream<room>) = bool {
+        (is_idle(stream) or stream.incoming.has_ended) and stream.incoming.ring.count == 0
+    } $ {
+        public
+    }
+
+    @function """
+    How many bytes write takes at this moment.
+    """
+    count_free_bytes(stream: Stream<room>) = usize {
+        when stream.stage == Open and not stream.outgoing.wants_end {
+            true -> room -| stream.outgoing.ring.count
+            false -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the other end has all that was written before.
+    """
+    is_free(stream: Stream<room>) = bool {
+        stream.stage == Open and stream.outgoing.ring.count == 0
+    } $ {
+        public
+    }
+
+    @function """
+    Keeps bytes until the other end has them. Gives false, and keeps nothing, when there is no room
+    for all of them.
+    """
+    write(change stream: Stream<room>, bytes: [u8; ..65_535]) = bool {
+        when length(bytes) <= count_free_bytes(stream) {
+            true -> none
+            false -> ret false
+        }
+
+        each(bytes, (byte) -> Ring::add(stream.outgoing.ring, byte))
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Adds the bytes that have come to a list, as far as it has room, and gives their count.
+    """
+    read(change stream: Stream<room>, change list: Bounded<u8, size>) = usize {
+        Incoming::read(stream.incoming, list, stream.outgoing.part)
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a segment. Gives false when it is for another stream, or nobody listens at its port. When
+    no stream of the program takes a segment, refuse says so to the sender.
+    """
+    receive(
+        change stream: Stream<room>,
+        packet: [u8; ..1500],
+        part: Header::Part,
+        now: Time::Moment,
+    ) = bool {
+        when Trouble::read(packet, part) {
+            Some(trouble) -> ret Path::hear_too_long(stream, trouble)
+            Nothing -> none
+        }
+
+        segment = when Segment::read(packet, part) {
+            Some(segment) -> segment
+            Nothing -> ret false
+        }
+
+        is_here = segment.to_port == stream.own_port
+        is_from_other = part.from == stream.address and segment.from_port == stream.port
+
+        when (stream.stage, is_here, is_from_other) {
+            (Closed, _, _) -> false
+            (Listening, true, _) -> Hearing::greet(stream, segment, part.from, now)
+            (Joining, true, true) -> Hearing::hear_welcome(stream, segment, now)
+            (Cutting, true, true) -> true
+            (Answering, true, true) -> Hearing::hear(stream, packet, segment, now)
+            (Open, true, true) -> Hearing::hear(stream, packet, segment, now)
+            (Resting, true, true) -> Hearing::hear(stream, packet, segment, now)
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Says how far a stream is, and closes one that has rested or waited for long enough.
+    """
+    update_stage(change stream: Stream<room>, now: Time::Moment) = Stage {
+        stream.opened_at = Time::make_aged(stream.opened_at, now)
+
+        is_over = when stream.stage {
+            Resting -> Time::is_over(stream.heard_at, now, rest)
+            Open -> stream.outgoing.is_end_known and Time::is_over(stream.heard_at, now, long_rest)
+            _ -> false
+        }
+
+        when is_over {
+            true -> stream.stage = Closed
+            false -> none
+        }
+
+        stream.stage
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a packet with the next segment that is due, and gives true when there is one. The packet
+    needs room for 44 bytes. Call it until it gives false, at least every 100 ms.
+    """
+    transmit(
+        change stream: Stream<room>,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, size>,
+    ) = bool {
+        _ = update_stage(stream, now)
+
+        Sending::send_next(stream, host, now, packet)
+    } $ {
+        public
+    }
+
+    @function """
+    The port that a segment is for, or 0 when it is damaged.
+    """
+    read_port(packet: [u8; ..1500], part: Header::Part) = u16 {
+        when Segment::read(packet, part) {
+            Some(segment) -> segment.to_port
+            Nothing -> 0
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a packet that tells the sender of a segment that nobody here knows its stream. Gives false
+    when nothing has to be said, or the packet has no room for 40 bytes.
+    """
+    refuse(
+        change host: IP::Host,
+        packet: [u8; ..1500],
+        part: Header::Part,
+        change answer: Bounded<u8, size>,
+    ) = bool {
+        Refusal::write(host, packet, part, answer)
+    } $ {
+        public
+    }
+
+    @function """
+    Keeps a segment that no stream has taken, when it is a wish for this port, and gives false
+    otherwise. Without room the wish is left out, and its sender asks again by itself.
+    """
+    keep_wish(
+        change backlog: Backlog<count>,
+        packet: [u8; ..1500],
+        part: Header::Part,
+        port: u16,
+        now: Time::Moment,
+    ) = bool {
+        Wishes::keep_wish(backlog, packet, part, port, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Lets a stream that listens take the wish that has waited longest. Call it right after listen.
+    """
+    take_wish(
+        change backlog: Backlog<count>,
+        change stream: Stream<room>,
+        now: Time::Moment,
+    ) = none {
+        Wishes::take_wish(backlog, stream, now)
+    } $ {
+        public
+    }
+}

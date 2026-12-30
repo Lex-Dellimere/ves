@@ -1,0 +1,223 @@
+@module """
+Lets a rocket go on after its computer has started again in the air, as a weak battery or the
+watchdog can bring about.
+"""
+module Rocket::Restart {
+    use Journal::Sum
+    use Rocket
+    use Rocket::Charges
+    use Rocket::Climb
+    use Rocket::Pressing
+    use Sensor::Air
+    use Time
+
+    @type """
+    Plain numbers, since memory holds any bits after the power was off. turn is 0 on a page without
+    a flight. ground is in hundredths of a pascal, or 0 for a barometer that never spoke, and
+    greatest is a height in centimetres.
+    """
+    type Page: record {
+        turn: u32
+        stage: u32
+        age: u32
+        ground: u32
+        greatest: u32
+        first: u32
+        second: u32
+        since_first: u32
+        sum: u32
+    } $ {
+        public
+    }
+
+    @type """
+    Put it in a region named noinit. note writes the older page, so a restart in the middle of that
+    leaves the other one whole.
+    """
+    type Pages: record {
+        pages: [Page; 2]
+    } $ {
+        public
+    }
+
+    @doc """
+    A page on which nothing is written.
+    """
+    blank: Page = Page {
+        turn = 0,
+        stage = 0,
+        age = 0,
+        ground = 0,
+        greatest = 0,
+        first = 0,
+        second = 0,
+        since_first = 0,
+        sum = 0,
+    } $ {
+        public
+    }
+
+    type Side: usize ? 0..1
+
+    @doc """
+    The barometer needs less than this after a start. Until then the second charge waits.
+    """
+    longest_waking: u32 = 1000
+
+    @function """
+    Call it after each step. A rocket that does not fly leaves nothing behind.
+    """
+    note(change pages: Pages, rocket: Rocket::Rocket, now: Time::Moment) = none {
+        stage: u32 = when rocket.stage {
+            OnPad -> 0
+            Boosting -> 1
+            Coasting -> 1
+            FallingFast -> 2
+            FallingSlowly -> 3
+            Landed -> 0
+        }
+
+        when stage >= 1 and rocket.is_confirmed {
+            true -> write(pages, rocket, stage, now)
+            false -> forget(pages)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Call it once at the start, before the first step. Gives true when the rocket flies. With the
+    switch off somebody stands beside it, and it forgets the flight.
+    """
+    go_on(
+        change pages: Pages,
+        change rocket: Rocket::Rocket,
+        is_on: bool,
+        now: Time::Moment,
+    ) = bool {
+        when is_on {
+            true -> none
+            false -> {
+                forget(pages)
+
+                ret false
+            }
+        }
+
+        when find_newest(pages) {
+            Some(side) -> {
+                take_up(rocket, pages.pages[side], now)
+
+                true
+            }
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    forget(change pages: Pages) = none {
+        pages.pages[0].turn = 0
+        pages.pages[1].turn = 0
+    }
+
+    write(change pages: Pages, rocket: Rocket::Rocket, stage: u32, now: Time::Moment) = none {
+        var side: Side = 0
+        var turn: u32 = 1
+
+        when find_newest(pages) {
+            Some(newest) -> {
+                side = 1 - newest
+                turn = max([pages.pages[newest].turn +% 1, 1])
+            }
+            Nothing -> none
+        }
+
+        past = Charges::note_past(rocket.charges, now)
+
+        ground: f32 = when rocket.pressing.ground {
+            Some(ground) -> ground
+            Nothing -> 0.0
+        }
+
+        var page: Page = Page {
+            turn = turn,
+            stage = stage,
+            age = Time::count_passed(rocket.launched_at, now),
+            ground = clamp(ground * 100.0, u32),
+            greatest = clamp(rocket.greatest_height * 100.0, u32),
+            first = past.first,
+            second = past.second,
+            since_first = past.since_first,
+            sum = 0,
+        }
+
+        page.sum = find_sum(page)
+        pages.pages[side] = page
+    }
+
+    find_sum(page: Page) = u32 {
+        words = [
+            page.turn,
+            page.stage,
+            page.age,
+            page.ground,
+            page.greatest,
+            page.first,
+            page.second,
+            page.since_first,
+        ]
+
+        Sum::finish(reduce(words, Sum::first, (sum, word) -> Sum::add(sum, word)))
+    }
+
+    is_whole(page: Page) = bool -> page.turn != 0 and page.sum == find_sum(page)
+
+    find_newest(pages: Pages) = Maybe<Side> {
+        [one, other] = pages.pages
+
+        when (is_whole(one), is_whole(other)) {
+            (false, false) -> Nothing
+            (true, false) -> Some(0)
+            (false, true) -> Some(1)
+            (true, true) -> when one.turn -% other.turn < 0x8000_0000 {
+                true -> Some(0)
+                false -> Some(1)
+            }
+        }
+    }
+
+    @function """
+    The push sensor can't learn its rest in the air, so the barometer and the clock go on alone.
+    """
+    take_up(change rocket: Rocket::Rocket, page: Page, now: Time::Moment) = none {
+        rocket.stage = when page.stage {
+            1 -> Coasting
+            2 -> FallingFast
+            _ -> FallingSlowly
+        }
+
+        rocket.reason = Nothing
+        rocket.is_confirmed = true
+        rocket.launched_at = now -% page.age
+        rocket.greatest_height = clamp((page.greatest as f32) / 100.0, Climb::Height)
+        rocket.pressing = Pressing::make_pressing(find_ground(page.ground))
+        rocket.resting_since = now
+
+        rocket.charges = Charges::take_up(
+            Charges::Past {
+                first = page.first,
+                second = page.second,
+                since_first = min([page.since_first, longest_waking]),
+            },
+            now,
+        )
+    }
+
+    find_ground(hundredths: u32) = Maybe<Air::Pressure> {
+        when hundredths {
+            0 -> Nothing
+            _ -> Some(clamp((hundredths as f32) / 100.0, Air::Pressure))
+        }
+    }
+}

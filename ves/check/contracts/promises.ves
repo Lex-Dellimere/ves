@@ -1,0 +1,461 @@
+module Check::Contracts::Promises {
+    use Check::Choices::BrokenRows
+    use Check::Contracts::Causes
+    use Check::Evaluation::Destinations
+    use Check::Evaluation::Expressions
+    use Check::Typing::Fitting
+    use Check::Calling::Functions
+    use Check::Typing::Generics
+    use Check::Evaluation::Operators
+    use Check::Looping::Places
+    use Check::Contracts::Rules
+    use Check::Naming::Scope
+    use Check::Evaluation::Statements
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::CodeLines
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use IR::Builder
+    use Project::Settings
+    use Prove::Facts
+    use Prove::Questions
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    inspect(change work: Work::Tables, item: Tree::Node) = none {
+        rule = Tree::child(work.tree, item, Tree::function_rule)
+        promise = Tree::child(work.tree, item, Tree::function_promise)
+
+        when rule != 0 and Statements::mentions(work, rule, Words::word_result) {
+            true -> Report::simple(
+                work,
+                415,
+                rule,
+                "a rule holds before the call, so it can't name result, which a promise does",
+            )
+            false -> none
+        }
+
+        when promise {
+            0 -> ret
+            _ -> none
+        }
+
+        names_result = Statements::mentions(work, promise, Words::word_result)
+
+        when names_result or is_range(work, promise) {
+            true -> none
+            false -> Report::simple(
+                work,
+                416,
+                promise,
+                "a promise is about the result, so it names result or gives a range",
+            )
+        }
+    } $ {
+        public
+    }
+
+    is_range(work: Work::Tables, node: u32) = bool {
+        item = work.tree.nodes[node]
+
+        item.kind == BinaryNode and item.word == Words::mark_range
+    }
+
+    type Entry: record {
+        word: u32
+        kind: u32
+        term: Terms::Term
+    } $ {
+        public
+    }
+
+    note_entries(change work: Work::Tables, index: u32, item: Tree::Node) = none {
+        promise = Tree::child(work.tree, item, Tree::function_promise)
+        work.making.entries = length(work.entries)
+
+        when promise {
+            0 -> ret
+            _ -> none
+        }
+
+        held = work.signatures.list[index]
+
+        for number in 0..(held.count - 1) {
+            node = Functions::parameter_node(work, item, number)
+            parameter = work.tree.nodes[node]
+            local = Scope::find(work, parameter.word)
+            term = Scope::term_of(work, local)
+            is_named = Statements::mentions(work, promise, parameter.word)
+
+            kept = when (term.form == PlaceTerm and parameter.value != Tree::mode_plain and
+                is_named) {
+                true -> value_at_call(work, node, parameter, term)
+                false -> term
+            }
+
+            Bounded::append(
+                work.entries,
+                Entry {
+                    word = parameter.word,
+                    kind = Functions::parameter_kind(work, index, number),
+                    term = kept,
+                },
+            )
+        }
+    } $ {
+        public
+    }
+
+    know_fields(change work: Work::Tables, place: Terms::Term, given: Terms::Term) = none {
+        entry = work.types.list[given.kind]
+
+        when entry.form {
+            RecordForm -> none
+            _ -> ret
+        }
+
+        for index in 0..(entry.member_count - 1) {
+            member = Types::member(work.types, given.kind, index)
+            is_named = Statements::mentions(work, work.making.promise, member.word)
+
+            when is_named and work.types.list[member.kind].scalar {
+                true -> {
+                    value = Places::load(work, Places::part(given, member.kind, member.offset))
+                    room = Places::part(place, member.kind, member.offset)
+                    Places::remember(work, room, value)
+                }
+                false -> none
+            }
+        }
+    }
+
+    value_at_call(
+        change work: Work::Tables,
+        node: u32,
+        parameter: Tree::Node,
+        term: Terms::Term,
+    ) = Terms::Term {
+        entry = work.types.list[term.kind]
+
+        when entry.scalar {
+            true -> {
+                value = Places::load(work, term)
+
+                ret Terms::value_of(term.kind, value)
+            }
+            false -> none
+        }
+
+        when parameter.value == Tree::mode_copy and not entry.linear {
+            true -> {
+                place = Places::new_place(work, term.kind)
+                Places::copy_into(work, place, term, entry.size)
+                know_fields(work, place, term)
+
+                ret place
+            }
+            false -> none
+        }
+
+        Report::start(work, 416, node)
+        Report::add(work, "a promise speaks of values as they are at the call, and ")
+        Report::word(work, parameter.word)
+        Report::add(work, " changes after it")
+        Report::end_title(work)
+        Helps::say(work, "the function can give the new value back, and promise something of it")
+        Report::finish(work)
+
+        term
+    }
+
+    keep(change work: Work::Tables, given: Terms::Term) = none {
+        promise = work.making.promise
+
+        result = when work.making.has_place {
+            true -> work.making.result_place
+            false -> given
+        }
+
+        when promise {
+            0 -> ret
+            _ -> none
+        }
+
+        held = Rules::enter(work, work.scope.module_number)
+
+        for index in work.making.entries..(length(work.entries) - 1) {
+            entry = work.entries[index]
+            Rules::name_term(work, entry.word, entry.kind, entry.term)
+        }
+
+        Rules::name_term(work, Words::word_result, work.making.result_kind, result)
+        (first, second) = conditions(work, promise, result)
+        Rules::leave(work, held)
+        prove(work, promise, first)
+        prove(work, promise, second)
+    } $ {
+        public
+    }
+
+    conditions(change work: Work::Tables, promise: u32, result: Terms::Term) = (u32, u32) {
+        when is_range(work, promise) {
+            true -> none
+            false -> {
+                condition = Expressions::fitted(work, promise, Types::truth)
+
+                ret (condition_of(work, condition), 0)
+            }
+        }
+
+        item = work.tree.nodes[promise]
+        low = Expressions::value(work, item.first, result.kind)
+        high = Expressions::value(work, item.second, result.kind)
+        good = low.form == ValueTerm and high.form == ValueTerm and result.form == ValueTerm
+
+        when good {
+            true -> none
+            false -> {
+                when low.form == BrokenTerm or high.form == BrokenTerm {
+                    true -> none
+                    false -> Report::simple(work, 510, promise, "a range is of a number")
+                }
+
+                ret (0, 0)
+            }
+        }
+
+        above = Operators::compare(work, Words::mark_greater_equal, result.value, low.value)
+        below = Operators::compare(work, Words::mark_less_equal, result.value, high.value)
+
+        (above, below)
+    }
+
+    condition_of(change work: Work::Tables, condition: Terms::Term) = u32 {
+        when condition.form {
+            ValueTerm -> condition.value
+            _ -> 0
+        }
+    }
+
+    help_unpromised(change work: Work::Tables, promise: u32) = none {
+        function = Destinations::parent_of(work, promise)
+        item = work.tree.nodes[function]
+        is_told = item.kind == FunctionItem and Report::is_own(work, function)
+
+        when is_told {
+            true -> none
+            false -> ret
+        }
+
+        rule = Tree::child(work.tree, item, Tree::function_rule)
+
+        last = when rule {
+            0 -> Tree::child(work.tree, item, Tree::function_result)
+            _ -> rule
+        }
+
+        Report::add(work, "help: ")
+        Report::word(work, item.word)
+        Report::add(work, " promises nothing")
+        Helps::next_line(work, 0)
+        CodeLines::add_before(work, function, last, 0)
+        CodeLines::add(work, last, 0)
+        Helps::close(work)
+    }
+
+    prove(change work: Work::Tables, promise: u32, condition: u32) = none {
+        when condition {
+            0 -> ret
+            _ -> none
+        }
+
+        when Questions::proves(work, condition, true) {
+            true -> {
+                Builder::proven(work, condition)
+
+                ret
+            }
+            false -> none
+        }
+
+        when Settings::needs(work.settings, ContractsLevel) {
+            true -> {
+                Report::start(work, 411, promise)
+                Report::add(work, "! ")
+                Report::source(work, promise)
+                Report::add(work, " is not proven for ")
+                Report::word(work, work.program.functions[work.building.function].word)
+                Report::end_title(work)
+                BrokenRows::add(work, condition)
+                Causes::add_condition(work, condition)
+
+                when compares_paths(work, condition) {
+                    true -> {
+                        Report::add(
+                            work,
+                            "After a loop or a when, a value can be anything that its ",
+                        )
+
+                        Report::add(work, "type allows.\n")
+
+                        Helps::say(
+                            work,
+                            "a type with a rule keeps what every row or round has in common",
+                        )
+                    }
+                    false -> help_unpromised(work, promise)
+                }
+
+                Report::finish(work)
+            }
+            false -> {
+                fails = Builder::opposite(work, condition)
+                Builder::fault_when(work, fails, 411)
+            }
+        }
+    }
+
+    compares_paths(work: Work::Tables, condition: u32) = bool {
+        held = work.program.operations[Builder::source_of(work, condition)]
+
+        when held.kind {
+            Compare -> {
+                left = work.program.operations[Builder::source_of(work, held.first)]
+                right = work.program.operations[Builder::source_of(work, held.second)]
+                left.kind == Merge or right.kind == Merge
+            }
+            _ -> false
+        }
+    }
+
+    note_arguments(change work: Work::Tables, index: u32, item: Tree::Node, mark: u32) = usize {
+        held = work.signatures.list[index]
+        first = length(work.promised)
+        promise = Tree::child(work.tree, item, Tree::function_promise)
+
+        when promise == 0 or held.is_foreign {
+            true -> ret first
+            false -> none
+        }
+
+        for number in 0..(held.count - 1) {
+            given = work.terms[mark + number]
+            entry = work.types.list[given.kind]
+            word = work.tree.nodes[Functions::parameter_node(work, item, number)].word
+            is_place = given.form == PlaceTerm or given.form == FieldTerm
+            is_read = is_place and entry.scalar and Statements::mentions(work, promise, word)
+
+            Bounded::append(
+                work.promised,
+                when is_read {
+                    true -> at_call(work, given)
+                    false -> given
+                },
+            )
+        }
+
+        first
+    } $ {
+        public
+    }
+
+    at_call(change work: Work::Tables, given: Terms::Term) = Terms::Term {
+        var term: Terms::Term = Terms::value_of(given.kind, Places::load(work, given))
+        term.scale = work.types.list[given.kind].scale
+        term.node = given.node
+
+        term
+    }
+
+    note_value(change work: Work::Tables, place: usize, kind: u32, argument: usize) = none {
+        entry = work.types.list[kind]
+
+        when place < length(work.promised) and entry.scalar and argument < length(work.arguments) {
+            true -> none
+            false -> ret
+        }
+
+        var term: Terms::Term = Terms::value_of(kind, work.arguments[argument])
+        term.scale = entry.scale
+        term.node = work.promised[place].node
+        work.promised[place] = term
+    } $ {
+        public
+    }
+
+    result_conditions(
+        change work: Work::Tables,
+        index: u32,
+        mark: usize,
+        result: Terms::Term,
+    ) = (u32, u32) {
+        held = work.signatures.list[index]
+        declaration = work.names.list[held.declaration]
+        item = work.tree.nodes[declaration.node]
+        promise = Tree::child(work.tree, item, Tree::function_promise)
+
+        when promise == 0 or held.is_foreign {
+            true -> ret (0, 0)
+            false -> none
+        }
+
+        names = Generics::open_names(work, index)
+        outside = Rules::enter(work, declaration.module_number)
+
+        for number in 0..(held.count - 1) {
+            parameter = work.tree.nodes[Functions::parameter_node(work, item, number)]
+            kind = Functions::parameter_kind(work, index, number)
+            given = work.promised[number +| mark]
+
+            when given.form {
+                FunctionTerm -> none
+                _ -> {
+                    term = Fitting::fit(work, given, kind, given.node)
+                    Rules::name_term(work, parameter.word, kind, term)
+                }
+            }
+        }
+
+        Rules::name_term(work, Words::word_result, result.kind, result)
+        (first, second) = conditions(work, promise, result)
+        Rules::leave(work, outside)
+        Bounded::shorten(work.bindings, names)
+
+        (first, second)
+    }
+
+    assume(change work: Work::Tables, index: u32, mark: usize, result: Terms::Term) = none {
+        (first, second) = result_conditions(work, index, mark, result)
+
+        when first {
+            0 -> none
+            _ -> Facts::assume(work, first, true)
+        }
+
+        when second {
+            0 -> none
+            _ -> Facts::assume(work, second, true)
+        }
+    } $ {
+        public
+    }
+
+    test(change work: Work::Tables, index: u32, mark: usize, result: Terms::Term) = none {
+        (first, second) = result_conditions(work, index, mark, result)
+        item = work.tree.nodes[work.names.list[work.signatures.list[index].declaration].node]
+        promise = Tree::child(work.tree, item, Tree::function_promise)
+
+        when promise {
+            0 -> none
+            _ -> {
+                prove(work, promise, first)
+                prove(work, promise, second)
+            }
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,339 @@
+module Translate::Writing::SignatureWriter {
+    use Translate::Writing::CallWriter
+    use Translate::Reading::CTypes
+    use Translate::Firmware::DeviceWriter
+    use Translate::Failing
+    use Translate::Writing::Lines
+    use Translate::Writing::LoopWriter
+    use Translate::Writing::Output
+    use Translate::Writing::PlaceWriter
+    use Translate::Writing::StatementWriter
+    use Translate::Store
+    use Translate::Writing::TypeWriter
+    use Translate::Study::Uses
+    use Translate::Study::Walking
+
+    most_calls: u32 = 64
+
+    needs(store: Store::Table, function: u32, module_number: u32) = bool {
+        when CallWriter::find_need(store, function, module_number) {
+            Some(_) -> true
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    write_state_name(change store: Store::Table, module_number: u32) = none {
+        PlaceWriter::write_state(store, module_number)
+    } $ {
+        public
+    }
+
+    write_state_parameter(change store: Store::Table, module_number: u32, changes: bool) = none {
+        when changes {
+            true -> Output::write(store, "change ")
+            false -> none
+        }
+
+        write_state_name(store, module_number)
+        Output::write(store, ": ")
+        TypeWriter::write_module(store, module_number)
+        Output::write(store, "State")
+    } $ {
+        public
+    }
+
+    write_parameter_type(change store: Store::Table, number: u32) = none {
+        symbol = store.symbols[number]
+        held = store.types[symbol.c_type]
+        item_kind = CTypes::kind_of(store, held.item)
+
+        is_nameless = (held.kind == PointerType and
+            (item_kind == VoidType or item_kind == UnknownType))
+
+        when (held.kind == PointerType, is_nameless, symbol.is_list) {
+            (_, true, _) -> Failing::fail(store, symbol.token, Failing::nameless_reason)
+            (false, false, _) -> TypeWriter::write_type(store, symbol.c_type, symbol.token)
+            (true, false, false) -> TypeWriter::write_type(store, held.item, symbol.token)
+            (true, false, true) -> {
+                Output::write(store, "[")
+                TypeWriter::write_type(store, held.item, symbol.token)
+                Output::write(store, "; ..")
+
+                Output::write_digits(
+                    store,
+                    when symbol.most {
+                        0 -> Uses::usual_length
+                        most -> most
+                    },
+                )
+
+                Output::write(store, "]")
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_parameter(change store: Store::Table, number: u32) = none {
+        symbol = store.symbols[number]
+        is_pointer = Walking::is_pointer(store, symbol.c_type)
+
+        when symbol.word {
+            0 -> Output::write(store, "_")
+            _ -> none
+        }
+
+        when (is_pointer, symbol.changes_target, symbol.writes > 0) {
+            (true, true, _) -> Output::write(store, "change ")
+            (false, _, true) -> Output::write(store, "copy ")
+            _ -> none
+        }
+
+        Output::write_word(store, symbol.name)
+        Output::write(store, ": ")
+        write_parameter_type(store, number)
+
+        when symbol.reason {
+            0 -> none
+            _ -> Failing::fail_as(store, symbol.reason_token, symbol.reason)
+        }
+    }
+
+    write_result(change store: Store::Table, function: u32) = none {
+        symbol = store.symbols[function]
+        TypeWriter::write_type(store, CTypes::item_of(store, symbol.c_type), symbol.token)
+    } $ {
+        public
+    }
+
+    write_facts(change store: Store::Table, function: u32, is_public: bool) = none {
+        is_circle = reaches(store, function, function)
+
+        when is_public or is_circle {
+            true -> none
+            false -> ret
+        }
+
+        Output::write(store, " $ \{\n")
+
+        when is_public {
+            true -> Output::write(store, "public\n")
+            false -> none
+        }
+
+        when is_circle {
+            true -> {
+                Output::write(store, "depth ")
+                Output::write_number(store, most_calls)
+                Output::write(store, "\n")
+            }
+            false -> none
+        }
+
+        Output::write(store, "\}")
+    } $ {
+        public
+    }
+
+    reaches(store: Store::Table, function: u32, wanted: u32) = bool {
+        var open: Bounded<u32, 4096> = Bounded()
+        Bounded::append(open, function)
+
+        _ = for _ in 0..4095, reduce at: u32 = 0 {
+            when at < length(open) {
+                true -> none
+                false -> ret false
+            }
+
+            caller = open[at]
+
+            for call in store.calls {
+                is_new = call.caller == caller and not any(open, (held) -> held == call.callee)
+
+                when call.caller == caller and call.callee == wanted {
+                    true -> ret true
+                    false -> none
+                }
+
+                when is_new and length(open) < 4096 {
+                    true -> Bounded::append(open, call.callee)
+                    false -> none
+                }
+            }
+
+            at +| 1
+        }
+
+        false
+    }
+
+    write_signature(change store: Store::Table, function: u32) = none {
+        symbol = store.symbols[function]
+        Output::write_word(store, symbol.name)
+        Output::write(store, "(")
+        var has_any: bool = false
+
+        when store.types[symbol.c_type].is_open {
+            true -> Failing::fail(
+                store,
+                symbol.token,
+                "a function that takes any number of values has no counterpart in Ves",
+            )
+            false -> none
+        }
+
+        for module_number in 1..(length(store.modules) - 1) {
+            when CallWriter::find_need(store, function, module_number as u32) {
+                Some(need) -> {
+                    when has_any {
+                        true -> Output::write(store, ", ")
+                        false -> none
+                    }
+
+                    write_state_parameter(store, module_number as u32, need.changes)
+                    has_any = true
+                }
+                Nothing -> none
+            }
+        }
+
+        has_any = DeviceWriter::write_parameters(store, function, has_any)
+
+        _ = for _ in 1..256, reduce held: u32 = symbol.first_parameter {
+            when held {
+                0 -> 0
+                _ -> {
+                    when has_any and not store.symbols[held].is_left_out {
+                        true -> Output::write(store, ", ")
+                        false -> none
+                    }
+
+                    when store.symbols[held].is_left_out {
+                        true -> none
+                        false -> {
+                            write_parameter(store, held)
+                            has_any = true
+                        }
+                    }
+
+                    store.symbols[held].next_parameter
+                }
+            }
+        }
+
+        Output::write(store, ") = ")
+        write_result(store, function)
+    }
+
+    write_offsets(change store: Store::Table, function: u32) = none {
+        _ = for _ in 1..256, reduce held: u32 = store.symbols[function].first_parameter {
+            when held {
+                0 -> ret
+                _ -> none
+            }
+
+            symbol = store.symbols[held]
+
+            when symbol.is_moved and symbol.offset_name != 0 {
+                true -> {
+                    Output::write(store, "var ")
+                    Output::write_word(store, symbol.offset_name)
+                    Output::write(store, ": u32 = 0")
+                    Lines::end_line(store, false)
+                }
+                false -> none
+            }
+
+            symbol.next_parameter
+        }
+    }
+
+    write_function(change store: Store::Table, function: u32) = none {
+        symbol = store.symbols[function]
+        start = Output::end_of(store)
+        store.function = function
+        store.has_failed = false
+        Lines::clear_changes(store)
+        Bounded::clear(store.counting)
+        Bounded::shorten(store.frames, 1)
+        store.context.helper = NoHelper
+        store.context.leave = NoLeave
+        store.context.breaks_switch = false
+        store.context.lines = 0
+        write_signature(store, function)
+
+        when symbol.reason {
+            0 -> none
+            _ -> Failing::fail_as(store, symbol.reason_token, symbol.reason)
+        }
+
+        when store.has_failed {
+            true -> {
+                Output::cut(store, start)
+                Output::write_word(store, symbol.name)
+                Output::write(store, "() = none \{\n")
+                Lines::finish(store, Output::end_of(store), 0)
+            }
+            false -> {
+                Output::write(store, " \{\n")
+                write_offsets(store, function)
+                StatementWriter::write_items(store, store.nodes[symbol.node].first, 0, true)
+                write_open_end(store, symbol)
+            }
+        }
+
+        Output::write(store, "\}")
+        is_public = store.is_comparing or symbol.is_shared or not symbol.is_static
+        write_facts(store, function, is_public)
+        Output::write(store, "\n")
+    } $ {
+        public
+    }
+
+    write_open_end(change store: Store::Table, symbol: Store::Symbol) = none {
+        c_type = CTypes::item_of(store, symbol.c_type)
+
+        when CTypes::kind_of(store, c_type) == VoidType or ends_well(store, symbol.node) {
+            true -> ret
+            false -> none
+        }
+
+        when ends_in_loop(store, symbol.node) {
+            true -> {
+                TypeWriter::write_zero(store, c_type, symbol.token)
+                Lines::end_line(store, true)
+
+                ret
+            }
+            false -> none
+        }
+
+        start = Output::end_of(store)
+        Failing::fail(store, symbol.token, "this function can end without a result")
+        Lines::finish(store, start, store.context.lines)
+    }
+
+    ends_in_loop(store: Store::Table, body: u32) = bool {
+        last = for _ in 1..Store::most_nodes, reduce held: u32 = store.nodes[body].first {
+            when store.nodes[held].next {
+                0 -> ret is_loop(store, held) and LoopWriter::is_endless(store, held)
+                next -> next
+            }
+        }
+
+        last != 0
+    }
+
+    is_loop(store: Store::Table, number: u32) = bool {
+        when store.nodes[number].kind {
+            ForNode -> true
+            WhileNode -> true
+            DoNode -> true
+            _ -> false
+        }
+    }
+
+    ends_well(store: Store::Table, body: u32) = bool -> StatementWriter::always_ends(store, body)
+}

@@ -1,0 +1,242 @@
+module Thumb::Selection::Choices {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Selection::Compares
+    use Thumb::Encoding::Encoder
+    use Thumb::Calls::Functions
+    use Thumb::Encoding::Registers
+    use Thumb::Calls::Threads
+    use Work
+
+    most_instructions: u32 = 4
+    open: u8 = 0
+    taken: u8 = 1
+    refused: u8 = 2
+
+    type Mark: record {
+        code: u32
+        fixups: u32
+        sites: u32
+        uses: u32
+        literals: u32
+    }
+
+    fits_arm(kind: Program::OperationKind) = bool {
+        when kind {
+            Constant -> true
+            StaticAddress -> true
+            FrameAddress -> true
+            Add -> true
+            Subtract -> true
+            Multiply -> true
+            DivideUnsigned -> true
+            DivideSigned -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            ShiftLeft -> true
+            ShiftRight -> true
+            ShiftRightSigned -> true
+            ExtendSign -> true
+            Load -> true
+            Store -> true
+            _ -> false
+        }
+    }
+
+    end_of_arm(work: Work::Tables, block: u32) = u32 {
+        index = Shape::block_index(work, block)
+
+        when work.shape.places[index].way_count {
+            1 -> none
+            _ -> ret 0
+        }
+
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..1_000_000, reduce state: (u32, u32) = (first, 0) {
+            (at, used) = state
+
+            when at == 0 or used > most_instructions {
+                true -> ret 0
+                false -> none
+            }
+
+            held = work.program.operations[at]
+
+            when Shape::role_of(work, at) {
+                Plain -> when held.kind {
+                    Jump -> ret held.first
+                    _ -> when fits_arm(held.kind) and not held.device {
+                        true -> (held.next, used +% 1)
+                        false -> ret 0
+                    }
+                }
+                _ -> (held.next, used)
+            }
+        }
+
+        0
+    }
+
+    is_ahead(work: Work::Tables, from: u32, block: u32) = bool {
+        here = work.shape.places[Shape::block_index(work, from)].first
+
+        work.shape.places[Shape::block_index(work, block)].first > here
+    }
+
+    try_arms(change work: Work::Tables, number: u32, held: Program::Operation) = bool {
+        home = work.shape.values[Shape::index_of(work, number)].home
+        decision = work.thumb.decisions[Shape::block_index(work, home)]
+
+        when decision {
+            ^refused -> ret false
+            _ -> none
+        }
+
+        target = end_of_arm(work, held.second)
+        other = end_of_arm(work, held.third)
+        ahead = is_ahead(work, home, held.second) and is_ahead(work, home, held.third)
+        fits = target != 0 and target == other and ahead and target != home
+
+        when fits {
+            true -> none
+            false -> {
+                work.thumb.decisions[Shape::block_index(work, home)] = refused
+
+                ret false
+            }
+        }
+
+        code = Compares::test(work, held.first)
+        Registers::give_back(work)
+        good = write_arms(work, held, target, code)
+
+        work.thumb.decisions[Shape::block_index(work, home)] = when good {
+            true -> taken
+            false -> refused
+        }
+
+        when good {
+            true -> {
+                work.thumb.folded[Shape::block_index(work, held.second)] = true
+                work.thumb.folded[Shape::block_index(work, held.third)] = true
+                Functions::jump_on(work, target, Functions::next_block(work))
+            }
+            false -> {
+                work.thumb.tested = true
+                work.thumb.tested_code = code
+            }
+        }
+
+        good
+    } $ {
+        public
+        depth 32
+    }
+
+    mark(work: Work::Tables) = Mark {
+        Mark {
+            code = length(work.image.code),
+            fixups = length(work.image.fixups),
+            sites = length(work.thumb.sites),
+            uses = length(work.thumb.literal_uses),
+            literals = length(work.thumb.literals),
+        }
+    }
+
+    write_arms(change work: Work::Tables, held: Program::Operation, target: u32, code: u8) = bool {
+        start = mark(work)
+        Encoder::half(work, 0xBF00)
+        work.thumb.in_choice = true
+        work.thumb.keeps_flags = true
+        Functions::write_arm(work, held.second, target)
+        middle: u32 = length(work.image.code)
+        Functions::write_arm(work, held.third, target)
+        work.thumb.in_choice = false
+        work.thumb.keeps_flags = false
+        first = count_instructions(work, start.code +% 2, middle)
+        second = count_instructions(work, middle, length(work.image.code))
+
+        when first +% second {
+            0 -> {
+                Bounded::shorten(work.image.code, start.code)
+
+                ret true
+            }
+            1..4 -> {
+                write_choice(work, start.code, code, first, second)
+
+                ret true
+            }
+            _ -> none
+        }
+
+        Bounded::shorten(work.image.code, start.code)
+        Bounded::shorten(work.image.fixups, start.fixups)
+        Bounded::shorten(work.thumb.sites, start.sites)
+        Bounded::shorten(work.thumb.literal_uses, start.uses)
+        Bounded::shorten(work.thumb.literals, start.literals)
+
+        false
+    } $ {
+        depth 32
+    }
+
+    count_instructions(work: Work::Tables, start: u32, end: u32) = u32 {
+        (_, found) = for _ in 1..100_000, reduce state: (u32, u32) = (start, 0) {
+            (at, count) = state
+
+            when at >= end {
+                true -> ret count
+                false -> none
+            }
+
+            step: u32 = when work.image.code[at + 1] >= 0xE8 {
+                true -> 4
+                false -> 2
+            }
+
+            (at +% step, count +% 1)
+        }
+
+        found
+    }
+
+    write_choice(change work: Work::Tables, at: u32, code: u8, first: u32, second: u32) = none {
+        condition: u32 = when first {
+            0 -> code ^ 1
+            _ -> code
+        }
+
+        same: u32 = condition & 1
+        total = first +% second
+
+        then_count = when first {
+            0 -> second
+            _ -> first
+        }
+
+        (mask, _) = for index in 1..3, reduce state: (u32, u32) = (0, 8) {
+            (so_far, place) = state
+
+            bit_here: u32 = when (index < total, index < then_count) {
+                (false, _) -> when index == total {
+                    true -> 1
+                    false -> 0
+                }
+                (true, true) -> same
+                (true, false) -> same ^ 1
+            }
+
+            (so_far | (bit_here *% place), place / 2)
+        }
+
+        whole = when total {
+            4 -> mask | 1
+            _ -> mask
+        }
+
+        work.image.code[at] = wrap((condition *% 16) | whole, u8)
+    }
+}

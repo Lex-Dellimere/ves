@@ -1,0 +1,290 @@
+use Dice
+use Linux::Sockets
+
+var listener_memory: Sockets::Listener $ {
+    zeroed
+}
+
+var ends_memory: [Sockets::Stream<700>; 2] $ {
+    zeroed
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+@function """
+Waits up to a second until a stream has reached a stage.
+"""
+reaches(change stream: Sockets::Stream<700>, wanted: Sockets::Stage) = bool {
+    for _ in 1..1000 {
+        when Sockets::update_stage(stream) == wanted {
+            true -> ret true
+            false -> Linux::wait_until(Linux::time_now() +% 1_000_000)
+        }
+    }
+
+    false
+}
+
+is_taken(change listener: Sockets::Listener, change stream: Sockets::Stream<700>) = bool {
+    for _ in 1..1000 {
+        when Sockets::accept(listener, stream) {
+            true -> ret true
+            false -> Linux::wait_until(Linux::time_now() +% 1_000_000)
+        }
+    }
+
+    false
+}
+
+@type """
+What one end has sent and read. Each byte follows from its place, so a wrong one shows.
+"""
+type Side: record {
+    sent: u32
+    got: u32
+    wrong: u32
+}
+
+read_byte(place: u32, side: usize) = u8 -> wrap((place *% 2_654_435_761) >> 24, u8) ^ wrap(side, u8)
+
+@function """
+Sends a piece of random length when the stream is free, and reads what has come.
+"""
+turn(
+    change stream: Sockets::Stream<700>,
+    change side: Side,
+    change dice: Dice::Source,
+    number: usize,
+) = none {
+    var piece: Bounded<u8, 700> = Bounded()
+
+    for index in 1..Dice::take_below(dice, 701) {
+        when length(piece) < 700 and side.sent +% index <= 1_000_000 {
+            true -> Bounded::append(piece, read_byte(side.sent +% index, number))
+            false -> none
+        }
+    }
+
+    when Sockets::write(stream, piece) {
+        true -> side.sent = side.sent +% wrap(length(piece), u32)
+        false -> none
+    }
+
+    var bytes: Bounded<u8, 500> = Bounded()
+    _ = Sockets::read(stream, bytes)
+
+    for byte in bytes {
+        side.got = side.got +% 1
+
+        when byte == read_byte(side.got, 1 -| number) {
+            true -> none
+            false -> side.wrong = side.wrong +% 1
+        }
+    }
+}
+
+is_right(side: Side) = bool -> side.sent == 1_000_000 and side.got == 1_000_000 and side.wrong == 0
+
+take_rest() = none -> Linux::wait_until(Linux::time_now() +% 1_000_000)
+
+@function """
+One end says that it sends no more, and still gets the answer. Then the other one ends as well.
+"""
+try_end(change out: Stdout, change ends: [Sockets::Stream<700>; 2]) = none {
+    _ = Sockets::write(ends[0], "a question")
+    Sockets::close(ends[0])
+    is_shut = Sockets::count_free_bytes(ends[0]) == 0 and not Sockets::write(ends[0], "more")
+    var question: Bounded<u8, 32> = Bounded()
+
+    for _ in 1..500 {
+        when Sockets::has_ended(ends[1]) {
+            true -> none
+            false -> {
+                _ = Sockets::read(ends[1], question)
+                take_rest()
+            }
+        }
+    }
+
+    is_asked = question == "a question" and Sockets::has_ended(ends[1])
+    is_open = Sockets::update_stage(ends[1]) == Open and Sockets::update_stage(ends[0]) == Open
+    say(out, "an end is seen, and the stream stays ", is_shut and is_asked and is_open)
+    _ = Sockets::write(ends[1], "an answer")
+    Sockets::close(ends[1])
+    var answer: Bounded<u8, 32> = Bounded()
+
+    for _ in 1..500 {
+        when Sockets::has_ended(ends[0]) {
+            true -> none
+            false -> {
+                _ = Sockets::read(ends[0], answer)
+                take_rest()
+            }
+        }
+    }
+
+    is_over = reaches(ends[0], Closed) and reaches(ends[1], Closed)
+
+    say(out, "the answer still arrives, and both are over ", answer == "an answer" and is_over)
+}
+
+@function """
+Writes until the network takes nothing more, and closes at once. The other end reads afterwards, and
+gets every byte.
+"""
+try_full(change out: Stdout, change ends: [Sockets::Stream<700>; 2]) = none {
+    piece: [u8; 700] = map(0..699, (_) -> 0x61)
+    var sent: usize = 0
+    var is_full: bool = false
+
+    for _ in 1..100_000 {
+        when not is_full and Sockets::write(ends[0], piece) {
+            true -> sent = sent +% 700
+            false -> is_full = true
+        }
+    }
+
+    waited = length(ends[0].waiting)
+    Sockets::close(ends[0])
+    var got: usize = 0
+
+    for _ in 1..200_000 {
+        when Sockets::has_ended(ends[1]) {
+            true -> none
+            false -> {
+                var bytes: Bounded<u8, 8192> = Bounded()
+                got = got +% Sockets::read(ends[1], bytes)
+                _ = Sockets::update_stage(ends[0])
+            }
+        }
+    }
+
+    is_all = is_full and waited > 0 and got == sent
+    say(out, "what was written goes out after the close ", is_all and Sockets::has_ended(ends[1]))
+    Sockets::close(ends[1])
+    _ = reaches(ends[0], Closed) and reaches(ends[1], Closed)
+}
+
+@function """
+Bytes wait at one end, which has said that it sends no more, and the other end never reads them. The
+minute that it has for that is over at once here.
+"""
+try_stuck(change out: Stdout, change ends: [Sockets::Stream<700>; 2]) = none {
+    piece: [u8; 700] = map(0..699, (_) -> 0x61)
+    var is_full: bool = false
+
+    for _ in 1..100_000 {
+        when is_full {
+            true -> none
+            false -> is_full = not Sockets::write(ends[0], piece)
+        }
+    }
+
+    Sockets::close(ends[0])
+    is_open = Sockets::update_stage(ends[0]) == Open
+    ends[0].moved_at = ends[0].moved_at -% 61_000
+    is_cut = Sockets::update_stage(ends[0]) == Closed
+    say(out, "one that nobody reads ends after a minute ", is_full and is_open and is_cut)
+
+    Sockets::cut(ends[1])
+}
+
+@function """
+One end is cut, and the other one learns that the stream broke.
+"""
+try_cut(change out: Stdout, change ends: [Sockets::Stream<700>; 2]) = none {
+    now = wrap(Linux::time_now() / 1_000_000, u32)
+    is_new = Sockets::measure_open_time(ends[1]) < 5000 and Sockets::measure_silence(ends[1]) < 5000
+    ends[1].opened_at = ends[1].opened_at -% 60_000
+
+    is_old = (Sockets::measure_open_time(ends[1]) >= 60_000 and
+        Sockets::measure_silence(ends[1]) < 5000)
+
+    ends[1].moved_at = ends[1].moved_at -% 60_000
+    is_silent = Sockets::measure_silence(ends[1]) >= 60_000
+    say(out, "a stream knows its age and its silence ", is_new and is_old and is_silent)
+    ends[1].opened_at = now -% 0x9000_0000
+    ends[1].moved_at = now -% 0x9000_0000
+    _ = Sockets::update_stage(ends[1])
+    ends[1].opened_at = ends[1].opened_at -% 0x7000_0000
+    ends[1].moved_at = ends[1].moved_at -% 0x7000_0000
+    is_aged = Sockets::measure_open_time(ends[1]) == 2_147_483_647
+    is_long_silent = Sockets::measure_silence(ends[1]) == 2_147_483_647
+    say(out, "also after 49 days ", is_aged and is_long_silent)
+    Sockets::cut(ends[1])
+    is_unknown = Sockets::measure_open_time(ends[1]) == 0 and Sockets::measure_silence(ends[1]) == 0
+    is_gone = is_unknown and Sockets::update_stage(ends[1]) == Closed
+    var bytes: Bounded<u8, 8> = Bounded()
+
+    for _ in 1..500 {
+        when Sockets::update_stage(ends[0]) == Open {
+            true -> {
+                _ = Sockets::read(ends[0], bytes)
+                take_rest()
+            }
+            false -> none
+        }
+    }
+
+    say(out, "a cut is seen as one ", is_gone and Sockets::update_stage(ends[0]) == Closed)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns listener: Sockets::Listener = listener_memory
+    owns ends: [Sockets::Stream<700>; 2] = ends_memory
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 4 }
+        Sockets::clear_listener(listener)
+        Sockets::clear(ends[0])
+        Sockets::clear(ends[1])
+        here: Sockets::Address = Sockets::Address { host = [127, 0, 0, 1], port = 0 }
+        is_there = Sockets::listen(listener, here) and Sockets::find_port(listener) > 0
+        say(out, "a port of its own ", is_there)
+
+        place = Sockets::Address { host = [127, 0, 0, 1], port = Sockets::find_port(listener) }
+        Sockets::open(ends[0], place)
+        is_joined = reaches(ends[0], Open) and is_taken(listener, ends[1])
+        say(out, "two ends of a connection ", is_joined)
+
+        var sides: [Side; 2] = [
+            Side { sent = 0, got = 0, wrong = 0 },
+            Side { sent = 0, got = 0, wrong = 0 },
+        ]
+
+        for _ in 1..40_000 {
+            when is_right(sides[0]) and is_right(sides[1]) {
+                true -> none
+                false -> {
+                    turn(ends[0], sides[0], dice, 0)
+                    turn(ends[1], sides[1], dice, 1)
+                }
+            }
+        }
+
+        say(out, "a million bytes each way ", is_right(sides[0]) and is_right(sides[1]))
+
+        try_end(out, ends)
+        Sockets::open(ends[0], place)
+        _ = reaches(ends[0], Open) and is_taken(listener, ends[1])
+        try_full(out, ends)
+        Sockets::open(ends[0], place)
+        _ = reaches(ends[0], Open) and is_taken(listener, ends[1])
+        try_cut(out, ends)
+        Sockets::open(ends[0], place)
+        _ = reaches(ends[0], Open) and is_taken(listener, ends[1])
+        try_stuck(out, ends)
+
+        Sockets::stop(listener)
+        Sockets::open(ends[0], place)
+        say(out, "nobody listens there any more ", reaches(ends[0], Closed))
+
+        Linux::exit(0)
+    }
+}

@@ -1,0 +1,273 @@
+@module """
+SD cards on an SPI bus: blocks of 512 bytes, with a sum over each command and block. A job that came
+to harm on the wire begins again up to two times.
+
+A card starts at 100 to 400 kHz. So set the bus to 400 kHz with SPI::set_speed before start, and to
+a faster speed once the card has started. set_speed tells the module the new one.
+
+Each wait ends: after 200 ms for a block to read, 500 ms for one to write, and 1 second for the
+start. The limits count bytes on the bus, so they need no clock.
+"""
+module SDCard {
+    use SDCard::Order
+    use SDCard::Starting
+    use SDCard::Talk
+
+    @type """
+    How a job ended. Damaged says that a sum was wrong on the way each time, and Unfit that this is
+    no SD card, or one for another voltage.
+    """
+    type Answer: choice -> u8 {
+        Finished
+        NoCard
+        Damaged
+        TooSlow
+        Refused
+        Unfit
+        Locked
+        Unready
+    } $ {
+        public
+    }
+
+    @type """
+    What goes over the bus next: a byte with the select pin low, 0xFF with the select pin high, or
+    nothing more.
+    """
+    type Turn: choice -> u8 {
+        Speak: u8
+        Rest
+        Over: Answer
+    } $ {
+        public
+    }
+
+    @type """
+    A card, not started while blocks is 0, as in zeroed memory. pace counts the bytes in a
+    millisecond, and first and address are what a job begins with, once more for each of tries.
+    """
+    type Card: record {
+        blocks: u32
+        is_locked: bool
+        counts_blocks: bool
+        is_second: bool
+        pace: u32
+        turns: u32
+        order: Order::Order
+        first: Order::Order
+        address: u32
+        tries: u8
+        heard: u8
+        answer: Answer
+        talk: Talk::Talk
+    } $ {
+        public
+    }
+
+    @function """
+    Wakes a card. The bus runs at 100,000 to 400,000 hertz until this has finished. The block is
+    used for what the card tells about itself.
+    """
+    start(change card: Card, hertz: u32) = none {
+        card.blocks = 0
+        card.counts_blocks = false
+        card.is_second = false
+        set_speed(card, hertz)
+
+        begin_job(card, Reset, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Tells the speed of the bus, by which the limits on all waits are counted. A card takes up to
+    25,000,000 hertz once it is started.
+    """
+    set_speed(change card: Card, hertz: u32) = none {
+        card.pace = (hertz / 8000) +| 1
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a block of 512 bytes, counted from 0, into the block that take_turn gets.
+    """
+    read(change card: Card, number: u32) = none {
+        begin_move(card, ReadBlock, number)
+    } $ {
+        public
+    }
+
+    @function """
+    Writes a block. It has finished once the card says that the bytes are kept.
+    """
+    write(change card: Card, number: u32) = none {
+        when card.is_locked and card.blocks > 0 {
+            true -> Talk::refuse(card.talk, Locked)
+            false -> begin_move(card, WriteBlock, number)
+        }
+    } $ {
+        public
+    }
+
+    begin_move(change card: Card, order: Order::Order, number: u32) = none {
+        address = when card.counts_blocks {
+            true -> number
+            false -> number *% 512
+        }
+
+        when card.blocks {
+            0 -> Talk::refuse(card.talk, Unready)
+            blocks -> when number < blocks {
+                true -> begin_job(card, order, address)
+                false -> Talk::refuse(card.talk, Refused)
+            }
+        }
+    }
+
+    begin_job(change card: Card, first: Order::Order, address: u32) = none {
+        card.first = first
+        card.address = address
+        card.tries = 2
+        card.turns = 0
+
+        ask(card, first, address)
+    }
+
+    @function """
+    Takes the byte that came back for the last turn, and gives the next one. The first byte of a job
+    counts for nothing. block is what is written, or where the bytes of the card go.
+    """
+    take_turn(change card: Card, change block: [u8; 512], heard: u8) = Turn {
+        card.turns = card.turns +| 1
+
+        when Talk::hear(card.talk, block, heard) {
+            GoesOn(turn) -> ret note_turn(card, turn)
+            Stopped(answer) -> fail(card, answer)
+            Replied -> take_reply(card)
+            Moved -> finish_move(card, block)
+        }
+
+        Talk::begin_turn(card.talk)
+    } $ {
+        public
+    }
+
+    note_turn(change card: Card, turn: Turn) = Turn {
+        when turn {
+            Over(answer) -> card.answer = answer
+            _ -> none
+        }
+
+        turn
+    }
+
+    @function """
+    Tells whether no job runs.
+    """
+    is_resting(card: Card) = bool {
+        when card.talk.phase {
+            Quiet -> true
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends a job for a bus that does not get on.
+    """
+    give_up(change card: Card) = none {
+        Talk::refuse(card.talk, TooSlow)
+    } $ {
+        public
+    }
+
+    @function """
+    Tries a job again that came to harm on the way, and ends it otherwise.
+    """
+    fail(change card: Card, answer: Answer) = none {
+        is_harmed = answer == Damaged or answer == NoCard
+
+        when card.order {
+            Reset -> Starting::reset_again(card)
+            _ -> when is_harmed and card.tries > 0 {
+                true -> {
+                    card.tries = card.tries -| 1
+                    card.turns = 0
+
+                    ask(card, card.first, card.address)
+                }
+                false -> Talk::part(card.talk, answer)
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends an order to the card, for the parts of this library that talk to it.
+    """
+    ask(change card: Card, order: Order::Order, argument: u32) = none {
+        card.order = order
+        Talk::ask(card.talk, order, argument, card.pace)
+    } $ {
+        public
+    }
+
+    take_reply(change card: Card) = none {
+        reply = card.talk.reply
+
+        when card.order {
+            ReadBlock -> when judge(reply) {
+                Finished -> Talk::begin_taking(card.talk, 512, card.pace)
+                answer -> fail(card, answer)
+            }
+            WriteBlock -> when judge(reply) {
+                Finished -> Talk::begin_putting(card.talk)
+                answer -> fail(card, answer)
+            }
+            AskState -> when judge(reply) {
+                Finished -> end_write(card)
+                answer -> fail(card, answer)
+            }
+            _ -> Starting::take_reply(card)
+        }
+    }
+
+    @function """
+    Ends a write with the state of the card, whose bits each stand for a failure.
+    """
+    end_write(change card: Card) = none {
+        when card.talk.value {
+            0 -> Talk::part(card.talk, Finished)
+            _ -> Talk::part(card.talk, Refused)
+        }
+    }
+
+    @function """
+    Reads the first byte of a reply. Bit 3 says that the sum of the command was wrong.
+    """
+    judge(reply: u8) = Answer {
+        when reply {
+            0 -> Finished
+            _ -> when reply & 0x08 {
+                0 -> Refused
+                _ -> Damaged
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on once the bytes of a block are over. A card tells its state when it has kept them.
+    """
+    finish_move(change card: Card, block: [u8; 512]) = none {
+        when card.order {
+            WriteBlock -> ask(card, AskState, 0)
+            Describe -> Starting::take_description(card, block)
+            _ -> Talk::part(card.talk, Finished)
+        }
+    }
+}

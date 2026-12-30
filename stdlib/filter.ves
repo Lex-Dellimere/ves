@@ -1,0 +1,275 @@
+@module """
+Filters that smooth a stream of readings. A reading is a number of up to 32 bits, whole or not, and
+may have a unit. Every filter begins at its first reading and gives the type that the readings have.
+For smooth and for a mean, an f32 counts in steps of 1/65536, and one beyond 4,294,967,296 either
+way as that number.
+"""
+module Filter {
+    @type """
+    A number in steps of 1/65536.
+    """
+    type Steps: i64 ? -281_474_976_710_656..281_474_976_710_656
+
+    one_step: fixed32 = 0.0000152587890625
+
+    steps_of(reading: T) = Steps -> clamp(reading * 65536, Steps)
+
+    @type """
+    How far one reading moves the value: 1.0 takes the reading as it is, and 0.125 goes an eighth of
+    the way.
+    """
+    type Share: fixed32 ? 0.001..1.0 $ {
+        public
+    }
+
+    @type """
+    A number in steps of 2^-28.
+    """
+    type FineSteps: i64 ? -1_152_921_504_606_846_976..1_152_921_504_606_846_976
+
+    @type """
+    A low pass: its share, and its value in steps of 2^-28 once it had a reading.
+    """
+    type LowPass: record {
+        share: Share
+        value: Maybe<FineSteps>
+    } $ {
+        public
+        sealed
+    }
+
+    @function """
+    A low pass that had no reading. A smaller share smooths more and follows later: with 0.125 the
+    value has gone two thirds of the way after 8 readings.
+    """
+    low_pass(share: Share) = LowPass {
+        LowPass { share = share, value = Nothing }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes one reading and gives the smoothed value. The first reading comes back as it is, and the
+    value reaches a reading that stays the same.
+    """
+    smooth(change filter: LowPass, reading: T) = T {
+        wanted: FineSteps = steps_of(reading) * 4096
+
+        value: FineSteps = when filter.value {
+            Nothing -> wanted
+            Some(before) -> {
+                way = ((wanted - before) * bits(filter.share, i32)) >> 16
+                clamp(before + way, FineSteps)
+            }
+        }
+
+        filter.value = Some(value)
+
+        clamp((((value >> 11) + 1) >> 1) * one_step, T)
+    } $ {
+        public
+    }
+
+    @function """
+    Puts a reading behind the others. A full list loses its oldest one.
+    """
+    remember(change last: Bounded<T, size>, reading: T) = none ? size > 0 {
+        when length(last) < size {
+            true -> {
+                Bounded::append(last, reading)
+
+                ret
+            }
+            false -> none
+        }
+
+        for at in 1..(size - 1) {
+            when at < length(last) {
+                true -> last[at - 1] = last[at]
+                false -> none
+            }
+        }
+
+        when length(last) {
+            0 -> none
+            count -> last[count - 1] = reading
+        }
+    }
+
+    @function """
+    Takes one reading and gives the one in the middle of the last readings by size. The list says
+    how many it looks at: with room for 3 it drops a single wrong reading, with room for 5 two of
+    them. Of an even number it gives the lower one of the two in the middle. Above 3, the time grows
+    with the square of the room.
+    """
+    median(change last: Bounded<T, size>, reading: T) = T ? size > 0 {
+        remember(last, reading)
+        middle: usize = (length(last) -| 1) / 2
+
+        when last {
+            [] -> reading
+            [one] -> one
+            [one, two] -> min([one, two])
+            [one, two, three] -> max([min([one, two]), min([max([one, two]), three])])
+            _ -> {
+                for candidate in last, reduce least: T = max(last) {
+                    when count(last, (other) -> other <= candidate) > middle {
+                        true -> min([least, candidate])
+                        false -> least
+                    }
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes one reading and gives the mean of the last ones, of as many as the list has room for. It
+    adds them up each time, so no error stays. A mean of whole numbers is the nearest whole number.
+    """
+    mean(change last: Bounded<T, size>, reading: T) = T ? size > 0 {
+        remember(last, reading)
+
+        total = for one in last, reduce so_far: i64 = 0 {
+            so_far +% steps_of(one)
+        }
+
+        middle: i64 = when length(last) == size {
+            true -> total / size
+            false -> total / max([length(last), 1])
+        }
+
+        clamp(clamp(middle, Steps) * one_step, T)
+    } $ {
+        public
+    }
+
+    @type """
+    How many readings the mean of a stream counts.
+    """
+    type Count: u32 ? 1..2_147_483_647
+
+    @type """
+    A number of up to 32 bits in whole steps.
+    """
+    type Whole: i64 ? -4_294_967_296..4_294_967_296
+
+    type Rest: i64 ? -281_474_976_710_656..281_474_976_710_656
+
+    @type """
+    What a stream of readings held so far. whole and part add up to the sum of the readings, part in
+    steps of 1/65536.
+    """
+    type Stream<T>: record {
+        least: T
+        greatest: T
+        count: Count
+        whole: i64
+        part: i64
+    } $ {
+        public
+    }
+
+    @function """
+    Adds one reading to a stream. Nothing is a stream with no reading, so stream = Nothing begins
+    again. Behind 2,147,483,647 readings the mean stays as it is.
+    """
+    add(change stream: Maybe<Stream<T>>, reading: T) = none {
+        steps = steps_of(reading)
+        whole = steps >> 16
+        part = steps & 0xFFFF
+
+        stream = when stream {
+            Nothing -> {
+                Some(Stream {
+                    least = reading,
+                    greatest = reading,
+                    count = 1,
+                    whole = whole,
+                    part = part,
+                })
+            }
+            Some(before) -> {
+                least = min([before.least, reading])
+                greatest = max([before.greatest, reading])
+
+                when before.count {
+                    2_147_483_647 -> {
+                        Some(Stream {
+                            least = least,
+                            greatest = greatest,
+                            count = before.count,
+                            whole = before.whole,
+                            part = before.part,
+                        })
+                    }
+                    count -> {
+                        Some(Stream {
+                            least = least,
+                            greatest = greatest,
+                            count = count + 1,
+                            whole = before.whole +| whole,
+                            part = before.part +| part,
+                        })
+                    }
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The mean of all readings of a stream. A mean of whole numbers is the nearest whole number.
+    """
+    mean_of(stream: Stream<T>) = T {
+        near: Steps = clamp(stream.whole / stream.count, Whole) * 65536
+        rest: i64 = (stream.whole % stream.count) * 65536
+        steps = clamp(near + (clamp(rest +| stream.part, Rest) / stream.count), Steps)
+
+        clamp(steps * one_step, T)
+    } $ {
+        public
+    }
+
+    second_of(share: Share, first: i32, second: i32) = i32 {
+        var filter: LowPass = low_pass(share)
+        _ = smooth(filter, first)
+
+        smooth(filter, second)
+    }
+
+    held(share: Share, first: i32, second: i32) = i32 {
+        var filter: LowPass = low_pass(share)
+        _ = smooth(filter, first)
+
+        for _ in 1..200 {
+            _ = smooth(filter, second)
+        }
+
+        smooth(filter, second)
+    }
+
+    without_one(first: i32, wrong: i32, third: i32) = i32 {
+        var last: Bounded<i32, 3> = Bounded()
+        _ = median(last, first)
+        _ = median(last, wrong)
+
+        median(last, third)
+    }
+
+    mean_of_two(first: i32, second: i32) = i32 {
+        var last: Bounded<i32, 2> = Bounded()
+        _ = mean(last, first)
+
+        mean(last, second)
+    }
+
+    check second_of(0.125, 0, 800) == 100
+    check held(0.125, 0, 800) == 800 and held(0.125, 800, 0) == 0
+    check without_one(20, 9000, 21) == 21 and without_one(20, -9000, 21) == 20
+    check mean_of_two(1, 4) == 2 and mean_of_two(i32::high, i32::high) == i32::high
+    check for every first: i32, second: i32 { second_of(1.0, first, second) == second }
+    check for every value: i32 { mean_of_two(value, value) == value }
+}

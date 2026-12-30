@@ -1,0 +1,417 @@
+module Project::Loading {
+    use Check::Naming::Names
+    use Diagnostics::Messages
+    use Diagnostics::Report
+    use Kept::Unsaved
+    use Project::NeededFiles
+    use Source::Files
+    use Source::ItemParser
+    use Source::Lexer
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    add_path(change work: Work::Tables, part: [u8; ..4096]) = none {
+        each(part, (byte) -> add_letter(work, byte))
+    } $ {
+        public
+    }
+
+    longest_path: usize = 4000
+
+    add_letter(change work: Work::Tables, letter: u8) = none {
+        when length(work.path) < longest_path {
+            true -> Bounded::append(work.path, letter)
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    add_file_name(change work: Work::Tables, word: u32) = none {
+        for index in 0..(Words::size_of(work.words, word) - 1) {
+            letter = Words::letter(work.words, word, index)
+            starts_part = index > 0 and small(letter) != letter
+
+            when starts_part {
+                true -> add_letter(work, 0x5F)
+                false -> none
+            }
+
+            add_letter(work, small(letter))
+        }
+
+        add_path(work, ".ves")
+    } $ {
+        public
+    }
+
+    load(change work: Work::Tables, disk: Files, kind: Files::FileKind) = Maybe<u16> {
+        _ = has_room(work) or ret Nothing
+        start: u32 = length(work.files.bytes)
+
+        when Unsaved::read(work) or Linux::read_file(disk, work.path, work.files.bytes) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        count = (length(work.files.bytes) - start) as u32
+
+        Some(read_kept(work, kind, start, count))
+    } $ {
+        public
+    }
+
+    has_room(change work: Work::Tables) = bool {
+        is_full = length(work.files.list) >= Files::most_files
+
+        when is_full and work.messages.errors == 0 {
+            true -> Report::no_room(work, 0, "program", "files", Files::most_files)
+            false -> none
+        }
+
+        not is_full
+    }
+
+    keep_made(change work: Work::Tables, number: u32) = u16 {
+        size: u32 = length(work.path)
+        start: u32 = length(work.files.bytes)
+        add_path(work, "build/gen/part_")
+
+        when number / 10 {
+            0 -> none
+            tens -> Bounded::append(work.path, 0x30 +% wrap(tens % 10, u8))
+        }
+
+        Bounded::append(work.path, 0x30 +% wrap(number % 10, u8))
+        add_path(work, ".ves")
+        each(work.generators.made_text, (byte) -> Bounded::append(work.files.bytes, byte))
+        Bounded::append(work.files.bytes, 0x0A)
+        count = (length(work.files.bytes) - start) as u32
+        file = read_kept(work, Generated, start, count)
+        Bounded::shorten(work.path, size)
+
+        file
+    } $ {
+        public
+    }
+
+    read_kept(change work: Work::Tables, kind: Files::FileKind, start: u32, count: u32) = u16 {
+        file = keep_file(work, kind, start, count)
+        first = Lexer::read_file(work.words, work.files, work.tokens, file)
+        work.files.list[file].first_node = length(work.tree.nodes)
+        tree = ItemParser::read_file(work, first, (length(work.tokens.list) - 1) as u32)
+        work.files.list[file].tree = tree
+
+        file
+    } $ {
+        public
+    }
+
+    keep_file(change work: Work::Tables, kind: Files::FileKind, start: u32, count: u32) = u16 {
+        path_start: u32 = length(work.files.paths)
+        each(work.path, (byte) -> Bounded::append(work.files.paths, byte))
+
+        Bounded::append(
+            work.files.list,
+            Files::File {
+                kind = kind,
+                path = Words::Span { start = path_start, count = length(work.path) },
+                shown = Words::Span {
+                    start = path_start +% work.shown_skip,
+                    count = length(work.path) -| work.shown_skip,
+                },
+                start = start,
+                count = count,
+                tree = 0,
+                first_node = 0,
+            },
+        )
+
+        (length(work.files.list) - 1) as u16
+    } $ {
+        public
+    }
+
+    load_folder(change work: Work::Tables, disk: Files, kind: Files::FileKind) = none {
+        list_start: u32 = length(work.listing)
+        path_size: u32 = length(work.path)
+
+        when Linux::list_folder(disk, work.path, work.listing) {
+            true -> none
+            false -> ret
+        }
+
+        list_end: u32 = length(work.listing)
+
+        _ = for at in list_start..(list_end - 1), reduce name_start: u32 = list_start {
+            when work.listing[at] == 0x0A {
+                true -> {
+                    Bounded::shorten(work.path, path_size)
+                    load_entry(work, disk, kind, name_start, at)
+                    at + 1
+                }
+                false -> name_start
+            }
+        }
+
+        Bounded::shorten(work.path, path_size)
+        Bounded::shorten(work.listing, list_start)
+    } $ {
+        public
+        depth 256
+    }
+
+    load_entry(
+        change work: Work::Tables,
+        disk: Files,
+        kind: Files::FileKind,
+        start: u32,
+        end: u32,
+    ) = none {
+        for at in start..(end - 1) {
+            byte = work.listing[at]
+            add_letter(work, byte)
+        }
+
+        when work.listing[end - 1] == 0x2F {
+            true -> when (work.needed.is_open, leaves_out(work, start)) {
+                (true, _) -> NeededFiles::list_folder(work, disk)
+                (false, true) -> none
+                (false, false) -> load_folder(work, disk, kind)
+            }
+            false -> when (ends_with(work, ".ves") and not is_loaded(work) and
+                not has_stand_in(work, kind)) {
+                true -> load_or_wait(work, disk, kind)
+                false -> none
+            }
+        }
+    }
+
+    leaves_out(work: Work::Tables, start: u32) = bool {
+        work.skips_output and (work.listing[start] == 0x2E or ends_with(work, "/build/"))
+    }
+
+    load_or_wait(change work: Work::Tables, disk: Files, kind: Files::FileKind) = none {
+        waits = kind == LibraryFile and work.needed.is_open and work.needed.is_chosen
+
+        when waits {
+            true -> {
+                NeededFiles::keep(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        when load(work, disk, kind) {
+            Some(file) -> NeededFiles::note_loaded(work, file)
+            Nothing -> none
+        }
+    }
+
+    is_source(work: Work::Tables) = bool {
+        ends_with(work, ".ves")
+    } $ {
+        public
+    }
+
+    ends_with(work: Work::Tables, ending: [u8; ..16]) = bool {
+        when length(work.path) < length(ending) {
+            true -> ret false
+            false -> none
+        }
+
+        first: usize = length(work.path) -| length(ending)
+
+        for (index, byte) in enumerate(ending) {
+            when work.path[first + index] == byte {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    name_start(work: Work::Tables, path: Words::Span) = u32 {
+        for index in 1..path.count, reduce start: u32 = 0 {
+            when work.files.paths[(path.start +% index) -% 1] {
+                0x2F -> index as u32
+                _ -> start
+            }
+        }
+    }
+
+    has_file_name(work: Work::Tables, path: Words::Span) = bool {
+        start = name_start(work, path)
+        size = path.count -% start
+
+        when length(work.path) > size {
+            true -> none
+            false -> ret false
+        }
+
+        first: usize = length(work.path) -| size
+
+        (work.path[first -| 1] == 0x2F and
+            all(
+                1..size,
+                (index) -> (work.path[(first +% index) -% 1] ==
+                    work.files.paths[(path.start +% start +% index) -% 1]),
+            ))
+    }
+
+    has_stand_in(work: Work::Tables, kind: Files::FileKind) = bool {
+        any(
+            work.files.list,
+            (file) -> ((
+                    (kind == LibraryFile and (file.kind == ChipFile or file.kind == BoardFile)) or
+                    (kind == ChipFile and (file.kind == BoardFile or file.kind == ChipFile)) or
+                    (kind == LibraryFile and is_of_target(work, file.path) and
+                        is_target_path(work))) and has_file_name(work, file.path)),
+        )
+    }
+
+    target_folder: text = "/../targets/"
+
+    is_of_target(work: Work::Tables, path: Words::Span) = bool {
+        any(
+            0..path.count,
+            (from) -> (from +% length(target_folder) <= path.count and
+                all(
+                    0..(length(target_folder) - 1),
+                    (at) -> work.files.paths[path.start +% from +% at] == target_folder[at],
+                )),
+        )
+    } $ {
+        public
+    }
+
+    is_target_path(work: Work::Tables) = bool {
+        any(
+            0..length(work.path),
+            (from) -> (from +% length(target_folder) <= length(work.path) and
+                all(
+                    0..(length(target_folder) - 1),
+                    (at) -> work.path[from +% at] == target_folder[at],
+                )),
+        )
+    }
+
+    is_loaded(work: Work::Tables) = bool -> any(work.files.list, (file) -> has_path(work, file))
+
+    has_path(work: Work::Tables, file: Files::File) = bool {
+        when file.path.count == length(work.path) {
+            true -> none
+            false -> ret false
+        }
+
+        for (index, byte) in enumerate(work.path) {
+            when work.files.paths[file.path.start + index] == byte {
+                true -> none
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    path_word(change work: Work::Tables, file: u16, skip: u32) = u32 {
+        path = work.files.list[file].path
+        start: u32 = length(work.listing)
+
+        _ = for index in skip..(path.count - 5), reduce raise: bool = true {
+            byte = work.files.paths[path.start + index]
+
+            when byte {
+                0x2F -> {
+                    Bounded::append(work.listing, 0x3A)
+                    Bounded::append(work.listing, 0x3A)
+                    true
+                }
+                0x5F -> true
+                _ -> {
+                    capital = raise and byte >= 0x61 and byte <= 0x7A
+
+                    Bounded::append(
+                        work.listing,
+                        when capital {
+                            true -> (byte - 0x20) as u8
+                            false -> byte
+                        },
+                    )
+
+                    false
+                }
+            }
+        }
+
+        size = (length(work.listing) - start) as u32
+        word = Words::add(work.words, work.listing, start, size)
+        Bounded::shorten(work.listing, start)
+
+        word
+    } $ {
+        public
+    }
+
+    small(letter: u8) = u8 {
+        when letter {
+            0x41..0x5A -> letter | 0x20
+            _ -> letter
+        }
+    }
+
+    is_same_path(work: Work::Tables, one: u32, two: u32) = bool {
+        size = Words::size_of(work.words, one)
+
+        when size == Words::size_of(work.words, two) {
+            true -> none
+            false -> ret false
+        }
+
+        all(
+            0..(size - 1),
+            (index) -> (small(Words::letter(work.words, one, wrap(index, u32))) ==
+                small(Words::letter(work.words, two, wrap(index, u32)))),
+        )
+    } $ {
+        public
+    }
+
+    join_path(change work: Work::Tables, node: u32) = u32 {
+        join_from(work, node, 0)
+    } $ {
+        public
+    }
+
+    join_from(change work: Work::Tables, node: u32, first: u32) = u32 {
+        path = work.tree.nodes[node]
+        start: u32 = length(work.listing)
+
+        for index in first..(path.count - 1) {
+            add_word(work, Tree::child(work.tree, path, index))
+            Bounded::append(work.listing, 0x3A)
+            Bounded::append(work.listing, 0x3A)
+        }
+
+        add_word(work, path.word)
+        size = (length(work.listing) - start) as u32
+        word = Words::add(work.words, work.listing, start, size)
+        Bounded::shorten(work.listing, start)
+
+        word
+    } $ {
+        public
+    }
+
+    add_word(change work: Work::Tables, word: u32) = none {
+        for index in 0..(Words::size_of(work.words, word) - 1) {
+            letter = Words::letter(work.words, word, index)
+            Bounded::append(work.listing, letter)
+        }
+    } $ {
+        public
+    }
+}

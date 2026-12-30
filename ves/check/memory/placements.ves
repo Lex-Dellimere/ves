@@ -1,0 +1,234 @@
+module Check::Memory::Placements {
+    use Check::Evaluation::Evaluator
+    use Check::Layouts::FieldAccess
+    use Check::Calling::Functions
+    use Check::Naming::Names
+    use Check::Reactions::Order
+    use Check::Typing::Types
+    use Check::Evaluation::Values
+    use Check::Memory::Wiring
+    use Diagnostics::Helps
+    use Diagnostics::Report
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    inspect(change work: Work::Tables) = none {
+        for number in 1..(length(work.names.list) - 1) {
+            when is_of_program(work, number) {
+                true -> inspect_one(work, number)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_of_program(work: Work::Tables, number: usize) = bool {
+        declaration = work.names.list[number]
+        is_library = work.names.modules[declaration.module_number].is_library
+        is_read = declaration.progress == Finished and not declaration.is_broken
+
+        declaration.kind == PlacementName and is_read and not is_library
+    }
+
+    size_of(work: Work::Tables, declaration: Names::Declaration) = u64 {
+        entry = work.types.list[declaration.kind_number]
+
+        max([entry.layout_size, entry.size, 1])
+    }
+
+    inspect_one(change work: Work::Tables, number: usize) = none {
+        declaration = work.names.list[number]
+        node = work.tree.nodes[declaration.node].second
+        first = declaration.constant
+        size = size_of(work, declaration)
+
+        when controls_transfers(work, first, size) {
+            true -> {
+                work.messages.quiet = false
+
+                Report::named(
+                    work,
+                    1002,
+                    node,
+                    declaration.word,
+                    " lies on the DMA controller, and only DMA sets its registers",
+                )
+
+                ret
+            }
+            false -> none
+        }
+
+        when device_at(work, first, size) {
+            0 -> inspect_pins(work, declaration, (first, size))
+            other -> {
+                work.messages.quiet = false
+                Report::start(work, 915, node)
+                Report::word(work, declaration.word)
+                Report::add(work, " lies on ")
+                Report::word(work, work.names.list[other].word)
+                Report::add(work, ", which the file of the chip gives")
+                Report::finish(work)
+            }
+        }
+    }
+
+    inspect_pins(
+        change work: Work::Tables,
+        declaration: Names::Declaration,
+        span: (u64, u64),
+    ) = none {
+        node = work.tree.nodes[declaration.node].second
+
+        for index in 0..(length(work.owned) - 1) {
+            held = work.owned[index]
+            is_pin = work.types.list[held.kind].word == Words::name_pin
+
+            when is_pin and shares_pin(work, held.value, span) {
+                true -> {
+                    work.messages.quiet = false
+                    Report::start(work, 1503, node)
+                    Report::word(work, declaration.word)
+                    Report::add(work, " lies on the registers of the pin ")
+                    Report::word(work, work.tree.nodes[held.node].word)
+                    Report::add(work, ", which ")
+                    Report::word(work, work.names.list[held.owner].word)
+                    Report::add(work, " owns")
+                    Report::finish(work)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        for index in 0..(length(work.wiring.uses) - 1) {
+            held = work.wiring.uses[index]
+
+            when Wiring::joins_pin(held) and shares_pin(work, held.pin as u64, span) {
+                true -> {
+                    work.messages.quiet = false
+                    Report::start(work, 1503, node)
+                    Report::word(work, declaration.word)
+                    Report::add(work, " lies on the registers of ")
+                    Report::source(work, held.node)
+                    Report::add(work, ", a pin that a device uses")
+                    Report::finish(work)
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        warn_of_start(work, declaration, span)
+    }
+
+    shares_pin(change work: Work::Tables, pin: u64, span: (u64, u64)) = bool {
+        (first, size) = span
+        given: [u64; 3] = [pin, first, size]
+
+        ask(work, Words::name_gpio, Words::word_shares, given)
+    }
+
+    warn_of_start(
+        change work: Work::Tables,
+        declaration: Names::Declaration,
+        span: (u64, u64),
+    ) = none {
+        (first, size) = span
+
+        when replaces_start(work, declaration.kind_number, first, size) {
+            true -> none
+            false -> ret
+        }
+
+        node = work.tree.nodes[declaration.node].second
+        work.messages.quiet = false
+        Report::start(work, 1503, node)
+        Report::word(work, declaration.word)
+        Report::add(work, " can overwrite a whole register that the build sets at the start")
+        Report::end_title(work)
+        Helps::say(work, "a layout with a field for each bit leaves the other bits as they are")
+        Report::finish_warning(work)
+    }
+
+    replaces_start(work: Work::Tables, kind: u32, first: u64, size: u64) = bool {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            LayoutForm -> none
+            _ -> ret size >= 4 and Wiring::writes_at_start(work, first, size)
+        }
+
+        for index in 0..(entry.member_count - 1) {
+            member = Types::member(work.types, kind, index)
+
+            is_read_only = FieldAccess::is_read_only(member.flags)
+            place = first +% member.offset / 8
+
+            when is_read_only or not replaces_start(work, member.kind, place, member.width / 8) {
+                true -> none
+                false -> ret true
+            }
+        }
+
+        false
+    } $ {
+        depth 64
+    }
+
+    controls_transfers(change work: Work::Tables, first: u64, size: u64) = bool {
+        given: [u64; 2] = [first, size]
+
+        ask(work, Words::name_dma, Words::word_controls, given)
+    }
+
+    ask(change work: Work::Tables, module_word: u32, word: u32, given: [u64; ..4]) = bool {
+        home = when Names::find_library(work.names, module_word) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        number = when Names::find_in(work.names, home, 0, word) {
+            Some(found) -> found
+            Nothing -> ret false
+        }
+
+        Order::visit(work, number)
+        function = work.signatures.list[Functions::signature(work, number)].function
+        Values::prepare_visited(work, function)
+
+        for (index, value) in enumerate(given) {
+            work.machine.values[index] = value
+        }
+
+        work.machine.value_top = length(given)
+
+        Evaluator::run(work, function, 0) != 0
+    }
+
+    device_at(change work: Work::Tables, first: u64, size: u64) = u32 {
+        for number in 1..(length(work.names.list) - 1) {
+            is_library = work.names.modules[work.names.list[number].module_number].is_library
+
+            when is_library and work.names.list[number].kind == PlacementName {
+                true -> {
+                    Order::visit(work, number as u32)
+                    device = work.names.list[number]
+                    end = device.constant +| size_of(work, device)
+
+                    when device.constant < first +| size and first < end {
+                        true -> ret number as u32
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        0
+    }
+}

@@ -1,0 +1,304 @@
+use Crypto::Ed25519
+use Crypto::HKDF
+use Crypto::Parts::Edwards25519
+use Crypto::Parts::Field25519
+use Crypto::Parts::Scalars25519
+use Crypto::Secrets
+use Crypto::X25519
+use Questions
+
+read_part(field: Bounded<u8, 65536>, place: usize) = u8 {
+    when place < length(field) {
+        true -> field[place]
+        false -> 0
+    }
+}
+
+read_wide(field: Bounded<u8, 65536>) = Secrets::Held<u8, 32> {
+    Secrets::Held { items = map(0..31, (at) -> read_part(field, at)) }
+}
+
+make_exchange_key(field: Bounded<u8, 65536>) = X25519::PrivateKey {
+    bytes = read_wide(field)
+
+    X25519::make_key(bytes.items)
+}
+
+make_signing_key(field: Bounded<u8, 65536>) = Ed25519::SigningKey {
+    bytes = read_wide(field)
+
+    Ed25519::make_key(bytes.items)
+}
+
+show_exchange_key(question: Questions::Question, change out: Stdout) = none {
+    key = make_exchange_key(question.first)
+
+    Questions::answer(out, X25519::derive_public_key(key))
+}
+
+show_signing_key(question: Questions::Question, change out: Stdout) = none {
+    key = make_signing_key(question.first)
+
+    Questions::answer(out, Ed25519::derive_public_key(key))
+}
+
+share(question: Questions::Question, change out: Stdout) = none {
+    key = make_exchange_key(question.first)
+    theirs: [u8; 32] = map(0..31, (at) -> read_part(question.second, at))
+    var answer: [u8; 33] = map(0..32, (_) -> 0)
+
+    when X25519::agree(key, theirs) {
+        Some(shared) -> {
+            answer[0] = 1
+
+            for index in 0..31 {
+                answer[index + 1] = declassify(shared.bytes[index])
+            }
+        }
+        Nothing -> none
+    }
+
+    Questions::answer(out, answer)
+}
+
+derive(question: Questions::Question, change out: Stdout) = none {
+    key = make_exchange_key(question.first)
+    theirs: [u8; 32] = map(0..31, (at) -> read_part(question.second, at))
+    var made: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+
+    when X25519::agree(key, theirs) {
+        Some(shared) -> {
+            root = X25519::extract_root(shared, question.third)
+            HKDF::expand(root, question.fourth, made.items)
+        }
+        Nothing -> none
+    }
+
+    Questions::answer(out, map(0..31, (index) -> declassify(made.items[index])))
+}
+
+repeat_exchange(question: Questions::Question, change out: Stdout) = none {
+    var key: [u8; 32] = map(0..31, (at) -> read_part(question.first, at))
+    var theirs: [u8; 32] = map(0..31, (at) -> read_part(question.second, at))
+    rounds: usize = read_part(question.third, 0) + (read_part(question.third, 1) * 256)
+
+    for _ in 1..rounds {
+        before: [u8; 32] = key
+
+        when X25519::agree(X25519::make_key(key), theirs) {
+            Some(shared) -> {
+                for index in 0..31 {
+                    key[index] = declassify(shared.bytes[index])
+                }
+            }
+            Nothing -> none
+        }
+
+        theirs = before
+    }
+
+    Questions::answer(out, key)
+}
+
+answer_signature(signed: Maybe<Ed25519::Signature>, change out: Stdout) = none {
+    var answer: [u8; 65] = map(0..64, (_) -> 0)
+
+    when signed {
+        Some(signature) -> {
+            answer[0] = 1
+
+            for index in 0..63 {
+                answer[index + 1] = signature[index]
+            }
+        }
+        Nothing -> none
+    }
+
+    Questions::answer(out, answer)
+}
+
+sign_with_random(question: Questions::Question, change out: Stdout) = none {
+    key = make_signing_key(question.first)
+    bytes = read_wide(question.third)
+    random = Ed25519::make_random_bytes(bytes.items)
+
+    answer_signature(Ed25519::sign(key, question.second, random), out)
+}
+
+sign_plainly(question: Questions::Question, change out: Stdout) = none {
+    key = make_signing_key(question.first)
+
+    answer_signature(Ed25519::sign_without_random(key, question.second), out)
+}
+
+verify(question: Questions::Question, change out: Stdout) = none {
+    verifier: [u8; 32] = map(0..31, (at) -> read_part(question.first, at))
+    right = Ed25519::verify(verifier, question.second, question.third)
+
+    Questions::answer_truth(out, right)
+}
+
+verify_pieces(question: Questions::Question, change out: Stdout) = none {
+    verifier: [u8; 32] = map(0..31, (at) -> read_part(question.first, at))
+    var pending = Ed25519::start_check(verifier, question.third)
+    size: usize = read_part(question.fourth, 0)
+    total: usize = length(question.second)
+
+    for number in 0..total {
+        start: usize = number * size
+
+        when start < total {
+            true -> Ed25519::add(pending, question.second[start..min([start + size, total]) - 1])
+            false -> none
+        }
+    }
+
+    Questions::answer_truth(out, Ed25519::finish_check(pending))
+}
+
+answer_element(change room: secret [u32; 48], change out: Stdout) = none {
+    Field25519::settle(room, 32)
+
+    Questions::answer(
+        out,
+        map(0..31, (index) -> declassify(Field25519::read_byte(room, 32, index))),
+    )
+}
+
+calculate(question: Questions::Question, change out: Stdout) = none {
+    var room: secret [u32; 48] = map(0..47, (_) -> 0xFFFF_FFFF)
+    one = read_wide(question.first)
+    two = read_wide(question.second)
+    Field25519::read(room, 16, one.items)
+    Field25519::read(room, 24, two.items)
+
+    when read_part(question.third, 0) {
+        0 -> Field25519::multiply(room, 32, 16, 24)
+        1 -> Field25519::add_times(room, 32, 16, 24, 1)
+        2 -> Field25519::add_times(room, 32, 16, 24, 0x1_FFFF)
+        3 -> Field25519::subtract(room, 32, 16, 24)
+        4 -> Field25519::invert(room, 32, 16, 40)
+        5 -> Field25519::raise(room, 32, 16, 40)
+        6 -> Field25519::repeat(room, 32, 16)
+        _ -> Linux::exit(3)
+    }
+
+    answer_element(room, out)
+}
+
+reduce_scalar(question: Questions::Question, change out: Stdout) = none {
+    var room: secret [u32; 48] = map(0..47, (_) -> 0xFFFF_FFFF)
+    low = read_wide(question.first)
+    one = read_wide(question.second)
+    two = read_wide(question.third)
+    Field25519::read(room, 16, low.items)
+
+    for index in 0..7 {
+        room[index] = room[16 + index]
+    }
+
+    Field25519::read(room, 16, one.items)
+    Field25519::read(room, 24, two.items)
+    Field25519::add_product(room, 16, 24)
+    Scalars25519::reduce_product(room, 32)
+
+    Questions::answer(
+        out,
+        map(0..31, (index) -> declassify(Field25519::read_byte(room, 32, index))),
+    )
+}
+
+decode_point(question: Questions::Question, change out: Stdout) = none {
+    var room: secret [u32; 232] = map(0..231, (_) -> 0)
+    bytes: [u8; 32] = map(0..31, (at) -> read_part(question.first, at))
+    good = declassify(Edwards25519::decode(room, bytes))
+
+    Questions::answer(out, [wrap(good, u8), wrap(good >> 8, u8), wrap(good >> 24, u8)])
+}
+
+combine_scalars(question: Questions::Question, change out: Stdout) = none {
+    var room: secret [u32; 232] = map(0..231, (_) -> 0)
+    one = read_wide(question.first)
+    two = read_wide(question.second)
+    bytes: [u8; 32] = map(0..31, (at) -> read_part(question.third, at))
+    _ = Edwards25519::decode(room, bytes)
+    Field25519::read(room, Edwards25519::first_scalar, one.items)
+    Field25519::read(room, Edwards25519::second_scalar, two.items)
+    Edwards25519::multiply_both(room)
+    Edwards25519::encode(room)
+
+    sum: [u8; 32] = for index in 0..31, collect {
+        declassify(Field25519::read_byte(room, Edwards25519::sum_y, index))
+    }
+
+    Questions::answer(out, sum)
+}
+
+make_only_exchange_key(question: Questions::Question, change out: Stdout) = none {
+    key = make_exchange_key(question.first)
+
+    Questions::answer(out, [declassify(key.bytes[0]) & 1])
+}
+
+make_only_signing_key(question: Questions::Question, change out: Stdout) = none {
+    key = make_signing_key(question.first)
+
+    Questions::answer(out, [Ed25519::derive_public_key(key)[0]])
+}
+
+make_only_random_bytes(question: Questions::Question, change out: Stdout) = none {
+    bytes = read_wide(question.first)
+    random = Ed25519::make_random_bytes(bytes.items)
+
+    Questions::answer(out, [declassify(random.bytes[0]) & 1])
+}
+
+solve(question: Questions::Question, change out: Stdout) = none {
+    when question.work {
+        1 -> share(question, out)
+        2 -> show_exchange_key(question, out)
+        3 -> repeat_exchange(question, out)
+        4 -> derive(question, out)
+        5 -> show_signing_key(question, out)
+        6 -> sign_plainly(question, out)
+        7 -> sign_with_random(question, out)
+        8 -> verify(question, out)
+        9 -> verify_pieces(question, out)
+        10 -> calculate(question, out)
+        11 -> reduce_scalar(question, out)
+        12 -> decode_point(question, out)
+        13 -> make_only_exchange_key(question, out)
+        14 -> make_only_signing_key(question, out)
+        15 -> make_only_random_bytes(question, out)
+        16 -> combine_scalars(question, out)
+        _ -> Linux::exit(2)
+    }
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns source: Stdin = stdin
+    var room: Bounded<u8, 4194304> = Bounded()
+
+    var question: Questions::Question = Questions::Question {
+        work = 0,
+        first = Bounded(),
+        second = Bounded(),
+        third = Bounded(),
+        fourth = Bounded(),
+        fifth = Bounded(),
+        sixth = Bounded(),
+    }
+
+    on start {
+        Questions::read_all(source, room)
+        var place: usize = 0
+
+        for _ in 1..1_000_000 {
+            when Questions::read_next(room, place, question) {
+                true -> solve(question, out)
+                false -> Linux::exit(0)
+            }
+        }
+    }
+}

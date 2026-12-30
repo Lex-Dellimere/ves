@@ -1,0 +1,176 @@
+@module """
+SHA-256 on the accelerator of the RP2350.
+"""
+module Crypto::Units::RP2350SHA {
+    use Crypto::Parts::Words
+    use Crypto::Secrets
+    use Crypto::SHA256
+    use Crypto::Units::MessageBlocks
+
+    @type """
+    The registers of the accelerator at 0x400F_8000. A word of the message holds its first byte
+    lowest.
+    """
+    type SHA: layout {
+        control: u32 at byte 0 write
+        is_ready: bool at bit 1 read
+        has_digest: bool at bit 2 read
+        lost_a_word: bool at bit 4 read
+        message: secret u32 at byte 4 write
+        digest: secret [u32; 8] at byte 8 read after has_digest
+    } $ {
+        public
+        sealed
+    }
+
+    @type """
+    A hash that is still taking bytes. It holds the unit, and stop gives the unit back.
+    """
+    type Hasher: record {
+        device: SHA
+        filling: MessageBlocks::Filling
+        failed: bool
+    } $ {
+        public
+        sealed
+        linear
+        release stop
+    }
+
+    @doc """
+    Starts a hash, clears the mark of a lost word, and keeps the byte order and the DMA size that a
+    reset gives.
+    """
+    fresh: u32 = 0x1211
+
+    @function """
+    Takes the unit and starts a hash on it, in whatever state the unit is.
+    """
+    start(take device: SHA) = Hasher {
+        device.control = fresh
+
+        Hasher { device = device, filling = MessageBlocks::start(), failed = false }
+    } $ {
+        public
+    }
+
+    @function """
+    Drops a hash and gives the unit back, which then holds nothing of the message.
+    """
+    stop(take hasher: Hasher) = SHA {
+        hasher.device.control = fresh
+        Hasher { device, filling, failed } = hasher
+        _ = failed
+        MessageBlocks::forget(filling)
+
+        device
+    } $ {
+        public
+    }
+
+    hash_block(change device: SHA, block: secret [u8; 64]) = bool {
+        when wait device.is_ready within 10_000 cycles {
+            Done(_) -> none
+            Late -> ret false
+        }
+
+        for index in 0..15 {
+            device.message = Words::read_little_word(block, index * 4)
+        }
+
+        true
+    }
+
+    @function """
+    Adds bytes to a hash. Gives false when the unit has stalled, and then the hash is lost.
+    """
+    add(change hasher: Hasher, message: secret [u8; ..1_073_741_824]) = bool {
+        when hasher.failed {
+            true -> ret false
+            false -> none
+        }
+
+        works = MessageBlocks::add(
+            hasher.filling,
+            message,
+            (block) -> hash_block(hasher.device, block),
+        )
+
+        hasher.failed = not works
+
+        works
+    } $ {
+        public
+    }
+
+    end(change hasher: Hasher) = bool {
+        when hasher.failed {
+            true -> false
+            false -> MessageBlocks::end(hasher.filling, (block) -> hash_block(hasher.device, block))
+        }
+    }
+
+    read_digest(change device: SHA) = Maybe<secret SHA256::Digest> {
+        when wait device.has_digest within 10_000 cycles {
+            Done(_) -> {
+                var digest: secret [u8; 32] = map(0..31, (_) -> 0)
+
+                each(0..7, (index) -> Words::put_big_word(digest, index * 4, device.digest[index]))
+
+                when device.lost_a_word {
+                    true -> Nothing
+                    false -> Some(digest as SHA256::Digest)
+                }
+            }
+            Late -> Nothing
+        }
+    }
+
+    @function """
+    Gives the digest and starts a new hash in the same place. Gives Nothing when the unit stalled or
+    lost a word at any time since the start.
+    """
+    renew(change hasher: Hasher) = Maybe<secret SHA256::Digest> {
+        digest = when end(hasher) {
+            true -> read_digest(hasher.device)
+            false -> Nothing
+        }
+
+        hasher.device.control = fresh
+        hasher.failed = false
+        MessageBlocks::clear(hasher.filling)
+
+        digest
+    } $ {
+        public
+    }
+
+    @function """
+    Hashes a whole message. Gives Nothing when the unit stalled or lost a word.
+    """
+    hash(change device: SHA, message: secret [u8; ..1_073_741_824]) = Maybe<secret SHA256::Digest> {
+        var hasher = start(device)
+        _ = add(hasher, message)
+        digest = renew(hasher)
+        device = stop(hasher)
+
+        digest
+    } $ {
+        public
+    }
+
+    @function """
+    Hashes one message of two blocks with the unit and with the software, for use at start-up. Gives
+    false when the digests differ or the unit stalled.
+    """
+    matches_software(change device: SHA) = bool {
+        message: [u8; 100] = map(0..99, (index) -> wrap(index, u8))
+
+        when hash(device, message) {
+            Some(digest) -> Secrets::is_equal(digest, SHA256::hash(message))
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+}

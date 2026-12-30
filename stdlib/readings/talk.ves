@@ -1,0 +1,291 @@
+@module """
+What the board that keeps readings says about them, apart from where they are kept.
+"""
+module Readings::Talk {
+    use Readings::Gathering
+    use Readings::Label
+    use Time
+
+    @type """
+    Asking means that the other board still has to say which reading it needs next.
+    """
+    type Stage: choice -> u8 {
+        Asking
+        Telling
+    } $ {
+        public
+    }
+
+    @type """
+    The other board has every reading before had, and sent is the next one to send. While has_gap,
+    the readings before sent are gone. has_news says that an answer brought the talk on.
+    """
+    type Talk<size: usize>: record {
+        mark: u32
+        had: u32
+        sent: u32
+        lost: u32
+        stage: Stage
+        is_due: bool
+        has_gap: bool
+        has_news: bool
+        waits_since: Time::Moment
+        patience: Time::Span
+    } $ {
+        public
+    }
+
+    @function """
+    The other board is asked again after patience.
+    """
+    open(
+        change talk: Talk<size>,
+        mark: u32,
+        first: u32,
+        patience: Time::Span,
+    ) = none ? patience > 0 {
+        talk.mark = mark
+        talk.had = first
+        talk.sent = first
+        talk.lost = 0
+        talk.has_gap = false
+        talk.has_news = false
+        talk.patience = patience
+
+        ask(talk)
+    } $ {
+        public
+    }
+
+    @function """
+    Asks the other board which reading it needs, with the next message.
+    """
+    ask(change talk: Talk<size>) = none {
+        talk.stage = Asking
+        talk.is_due = true
+    } $ {
+        public
+    }
+
+    @function """
+    Says that the store gives up count readings from first on. lost counts those that the other
+    board is not known to have.
+    """
+    note_dropped(change talk: Talk<size>, first: u32, count: u32) = none {
+        had = talk.had -% first
+
+        when had < count {
+            true -> {
+                talk.had = first +% count
+                talk.lost = talk.lost +| (count -| had)
+            }
+            false -> none
+        }
+
+        when talk.sent -% first < count {
+            true -> {
+                talk.sent = first +% count
+                talk.has_gap = true
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives true when it has filled the message with readings or with an offer. read gives a reading
+    by its number, or Nothing for one that was damaged or never written.
+    """
+    transmit(
+        change talk: Talk<size>,
+        change message: Bounded<u8, room>,
+        now: Time::Moment,
+        first: u32,
+        end: u32,
+        read: (u32) -> Maybe<[u8; size]>,
+    ) = bool {
+        accept_room(room, size)
+        Bounded::clear(message)
+        note_progress(talk, now)
+
+        when talk.is_due or Time::is_over(talk.waits_since, now, talk.patience) {
+            true -> {
+                offer(talk, message, now, first, end)
+
+                ret true
+            }
+            false -> none
+        }
+
+        when talk.stage {
+            Asking -> ret false
+            Telling -> none
+        }
+
+        most = Gathering::count_most(room, size)
+        found = Gathering::gather(message, talk.sent, end, most, read)
+
+        finish_message(talk, message, found)
+    } $ {
+        public
+    }
+
+    @function """
+    Labels the readings that were gathered. Gives false, and leaves the message empty, when it has
+    to wait or there are none.
+    """
+    finish_message(
+        change talk: Talk<size>,
+        change message: Bounded<u8, room>,
+        found: Gathering::Found,
+    ) = bool {
+        when pass_over(talk, found.missing) and found.count > 0 {
+            true -> none
+            false -> {
+                Bounded::clear(message)
+
+                ret false
+            }
+        }
+
+        kind: Label::Kind = when talk.has_gap {
+            true -> Skips
+            false -> Carries
+        }
+
+        Label::add(message, Label::Label { kind = kind, mark = talk.mark, number = talk.sent })
+        talk.sent = talk.sent +% found.count
+        talk.has_gap = false
+
+        true
+    }
+
+    @function """
+    Stops the build when a message has no room for an offer or for one reading. A message has 128
+    bytes at most.
+    """
+    accept_room(
+        room: usize,
+        size: usize,
+    ) = none ? (size >= 1 and size <= 128 - Label::size and room >= Label::offer_size and
+        room -| Label::size >= size) {
+        none
+    }
+
+    @function """
+    The other board has time to answer from its last answer on, or from the first reading on that it
+    is not known to have.
+    """
+    note_progress(change talk: Talk<size>, now: Time::Moment) = none {
+        when talk.has_news or talk.had == talk.sent {
+            true -> none
+            false -> ret
+        }
+
+        talk.has_news = false
+
+        when talk.stage {
+            Telling -> talk.waits_since = now
+            Asking -> none
+        }
+    }
+
+    offer(
+        change talk: Talk<size>,
+        change message: Bounded<u8, room>,
+        now: Time::Moment,
+        first: u32,
+        end: u32,
+    ) = none {
+        talk.stage = Asking
+        talk.is_due = false
+        talk.waits_since = now
+        Label::put_number(message, end)
+        Label::put(message, clamp(size, u8))
+
+        Label::add(message, Label::Label { kind = Offers, mark = talk.mark, number = first })
+    }
+
+    @function """
+    Goes behind readings that are not there, once the other board has all before them. Otherwise it
+    would take those that were lost on their way for gone as well.
+    """
+    pass_over(change talk: Talk<size>, count: u32) = bool {
+        when (count, talk.had == talk.sent) {
+            (0, _) -> ret true
+            (1..0xFFFF_FFFF, false) -> ret false
+            (1..0xFFFF_FFFF, true) -> none
+        }
+
+        talk.sent = talk.sent +% count
+        talk.had = talk.sent
+        talk.has_gap = true
+
+        true
+    }
+
+    @function """
+    Gives true when the message was an answer about readings. Any other message stays as it is.
+    """
+    hear(change talk: Talk<size>, change message: Bounded<u8, room>, first: u32, end: u32) = bool {
+        label = when Label::read(message) {
+            Some(label) if not Label::is_from_store(label.kind) -> label
+            _ -> ret false
+        }
+
+        Bounded::clear(message)
+
+        when label.mark == talk.mark {
+            true -> none
+            false -> ret true
+        }
+
+        when (label.kind, talk.stage) {
+            (Wants, Asking) -> go_on(talk, label.number, first, end)
+            (Has, Telling) -> note_taken(talk, label.number)
+            _ -> none
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on from the reading that the other board needs next, or from the first one that is still
+    there. A number that lies ahead changes nothing.
+    """
+    go_on(change talk: Talk<size>, number: u32, first: u32, end: u32) = none {
+        is_there = number -% first <= end -% first
+        is_gone = first -% number < 0x8000_0000
+
+        when is_there or is_gone {
+            true -> none
+            false -> ret
+        }
+
+        talk.had = when is_there {
+            true -> number
+            false -> first
+        }
+
+        talk.sent = talk.had
+        talk.has_gap = not is_there
+        talk.has_news = true
+        talk.stage = Telling
+    }
+
+    @function """
+    An answer that is older than the last one or names a reading that was not sent changes nothing.
+    """
+    note_taken(change talk: Talk<size>, number: u32) = none {
+        when number -% talk.had <= talk.sent -% talk.had {
+            true -> {
+                talk.has_news = talk.has_news or number != talk.had
+                talk.had = number
+            }
+            false -> none
+        }
+    }
+}

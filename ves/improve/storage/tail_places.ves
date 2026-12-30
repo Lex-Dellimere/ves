@@ -1,0 +1,275 @@
+module Improve::Storage::TailPlaces {
+    use Improve::Storage::TailState
+    use IR::Builder
+    use IR::Program
+    use Work
+
+    type RootKind: choice -> u8 {
+        FrameRoot
+        GivenRoot
+        FixedRoot
+        OtherRoot
+    } $ {
+        public
+    }
+
+    type Root: record {
+        kind: RootKind
+        number: u32
+        is_whole: bool
+    } $ {
+        public
+    }
+
+    trace(work: Work::Tables, value: u32) = Root {
+        var is_whole: bool = true
+
+        _ = for _ in 1..64, reduce at: u32 = Builder::source_of(work, value) {
+            held = work.program.operations[at]
+            place: u32 = wrap(held.constant, u32)
+
+            when held.kind {
+                Add -> {
+                    is_whole = false
+                    Builder::source_of(work, held.first)
+                }
+                FrameAddress -> ret root(FrameRoot, place, is_whole)
+                StaticAddress -> ret root(FixedRoot, place, is_whole)
+                Constant -> ret root(FixedRoot, 0, is_whole)
+                Parameter -> ret when work.tails.given[place].shape {
+                    PlainValue -> root(OtherRoot, 0, is_whole)
+                    _ -> root(GivenRoot, place, is_whole)
+                }
+                _ -> ret root(OtherRoot, 0, is_whole)
+            }
+        }
+
+        root(OtherRoot, 0, false)
+    } $ {
+        public
+    }
+
+    root(kind: RootKind, number: u32, is_whole: bool) = Root {
+        Root { kind = kind, number = number, is_whole = is_whole }
+    }
+
+    argument(work: Work::Tables, call: TailState::TailCall, index: usize) = u32 {
+        held = work.program.operations[call.number]
+
+        work.program.operands[held.first +% wrap(index, u32)]
+    } $ {
+        public
+    }
+
+    needs_home(work: Work::Tables, index: usize, from: Root) = bool {
+        when from.kind {
+            FrameRoot -> true
+            FixedRoot -> false
+            OtherRoot -> true
+            GivenRoot -> from.number != index and work.tails.given[from.number].is_homed
+        }
+    } $ {
+        public
+    }
+
+    is_place(shape: TailState::ArgumentShape) = bool {
+        shape == ReadPlace or shape == ChangedPlace or shape == ViewPlace
+    } $ {
+        public
+    }
+
+    find_homes(change work: Work::Tables) = none {
+        for _ in 0..length(work.tails.given) {
+            var changed: bool = false
+
+            for call in work.tails.calls {
+                for index in 0..(length(work.tails.given) - 1) {
+                    given = work.tails.given[index]
+                    is_open = is_place(given.shape) and not given.is_homed
+
+                    when (is_open and
+                        needs_home(work, index, trace(work, argument(work, call, index)))) {
+                        true -> {
+                            work.tails.given[index].is_homed = true
+                            changed = true
+                        }
+                        false -> none
+                    }
+                }
+            }
+
+            when changed {
+                true -> none
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    can_keep(work: Work::Tables, call: TailState::TailCall, index: usize) = bool {
+        from = trace(work, argument(work, call, index))
+
+        when work.tails.given[index].shape {
+            PlainValue -> true
+            ReadPlace -> true
+            ResultPlace -> from.kind == GivenRoot and from.number == index and from.is_whole
+            _ -> from.kind == FrameRoot or not needs_home(work, index, from)
+        }
+    } $ {
+        public
+    }
+
+    make_homes(change work: Work::Tables) = none {
+        for index in 0..(length(work.tails.given) - 1) {
+            given = work.tails.given[index]
+
+            when given.is_homed {
+                true -> {
+                    (size, align) = when given.shape {
+                        ViewPlace -> largest_slot(work, index)
+                        _ -> (given.size, given.align)
+                    }
+
+                    work.tails.given[index].home = Builder::new_slot(work, size, align, 0)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    largest_slot(work: Work::Tables, index: usize) = (u64, u64) {
+        for call in work.tails.calls, reduce most: (u64, u64) = (0, 1) {
+            (size, align) = most
+            from = trace(work, argument(work, call, index))
+
+            when from.kind {
+                FrameRoot -> {
+                    slot = work.program.slots[from.number]
+                    (max([size, slot.size]), max([align, slot.align]))
+                }
+                _ -> most
+            }
+        }
+    }
+
+    frame_address(change work: Work::Tables, number: u32) = u32 {
+        var made: Program::Operation = Builder::address_range(work, FrameAddress)
+        made.constant = number
+
+        Builder::emit(work, made)
+    }
+
+    copy_whole(change work: Work::Tables, to: u32, from: u32, given: TailState::Given) = none {
+        when given.size {
+            0 -> ret
+            _ -> none
+        }
+
+        is_even = given.size % max([given.align, 1]) == 0
+        var made: Program::Operation = Program::empty
+        made.kind = CopyMemory
+        made.first = to
+        made.second = from
+        made.constant = given.size
+
+        made.width = when is_even {
+            true -> clamp(given.align, u8)
+            false -> 1
+        }
+
+        made.is_secret = given.is_secret
+        _ = Builder::emit(work, made)
+    }
+
+    keep_arguments(change work: Work::Tables, call: TailState::TailCall) = none {
+        Bounded::clear(work.tails.values)
+        Bounded::clear(work.tails.sources)
+
+        for index in 0..(length(work.tails.given) - 1) {
+            value = argument(work, call, index)
+            Bounded::append(work.tails.values, value)
+            Bounded::append(work.tails.sources, value)
+        }
+
+        for index in 0..(length(work.tails.given) - 1) {
+            from = trace(work, work.tails.values[index])
+            is_copied = is_place(work.tails.given[index].shape) and needs_home(work, index, from)
+
+            when is_copied and from.kind != FrameRoot {
+                true -> set_aside(work, index)
+                false -> none
+            }
+        }
+
+        for index in 0..(length(work.tails.given) - 1) {
+            from = trace(work, work.tails.values[index])
+
+            when is_place(work.tails.given[index].shape) and needs_home(work, index, from) {
+                true -> bring_home(work, index, from)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    set_aside(change work: Work::Tables, index: usize) = none {
+        given = work.tails.given[index]
+        slot = Builder::new_slot(work, given.size, given.align, 0)
+        to = frame_address(work, slot)
+        from = work.tails.values[index]
+        copy_whole(work, to, from, given)
+        work.tails.sources[index] = to
+    }
+
+    bring_home(change work: Work::Tables, index: usize, from: Root) = none {
+        given = work.tails.given[index]
+
+        when given.shape {
+            ViewPlace -> {
+                slot = work.program.slots[from.number]
+                var whole: TailState::Given = given
+                whole.size = slot.size
+                whole.align = slot.align
+                source = frame_address(work, from.number)
+                to = frame_address(work, given.home)
+                copy_whole(work, to, source, whole)
+                work.tails.values[index] = moved(work, work.tails.values[index], to)
+            }
+            _ -> {
+                to = frame_address(work, given.home)
+                source = work.tails.sources[index]
+                copy_whole(work, to, source, given)
+                work.tails.values[index] = to
+            }
+        }
+    }
+
+    moved(change work: Work::Tables, value: u32, home: u32) = u32 {
+        Bounded::clear(work.tails.sums)
+
+        _ = for _ in 1..64, reduce at: u32 = Builder::source_of(work, value) {
+            held = work.program.operations[at]
+
+            when held.kind {
+                Add -> {
+                    Bounded::append(work.tails.sums, at)
+                    Builder::source_of(work, held.first)
+                }
+                _ -> at
+            }
+        }
+
+        count = length(work.tails.sums)
+
+        for back in 1..count, reduce base: u32 = home {
+            var made: Program::Operation = work.program.operations[work.tails.sums[count -% back]]
+            made.first = base
+            made.next = 0
+            Builder::emit(work, made)
+        }
+    }
+}

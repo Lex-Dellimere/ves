@@ -1,0 +1,214 @@
+@module """
+Small notes on the duties of a cluster, so the next board goes on where the last one stood.
+"""
+module Alph::Cluster::Notes {
+    use Alph::Cluster
+    use Alph::Cluster::Beat
+    use Alph::Cluster::Bytes
+    use Alph::Cluster::NoteBytes
+    use Alph::Cluster::NoteOrder
+    use Alph::Cluster::NoteState
+    use Alph::Cluster::Plan
+    use Time
+
+    @type """
+    The last note on a duty. term is the clock of the cluster when its board took the duty, and
+    count grows with each change. is_mine says that this board has held the duty ever since.
+    """
+    type Note<size: usize>: record {
+        term: u32
+        count: u16
+        board: u8
+        start: Beat::Start
+        is_held: bool
+        is_mine: bool
+        is_due: bool
+        is_asked: bool
+        sent_at: Time::Moment
+        bytes: Bounded<u8, size>
+    } $ {
+        public
+    }
+
+    @type """
+    A note of up to size bytes for each duty. turn is the duty whose note may go out first.
+    """
+    type Notes<duties: usize, size: usize>: record {
+        notes: [Note<size>; duties]
+        turn: usize
+    } $ {
+        public
+    }
+
+    @doc """
+    The bytes that a packet has more than its note.
+    """
+    front_size: usize = NoteBytes::front_size $ {
+        public
+    }
+
+    @function """
+    Empties the note of every duty, and begins again with the first one.
+    """
+    clear(change notes: Notes<duties, size>) = none {
+        notes.turn = 0
+
+        each(0..(duties - 1), (duty) -> NoteState::clear_note(notes.notes[duty]))
+    } $ {
+        public
+    }
+
+    @function """
+    Writes the note of a duty that this board holds. Gives false, and changes nothing, when it does
+    not hold the duty or the note is too long.
+    """
+    write(
+        change notes: Notes<duties, size>,
+        cluster: Cluster::Cluster<boards, duties>,
+        plan: [Plan::Duty<places>; duties],
+        duty: usize,
+        bytes: [u8; ..128],
+        now: Time::Moment,
+    ) = bool {
+        is_held = Cluster::holds(cluster, plan, duty, now)
+
+        when duty < duties and is_held and length(bytes) <= size {
+            true -> none
+            false -> ret false
+        }
+
+        NoteState::count_change(notes.notes[duty], cluster)
+        fill(notes.notes[duty].bytes, bytes)
+
+        true
+    } $ {
+        public
+    }
+
+    fill(change list: Bounded<u8, size>, bytes: [u8; ..128]) = none {
+        Bounded::clear(list)
+        each(bytes, (byte) -> Bytes::put(list, byte))
+    }
+
+    @function """
+    The last note on a duty that this board knows. It is empty when nobody has written one.
+    """
+    read(notes: Notes<duties, size>, duty: usize) = Bounded<u8, size> ? duty < duties {
+        notes.notes[duty].bytes
+    } $ {
+        public
+    }
+
+    @function """
+    Fills a packet with a note that is due, and gives true when there is one. Call it at least once
+    in each beat, because it also notices that a duty has gone to another board.
+    """
+    transmit(
+        change notes: Notes<duties, size>,
+        cluster: Cluster::Cluster<boards, duties>,
+        plan: [Plan::Duty<places>; duties],
+        now: Time::Moment,
+        change packet: Bounded<u8, room>,
+    ) = bool {
+        accept_room(room, size)
+
+        for step in 0..(duties - 1) {
+            duty: usize = (notes.turn % duties +% step) % duties
+            is_held = Cluster::holds(cluster, plan, duty, now)
+            NoteState::follow_duty(notes.notes[duty], cluster, is_held, now)
+            is_left = is_left_behind(notes.notes[duty], cluster) and not is_held
+            NoteState::pass_on(notes.notes[duty], cluster, is_left, now)
+
+            when NoteState::has_to_go_out(notes.notes[duty], cluster.beat, now) {
+                true -> {
+                    age = NoteState::find_age(notes.notes[duty])
+                    by = Beat::make_name(cluster.me % 8, cluster.start)
+                    NoteBytes::write_front(packet, by, cluster.plan_sum, wrap(duty, u8), age)
+                    each(notes.notes[duty].bytes, (byte) -> Bytes::put(packet, byte))
+                    NoteState::note_sent(notes.notes[duty], now)
+                    notes.turn = duty +% 1
+
+                    ret true
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    @function """
+    Stops the build when a packet has less room than a note takes.
+    """
+    accept_room(room: usize, size: usize) = none ? room >= front_size +| size -> none
+
+    @function """
+    Takes a packet from the line. Gives true when it was a note of this cluster.
+    """
+    hear(
+        change notes: Notes<duties, size>,
+        cluster: Cluster::Cluster<boards, duties>,
+        packet: [u8; ..128],
+    ) = bool {
+        front = when NoteBytes::Front::view(packet) {
+            Ok(front) if front.kind == NoteBytes::kind_byte -> front
+            _ -> ret false
+        }
+
+        duty: usize = front.duty
+        is_ours = front.plan == cluster.plan_sum and length(packet) <= front_size +| size
+
+        when is_ours and duty < duties {
+            true -> none
+            false -> ret false
+        }
+
+        age = NoteOrder::Age { term = front.term, who = front.who, count = front.count }
+
+        is_empty = notes.notes[duty].board == Plan::nobody
+        has_no_writer = is_empty or is_left_behind(notes.notes[duty], cluster)
+        is_passed_on = has_no_writer and is_present(cluster, front.by)
+        counts = is_passed_on or is_present(cluster, age.who)
+
+        when (NoteState::compare(age, notes.notes[duty]), counts) {
+            (Newer, true) -> NoteState::take_note(notes.notes[duty], age, packet)
+            (Newer, false) -> NoteState::go_past(notes.notes[duty], age.term)
+            (Older, _) -> notes.notes[duty].is_asked = true
+            (Same, _) -> none
+        }
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether the start that wrote a note is gone, so that nobody but those who keep the note
+    can say it.
+    """
+    is_left_behind(note: Note<size>, cluster: Cluster::Cluster<boards, duties>) = bool {
+        writer = Beat::make_name(note.board % 8, note.start)
+        is_own = writer == Beat::make_name(cluster.me % 8, cluster.start)
+
+        note.board != Plan::nobody and not is_own and not is_present(cluster, writer)
+    }
+
+    @function """
+    Tells whether another board is heard now under this start. A note from before a loss of power is
+    left out with that, since nobody who says it is there.
+    """
+    is_present(cluster: Cluster::Cluster<boards, duties>, who: u8) = bool {
+        writer: usize = Beat::find_board(who)
+
+        when writer < boards {
+            true -> {
+                is_same_start = cluster.heard[writer].start == Beat::find_start(who)
+
+                cluster.heard[writer].is_known and is_same_start
+            }
+            false -> false
+        }
+    }
+}

@@ -1,0 +1,298 @@
+module Improve::Arithmetic::Quotients {
+    use Base::Wide
+    use Improve::Arithmetic::Folding
+    use Improve::Arithmetic::Reciprocals
+    use Improve::Arithmetic::SignedQuotients
+    use IR::Arithmetic
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Backend
+    use Work
+
+    type Spot: record {
+        block: u32
+        before: u32
+        at: u32
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables) = bool {
+        _ = Backend::multiplies_to_divide(work) or ret false
+
+        for index in 1..length(work.improve.order), reduce changed: bool = false {
+            in_block = run_block(work, work.improve.order[index -% 1])
+
+            changed or in_block
+        }
+    } $ {
+        public
+    }
+
+    run_block(change work: Work::Tables, block: u32) = bool {
+        first = work.program.blocks[block].first
+
+        (_, _, changed) = for _ in 0..10_000_000, reduce state: (u32, u32, bool) = (
+            first,
+            0,
+            false,
+        ) {
+            (at, before, changed) = state
+            _ = at != 0 or ret changed
+            held = work.program.operations[at]
+            var spot: Spot = Spot { block = block, before = before, at = at }
+
+            replaced = when held.kind {
+                DivideUnsigned -> has_fixed_divisor(work, held) and replace(work, spot)
+                DivideSigned -> replace_signed(work, spot)
+                _ -> false
+            }
+
+            (held.next, at, changed or replaced)
+        }
+
+        changed
+    }
+
+    has_fixed_divisor(work: Work::Tables, held: Program::Operation) = bool {
+        _ = Folding::is_number(work, held.second) or ret false
+        value = work.program.operations[held.first]
+        divisor = Folding::bits_of(work, held.second)
+        is_power = (divisor & (divisor -% 1)) == 0
+
+        not is_power and not value.negative and divisor <= value.high
+    } $ {
+        public
+    }
+
+    replace_signed(change work: Work::Tables, change spot: Spot) = bool {
+        held = work.program.operations[spot.at]
+        value = work.program.operations[held.first]
+        _ = SignedQuotients::has_fixed_divisor(work, held) or ret false
+
+        when value.negative {
+            true -> SignedQuotients::replace(work, spot)
+            false -> has_fixed_divisor(work, held) and replace(work, spot)
+        }
+    }
+
+    word_bits(work: Work::Tables, most: u64) = u32 {
+        when work.settings.address_bits == 32 and most <= 0xFFFF_FFFF {
+            true -> 32
+            false -> 64
+        }
+    }
+
+    fits(plan: Reciprocals::Plan, bits: u32) = bool {
+        not plan.is_long and (bits == 64 or plan.factor <= 0xFFFF_FFFF)
+    }
+
+    replace(change work: Work::Tables, change spot: Spot) = bool {
+        held = work.program.operations[spot.at]
+        most = work.program.operations[held.first].high
+        divisor = Folding::bits_of(work, held.second)
+        bits = word_bits(work, most)
+        narrow = Reciprocals::find(most, divisor, 1)
+        room: u64 = largest(bits) / max([most, 1])
+
+        when not narrow.is_long and narrow.factor <= room {
+            true -> {
+                product = multiply(work, spot, held.first, narrow.factor)
+                finish(work, spot, product, narrow.shift)
+
+                ret true
+            }
+            false -> none
+        }
+
+        plan = Reciprocals::find(most, divisor, bits)
+
+        when fits(plan, bits) {
+            true -> {
+                take_high(work, spot, held.first, plan, bits)
+
+                ret true
+            }
+            false -> none
+        }
+
+        replace_long(work, spot, (most, divisor), bits)
+    }
+
+    largest(bits: u32) = u64 {
+        when bits {
+            32 -> 0xFFFF_FFFF
+            _ -> u64::high
+        }
+    }
+
+    replace_long(
+        change work: Work::Tables,
+        change spot: Spot,
+        sizes: (u64, u64),
+        bits: u32,
+    ) = bool {
+        (most, divisor) = sizes
+        held = work.program.operations[spot.at]
+
+        when divisor & 1 {
+            0 -> {
+                (by, odd) = without_twos(divisor)
+                plan = Reciprocals::find(most >> by, odd, bits)
+                _ = fits(plan, bits) or ret false
+                value = shift_right(work, spot, held.first, by)
+                take_high(work, spot, value, plan, bits)
+
+                true
+            }
+            _ -> when bits == 32 and not Backend::divides_slowly(work) {
+                true -> false
+                false -> {
+                    plan = Reciprocals::find(most, divisor, bits)
+                    take_with_carry(work, spot, plan, bits)
+
+                    true
+                }
+            }
+        }
+    }
+
+    type Twos: u32 ? 0..63
+
+    without_twos(divisor: u64) = (Twos, u64) {
+        for by in 1..63, reduce state: (Twos, u64) = (0, divisor) {
+            (_, odd) = state
+
+            when odd & 1 {
+                0 -> (by, odd >> 1)
+                _ -> ret state
+            }
+        }
+    } $ {
+        public
+    }
+
+    emit(
+        change work: Work::Tables,
+        change spot: Spot,
+        kind: Program::OperationKind,
+        operands: (u32, u32),
+        most: u64,
+    ) = u32 {
+        held = work.program.operations[spot.at]
+        (first, second) = operands
+        var made: Program::Operation = Builder::ranged(kind, Wide::zero, Wide::from_unsigned(most))
+        made.first = first
+        made.second = second
+        made.is_secret = held.is_secret
+
+        put(work, spot, made)
+    }
+
+    put(change work: Work::Tables, change spot: Spot, operation: Program::Operation) = u32 {
+        var made: Program::Operation = operation
+        made.node = work.program.operations[spot.at].node
+        number = Folding::float(work, made)
+        work.program.operations[number].next = spot.at
+
+        when spot.before {
+            0 -> work.program.blocks[spot.block].first = number
+            before -> work.program.operations[before].next = number
+        }
+
+        spot.before = number
+
+        number
+    } $ {
+        public
+    }
+
+    most_of(work: Work::Tables, value: u32) = u64 -> work.program.operations[value].high
+
+    multiply(change work: Work::Tables, change spot: Spot, value: u32, factor: u64) = u32 {
+        most = most_of(work, value) *| factor
+        by = Folding::number(work, factor, false)
+
+        emit(work, spot, Multiply, (value, by), most)
+    }
+
+    shift_right(change work: Work::Tables, change spot: Spot, value: u32, count: Twos) = u32 {
+        most = most_of(work, value) >> count
+        by = Folding::number(work, count, false)
+
+        emit(work, spot, ShiftRight, (value, by), most)
+    }
+
+    high_product(
+        change work: Work::Tables,
+        change spot: Spot,
+        value: u32,
+        factor: u64,
+        bits: u32,
+    ) = u32 {
+        when bits {
+            32 -> {
+                product = multiply(work, spot, value, factor)
+                shift_right(work, spot, product, 32)
+            }
+            _ -> {
+                most = Arithmetic::apply(MultiplyHigh, most_of(work, value), factor)
+                by = Folding::number(work, factor, false)
+                emit(work, spot, MultiplyHigh, (value, by), most)
+            }
+        }
+    }
+
+    finish(change work: Work::Tables, spot: Spot, value: u32, count: u32) = none {
+        when count {
+            0 -> {
+                work.program.operations[spot.at].kind = Known
+                work.program.operations[spot.at].second = 0
+            }
+            _ -> {
+                by = Folding::number(work, count, false)
+                work.program.operations[spot.at].kind = ShiftRight
+                work.program.operations[spot.at].second = by
+            }
+        }
+
+        work.program.operations[spot.at].first = value
+        work.program.operations[spot.at].third = 0
+        work.program.operations[spot.at].constant = 0
+    }
+
+    take_high(
+        change work: Work::Tables,
+        change spot: Spot,
+        value: u32,
+        plan: Reciprocals::Plan,
+        bits: u32,
+    ) = none {
+        when bits {
+            32 -> {
+                product = multiply(work, spot, value, plan.factor)
+                finish(work, spot, product, plan.shift)
+            }
+            _ -> {
+                product = high_product(work, spot, value, plan.factor, bits)
+                finish(work, spot, product, plan.shift -| 64)
+            }
+        }
+    }
+
+    take_with_carry(
+        change work: Work::Tables,
+        change spot: Spot,
+        plan: Reciprocals::Plan,
+        bits: u32,
+    ) = none {
+        value = work.program.operations[spot.at].first
+        most = most_of(work, value)
+        factor = plan.factor & largest(bits)
+        product = high_product(work, spot, value, factor, bits)
+        rest = emit(work, spot, Subtract, (value, product), most)
+        half = shift_right(work, spot, rest, 1)
+        sum = emit(work, spot, Add, (half, product), most)
+        finish(work, spot, sum, (plan.shift -| bits) -| 1)
+    }
+}

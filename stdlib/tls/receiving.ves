@@ -1,0 +1,407 @@
+@module """
+Opens the records of the server, and reads its messages in their order.
+"""
+module TLS::Receiving {
+    use Crypto::HKDF
+    use Crypto::SHA256
+    use Crypto::X25519
+    use TLS
+    use TLS::Buffer
+    use TLS::Choices
+    use TLS::Message
+    use TLS::Schedule
+    use TLS::Signature
+    use TLS::Traffic
+    use TLS::Welcome
+    use TLS::Words
+
+    take_byte(
+        change client: TLS::Client,
+        change buffer: Buffer::Buffer<room>,
+        byte: u8,
+    ) = TLS::News {
+        when client.stage {
+            Over -> ret NoNews
+            _ -> none
+        }
+
+        when Buffer::take_byte(buffer, byte) {
+            Incomplete -> NoNews
+            Whole -> read_record(client, buffer)
+            TooLong -> fail(client, TooLong)
+            NoRecord -> fail(client, Unexpected)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The digest of all messages of the handshake until now.
+    """
+    read_digest(client: TLS::Client) = SHA256::Digest {
+        var hasher = SHA256::start_copy(client.transcript)
+
+        declassify(SHA256::finish(hasher))
+    }
+
+    @function """
+    Ends the stream and erases its secrets, but for the keys that a last alert needs.
+    """
+    close(change client: TLS::Client) = none {
+        client.stage = Over
+        client.debt = TLS::no_debt
+        HKDF::forget(exchange(client.root, TLS::make_no_root()))
+        X25519::forget(exchange(client.own_key, TLS::make_no_key()))
+
+        Traffic::drop(client.taker)
+    }
+
+    @function """
+    Ends the stream, and owes the server an alert with the cause (RFC 8446, 6.2).
+    """
+    fail(change client: TLS::Client, trouble: TLS::Trouble) = TLS::News {
+        client.trouble = trouble
+        close(client)
+
+        when trouble {
+            NoAgreement -> owe_alert(client, 40)
+            NotProven -> owe_alert(client, 51)
+            Damaged -> owe_alert(client, 20)
+            TooLong -> owe_alert(client, 22)
+            Unexpected -> owe_alert(client, 10)
+            _ -> Traffic::drop(client.sender)
+        }
+
+        Broken
+    }
+
+    @function """
+    Nothing follows the goodbye of this end, so then the server gets no other alert.
+    """
+    owe_alert(change client: TLS::Client, alert: u8) = none {
+        client.debt.has_alert = not client.has_ended
+        client.debt.alert = alert
+    }
+
+    @function """
+    Before the server has greeted, its records are readable. A lone record of kind 20 is there for
+    old devices on the way, and means nothing (RFC 8446, D.4).
+    """
+    read_record(change client: TLS::Client, change buffer: Buffer::Buffer<room>) = TLS::News {
+        kind = Words::read(buffer.front, 0)
+
+        when (kind, client.has_keys) {
+            (20, _) -> when client.stage != Open and buffer.body == [1] {
+                true -> NoNews
+                false -> fail(client, Unexpected)
+            }
+            (23, true) -> open_record(client, buffer)
+            (21, false) -> read_alert(client, buffer.body)
+            (22, false) -> read_messages(client, buffer.body)
+            _ -> fail(client, Unexpected)
+        }
+    }
+
+    open_record(change client: TLS::Client, change buffer: Buffer::Buffer<room>) = TLS::News {
+        front: [u8; 5] = map(0..4, (index) -> Words::read(buffer.front, index))
+        size = length(buffer.body) -| 16
+
+        when size >= 1 {
+            true -> none
+            false -> ret fail(client, Unexpected)
+        }
+
+        tag: [u8; 16] = map(0..15, (index) -> Words::read_long(buffer.body, size + index))
+        Bounded::shorten(buffer.body, size)
+
+        when Traffic::open(client.taker, front, buffer.body, tag) {
+            true -> none
+            false -> ret fail(client, Damaged)
+        }
+
+        ask_for_keys(client)
+
+        when take_kind(buffer.body) {
+            21 -> read_alert(client, buffer.body)
+            22 -> read_messages(client, buffer.body)
+            23 -> read_data(client, buffer.body)
+            _ -> fail(client, Unexpected)
+        }
+    }
+
+    @function """
+    The server may go on without new keys for ever, but its numbers here end after 2^32 records.
+    """
+    ask_for_keys(change client: TLS::Client) = none {
+        is_talking = client.stage == Open and not client.has_ended
+        is_asked = client.has_asked or client.debt.asks_for_keys
+
+        when is_talking and not is_asked and Traffic::is_worn(client.taker) {
+            true -> {
+                client.debt.has_new_keys = true
+                client.debt.asks_for_keys = true
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    Takes the zeros from the end of a record and the kind before them, or gives 0 when there is
+    none.
+    """
+    take_kind(change bytes: Bounded<u8, room>) = u8 {
+        size = length(bytes)
+
+        for back in 1..size {
+            place = size -| back
+            kind = Words::read_long(bytes, place)
+
+            when kind != 0 and place <= length(bytes) {
+                true -> {
+                    Bounded::shorten(bytes, place)
+
+                    ret kind
+                }
+                false -> none
+            }
+        }
+
+        0
+    }
+
+    @function """
+    A goodbye counts only from a server that has proven itself. Before that, anybody can send one.
+    """
+    read_alert(change client: TLS::Client, body: Bounded<u8, room>) = TLS::News {
+        when length(body) {
+            2 -> client.refusal = Words::read_long(body, 1)
+            _ -> ret fail(client, Unexpected)
+        }
+
+        when client.refusal == 0 and client.stage == Open {
+            true -> {
+                close(client)
+                owe_alert(client, 0)
+                Ended
+            }
+            false -> fail(client, Refused)
+        }
+    }
+
+    read_data(change client: TLS::Client, body: Bounded<u8, room>) = TLS::News {
+        when client.stage == Open and not Message::is_open(client.message) {
+            true -> none
+            false -> ret fail(client, Unexpected)
+        }
+
+        when length(body) {
+            0 -> NoNews
+            _ -> Arrived
+        }
+    }
+
+    @function """
+    Reads all messages in a record. New keys count from the next record on, so nothing may follow a
+    message that brings some (RFC 8446, 5.1).
+    """
+    read_messages(change client: TLS::Client, body: Bounded<u8, room>) = TLS::News {
+        var news: TLS::News = NoNews
+
+        for (index, byte) in enumerate(body) {
+            when client.stage {
+                Open -> none
+                _ -> SHA256::add(client.transcript, [byte])
+            }
+
+            when Message::take_byte(client.message, byte) {
+                true -> {
+                    is_last = index + 1 == length(body)
+                    news = read_message(client)
+
+                    when (news == Broken, is_last or not brings_new_keys(client.message)) {
+                        (true, _) -> ret Broken
+                        (false, false) -> ret fail(client, Unexpected)
+                        (false, true) -> Message::clear(client.message)
+                    }
+                }
+                false -> none
+            }
+        }
+
+        news
+    }
+
+    brings_new_keys(message: Message::Message) = bool {
+        when Message::find_kind(message) {
+            ^Message::hello -> true
+            ^Message::finished -> true
+            ^Message::new_keys -> true
+            _ -> false
+        }
+    }
+
+    read_message(change client: TLS::Client) = TLS::News {
+        when (client.stage, Message::find_kind(client.message)) {
+            (Greeting, ^Message::hello) -> read_hello(client)
+            (Choosing, ^Message::extensions) -> read_choices(client)
+            (Naming, ^Message::certificate) -> pass_certificate(client)
+            (Naming, ^Message::certificate_wish) -> note_wish(client)
+            (Proving, ^Message::signature) -> check_signature(client)
+            (Ending, ^Message::finished) -> check_end(client)
+            (Open, ^Message::ticket) -> NoNews
+            (Open, ^Message::new_keys) -> take_new_keys(client)
+            _ -> fail(client, Unexpected)
+        }
+    }
+
+    @function """
+    Both halves of the key exchange are here now, so all that follows is sealed.
+    """
+    read_hello(change client: TLS::Client) = TLS::News {
+        welcome = when Welcome::read(client.message.body) {
+            Some(welcome) -> welcome
+            Nothing -> ret fail(client, NoAgreement)
+        }
+
+        is_by_secret = when client.proof {
+            BySecret -> true
+            ByKey(_) -> false
+        }
+
+        when welcome.has_secret == is_by_secret and not client.message.is_cut {
+            true -> none
+            false -> ret fail(client, NoAgreement)
+        }
+
+        shared = when X25519::agree(client.own_key, welcome.share) {
+            Some(shared) -> shared
+            Nothing -> ret fail(client, Unexpected)
+        }
+
+        digest = read_digest(client)
+        root = Schedule::go_on(exchange(client.root, TLS::make_no_root()), shared.bytes)
+        Traffic::replace(client.sender, Schedule::derive(root, "c hs traffic", digest))
+        Traffic::replace(client.taker, Schedule::derive(root, "s hs traffic", digest))
+        HKDF::forget(exchange(client.root, root))
+        X25519::forget(exchange(client.own_key, TLS::make_no_key()))
+        client.has_keys = true
+        client.stage = Choosing
+
+        NoNews
+    }
+
+    @function """
+    Reads what else the server has chosen. A server that proves itself by the secret sends its end
+    next, without a certificate or a signature.
+    """
+    read_choices(change client: TLS::Client) = TLS::News {
+        when client.message.is_cut {
+            true -> ret fail(client, TooLong)
+            false -> none
+        }
+
+        choices = when Choices::read(client.message.body, client.protocol) {
+            Some(choices) -> choices
+            Nothing -> ret fail(client, NoAgreement)
+        }
+
+        client.most = choices.most
+        client.has_protocol = choices.has_protocol
+
+        when client.proof {
+            ByKey(_) -> client.stage = Naming
+            BySecret -> {
+                client.digest = read_digest(client)
+                client.stage = Ending
+            }
+        }
+
+        NoNews
+    }
+
+    @function """
+    The client has no certificate and says so in its answer. A server that needs one refuses it.
+    """
+    note_wish(change client: TLS::Client) = TLS::News {
+        when client.debt.has_certificate {
+            true -> ret fail(client, Unexpected)
+            false -> client.debt.has_certificate = true
+        }
+
+        NoNews
+    }
+
+    @function """
+    The certificate is only a part of what the server signs. The client knows the key already.
+    """
+    pass_certificate(change client: TLS::Client) = TLS::News {
+        client.digest = read_digest(client)
+        client.stage = Proving
+
+        NoNews
+    }
+
+    check_signature(change client: TLS::Client) = TLS::News {
+        is_proven = when client.proof {
+            ByKey(key) -> Signature::is_right(key, client.message.body, client.digest)
+            BySecret -> false
+        }
+
+        when is_proven and not client.message.is_cut {
+            true -> none
+            false -> ret fail(client, NotProven)
+        }
+
+        client.digest = read_digest(client)
+        client.stage = Ending
+
+        NoNews
+    }
+
+    @function """
+    Checks that both ends have seen the same handshake, and makes the keys for data.
+    """
+    check_end(change client: TLS::Client) = TLS::News {
+        given: [u8; 32] = map(0..31, (index) -> Words::read(client.message.body, index))
+        is_right = Traffic::is_proof(client.taker, client.digest, given)
+
+        when is_right and length(client.message.body) == 32 {
+            true -> none
+            false -> ret fail(client, NotProven)
+        }
+
+        digest = read_digest(client)
+
+        when client.debt.has_certificate {
+            true -> SHA256::add(client.transcript, Message::no_certificate)
+            false -> none
+        }
+
+        answer_digest = read_digest(client)
+        client.own_proof = Traffic::make_proof(client.sender, answer_digest)
+        var nobody: secret [u8; 32] = map(0..31, (_) -> 0)
+        root = Schedule::go_on(exchange(client.root, TLS::make_no_root()), nobody)
+        Traffic::replace(client.taker, Schedule::derive(root, "s ap traffic", digest))
+        HKDF::forget(exchange(client.root, Schedule::derive(root, "c ap traffic", digest)))
+        client.debt.has_finish = true
+        client.stage = Open
+
+        Opened
+    }
+
+    take_new_keys(change client: TLS::Client) = TLS::News {
+        wants_answer = when client.message.body {
+            [0] -> false
+            [1] -> true
+            _ -> ret fail(client, Unexpected)
+        }
+
+        Traffic::renew(client.taker)
+        client.has_asked = false
+        client.debt.asks_for_keys = false
+        owes_keys = wants_answer and not client.has_ended
+        client.debt.has_new_keys = client.debt.has_new_keys or owes_keys
+
+        NoNews
+    }
+}

@@ -1,0 +1,181 @@
+@module """
+The numbers that each BMP388 got at the factory, and the sums of Bosch that turn a measurement into
+pascals with them.
+"""
+module Sensor::BMP388::Numbers {
+    use Sensor::Air
+    use Sensor::Order
+
+    @type """
+    16 bits with a sign or without one, by the place of the number.
+    """
+    type Word: i64 ? -32_768..65_535
+
+    @type """
+    By their place in the data sheet, which counts from 1.
+    """
+    type Numbers: record {
+        warmth: [Word; 3]
+        pressure: [Word; 11]
+    } $ {
+        public
+    }
+
+    @doc """
+    The numbers of a sensor that was not asked yet.
+    """
+    unknown: Numbers = Numbers { warmth = map(0..2, (_) -> 0), pressure = map(0..10, (_) -> 0) } $ {
+        public
+    }
+
+    @type """
+    24 bits, as the converter of the chip gives them.
+    """
+    type Raw: i64 ? 0..16_777_215 $ {
+        public
+    }
+
+    @function """
+    Joins three bytes into a number of 24 bits.
+    """
+    join_bytes(low: u8, middle: u8, high: u8) = Raw {
+        (low as i64) + (middle as i64) * 256 + (high as i64) * 65_536
+    } $ {
+        public
+    }
+
+    type PairPlace: usize ? 0..22
+
+    read_unsigned(bytes: Order::Bytes, first: PairPlace) = Word {
+        (bytes[first] as i64) + (bytes[first + 1] as i64) * 256
+    }
+
+    read_signed(bytes: Order::Bytes, first: PairPlace) = Word {
+        bits(((bytes[first + 1] as u16) << 8) | bytes[first], i16)
+    }
+
+    read_small(byte: u8) = Word -> bits(byte, i8)
+
+    @function """
+    Takes the 21 bytes that begin at register 0x31. A bus that drops out gives 21 bytes that are the
+    same.
+    """
+    read_numbers(bytes: Order::Bytes) = Maybe<Numbers> {
+        when all(0..20, (index) -> bytes[index] == bytes[0]) {
+            true -> ret Nothing
+            false -> none
+        }
+
+        Some(Numbers {
+            warmth = [read_unsigned(bytes, 0), read_unsigned(bytes, 2), read_small(bytes[4])],
+            pressure = [
+                read_signed(bytes, 5),
+                read_signed(bytes, 7),
+                read_small(bytes[9]),
+                read_small(bytes[10]),
+                read_unsigned(bytes, 11),
+                read_unsigned(bytes, 13),
+                read_small(bytes[15]),
+                read_small(bytes[16]),
+                read_signed(bytes, 17),
+                read_small(bytes[19]),
+                read_small(bytes[20]),
+            ],
+        })
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the warmth in steps of 16,384th of a degree, which the pressure needs too.
+    """
+    find_fine_warmth(numbers: Numbers, raw: Raw) = i64 {
+        away: i64 = raw - numbers.warmth[0] * 256
+        straight = (away *| numbers.warmth[1]) *| 262_144
+        bent = (away *| away) *| numbers.warmth[2]
+
+        (straight +| bent) / 4_294_967_296
+    }
+
+    @type """
+    The second and third power of the warmth, the third one in steps of 16,384.
+    """
+    type Powers: record {
+        square: i64
+        cube: i64
+    }
+
+    find_powers(warmth: i64) = Powers {
+        square = warmth *| warmth
+
+        Powers { square = square, cube = ((square / 64) *| warmth) / 256 }
+    }
+
+    @function """
+    What the pressure would be without the converter, in steps of 2^-42 pascals. A product stops at
+    the range of its left side, so the wide number stands there.
+    """
+    find_offset(pressure: [Word; 11], warmth: i64) = i64 {
+        powers = find_powers(warmth)
+        first: i64 = pressure[4] * 140_737_488_355_328
+        second = (warmth *| pressure[5]) *| 4_194_304
+        third = (powers.square *| pressure[6]) *| 16
+        fourth: i64 = (powers.cube *| pressure[7]) / 32
+
+        first +| second +| third +| fourth
+    }
+
+    @function """
+    How much each step of the converter counts.
+    """
+    find_slope(pressure: [Word; 11], warmth: i64) = i64 {
+        powers = find_powers(warmth)
+        first: i64 = (pressure[0] - 16_384) * 70_368_744_177_664
+        second = (warmth *| (pressure[1] - 16_384)) *| 2_097_152
+        third = (powers.square *| pressure[2]) *| 4
+        fourth: i64 = (powers.cube *| pressure[3]) / 32
+
+        first +| second +| third +| fourth
+    }
+
+    @function """
+    Gives the pressure in hundredths of a pascal.
+    """
+    find_pressure(pressure: [Word; 11], warmth: i64, raw: Raw) = i64 {
+        slope: i64 = find_slope(pressure, warmth) / 16_777_216
+        nine: i64 = pressure[8] * 65_536
+        bend: i64 = ((warmth *| pressure[9] +| nine) *| raw) / 81_920
+        bent: i64 = (bend *| raw) / 512 * 10
+        square: i64 = raw * raw
+        steep: i64 = (square *| pressure[10]) / 65_536
+        steepest: i64 = (steep *| raw) / 128
+        offset: i64 = find_offset(pressure, warmth) / 4
+        sum = offset +| slope *| raw +| bent +| steepest
+        whole: i64 = sum / 1_099_511_627_776 * 25
+        rest: i64 = sum % 1_099_511_627_776 * 25 / 1_099_511_627_776
+
+        whole + rest
+    }
+
+    @function """
+    Gives Nothing outside of what the sensor can measure: 300 to 1250 hectopascals, and -40 to 85
+    degrees.
+    """
+    convert(numbers: Numbers, pressure: Raw, warmth: Raw) = Maybe<Air::Air> {
+        fine = find_fine_warmth(numbers, warmth)
+        hundredths: i64 = (fine *| 25) / 16_384
+        pressed = find_pressure(numbers.pressure, fine, pressure)
+
+        when (hundredths, pressed) {
+            (-4000..8500, 3_000_000..12_500_000) -> {
+                Some(Air::Air {
+                    pressure = clamp((pressed as f32) / 100.0, Air::Pressure),
+                    warmth = clamp((hundredths as f32) / 100.0, Air::Warmth),
+                })
+            }
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+}

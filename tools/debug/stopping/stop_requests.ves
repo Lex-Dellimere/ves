@@ -1,0 +1,208 @@
+module Debug::Stopping::StopRequests {
+    use Debug::Stopping::ConditionWords
+    use Debug::Engine
+    use Debug::State
+    use Debug::Stopping::Stops
+    use Live::Telling::Sending
+    use Live::Session
+    use LSP::Desk
+    use LSP::Protocol::JSON
+    use LSP::Protocol::Page
+
+    find_stop(debug: State::Table, wished: State::Wished) = Maybe<u32> {
+        when debug.has_names and not debug.is_cable and length(wished.problem) == 0 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when Stops::find_file(debug.names, wished.path) {
+            Some(file) -> Stops::find(debug.names, file, wished.line)
+            Nothing -> Nothing
+        }
+    }
+
+    add_statement(change statements: Bounded<u32, 1024>, statement: u32) = none {
+        when length(statements) < 1024 {
+            true -> Bounded::append(statements, statement)
+            false -> none
+        }
+    }
+
+    find_stops(change debug: State::Table) = none {
+        var statements: Bounded<u32, 1024> = Bounded()
+
+        for index in 0..(length(debug.wished) - 1) {
+            wished = debug.wished[index]
+
+            when find_stop(debug, wished) {
+                Some(statement) -> {
+                    Stops::set(debug, statement, wished.line, wished.filter)
+                    add_statement(statements, statement)
+                }
+                Nothing -> none
+            }
+        }
+
+        Stops::keep_only(debug, statements)
+    } $ {
+        public
+    }
+
+    write_filter(change desk: Desk::Table, filter: State::Filter) = none {
+        when length(filter.condition) {
+            0 -> none
+            size -> {
+                Page::name(desk.page, "when")
+                Page::letters(desk.page, filter.condition, 0, size)
+            }
+        }
+
+        when filter.after {
+            0 -> none
+            _ -> {
+                Page::name(desk.page, "after")
+                Page::number(desk.page, filter.after)
+            }
+        }
+    }
+
+    write_problem(change desk: Desk::Table, problem: Bounded<u8, 256>) = none {
+        when length(problem) {
+            0 -> none
+            size -> {
+                Page::name(desk.page, "problem")
+                Page::letters(desk.page, problem, 0, size)
+            }
+        }
+    }
+
+    write_stop(change desk: Desk::Table, debug: State::Table, wished: State::Wished) = none {
+        (line, is_set) = when find_stop(debug, wished) {
+            Some(statement) -> (Stops::get_range(debug.names, statement).line, true)
+            Nothing -> (wished.line, false)
+        }
+
+        Page::open_object(desk.page)
+        Page::name(desk.page, "file")
+        Page::letters(desk.page, wished.path, 0, length(wished.path))
+        Page::name(desk.page, "line")
+        Page::number(desk.page, line)
+        Page::name(desk.page, "wanted")
+        Page::number(desk.page, wished.line)
+        Page::name(desk.page, "set")
+        Page::truth(desk.page, is_set)
+        write_filter(desk, wished.filter)
+        write_problem(desk, wished.problem)
+        Page::close_object(desk.page)
+    }
+
+    write_stops(change desk: Desk::Table, debug: State::Table) = none {
+        Page::name(desk.page, "lines")
+        Page::open_list(desk.page)
+        each(debug.wished, (wished) -> write_stop(desk, debug, wished))
+        Page::close_list(desk.page)
+    } $ {
+        public
+    }
+
+    read_letters(desk: Desk::Table, node: u32, name: [u8; ..64]) = Bounded<u8, 252> {
+        var letters: Bounded<u8, 252> = Bounded()
+        given = desk.json.nodes[JSON::child(desk.json, node, name)]
+
+        when given.kind {
+            LettersValue -> none
+            _ -> ret letters
+        }
+
+        for index in 1..given.count {
+            when length(letters) < 252 {
+                true -> Bounded::append(letters, desk.json.letters[given.start +| (index -| 1)])
+                false -> none
+            }
+        }
+
+        letters
+    }
+
+    read_filter(desk: Desk::Table, node: u32, change problem: Bounded<u8, 256>) = State::Filter {
+        var filter: State::Filter = State::no_filter
+        after = desk.json.nodes[JSON::child(desk.json, node, "after")]
+
+        when after.kind {
+            NumberValue -> filter.after = clamp(after.value, u32)
+            _ -> none
+        }
+
+        condition = read_letters(desk, node, "when")
+
+        when length(condition) {
+            0 -> none
+            _ -> filter.condition = ConditionWords::take_condition(condition, problem)
+        }
+
+        filter
+    }
+
+    take_wished(change desk: Desk::Table, change debug: State::Table, node: u32) = none {
+        path = read_letters(desk, node, "file")
+        line = desk.json.nodes[JSON::child(desk.json, node, "line")]
+        size = desk.json.nodes[JSON::child(desk.json, node, "file")].count
+
+        when size > 0 and size <= 252 and length(debug.wished) < State::most_wished {
+            true -> none
+            false -> ret
+        }
+
+        var problem: Bounded<u8, 256> = Bounded()
+        filter = read_filter(desk, node, problem)
+
+        when length(path) {
+            0 -> none
+            _ -> Bounded::append(
+                debug.wished,
+                State::Wished {
+                    path = path,
+                    line = clamp(line.value, u32),
+                    filter = filter,
+                    problem = problem,
+                },
+            )
+        }
+    }
+
+    set_stops(
+        change desk: Desk::Table,
+        change session: Session::Table,
+        change debug: State::Table,
+        params: u32,
+    ) = none {
+        list = desk.json.nodes[JSON::child(desk.json, params, "lines")]
+
+        when list.kind {
+            ListValue -> none
+            _ -> ret Sending::refuse(
+                desk.page,
+                session,
+                desk.id,
+                BadParameters,
+                "stops needs lines, a list of a file and a line each",
+            )
+        }
+
+        Bounded::clear(debug.wished)
+
+        _ = for _ in 1..list.count, reduce node: u32 = list.first {
+            take_wished(desk, debug, node)
+            desk.json.nodes[node].next
+        }
+
+        find_stops(debug)
+        Engine::change_lines(debug)
+
+        Sending::start_answer(desk.page, desk.id)
+        write_stops(desk, debug)
+        Sending::finish(desk.page, session)
+    } $ {
+        public
+    }
+}

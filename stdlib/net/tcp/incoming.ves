@@ -1,0 +1,303 @@
+@module """
+The bytes that come from the other end of a stream, and the room that this end offers for them.
+"""
+module Net::TCP::Incoming {
+    use Net::IP::Header
+    use Net::TCP::Ring
+    use Net::TCP::Segment
+
+    @type """
+    expected is the number of the next byte, and edge the first one that the other end may not send.
+    early is the number of early_count bytes that came before others which are still missing.
+    """
+    type Incoming<room: usize>: record {
+        ring: Ring::Ring<room>
+        expected: u32
+        edge: u32
+        early: u32
+        early_count: u32
+        owes_answer: bool
+        asks: u8
+        has_ended: bool
+    } $ {
+        public
+    }
+
+    @doc """
+    The farthest that a number of the other end may lie back, which is the largest window of TCP.
+    """
+    farthest_back: u32 = 65_535 $ {
+        public
+    }
+
+    @function """
+    Expects the byte with this number first, and offers no room yet.
+    """
+    begin(change incoming: Incoming<room>, expected: u32) = none {
+        Ring::empty(incoming.ring)
+        incoming.expected = expected
+        incoming.edge = expected
+        incoming.early = expected
+        incoming.early_count = 0
+        incoming.owes_answer = false
+        incoming.asks = 0
+        incoming.has_ended = false
+    } $ {
+        public
+    }
+
+    count_free(incoming: Incoming<room>) = u32 -> wrap(room -| incoming.ring.count, u32)
+
+    @function """
+    How many bytes the other end may still send by the last offer. It is 0 when more came than that.
+    """
+    find_offered(incoming: Incoming<room>) = u32 {
+        when incoming.edge -% incoming.expected {
+            0..0x7FFF_FFFF -> incoming.edge -% incoming.expected
+            _ -> 0
+        }
+    }
+
+    @function """
+    The window to offer next. It grows only by a good part of the room, so the other end doesn't
+    send many small segments (RFC 9293, 3.8.6.2.2), and an offer is never taken back.
+    """
+    find_next_window(incoming: Incoming<room>, part: u16) = u32 {
+        free = count_free(incoming)
+        offered = find_offered(incoming)
+        step: u32 = min([part, wrap(room / 2, u32)])
+
+        when free -| offered >= step {
+            true -> free
+            false -> offered
+        }
+    }
+
+    @function """
+    Gives the window for a segment that goes out, and remembers the offer.
+    """
+    offer(change incoming: Incoming<room>, part: u16) = u16 {
+        window = find_next_window(incoming, part)
+        incoming.edge = incoming.expected +% window
+
+        clamp(window, u16)
+    } $ {
+        public
+    }
+
+    @function """
+    Moves bytes to a list, as far as it has room, and gives their count. part is as in offer.
+    """
+    read(change incoming: Incoming<room>, change list: Bounded<u8, size>, part: u16) = usize {
+        count: usize = min([size -| length(list), incoming.ring.count])
+        Ring::copy_out(incoming.ring, 0, count, list)
+        Ring::drop(incoming.ring, count)
+
+        when count > 0 and find_next_window(incoming, part) > find_offered(incoming) {
+            true -> incoming.owes_answer = true
+            false -> none
+        }
+
+        count
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether a segment this far ahead of the expected byte can belong to the stream: inside of
+    the free room, or a repeated one (RFC 9293, 3.10.7.4).
+    """
+    may_belong(incoming: Incoming<room>, ahead: u32) = bool {
+        ahead <= count_free(incoming) or 0 -% ahead <= farthest_back
+    } $ {
+        public
+    }
+
+    @function """
+    Takes the bytes of a segment that begins this far ahead of the expected byte. Gives true when
+    the last byte of the other end has come with it.
+    """
+    take_segment(
+        change incoming: Incoming<room>,
+        packet: [u8; ..1500],
+        segment: Segment::Segment,
+        ahead: u32,
+    ) = bool {
+        when segment.count == 0 and not Segment::has(segment, Segment::ends) {
+            true -> {
+                ask_back(incoming, ahead)
+
+                ret false
+            }
+            false -> none
+        }
+
+        incoming.owes_answer = true
+
+        when ahead {
+            1..0x7FFF_FFFF -> {
+                keep_early(incoming, packet, segment, ahead)
+
+                ret false
+            }
+            _ -> none
+        }
+
+        take_next(incoming, packet, segment, (0 -% ahead) as usize)
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a segment whose first known bytes have come before. Gives true when it ends the stream and
+    all of its bytes had room.
+    """
+    take_next(
+        change incoming: Incoming<room>,
+        packet: [u8; ..1500],
+        segment: Segment::Segment,
+        known: usize,
+    ) = bool {
+        when known <= segment.count and not incoming.has_ended {
+            true -> none
+            false -> ret false
+        }
+
+        is_whole = take_fresh(incoming, packet, segment, known)
+        join_early(incoming)
+
+        when is_whole and Segment::has(segment, Segment::ends) {
+            true -> {
+                incoming.expected = incoming.expected +% 1
+                incoming.has_ended = true
+                true
+            }
+            false -> false
+        }
+    }
+
+    @doc """
+    How often one gap is asked for. The sender takes three repeated answers as a sign of a loss.
+    """
+    most_asks: u8 = 3
+
+    @function """
+    Answers an old empty segment. One ahead says that bytes before it are lost. It is answered a few
+    times for each gap, or two ends that both miss bytes would answer each other without an end.
+    """
+    ask_back(change incoming: Incoming<room>, ahead: u32) = none {
+        when ahead {
+            0 -> none
+            1..0x7FFF_FFFF -> when incoming.asks < most_asks {
+                true -> {
+                    incoming.asks = incoming.asks +| 1
+                    incoming.owes_answer = true
+                }
+                false -> none
+            }
+            _ -> incoming.owes_answer = true
+        }
+    }
+
+    @function """
+    Takes the bytes behind those that are known. Gives false when the room ends before them.
+    """
+    take_fresh(
+        change incoming: Incoming<room>,
+        packet: [u8; ..1500],
+        segment: Segment::Segment,
+        known: usize,
+    ) = bool {
+        fresh: usize = segment.count -| known
+        taken: usize = min([fresh, room -| incoming.ring.count])
+
+        for index in 1..taken {
+            place = segment.first +% known +% (index -% 1)
+            Ring::add(incoming.ring, Header::read_byte(packet, place))
+        }
+
+        incoming.expected = incoming.expected +% wrap(taken, u32)
+
+        when taken {
+            0 -> none
+            _ -> incoming.asks = 0
+        }
+
+        taken == fresh
+    }
+
+    @function """
+    Keeps bytes that came before others which are missing. They go to their place in the ring, which
+    has to have room for all of them.
+    """
+    keep_early(
+        change incoming: Incoming<room>,
+        packet: [u8; ..1500],
+        segment: Segment::Segment,
+        ahead: u32,
+    ) = none {
+        count = wrap(segment.count, u32)
+        free = count_free(incoming)
+        fits = ahead < free and count <= free -| ahead
+
+        when count > 0 and fits and not incoming.has_ended {
+            true -> none
+            false -> ret
+        }
+
+        when note_early(incoming, segment.number, count) {
+            true -> none
+            false -> ret
+        }
+
+        for index in 1..segment.count {
+            byte = Header::read_byte(packet, segment.first +% (index -% 1))
+            Ring::put_ahead(incoming.ring, (ahead as usize) +| (index -% 1), byte)
+        }
+    }
+
+    @function """
+    Remembers one stretch of early bytes, which grows when more of them touch it. Gives false for
+    bytes that lie apart from it.
+    """
+    note_early(change incoming: Incoming<room>, first: u32, count: u32) = bool {
+        held = incoming.early_count
+        to_front = incoming.early -% first
+        to_back = first -% incoming.early
+
+        when (held == 0, to_front <= count, to_back <= held) {
+            (true, _, _) -> {
+                incoming.early = first
+                incoming.early_count = count
+                true
+            }
+            (false, true, _) -> {
+                incoming.early = first
+                incoming.early_count = max([count, to_front +| held])
+                true
+            }
+            (false, false, true) -> {
+                incoming.early_count = max([held, to_back +| count])
+                true
+            }
+            (false, false, false) -> false
+        }
+    }
+
+    @function """
+    Lets the early bytes count once nothing is missing before them.
+    """
+    join_early(change incoming: Incoming<room>) = none {
+        gone = incoming.expected -% incoming.early
+
+        when gone < 0x8000_0000 and incoming.early_count > 0 {
+            true -> {
+                more = incoming.early_count -| gone
+                Ring::count_more(incoming.ring, more as usize)
+                incoming.expected = incoming.expected +% more
+                incoming.early_count = 0
+            }
+            false -> none
+        }
+    }
+}

@@ -1,0 +1,300 @@
+@module """
+A motor on its bench with its drive, and what may be wrong between them.
+"""
+module Machine {
+    use Bench
+    use Dice
+    use Math::Float32
+    use Math::Turn
+    use Motor::Bridge
+    use Motor::Drive
+    use Motor::Field
+    use Motor::Guard
+    use Motor::Plate
+    use Motor::Rotor
+    use Motor::Steady
+    use Motor::Survey
+
+    @type """
+    offset is added to the true one, and inductance is how many times too high the settings have it.
+    With is_deaf the second current sensor says 0, and lost is the part of each turn that the
+    encoder misses. With is_patchy the encoder is silent in two of eight steps.
+    """
+    type Harm: record {
+        offset: Turn::Turn16
+        inductance: f32 ? 0.1..10.0
+        is_swapped: bool
+        is_deaf: bool
+        is_frozen: bool
+        is_cut: bool
+        is_patchy: bool
+        lost: f32 ? 0.0..0.5
+    } $ {
+        public
+    }
+
+    whole: Harm = Harm {
+        offset = 0,
+        inductance = 1.0,
+        is_swapped = false,
+        is_deaf = false,
+        is_frozen = false,
+        is_cut = false,
+        is_patchy = false,
+        lost = 0.0,
+    } $ {
+        public
+    }
+
+    @type """
+    highest is the most current of all windings together, in amperes, and heat what they have made
+    warm, in joules.
+    """
+    type Machine: record {
+        bench: Bench::Bench
+        drive: Drive::Drive
+        dice: Dice::Source
+        harm: Harm
+        said: Turn::Turn16
+        seen: Turn::Turn16
+        drift: Bench::Value
+        steps: u32
+        highest: Bench::Value
+        heat: Bench::Value
+    } $ {
+        public
+    }
+
+    period: Drive::Period = 41_667 $ {
+        public
+    }
+
+    true_offset: Turn::Turn16 = 19_661 $ {
+        public
+    }
+
+    find_kv(motor: Bench::Motor) = Plate::KV -> clamp(0.787_612_7 / motor.magnet, Plate::KV)
+
+    @function """
+    Amperes make this motor so many turns a second faster in a second.
+    """
+    find_pickup(motor: Bench::Motor) = Steady::Pickup {
+        clamp(1.671 * motor.magnet / motor.inertia, Steady::Pickup)
+    }
+
+    make_limits(torque_limit: Field::Current) = Guard::Limits {
+        Guard::Limits {
+            current = clamp(torque_limit * 1.5, Field::Current),
+            longest_hold = 1000,
+            lowest_supply = 9.0,
+            highest_supply = 17.0,
+        }
+    } $ {
+        public
+    }
+
+    make_plate(motor: Bench::Motor, harm: Harm) = Plate::Plate {
+        Plate::Plate {
+            resistance = motor.resistance,
+            inductance = clamp(motor.inductance * harm.inductance, Plate::Inductance),
+            kv = find_kv(motor),
+            pole_pairs = 7,
+        }
+    }
+
+    @function """
+    A machine that has rested for some milliseconds, so it takes the next order.
+    """
+    make_machine(motor: Bench::Motor, harm: Harm, torque_limit: Field::Current) = Machine {
+        var machine: Machine = make_new(motor, harm, torque_limit)
+        machine.harm.is_frozen = false
+        turn(machine, Rest, 48)
+        machine.harm.is_frozen = harm.is_frozen
+        machine.highest = 0.0
+        machine.heat = 0.0
+
+        machine
+    } $ {
+        public
+    }
+
+    @function """
+    One whose power has come on this moment.
+    """
+    make_new(motor: Bench::Motor, harm: Harm, torque_limit: Field::Current) = Machine {
+        mounting = Rotor::Mounting { offset = true_offset +% harm.offset, is_reversed = false }
+        plate = make_plate(motor, harm)
+
+        Machine {
+            bench = Bench::make_bench(motor),
+            drive = make_drive(motor, plate, mounting, torque_limit),
+            dice = Dice::Source { state = 7 },
+            harm = harm,
+            said = 0,
+            seen = 0,
+            drift = 0.0,
+            steps = 0,
+            highest = 0.0,
+            heat = 0.0,
+        }
+    } $ {
+        public
+    }
+
+    make_drive(
+        motor: Bench::Motor,
+        plate: Plate::Plate,
+        mounting: Rotor::Mounting,
+        torque_limit: Field::Current,
+    ) = Drive::Drive {
+        settings = Drive::Settings {
+            plate = plate,
+            mounting = mounting,
+            limits = make_limits(torque_limit),
+            torque_limit = torque_limit,
+            pickup = find_pickup(motor),
+        }
+
+        Drive::make_drive(settings, period)
+    }
+
+    @function """
+    Gives the machine a drive that knows only what a survey has found, and KV and the inductance.
+    """
+    set_up(change machine: Machine, found: Survey::Found) = none {
+        motor = machine.bench.motor
+
+        plate = Plate::Plate {
+            resistance = found.resistance,
+            inductance = motor.inductance,
+            kv = find_kv(motor),
+            pole_pairs = found.pole_pairs,
+        }
+
+        machine.drive = make_drive(motor, plate, found.mounting, machine.drive.torque_limit)
+    } $ {
+        public
+    }
+
+    @function """
+    Lets a survey with 10 amperes run to its end, for eight seconds at most.
+    """
+    survey(change machine: Machine) = Survey::Outcome {
+        var survey: Survey::Survey = Survey::make_survey(make_limits(30.0), 10.0, period)
+        _ = Survey::step(survey, measure(machine), false)
+
+        for _ in 1..192_000 {
+            when Survey::step(survey, measure(machine), true) {
+                Some(shares) -> give_power(machine, shares)
+                Nothing -> Bench::pass_step(machine.bench, [0.0, 0.0, 0.0], false)
+            }
+
+            when survey.outcome {
+                Waiting -> none
+                _ -> ret survey.outcome
+            }
+        }
+
+        survey.outcome
+    } $ {
+        public
+    }
+
+    give_power(change machine: Machine, shares: [Bridge::Share; 3]) = none {
+        [one, two, three] = shares
+
+        when machine.harm.is_swapped {
+            true -> Bench::pass_step(machine.bench, [two, one, three], true)
+            false -> Bench::pass_step(machine.bench, [one, two, three], true)
+        }
+    }
+
+    @function """
+    Lets the motor turn for so many steps of 41.667 microseconds.
+    """
+    turn(change machine: Machine, order: Drive::Order, steps: u32) = none {
+        for _ in 1..steps {
+            measured = measure(machine)
+
+            when Drive::step(machine.drive, measured, order) {
+                Some(shares) -> give_power(machine, shares)
+                Nothing -> Bench::pass_step(machine.bench, [0.0, 0.0, 0.0], false)
+            }
+
+            note_current(machine)
+        }
+    } $ {
+        public
+    }
+
+    measure(change machine: Machine) = Drive::Measured {
+        [first, second] = Bench::measure_currents(machine.bench, machine.dice)
+
+        currents: [Field::Current; 2] = when (machine.harm.is_swapped, machine.harm.is_deaf) {
+            (true, _) -> [second, first]
+            (false, true) -> [first, 0.0]
+            (false, false) -> [first, second]
+        }
+
+        said = read_encoder(machine)
+        machine.steps = machine.steps +% 1
+        is_silent = machine.harm.is_patchy and machine.steps % 8 < 2
+
+        Drive::Measured {
+            currents = currents,
+            angle = when machine.harm.is_cut or is_silent {
+                true -> Nothing
+                false -> Some(said)
+            },
+            supply = Bench::supply,
+        }
+    } $ {
+        public
+    }
+
+    read_encoder(change machine: Machine) = Turn::Turn16 {
+        angle = Bench::measure_angle(machine.bench)
+        moved: i16 = wrap(angle -% machine.seen, i16)
+        machine.seen = angle
+        lost: Bench::Value = clamp((moved as f32) * machine.harm.lost, Bench::Value)
+        machine.drift = clamp(machine.drift + lost, Bench::Value)
+
+        when machine.harm.is_frozen {
+            true -> none
+            false -> machine.said = angle -% wrap(clamp(machine.drift, i32), u16)
+        }
+
+        machine.said
+    }
+
+    note_current(change machine: Machine) = none {
+        along = machine.bench.along
+        across = machine.bench.across
+        square: Bench::Value = clamp(along * along + across * across, Bench::Value)
+        root = Float32::square_root(max([square, 0.0]))
+        machine.highest = max([machine.highest, clamp(root, Bench::Value)])
+        warmth: f32 = square * machine.bench.motor.resistance * 0.000_062_5
+        machine.heat = clamp(machine.heat + warmth, Bench::Value)
+    }
+
+    count_turns(machine: Machine) = f32 {
+        machine.bench.speed * 0.159_154_94
+    } $ {
+        public
+    }
+
+    has_reason(machine: Machine, wanted: Guard::Reason) = bool {
+        when machine.drive.reason {
+            Some(reason) -> reason == wanted
+            Nothing -> false
+        }
+    } $ {
+        public
+    }
+
+    is_near(value: f32, wanted: f32, room: f32) = bool {
+        value > wanted - room and value < wanted + room
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,317 @@
+@module """
+Wi-Fi from an ESP32 beside this board, which runs ESP-Hosted by Espressif, over a serial port.
+"""
+module Net::Card::ESPHosted {
+    use Net::Card::ESPHosted::Arriving
+    use Net::Card::ESPHosted::Credit
+    use Net::Card::ESPHosted::Front
+    use Net::Card::ESPHosted::Greeting
+    use Net::Card::ESPHosted::Leaving
+    use Net::Card::ESPHosted::Reply
+    use Net::Card::ESPHosted::Request
+    use Net::Card::ESPHosted::Talk
+    use Net::Ethernet
+    use Time
+
+    @type """
+    address is that of the card once Joined has come, and signal the strength of the network in dBm,
+    such as -60. The password stays in memory, since the ESP32 needs it again after each start.
+    """
+    type Card: record {
+        arriving: Arriving::Arriving
+        leaving: Leaving::Leaving
+        credit: Credit::Credit
+        talk: Talk::Talk
+        greeting: Greeting::Greeting
+        login: Request::Login
+        address: Ethernet::Card
+        signal: i8
+    } $ {
+        public
+    }
+
+    @type """
+    Packet has filled front and packet. Left brings the reason that the standard of Wi-Fi numbers,
+    or 0 when nobody has given one, and Refused an error code of Espressif. After both the card
+    tries again by itself. WrongVersion asks for ESP-Hosted 3 on the ESP32.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Packet
+        Joined
+        Left: u8
+        Refused: i32
+        WrongVersion
+    } $ {
+        public
+    }
+
+    @function """
+    Call it in on start and each time needs_reset gives true, and hold the pin EN of the ESP32 low
+    for a millisecond. A network without a password takes an empty one.
+    """
+    open(change card: Card, name: [u8; ..32], password: [u8; ..64], now: Time::Moment) = none {
+        Arriving::clear(card.arriving)
+        Leaving::clear(card.leaving)
+        Credit::open(card.credit, 0, 0, 0, now)
+        Talk::open(card.talk, now)
+        copy_text(card.login.name, name)
+        copy_text(card.login.password, password)
+        card.signal = 0
+    } $ {
+        public
+    }
+
+    copy_text(change list: Bounded<u8, room>, text: [u8; ..64]) = none {
+        Bounded::clear(list)
+
+        for letter in text {
+            when length(list) < room {
+                true -> Bounded::append(list, letter)
+                false -> none
+            }
+        }
+    }
+
+    @function """
+    Tells that the ESP32 has never greeted, or has answered nothing three times.
+    """
+    needs_reset(card: Card, now: Time::Moment) = bool {
+        Talk::is_hanging(card.talk, now)
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the ESP32 answers and its Wi-Fi can be asked to join.
+    """
+    is_open(card: Card) = bool {
+        Talk::is_open(card.talk)
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a byte from the serial port.
+    """
+    receive(
+        change card: Card,
+        byte: u8,
+        now: Time::Moment,
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, 1500>,
+    ) = News {
+        when Arriving::add(card.arriving, byte, now) {
+            true -> take_frame(card, now, front, packet)
+            false -> NoNews
+        }
+    } $ {
+        public
+    }
+
+    take_frame(
+        change card: Card,
+        now: Time::Moment,
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, 1500>,
+    ) = News {
+        frame = when Arriving::find_frame(card.arriving) {
+            Some(frame) -> frame
+            Nothing -> ret NoNews
+        }
+
+        card.talk.heard_at = now
+        Credit::hear(card.credit, frame.credit, now)
+
+        news = when frame.kind {
+            ^Front::station -> take_packet(card, frame, front, packet)
+            ^Front::requests -> take_message(card, frame, now)
+            ^Front::greeting -> take_greeting(card, frame, now)
+            _ -> NoNews
+        }
+
+        Arriving::drop_first(card.arriving, frame.end)
+
+        news
+    }
+
+    take_packet(
+        card: Card,
+        frame: Front::Front,
+        change front: Ethernet::Front,
+        change packet: Bounded<u8, 1500>,
+    ) = News {
+        first = frame.first +| length(front)
+
+        when is_open(card) and first <= frame.end and frame.end - first <= 1500 {
+            true -> none
+            false -> ret NoNews
+        }
+
+        front = map(0..13, (index) -> Front::read_byte(card.arriving.bytes, frame.first +| index))
+        Bounded::clear(packet)
+
+        when first < frame.end and frame.end <= length(card.arriving.bytes) {
+            true -> for byte in card.arriving.bytes[first..(frame.end - 1)] {
+                when length(packet) < 1500 {
+                    true -> Bounded::append(packet, byte)
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        Packet
+    }
+
+    take_greeting(change card: Card, frame: Front::Front, now: Time::Moment) = News {
+        greeting = when Greeting::read(card.arriving.bytes, frame.first, frame.end) {
+            Some(greeting) -> greeting
+            Nothing -> ret NoNews
+        }
+
+        when greeting.version == 0 or greeting.version == Greeting::version {
+            true -> none
+            false -> ret WrongVersion
+        }
+
+        was_open = is_open(card)
+        card.greeting = greeting
+        Credit::open(card.credit, greeting.unit, greeting.window, frame.credit, now)
+        Leaving::clear(card.leaving)
+        Talk::begin(card.talk, Greeted, Init, now)
+
+        when was_open {
+            true -> Left(0)
+            false -> NoNews
+        }
+    }
+
+    take_message(change card: Card, frame: Front::Front, now: Time::Moment) = News {
+        when frame.flags & Front::has_more {
+            0 -> none
+            _ -> ret NoNews
+        }
+
+        when Reply::read(card.arriving.bytes, frame.first, frame.end) {
+            Answer(reply) -> take_answer(card, reply, now)
+            Connected -> Talk::join(card.talk, now)
+            Lost(reason) -> Talk::leave(card.talk, reason, now)
+            Other -> NoNews
+        }
+    }
+
+    take_answer(change card: Card, reply: Reply::Reply, now: Time::Moment) = News {
+        when Talk::is_awaited(card.talk, reply) {
+            true -> none
+            false -> ret NoNews
+        }
+
+        when reply.address {
+            Some(address) -> card.address = map(0..5, (index) -> address[index])
+            Nothing -> none
+        }
+
+        when reply.signal {
+            0 -> none
+            _ -> card.signal = reply.signal
+        }
+
+        Talk::take_answer(card.talk, reply.code, now)
+    }
+
+    @function """
+    Tells whether send takes a packet at this moment, as far as this board knows.
+    """
+    is_free(card: Card) = bool {
+        is_open(card) and Leaving::is_empty(card.leaving)
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a packet with its front, as Ethernet makes them. Gives false while the one before is still
+    going out, while the ESP32 has no room, and without a network.
+    """
+    send(
+        change card: Card,
+        front: Ethernet::Front,
+        packet: [u8; ..1500],
+        now: Time::Moment,
+    ) = bool {
+        size: u16 = 26 + length(packet)
+
+        when is_free(card) and Credit::spend(card.credit, size, now) {
+            true -> none
+            false -> ret false
+        }
+
+        Leaving::begin(card.leaving, Front::station)
+
+        each(front, (byte) -> Front::put(card.leaving.bytes, byte))
+        each(packet, (byte) -> Front::put(card.leaving.bytes, byte))
+        Front::close(card.leaving.bytes)
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Closes the frame and counts it, or takes it back when the ESP32 has no room for it.
+    """
+    finish_frame(change card: Card, now: Time::Moment) = bool {
+        Front::close(card.leaving.bytes)
+        has_room = Credit::spend(card.credit, length(card.leaving.bytes), now)
+
+        when has_room {
+            true -> none
+            false -> Leaving::clear(card.leaving)
+        }
+
+        has_room
+    }
+
+    @function """
+    Fills line with the next bytes for the serial port, as many as it holds. Gives false when there
+    are none. Call it often, since it also asks again and tries again.
+    """
+    transmit(change card: Card, now: Time::Moment, change line: Bounded<u8, room>) = bool {
+        when Leaving::is_empty(card.leaving) {
+            true -> send_due(card, now)
+            false -> none
+        }
+
+        Bounded::clear(line)
+        Leaving::move_into(card.leaving, line)
+
+        length(line) > 0
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the frame that the talk needs next.
+    """
+    send_due(change card: Card, now: Time::Moment) = none {
+        due = Talk::find_due(card.talk, now)
+
+        when due {
+            NothingDue -> ret
+            GreetingDue -> {
+                Leaving::begin(card.leaving, Front::greeting)
+                Greeting::answer(card.leaving.bytes, card.greeting)
+            }
+            RequestDue(step) -> {
+                card.talk.number = card.talk.number +% 1
+                Leaving::begin(card.leaving, Front::requests)
+                Request::write(card.leaving.bytes, step, card.talk.number, card.login)
+            }
+        }
+
+        when finish_frame(card, now) {
+            true -> Talk::note_sent(card.talk, due, now)
+            false -> none
+        }
+    }
+}

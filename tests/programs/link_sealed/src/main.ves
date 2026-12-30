@@ -1,0 +1,330 @@
+use Alph::Once
+use Crypto::HKDF
+use Crypto::Random
+use Link
+use Link::Seal
+use Marks
+
+type End: record {
+    link: Link::End<64, 4>
+    messages: u32
+    updates: u32
+    refused: u32
+}
+
+var rover_store: End $ {
+    zeroed
+}
+
+var arm_store: End $ {
+    zeroed
+}
+
+pace: Link::Pace = Link::Pace { patience = 10, longest = 40, idle = 100 }
+
+say(change out: Stdout, words: [u8; ..128], is_right: bool) = none {
+    Show::words(out, words)
+    Show::truth(out, is_right)
+
+    Show::line(out)
+}
+
+@function """
+A new session of a board, 1 for the rover and 2 for the arm, with the same secret each time.
+"""
+begin_session(board: u8, change source: Random::Source, now: u32) = Seal::Session {
+    root = HKDF::extract("rover 5 and its arm", "a secret")
+    other: u8 = 3 -| board
+
+    when Seal::begin(root, board, other, Marks::draw(source), now) {
+        Some(session) -> session
+        Nothing -> Linux::exit(1)
+    }
+}
+
+start(change end: End, board: u8, run: Link::Run) = none {
+    Link::open(end.link, board, run, pace, 0)
+    end.messages = 0
+    end.updates = 0
+    end.refused = 0
+}
+
+hear(change end: End, change session: Seal::Session, line: [u8; ..64], now: u32) = none {
+    for byte in line {
+        is_message = when Link::receive(end.link, byte, now) {
+            Message -> true
+            Update -> true
+            Opened(_) -> {
+                Seal::renew(session)
+                false
+            }
+            NoNews -> false
+        }
+
+        when is_message {
+            true -> when Seal::open(session, end.link.arrived.message) {
+                Message -> end.messages = end.messages +% 1
+                Update -> end.updates = end.updates +% 1
+                Greeting -> none
+                Refused -> end.refused = end.refused +% 1
+            }
+            false -> none
+        }
+    }
+}
+
+greet(change end: End, change session: Seal::Session, now: u32) = none {
+    when Seal::needs_greeting(session, now) and Link::has_room(end.link) {
+        true -> none
+        false -> ret
+    }
+
+    var message: Bounded<u8, 57> = Bounded()
+    _ = Seal::greet(session, now, message)
+    _ = Link::send(end.link, message)
+}
+
+send(change end: End, change session: Seal::Session) = none {
+    var message: Bounded<u8, 57> = Bounded()
+    message = map("raise", (letter) -> letter)
+    _ = Seal::seal(session, message)
+    _ = Link::send(end.link, message)
+}
+
+update(change end: End, change session: Seal::Session) = none {
+    var message: Bounded<u8, 57> = Bounded()
+    message = map("21 degrees", (letter) -> letter)
+    _ = Seal::seal_update(session, message)
+    _ = Link::update(end.link, message)
+}
+
+carry(change from: End, change to: End, change session: Seal::Session, now: u32) = none {
+    var line: Bounded<u8, 64> = Bounded()
+    _ = Link::transmit(from.link, now, line)
+
+    hear(to, session, line, now)
+}
+
+@function """
+Lets both boards talk for some milliseconds with nothing lost.
+"""
+run_for(
+    change rover: End,
+    change arm: End,
+    change rover_talk: Seal::Session,
+    change arm_talk: Seal::Session,
+    change now: u32,
+    count: usize,
+) = none {
+    for _ in 1..count {
+        moment = now +% 1
+        now = moment
+        greet(rover, rover_talk, moment)
+        greet(arm, arm_talk, moment)
+        carry(rover, arm, arm_talk, moment)
+
+        carry(arm, rover, rover_talk, moment)
+    }
+}
+
+@function """
+What a new start of the rover with the same secret makes of one text.
+"""
+seal_text(change source: Random::Source, change arm_talk: Seal::Session) = Bounded<u8, 57> {
+    var rover_talk = begin_session(1, source, 0)
+    var message: Bounded<u8, 57> = Bounded()
+    Seal::renew(arm_talk)
+    _ = Seal::greet(rover_talk, 1, message)
+    _ = Seal::open(arm_talk, message)
+    _ = Seal::greet(arm_talk, 1, message)
+    _ = Seal::open(rover_talk, message)
+    message = map("raise the arm", (letter) -> letter)
+    _ = Seal::seal(rover_talk, message)
+
+    message
+}
+
+@function """
+How many of the first 13 bytes of two messages are the same.
+"""
+count_same(first: [u8; ..57], second: [u8; ..57]) = u32 {
+    for (index, byte) in enumerate(first), reduce count: u32 = 0 {
+        is_same = index < 13 and index < length(second) and byte == second[index]
+
+        when is_same {
+            true -> count +% 1
+            false -> count
+        }
+    }
+}
+
+@function """
+A question that the arm sealed in an earlier start.
+"""
+record_question(change source: Random::Source) = Bounded<u8, 57> {
+    var past = begin_session(2, source, 0)
+    var question: Bounded<u8, 57> = Bounded()
+    _ = Seal::greet(past, 1, question)
+
+    question
+}
+
+mark_from(change source: Random::Source) = u32 {
+    when Once::draw_mark(source) {
+        Some(mark) -> mark
+        Nothing -> 0
+    }
+}
+
+@function """
+A board that has met nobody seals nothing, and asks again when patience is over.
+"""
+test_nobody(change out: Stdout, change source: Random::Source) = none {
+    var talk = begin_session(1, source, 5)
+    var message: Bounded<u8, 57> = Bounded()
+    message = map("raise", (letter) -> letter)
+
+    is_kept = when Seal::seal(talk, message) {
+        NotMet -> length(message) == 5
+        _ -> false
+    }
+
+    say(out, "a board that has met nobody seals nothing ", is_kept)
+    is_silent = not Seal::needs_greeting(talk, 10_004) and Seal::find_sleep_time(talk, 10_004) == 1
+    is_right = is_silent and Seal::needs_greeting(talk, 10_005)
+
+    say(out, "and asks again after 10 seconds ", is_right)
+}
+
+@function """
+Gives the greeting of one session to another one.
+"""
+pass_greeting(change from: Seal::Session, change to: Seal::Session) = none {
+    var message: Bounded<u8, 57> = Bounded()
+    _ = Seal::greet(from, 1, message)
+    _ = Seal::open(to, message)
+}
+
+seal_word(change session: Seal::Session, change message: Bounded<u8, 57>) = bool {
+    message = map("raise", (letter) -> letter)
+
+    when Seal::seal(session, message) {
+        Sealed -> true
+        _ -> false
+    }
+}
+
+@function """
+One board calls renew and asks again, so it knows nobody until the other one has answered. A message
+that the other one sealed before its answer would be refused.
+"""
+test_renewed_alone(change out: Stdout, change source: Random::Source) = none {
+    var rover = begin_session(1, source, 0)
+    var arm = begin_session(2, source, 0)
+    Seal::renew(rover)
+    pass_greeting(rover, arm)
+    pass_greeting(arm, rover)
+    var message: Bounded<u8, 57> = Bounded()
+    is_early = seal_word(rover, message)
+
+    is_early_taken = when Seal::open(arm, message) {
+        Message -> is_early
+        _ -> false
+    }
+
+    say(out, "a board that heard an answer may seal at once ", is_early_taken)
+    pass_greeting(rover, arm)
+    Seal::renew(rover)
+    pass_greeting(rover, arm)
+    is_waiting = not Seal::is_met(arm) and not seal_word(arm, message)
+    say(out, "a board that was asked seals nothing before its answer ", is_waiting)
+    pass_greeting(arm, rover)
+    is_sealed = seal_word(arm, message)
+
+    is_taken = when Seal::open(rover, message) {
+        Message -> is_sealed
+        _ -> false
+    }
+
+    say(out, "and the message behind the answer arrives ", is_taken)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns rover: End = rover_store
+    owns arm: End = arm_store
+
+    on start {
+        var source = Marks::open_source(1)
+        var now: u32 = 0
+        var rover_talk = begin_session(1, source, 0)
+        var arm_talk = begin_session(2, source, 0)
+        start(rover, 1, 7)
+        start(arm, 2, 3)
+        run_for(rover, arm, rover_talk, arm_talk, now, 100)
+        each(1..3, (_) -> send(rover, rover_talk))
+        update(rover, rover_talk)
+        run_for(rover, arm, rover_talk, arm_talk, now, 100)
+        say(out, "a message that an update passed still counts ", arm.messages == 3)
+        say(out, "and so does the update ", arm.updates == 1 and arm.refused == 0)
+
+        old_question = record_question(source)
+        var question: Bounded<u8, 57> = old_question
+        Seal::close(rover_talk)
+        rover_talk = begin_session(1, source, now)
+        Seal::close(arm_talk)
+        arm_talk = begin_session(2, source, now)
+        Seal::renew(rover_talk)
+        Seal::renew(arm_talk)
+
+        is_taken = when Seal::open(rover_talk, question) {
+            Greeting -> true
+            _ -> false
+        }
+
+        say(out, "an old question opens nothing ", is_taken and not Seal::is_met(rover_talk))
+        run_for(rover, arm, rover_talk, arm_talk, now, 100)
+        send(rover, rover_talk)
+        run_for(rover, arm, rover_talk, arm_talk, now, 100)
+        say(out, "and the boards meet all the same ", arm.messages == 4)
+        question = old_question
+        _ = Seal::open(rover_talk, question)
+        send(rover, rover_talk)
+        run_for(rover, arm, rover_talk, arm_talk, now, 100)
+        say(out, "it does not part boards that have met ", arm.messages == 5)
+
+        Seal::close(arm_talk)
+        arm_talk = begin_session(2, source, now)
+        send(rover, rover_talk)
+        run_for(rover, arm, rover_talk, arm_talk, now, 100)
+        say(out, "a message for an earlier start is refused ", arm.messages == 5)
+        run_for(rover, arm, rover_talk, arm_talk, now, 21_000)
+        send(rover, rover_talk)
+        run_for(rover, arm, rover_talk, arm_talk, now, 100)
+        say(out, "and they find each other again by themselves ", arm.messages == 6)
+
+        sealed_before = arm_talk.sender.count
+
+        for _ in 1..20_000 {
+            var false_message: Bounded<u8, 57> = Bounded()
+            false_message = map(0..40, (_) -> 0xC2)
+            _ = Seal::open(arm_talk, false_message)
+            run_for(rover, arm, rover_talk, arm_talk, now, 1)
+        }
+
+        greetings = arm_talk.sender.count -% sealed_before
+        say(out, "20,000 false messages bring at most 3 greetings ", greetings <= 3)
+
+        first = seal_text(source, arm_talk)
+        second = seal_text(source, arm_talk)
+        third = seal_text(source, arm_talk)
+        is_new = count_same(first, second) < 6 and count_same(second, third) < 6
+        say(out, "a spare with the same secret seals other bytes ", is_new and length(third) == 34)
+        one_mark = mark_from(source)
+        say(out, "two ledgers get two marks ", one_mark > 0 and one_mark != mark_from(source))
+        test_nobody(out, source)
+        test_renewed_alone(out, source)
+
+        Linux::exit(0)
+    }
+}

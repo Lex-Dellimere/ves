@@ -1,0 +1,404 @@
+@module """
+Sealed Ethernet frames of IEEE 802.1AE, with AES-GCM and packet numbers of 32 bits. A frame stays in
+the buffer that the network unit fills or sends.
+"""
+module Crypto::MACsec {
+    use Crypto::Counters
+    use Crypto::GCM
+    use Crypto::Nonces
+    use Crypto::Replay
+
+    @doc """
+    How many bytes a frame grows by: 16 after its two addresses and 16 at its end.
+    """
+    added: usize = 32 $ {
+        public
+    }
+
+    @type """
+    An Ethernet frame from its first address on, without the check sum of the wire.
+    """
+    type Frame: [u8; ..16_384] $ {
+        public
+    }
+
+    @type """
+    The name of a sender: the 6 bytes of its address and the 2 bytes of its port.
+    """
+    type Channel: [u8; 8] $ {
+        public
+    }
+
+    @type """
+    Which of the four keys of a channel a frame is under. The next key takes the next number.
+    """
+    type Association: u8 ? 0..3 $ {
+        public
+    }
+
+    @type """
+    The side that sends under one key.
+    """
+    type Sender<key_size: usize>: record {
+        channel: Channel
+        association: Association
+        key: GCM::Key<key_size>
+        counter: Counters::Counter
+    } $ {
+        public
+        sealed
+        linear
+        release close_sender
+    }
+
+    @type """
+    The side that takes frames of one sender under one key.
+    """
+    type Receiver<key_size: usize>: record {
+        channel: Channel
+        association: Association
+        key: GCM::Key<key_size>
+        numbers: Replay::Window
+    } $ {
+        public
+        sealed
+        linear
+        release close_receiver
+    }
+
+    @type """
+    Where the data of an opened frame lies. It starts with its own two bytes of type.
+    """
+    type Data: record {
+        first: usize ? 20..28
+        size: usize ? 2..16_384
+    } $ {
+        public
+    }
+
+    first_data: usize = 28
+
+    tag_size: usize = 16
+
+    has_channel: u8 = 0x20
+
+    is_end_station: u8 = 0x40
+
+    is_sealed: u8 = 0x0C
+
+    never_taken: u8 = 0x90
+
+    make_sender(
+        channel: Channel,
+        association: Association,
+        key: secret [u8; key_size],
+        take counter: Counters::Counter,
+    ) = Sender<key_size> ? length(key) == 16 or length(key) == 32 {
+        Sender {
+            channel = channel,
+            association = association,
+            key = GCM::make_key(key, 16),
+            counter = counter,
+        }
+    }
+
+    @function """
+    Opens the sending side for a key that was never used before.
+    """
+    open_sender(
+        channel: Channel,
+        association: Association,
+        key: secret [u8; key_size],
+        step: Counters::Step,
+    ) = Sender<key_size> ? length(key) == 16 or length(key) == 32 {
+        make_sender(channel, association, key, Counters::start_for_new_key(1, step))
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the sending side again after a reset, from the limit that was stored last. Gives Nothing
+    when that limit is lost.
+    """
+    reopen_sender(
+        channel: Channel,
+        association: Association,
+        key: secret [u8; key_size],
+        step: Counters::Step,
+        stored: u64,
+    ) = Maybe<Sender<key_size>> ? length(key) == 16 or length(key) == 32 {
+        when Counters::resume(stored, step) {
+            Some(counter) -> Some(make_sender(channel, association, key, counter))
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Opens the receiving side. It refuses packet numbers up to last, which is 0 for a new key.
+    """
+    open_receiver(
+        channel: Channel,
+        association: Association,
+        key: secret [u8; key_size],
+        last: u32,
+    ) = Receiver<key_size> ? length(key) == 16 or length(key) == 32 {
+        Receiver {
+            channel = channel,
+            association = association,
+            key = GCM::make_key(key, 16),
+            numbers = Replay::resume(last),
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the sending side and erases its key.
+    """
+    close_sender(take sender: Sender<key_size>) = none {
+        GCM::forget(sender.key)
+
+        Counters::retire(sender.counter)
+    } $ {
+        public
+    }
+
+    @function """
+    Ends the receiving side and erases its key.
+    """
+    close_receiver(take receiver: Receiver<key_size>) = none {
+        GCM::forget(receiver.key)
+
+        Replay::close(receiver.numbers)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes numbers ready for the next frames. store writes a limit to flash, reads it back and tells
+    whether it is there. Call it in quiet time.
+    """
+    prepare(change sender: Sender<key_size>, store: (u64) -> bool) = bool {
+        Counters::prepare(sender.counter, store)
+    } $ {
+        public
+    }
+
+    take_number(change sender: Sender<key_size>) = Maybe<u32> {
+        when Counters::take_prepared(sender.counter) {
+            Some(number) -> when Counters::spend(number) {
+                value if value <= 0xFFFF_FFFF -> Some(value)
+                _ -> Nothing
+            }
+            Nothing -> Nothing
+        }
+    }
+
+    write_header(
+        change frame: [u8; ..16_384],
+        sender: Sender<key_size>,
+        kind: u8,
+        number: u32,
+    ) = none ? length(frame) >= 46 {
+        size: usize = length(frame) - 44
+        frame[12] = 0x88
+        frame[13] = 0xE5
+        frame[14] = has_channel | kind | sender.association
+
+        frame[15] = when size {
+            0..47 -> size
+            _ -> 0
+        }
+
+        for index in 0..3 {
+            frame[16 + index] = wrap(number >> (24 - (index * 8)), u8)
+        }
+
+        for (index, byte) in enumerate(sender.channel) {
+            frame[20 + index] = byte
+        }
+    }
+
+    make_nonce_bytes(channel: Channel, frame: [u8; ..16_384]) = [u8; 12] ? length(frame) >= 20 {
+        for index in 0..11, collect {
+            when index {
+                0..7 -> channel[index & 7]
+                _ -> frame[index + 8]
+            }
+        }
+    }
+
+    write_tag(change frame: [u8; ..16_384], tag: [u8; 16]) = none ? length(frame) >= 46 {
+        first: usize = length(frame) - tag_size
+
+        for (index, byte) in enumerate(tag) {
+            frame[first + index] = byte
+        }
+    }
+
+    @function """
+    Encrypts and signs a frame in place. Bytes 0 to 11 are its two addresses, which stay readable,
+    12 to 27 are room for the header, its data starts at 28, and the last 16 are room for the code.
+    Gives false for a frame of fewer than 46 bytes or when no number is ready.
+    """
+    seal(change sender: Sender<key_size>, change frame: [u8; ..16_384]) = bool {
+        when length(frame) >= 46 {
+            true -> none
+            false -> ret false
+        }
+
+        number: u32 = when take_number(sender) {
+            Some(next) -> next
+            Nothing -> ret false
+        }
+
+        write_header(frame, sender, is_sealed, number)
+        nonce = Nonces::make_from_protocol(make_nonce_bytes(sender.channel, frame))
+        header: [u8; 28] = map(0..27, (index) -> frame[index])
+        last: usize = length(frame) - tag_size - 1
+        seal = GCM::seal(sender.key, nonce, header, frame[first_data..last])
+        write_tag(frame, seal.tag)
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Signs a frame in place and leaves its data readable. The room and the answer are those of seal.
+    """
+    sign(change sender: Sender<key_size>, change frame: [u8; ..16_384]) = bool {
+        when length(frame) >= 46 {
+            true -> none
+            false -> ret false
+        }
+
+        number: u32 = when take_number(sender) {
+            Some(next) -> next
+            Nothing -> ret false
+        }
+
+        write_header(frame, sender, 0, number)
+        nonce = Nonces::make_from_protocol(make_nonce_bytes(sender.channel, frame))
+        last: usize = length(frame) - tag_size - 1
+        var nothing: [u8; 0] = []
+        seal = GCM::seal(sender.key, nonce, frame[0..last], nothing)
+        write_tag(frame, seal.tag)
+
+        true
+    } $ {
+        public
+    }
+
+    @function """
+    Tells which key a frame is under, so that the old and the next key both work during a change.
+    Gives Nothing for a frame of another kind.
+    """
+    read_association(frame: [u8; ..16_384]) = Maybe<Association> {
+        when length(frame) >= 38 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when frame[12] == 0x88 and frame[13] == 0xE5 {
+            true -> Some(frame[14] & 3)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    has_name_of(channel: Channel, frame: [u8; ..16_384]) = bool ? length(frame) >= 38 {
+        when frame[14] & (has_channel | is_end_station) {
+            0x60 -> false
+            0x20 -> all(0..7, (index) -> frame[20 + index] == channel[index])
+            _ -> true
+        }
+    }
+
+    find_data(frame: [u8; ..16_384]) = Maybe<Data> ? length(frame) >= 38 {
+        first: usize = when frame[14] & has_channel {
+            0 -> 20
+            _ -> first_data
+        }
+
+        when (frame[15], length(frame) -| (first + tag_size)) {
+            (0, 48..16_384) -> Some(Data { first = first, size = length(frame) - first - tag_size })
+            (2..47, _) -> Some(Data { first = first, size = frame[15] })
+            _ -> Nothing
+        }
+    }
+
+    read_number(frame: [u8; ..16_384]) = u64 ? length(frame) >= 20 {
+        reduce(16..19, 0, (number, index) -> (number << 8) | frame[index])
+    }
+
+    open_data(
+        receiver: Receiver<key_size>,
+        change frame: [u8; ..16_384],
+        data: Data,
+    ) = bool ? data.first + data.size + 16 <= length(frame) {
+        code: usize = data.first + data.size
+
+        seal: GCM::Seal<16> = GCM::Seal {
+            nonce = make_nonce_bytes(receiver.channel, frame),
+            tag = map(0..15, (index) -> frame[code + index]),
+        }
+
+        header: [u8; 28] = map(0..27, (index) -> frame[index])
+
+        when frame[14] & is_sealed {
+            0 -> {
+                var nothing: [u8; 0] = []
+                GCM::open(receiver.key, seal, frame[0..(code - 1)], nothing)
+            }
+            0x0C -> GCM::open(
+                receiver.key,
+                seal,
+                header[0..(data.first - 1)],
+                frame[data.first..(code - 1)],
+            )
+            _ -> false
+        }
+    }
+
+    @function """
+    Checks a frame and decrypts its data in place. Gives Nothing and changes nothing when the frame
+    is forged, damaged, old, or under another key.
+    """
+    open(change receiver: Receiver<key_size>, change frame: [u8; ..16_384]) = Maybe<Data> {
+        when length(frame) >= 38 {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when read_association(frame) {
+            Some(association) if association == receiver.association -> none
+            _ -> ret Nothing
+        }
+
+        is_known = (frame[14] & never_taken) == 0 and has_name_of(receiver.channel, frame)
+        number = read_number(frame)
+
+        when is_known and Replay::would_accept(receiver.numbers, number) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        when find_data(frame) {
+            Some(data) if data.first + data.size + 16 <= length(frame) -> {
+                is_right = open_data(receiver, frame, data)
+
+                when is_right and Replay::accept(receiver.numbers, number) {
+                    true -> Some(data)
+                    false -> Nothing
+                }
+            }
+            _ -> Nothing
+        }
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,234 @@
+module Thumb::Encoding::Hints {
+    use IR::Program
+    use Machine::Registers::Allocation
+    use Machine::Registers::Shape
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Work
+
+    find(change work: Work::Tables) = none {
+        count: u32 = length(work.shape.values)
+
+        for index in 1..count {
+            work.shape.values[index -% 1].hint = 0
+        }
+
+        for back in 1..count {
+            number = work.shape.first +% count -% back
+
+            when Shape::role_of(work, number) {
+                Plain -> hint_operands(work, number)
+                _ -> none
+            }
+        }
+
+        for index in 1..count {
+            number = work.shape.first +% index -% 1
+
+            when Shape::role_of(work, number) {
+                Plain -> hint_result(work, number)
+                _ -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    to_register(register: u32) = u32 -> Allocation::register_hint +% register
+
+    is_held(work: Work::Tables, operand: u32) = bool {
+        value = Shape::source(work, operand)
+        is_number = Operands::is_fixed(work.program.operations[value])
+
+        not is_number and Shape::role_of(work, value) == Plain
+    }
+
+    give(change work: Work::Tables, operand: u32, hint: u32) = none {
+        when is_held(work, operand) {
+            true -> none
+            false -> ret
+        }
+
+        index = Shape::index_of(work, Shape::source(work, operand))
+
+        when work.shape.values[index].hint {
+            0 -> work.shape.values[index].hint = hint
+            _ -> none
+        }
+    }
+
+    ends_at(work: Work::Tables, operand: u32, number: u32) = bool {
+        when is_held(work, operand) {
+            true -> none
+            false -> ret false
+        }
+
+        value = work.shape.values[Shape::index_of(work, Shape::source(work, operand))]
+
+        value.end == work.shape.values[Shape::index_of(work, number)].place
+    }
+
+    pass_on(change work: Work::Tables, operand: u32, number: u32) = none {
+        hint = work.shape.values[Shape::index_of(work, number)].hint
+
+        when hint != 0 and ends_at(work, operand, number) {
+            true -> give(work, operand, hint)
+            false -> none
+        }
+    }
+
+    give_register(change work: Work::Tables, operand: u32, number: u32, register: u32) = none {
+        when operand != 0 and ends_at(work, operand, number) {
+            true -> give(work, operand, to_register(register))
+            false -> none
+        }
+    }
+
+    hint_operands(change work: Work::Tables, number: u32) = none {
+        held = work.program.operations[number]
+
+        when held.kind {
+            Merge -> hint_ways(work, number, held)
+            Call -> {
+                hint_arguments(work, number, held)
+                stay_in(work, number, 0)
+            }
+            HighResult -> stay_in(work, number, 1)
+            Parameter -> when held.constant < 4 {
+                true -> stay_in(work, number, wrap(held.constant, u32))
+                false -> none
+            }
+            Return -> {
+                give_register(work, held.first, number, 0)
+                give_register(work, held.second, number, 1)
+            }
+            Select -> {
+                pass_on(work, held.third, number)
+                pass_on(work, held.second, number)
+            }
+            ExtendSign -> pass_on(work, held.first, number)
+            TurnBytes -> pass_on(work, held.first, number)
+            _ -> when is_calculation(held.kind) {
+                true -> {
+                    (first, second) = Patterns::ordered(work, held)
+                    pass_on(work, first, number)
+
+                    when Patterns::swaps(held.kind) {
+                        true -> pass_on(work, second, number)
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    stay_in(change work: Work::Tables, number: u32, register: u32) = none {
+        value = work.shape.values[Shape::index_of(work, number)]
+
+        when not value.crosses_call and value.hint < Allocation::register_hint {
+            true -> work.shape.values[Shape::index_of(work, number)].hint = to_register(register)
+            false -> none
+        }
+    }
+
+    is_calculation(kind: Program::OperationKind) = bool {
+        when kind {
+            Add -> true
+            Subtract -> true
+            Multiply -> true
+            AndBits -> true
+            OrBits -> true
+            XorBits -> true
+            ShiftLeft -> true
+            ShiftRight -> true
+            ShiftRightSigned -> true
+            AddCarry -> true
+            SubtractBorrow -> true
+            _ -> false
+        }
+    }
+
+    hint_ways(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        index = Shape::index_of(work, number)
+
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+            is_reached = block != 0 and work.shape.places[Shape::block_index(work, block)].reached
+
+            when is_reached {
+                true -> give(work, work.program.operands[place +% 1], index +% 1)
+                false -> none
+            }
+        }
+    }
+
+    hint_arguments(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        for index in 1..min([held.second, 4]) {
+            operand = work.program.operands[(held.first +% index) -% 1]
+            give_register(work, operand, number, index -% 1)
+        }
+    }
+
+    hint_result(change work: Work::Tables, number: u32) = none {
+        held = work.program.operations[number]
+
+        when held.kind {
+            Parameter -> when held.constant < 4 {
+                true -> give(work, number, to_register(wrap(held.constant, u32)))
+                false -> none
+            }
+            Merge -> hint_from_ways(work, number, held)
+            Call -> give(work, number, to_register(0))
+            Native -> give(work, number, to_register(0))
+            HighResult -> give(work, number, to_register(1))
+            Load -> none
+            Select -> {
+                hint_from(work, number, held.third)
+                hint_from(work, number, held.second)
+            }
+            ExtendSign -> hint_from(work, number, held.first)
+            TurnBytes -> hint_from(work, number, held.first)
+            _ -> when is_calculation(held.kind) {
+                true -> {
+                    (first, second) = Patterns::ordered(work, held)
+                    hint_from(work, number, first)
+
+                    when Patterns::swaps(held.kind) {
+                        true -> hint_from(work, number, second)
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+    }
+
+    hint_from(change work: Work::Tables, number: u32, operand: u32) = none {
+        when ends_at(work, operand, number) {
+            true -> {
+                index = Shape::index_of(work, Shape::source(work, operand))
+                give(work, number, index +% 1)
+            }
+            false -> none
+        }
+    }
+
+    hint_from_ways(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        for way in 1..held.second {
+            place = held.first +% ((way -% 1) *% 2)
+            block = work.program.operands[place]
+            value = work.program.operands[place +% 1]
+            is_reached = block != 0 and work.shape.places[Shape::block_index(work, block)].reached
+
+            when is_reached and is_held(work, value) {
+                true -> {
+                    index = Shape::index_of(work, Shape::source(work, value))
+                    give(work, number, index +% 1)
+                }
+                false -> none
+            }
+        }
+    }
+}

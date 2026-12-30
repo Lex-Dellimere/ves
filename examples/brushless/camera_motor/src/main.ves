@@ -1,0 +1,195 @@
+use Light
+use Motor::Bridge
+use Motor::Drive
+use Motor::Field
+use Motor::Guard
+use Motor::Plate
+use Motor::Rotor
+use Motor::Steady
+use Motor::Survey
+use Senses
+use Sensor::AS5047P
+use Wires
+
+@doc """
+Change these five to those of your own motor. The program measures all else by itself.
+"""
+kv: Plate::KV = 40.0
+
+inductance: Plate::Inductance = 0.003
+
+torque_limit: Field::Current = 0.6
+
+pickup: Steady::Pickup = 600.0
+
+wanted_speed: Rotor::Speed = 5.0
+
+limits: Guard::Limits = Guard::Limits {
+    current = 1.2,
+    longest_hold = 2000,
+    lowest_supply = 9.0,
+    highest_supply = 15.0,
+}
+
+pace: PWM::Period = 50_000
+
+@doc """
+Where the pulses stand when a step begins, of 7500 places: 4 microseconds before all of them begin.
+There the current of each winding is at its mean, and no half bridge switches.
+"""
+measuring_place: u16 = 6900
+
+find_now() = u32 -> wrap(Bare::time_now() / 1_000_000, u32)
+
+@doc """
+A brushless motor that turns at a steady speed while a switch is on. The first time, it measures the
+motor in place of that.
+"""
+reactor Main {
+    owns first_windings: PWM = Wires::first_windings
+    owns last_winding: PWM = Wires::last_winding
+    owns power: Pin = Wires::bridge_power
+    owns switch: Pin = Wires::switch
+    owns converter: ADC = adc
+    owns first_current: Pin = Wires::first_current
+    owns second_current: Pin = Wires::second_current
+    owns supply_level: Pin = Wires::supply_level
+    owns bus: SPI = Wires::encoder_bus
+    owns select: Pin = Wires::encoder_select
+    owns light: Pin = Wires::light
+    var encoder: AS5047P::Encoder = AS5047P::make_encoder()
+    var rest: Senses::Rest = Senses::unknown_rest
+    var survey: Survey::Survey = Survey::make_survey(limits, 0.4, 50us)
+    var drive: Drive::Drive = make_drive(Survey::nothing_found)
+    var is_measured: bool = false
+    var is_joined: bool = false
+
+    on start {
+        GPIO::low(power)
+        PWM::start(first_windings, pace)
+        PWM::start(last_winding, pace)
+        converter = ADC::start(converter)
+        rest = Senses::find_rest(converter)
+        SPI::start(bus)
+        SPI::set_speed(bus, 10_000_000)
+        SPI::set_mode(bus, 1)
+    }
+
+    on every 50us {
+        when is_joined {
+            true -> none
+            false -> {
+                join_pulses(first_windings, last_winding)
+                is_joined = true
+            }
+        }
+
+        measured = Drive::Measured {
+            currents = Senses::measure_currents(converter, rest),
+            angle = AS5047P::read(encoder, bus, select),
+            supply = Senses::measure_supply(converter),
+        }
+
+        is_wanted = not GPIO::read(switch)
+
+        shares = when is_measured {
+            true -> Drive::step(drive, measured, find_order(is_wanted))
+            false -> Survey::step(survey, measured, is_wanted)
+        }
+
+        give_power(power, first_windings, last_winding, shares)
+
+        when (is_measured, survey.outcome) {
+            (false, Measured(found)) -> {
+                drive = make_drive(found)
+                is_measured = true
+            }
+            _ -> none
+        }
+    }
+
+    on every 10ms {
+        blinks = when is_measured {
+            true -> count_drive(drive)
+            false -> count_survey(survey)
+        }
+
+        when Light::is_on(blinks, find_now()) {
+            true -> GPIO::high(light)
+            false -> GPIO::low(light)
+        }
+    }
+}
+
+make_drive(found: Survey::Found) = Drive::Drive {
+    settings = Drive::Settings {
+        plate = Plate::Plate {
+            resistance = found.resistance,
+            inductance = inductance,
+            kv = kv,
+            pole_pairs = found.pole_pairs,
+        },
+        mounting = found.mounting,
+        limits = limits,
+        torque_limit = torque_limit,
+        pickup = pickup,
+    }
+
+    Drive::make_drive(settings, 50us)
+}
+
+find_order(is_wanted: bool) = Drive::Order {
+    when is_wanted {
+        true -> Speed(wanted_speed)
+        false -> Rest
+    }
+}
+
+@function """
+Both count at the same pace as the reactions, so once is enough for the whole run.
+"""
+join_pulses(change first_windings: PWM, change last_winding: PWM) = none {
+    first_windings.count = measuring_place
+    last_winding.count = measuring_place
+}
+
+give_power(
+    change power: Pin,
+    change first_windings: PWM,
+    change last_winding: PWM,
+    shares: Maybe<[Bridge::Share; 3]>,
+) = none {
+    when shares {
+        Some([first, second, third]) -> {
+            one = Bridge::find_pulse(first, pace)
+            two = Bridge::find_pulse(second, pace)
+            PWM::set_both_pulses(first_windings, pace, one, two)
+            PWM::set_pulse(last_winding, pace, Bridge::find_pulse(third, pace))
+            GPIO::high(power)
+        }
+        Nothing -> {
+            GPIO::low(power)
+            PWM::set_both_pulses(first_windings, pace, 0, 0)
+            PWM::set_pulse(last_winding, pace, 0)
+        }
+    }
+}
+
+count_drive(drive: Drive::Drive) = u32 {
+    when drive.reason {
+        Some(reason) -> Light::count_reason(reason)
+        Nothing -> 0
+    }
+}
+
+count_survey(survey: Survey::Survey) = u32 {
+    when survey.outcome {
+        Failed(trouble) -> ret Light::count_trouble(trouble)
+        _ -> none
+    }
+
+    when survey.reason {
+        Some(reason) -> Light::count_reason(reason)
+        Nothing -> 0
+    }
+}

@@ -1,0 +1,366 @@
+module Arm64::Lanes::VectorPlaces {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Frame
+    use Arm64::Lanes::LaneAccess
+    use Arm64::Lanes::LaneCodes
+    use Arm64::Selection::Numbers
+    use Arm64::Selection::Operands
+    use Arm64::Encoding::Registers
+    use Arm64::Lanes::VectorNumbers
+    use Arm64::Lanes::VectorState
+    use Arm64::Encoding::Writer
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    most_streams: usize = 8
+    end_operand: u32 = 0
+    begin_operand: u32 = 1
+    always_free: u32 = 2
+
+    is_place(step: VectorSteps::Step) = bool -> step.kind == LoadLanes or step.kind == StoreLanes
+
+    find(change work: Work::Tables) = none {
+        Bounded::clear(work.arm64_vectors.streams)
+        count = work.arm64_vectors.step_count
+
+        for back in 1..count {
+            number: u32 = (count -% back) +% 1
+            step = VectorState::step_of(work, number)
+            is_new = is_place(step) and stream_of(work, step) == no_stream
+
+            when is_new {
+                true -> add(work, number, step)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    add(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        when length(work.arm64_vectors.streams) < most_streams {
+            true -> none
+            false -> {
+                VectorState::lack_registers(work)
+
+                ret
+            }
+        }
+
+        Bounded::append(
+            work.arm64_vectors.streams,
+            VectorState::Stream {
+                operand = step.operand,
+                width = step.width,
+                anchor = step.distance,
+                last_step = number,
+                base = 0,
+                distance = 0,
+            },
+        )
+    }
+
+    no_stream: u32 = 255
+
+    stream_of(work: Work::Tables, step: VectorSteps::Step) = u32 {
+        for (index, stream) in enumerate(work.arm64_vectors.streams) {
+            is_same = stream.operand == step.operand and stream.width == step.width
+
+            when is_same and reaches(work, step, step.distance -% stream.anchor) {
+                true -> ret wrap(index, u32)
+                false -> none
+            }
+        }
+
+        no_stream
+    } $ {
+        public
+    }
+
+    reaches(work: Work::Tables, step: VectorSteps::Step, distance: u32) = bool {
+        bytes = VectorState::bytes_of(work, step.width)
+        behind: u32 = (VectorState::parts_of(work, step.width) -% 1) *% bytes
+
+        LaneAccess::reaches(bytes, distance) and LaneAccess::reaches(bytes, distance +% behind)
+    }
+
+    open_all(change work: Work::Tables) = none {
+        Bounded::clear(work.arm64_vectors.kept)
+
+        when work.arm64_vectors.is_trial {
+            true -> {
+                open_for_trial(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        Registers::release(work)
+        needed = needed_registers(work)
+
+        each(1..length(work.arm64_vectors.streams), (index) -> open(work, index - 1, needed))
+
+        when work.arm64_vectors.is_once {
+            true -> none
+            false -> open_counter(work, needed)
+        }
+    } $ {
+        public
+    }
+
+    open_for_trial(change work: Work::Tables) = none {
+        streams: u32 = length(work.arm64_vectors.streams)
+
+        for index in 1..streams {
+            work.arm64_vectors.streams[index - 1].base = 0
+            work.arm64_vectors.streams[index - 1].distance = 0
+            Writer::put(work, Encoder::nothing)
+        }
+
+        Writer::put(work, Encoder::nothing)
+        each(1..((streams + 1) -| always_free), (_) -> hold_one(work))
+    }
+
+    hold_one(change work: Work::Tables) = none {
+        _ = VectorState::new_register(work)
+    }
+
+    needed_registers(work: Work::Tables) = u32 {
+        ends = register_bit(work, end_operand) | register_bit(work, begin_operand)
+
+        for stream in work.arm64_vectors.streams, reduce needed: u32 = ends {
+            needed | register_bit(work, stream.operand)
+        }
+    }
+
+    register_bit(work: Work::Tables, operand: u32) = u32 {
+        when register_of(work, operand) {
+            ^Encoder::no_register -> 0
+            register -> bit_of(register)
+        }
+    }
+
+    type Bit: u32 ? 0..31
+
+    bit_of(register: u8) = u32 -> 1 << clamp(register, Bit)
+
+    value_of(work: Work::Tables, operand: u32) = u32 {
+        Shape::source(work, VectorNumbers::operand_at(work, operand))
+    }
+
+    register_of(work: Work::Tables, operand: u32) = u8 {
+        Operands::held_register(work, value_of(work, operand))
+    }
+
+    take_register(change work: Work::Tables, needed: u32) = u8 {
+        for register in general_registers {
+            when Registers::is_free(work, register) {
+                true -> {
+                    Registers::hold(work, register)
+
+                    ret register
+                }
+                false -> none
+            }
+        }
+
+        borrow(work, needed)
+    }
+
+    borrow(change work: Work::Tables, needed: u32) = u8 {
+        for register in general_registers {
+            is_taken = ((needed | work.arm64.taken) & bit_of(register)) != 0
+
+            when is_taken {
+                true -> none
+                false -> {
+                    keep(work, register)
+
+                    ret register
+                }
+            }
+        }
+
+        VectorState::lack_registers(work)
+
+        0
+    }
+
+    keep(change work: Work::Tables, general: u8) = none {
+        register = VectorState::new_register(work)
+        Registers::hold(work, general)
+        Writer::put(work, Encoder::registers(LaneCodes::from_general(true), register, general, 0))
+
+        Bounded::append(
+            work.arm64_vectors.kept,
+            VectorState::Kept { general = general, register = register },
+        )
+    }
+
+    close_all(change work: Work::Tables) = none {
+        for kept in work.arm64_vectors.kept {
+            code = LaneCodes::to_general
+            Writer::put(work, Encoder::registers(code, kept.general, kept.register, 0))
+        }
+    } $ {
+        public
+    }
+
+    whole_distance(anchor: u32) = u64 {
+        whole: u64 = anchor
+
+        (whole ^ 0x8000_0000) -% 0x8000_0000
+    }
+
+    open(change work: Work::Tables, index: usize, needed: u32) = none {
+        stream = work.arm64_vectors.streams[index]
+        anchor = whole_distance(stream.anchor)
+        begin = VectorNumbers::operand_at(work, begin_operand)
+
+        when Operands::number_of(work, begin) {
+            Some(number) -> open_at(work, index, anchor +% (number *% stream.width), needed)
+            Nothing -> open_from(work, index, anchor, needed)
+        }
+    }
+
+    open_at(change work: Work::Tables, index: usize, distance: u64, needed: u32) = none {
+        value = value_of(work, work.arm64_vectors.streams[index].operand)
+        register = Operands::held_register(work, value)
+        held = work.program.operations[value]
+
+        (base, shift) = when (register == Encoder::no_register, held.kind) {
+            (false, _) -> (register, distance)
+            (true, FrameAddress) -> {
+                (Encoder::stack, distance +% Frame::slot_distance(work, held.constant))
+            }
+            _ -> (Encoder::no_register, 0)
+        }
+
+        stays = work.arm64_vectors.is_once and base != Encoder::no_register
+
+        when stays and all_reach(work, index, shift) {
+            true -> {
+                set(work, index, base, wrap(shift, u32))
+
+                ret
+            }
+            false -> none
+        }
+
+        pointer = take_register(work, needed)
+
+        when (base == Encoder::no_register, held.kind == StaticAddress) {
+            (true, true) -> Operands::make(work, value, pointer, distance)
+            (true, false) -> {
+                Operands::into(work, value, pointer)
+                Numbers::add(work, pointer, pointer, distance)
+            }
+            (false, _) -> Numbers::add(work, pointer, base, shift)
+        }
+
+        set(work, index, pointer, 0)
+    }
+
+    set(change work: Work::Tables, index: usize, base: u8, distance: u32) = none {
+        work.arm64_vectors.streams[index].base = base
+        work.arm64_vectors.streams[index].distance = distance
+    }
+
+    all_reach(work: Work::Tables, index: usize, shift: u64) = bool {
+        near = shift < 0x4000_0000 or shift >= 0xFFFF_FFFF_C000_0000
+        _ = near or ret false
+
+        for number in 1..work.arm64_vectors.step_count {
+            step = VectorState::step_of(work, number)
+            is_ours = is_place(step) and stream_of(work, step) == wrap(index, u32)
+            anchor = work.arm64_vectors.streams[index].anchor
+            distance = (step.distance -% anchor) +% wrap(shift, u32)
+
+            when is_ours and not reaches(work, step, distance) {
+                true -> ret false
+                false -> none
+            }
+        }
+
+        true
+    }
+
+    open_from(change work: Work::Tables, index: usize, distance: u64, needed: u32) = none {
+        stream = work.arm64_vectors.streams[index]
+        value = value_of(work, stream.operand)
+        pointer = take_register(work, needed)
+        register = Operands::held_register(work, value)
+
+        base = when register {
+            ^Encoder::no_register -> {
+                Operands::into(work, value, pointer)
+                pointer
+            }
+            _ -> register
+        }
+
+        begin = begin_register(work)
+        step = Encoder::shifted(LeftShift, power_of(stream.width))
+        code = Encoder::code(Add, true) | step
+        Writer::put(work, Encoder::registers(code, pointer, base, begin))
+        Numbers::add(work, pointer, pointer, distance)
+        set(work, index, pointer, 0)
+    }
+
+    begin_register(change work: Work::Tables) = u8 {
+        when register_of(work, begin_operand) {
+            ^Encoder::no_register -> {
+                spare = Encoder::third_spare
+                Operands::into(work, VectorNumbers::operand_at(work, begin_operand), spare)
+                spare
+            }
+            register -> register
+        }
+    }
+
+    power_of(width: u8) = u32 {
+        when width {
+            1 -> 0
+            2 -> 1
+            4 -> 2
+            _ -> 3
+        }
+    }
+
+    open_counter(change work: Work::Tables, needed: u32) = none {
+        counter = take_register(work, needed)
+        work.arm64_vectors.counter = counter
+        end = VectorNumbers::operand_at(work, end_operand)
+        begin = VectorNumbers::operand_at(work, begin_operand)
+
+        when (Operands::number_of(work, end), Operands::number_of(work, begin)) {
+            (Some(last), Some(first)) -> Numbers::load(work, counter, last -% first)
+            (Nothing, Some(first)) -> {
+                limit = end_register(work, end, counter)
+                Numbers::add(work, counter, limit, 0 -% first)
+            }
+            (_, Nothing) -> {
+                limit = end_register(work, end, counter)
+                code = Encoder::code(Subtract, true)
+                Writer::put(work, Encoder::registers(code, counter, limit, begin_register(work)))
+            }
+        }
+    }
+
+    end_register(change work: Work::Tables, end: u32, spare: u8) = u8 {
+        when register_of(work, end_operand) {
+            ^Encoder::no_register -> {
+                Operands::into(work, end, spare)
+                spare
+            }
+            register -> register
+        }
+    }
+
+    general_registers: [u8; 29] = [
+        16, 17, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    ]
+}

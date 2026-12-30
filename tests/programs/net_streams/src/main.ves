@@ -1,0 +1,312 @@
+use Dice
+use Net::IP
+use Net::TCP
+
+var world_memory: World $ {
+    zeroed
+}
+
+@type """
+One board with a stream. It sends count bytes and expects as many of the other one. Each byte
+follows from its place and the salt of the round.
+"""
+type Board: record {
+    host: IP::Host
+    stream: TCP::Stream<700>
+    count: u32
+    sent: u32
+    taken: u32
+    wrong: u32
+    salt: u32
+}
+
+type Packet: record {
+    is_there: bool
+    due: u32
+    bytes: Bounded<u8, 260>
+}
+
+@type """
+Two boards and the packets between them. Each packet has a time when it arrives, so later ones may
+pass it.
+"""
+type World: record {
+    boards: [Board; 2]
+    lines: [[Packet; 12]; 2]
+    now: u32
+    damaged: u32
+    lost: u32
+    twice: u32
+    whole: u32
+    given_up: u32
+    late: u32
+    bad: u32
+}
+
+make_byte(place: u32, salt: u32) = u8 -> wrap((place *% 197 +% salt) ^ (place >> 7), u8)
+
+@function """
+Writes some bytes and reads some, as a program does that has other work as well.
+"""
+work(change board: Board, change dice: Dice::Source) = none {
+    when Dice::take_below(dice, 3) {
+        0 -> {
+            var bytes: Bounded<u8, 300> = Bounded()
+
+            for index in 1..(Dice::take_below(dice, 300) +| 1) {
+                place = board.sent +% (index -% 1)
+
+                when place < board.count and length(bytes) < 300 {
+                    true -> Bounded::append(bytes, make_byte(place, board.salt))
+                    false -> none
+                }
+            }
+
+            when length(bytes) > 0 and TCP::write(board.stream, bytes) {
+                true -> board.sent = board.sent +% wrap(length(bytes), u32)
+                false -> none
+            }
+        }
+        1 -> {
+            var bytes: Bounded<u8, 200> = Bounded()
+            _ = TCP::read(board.stream, bytes)
+
+            for byte in bytes {
+                when byte == make_byte(board.taken, board.salt ^ 0xFF) {
+                    true -> none
+                    false -> board.wrong = board.wrong +% 1
+                }
+
+                board.taken = board.taken +% 1
+            }
+        }
+        _ -> none
+    }
+
+    when board.sent == board.count and board.stream.stage == Open {
+        true -> TCP::close(board.stream)
+        false -> none
+    }
+}
+
+@function """
+Puts a packet on the line, where it may be lost, damaged, doubled or held up.
+"""
+carry(change world: World, change dice: Dice::Source, side: usize, bytes: Bounded<u8, 260>) = none {
+    chance = Dice::take_below(dice, 40)
+
+    when chance {
+        0..1 -> {
+            world.lost = world.lost +% 1
+
+            ret
+        }
+        2 -> {
+            world.twice = world.twice +% 1
+            put(world, dice, side, bytes)
+        }
+        _ -> none
+    }
+
+    var sent = bytes
+
+    when chance == 3 and length(sent) > 0 {
+        true -> {
+            world.damaged = world.damaged +% 1
+            place = Dice::take_below(dice, wrap(length(sent), u32)) as usize
+
+            when place < length(sent) {
+                true -> sent[place] = sent[place] ^ (1 << (Dice::take_below(dice, 8) & 7))
+                false -> none
+            }
+        }
+        false -> none
+    }
+
+    put(world, dice, side, sent)
+}
+
+put(change world: World, change dice: Dice::Source, side: usize, bytes: Bounded<u8, 260>) = none {
+    for index in 0..11 {
+        when world.lines[side & 1][index].is_there {
+            true -> none
+            false -> {
+                world.lines[side & 1][index].is_there = true
+                world.lines[side & 1][index].due = world.now +% 2 +% Dice::take_below(dice, 6)
+                world.lines[side & 1][index].bytes = bytes
+
+                ret
+            }
+        }
+    }
+
+    world.lost = world.lost +% 1
+}
+
+@function """
+Gives a board the packets that arrive for it now.
+"""
+arrive(change world: World, change dice: Dice::Source, side: usize) = none {
+    for index in 0..11 {
+        packet: Packet = world.lines[(side ^ 1) & 1][index]
+
+        when packet.is_there and world.now -% packet.due < 0x8000_0000 {
+            true -> {
+                world.lines[(side ^ 1) & 1][index].is_there = false
+                hear(world, dice, side, packet.bytes)
+            }
+            false -> none
+        }
+    }
+}
+
+hear(change world: World, change dice: Dice::Source, side: usize, bytes: Bounded<u8, 260>) = none {
+    var answer: Bounded<u8, 260> = Bounded()
+    now = world.now
+
+    is_answer = when IP::receive(world.boards[side & 1].host, bytes, answer) {
+        Answer -> true
+        Came(part) -> when TCP::receive(world.boards[side & 1].stream, bytes, part, now) {
+            true -> false
+            false -> TCP::refuse(world.boards[side & 1].host, bytes, part, answer)
+        }
+        NoNews -> false
+    }
+
+    when is_answer {
+        true -> carry(world, dice, side, answer)
+        false -> none
+    }
+}
+
+step(change world: World, change dice: Dice::Source) = none {
+    world.now = world.now +% 1
+
+    for side in 0..1 {
+        arrive(world, dice, side)
+        work(world.boards[side], dice)
+
+        for _ in 1..3 {
+            var packet: Bounded<u8, 260> = Bounded()
+            var board: Board = world.boards[side]
+            is_sent = TCP::transmit(board.stream, board.host, world.now, packet)
+            world.boards[side] = board
+
+            when is_sent {
+                true -> carry(world, dice, side, packet)
+                false -> none
+            }
+        }
+    }
+}
+
+@function """
+One stream from its beginning to its end, with up to 3,000 bytes each way.
+"""
+talk(change world: World, change dice: Dice::Source) = none {
+    salt = Dice::take_next(dice)
+    now = world.now
+
+    for side in 0..1 {
+        address: IP::Address = [10, 7, 0, wrap(side + 1, u8)]
+        world.boards[side].host = IP::Host { address = address, number = wrap(salt, u16) }
+        world.boards[side].count = Dice::take_below(dice, 3000)
+        world.boards[side].sent = 0
+        world.boards[side].taken = 0
+
+        world.boards[side].salt = when side {
+            0 -> salt
+            _ -> salt ^ 0xFF
+        }
+
+        each(0..11, (index) -> clear_place(world, side, index))
+    }
+
+    first = choose_near_end(dice)
+    second = choose_near_end(dice)
+    TCP::open(world.boards[0].stream, [10, 7, 0, 2], 7, 40_000, first, now)
+    TCP::listen(world.boards[1].stream, 7, second, now)
+
+    for _ in 1..400_000 {
+        step(world, dice)
+
+        when is_over(world.boards[0]) and is_over(world.boards[1]) {
+            true -> {
+                count_result(world)
+
+                ret
+            }
+            false -> none
+        }
+    }
+
+    world.late = world.late +% 1
+}
+
+clear_place(change world: World, side: usize, index: usize) = none {
+    world.lines[side & 1][index % 12].is_there = false
+}
+
+@function """
+A first number, often one from which the numbers soon begin again at 0.
+"""
+choose_near_end(change dice: Dice::Source) = u32 {
+    when Dice::take_below(dice, 2) {
+        0 -> Dice::take_next(dice)
+        _ -> 0xFFFF_FFFF -% Dice::take_below(dice, 2000)
+    }
+}
+
+is_over(board: Board) = bool {
+    is_done = when board.stream.stage {
+        Closed -> true
+        Resting -> true
+        _ -> false
+    }
+
+    is_done and TCP::has_ended(board.stream)
+}
+
+@function """
+A stream is whole when both ends have all bytes. Otherwise one end has given up, and then no end may
+have bytes that are wrong.
+"""
+count_result(change world: World) = none {
+    one = world.boards[0]
+    two = world.boards[1]
+    is_all = one.taken == two.count and two.taken == one.count
+    is_wrong = one.wrong + two.wrong > 0 or one.taken > two.count or two.taken > one.count
+
+    when (is_wrong, is_all) {
+        (true, _) -> world.bad = world.bad +% 1
+        (false, true) -> world.whole = world.whole +% 1
+        (false, false) -> world.given_up = world.given_up +% 1
+    }
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_memory
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 7 }
+        world.now = 0xFFFF_0000
+        each(1..300, (_) -> talk(world, dice))
+        say(out, "no byte is wrong ", world.bad == 0)
+        say(out, "every stream ends ", world.late == 0)
+        say(out, "nearly all are whole ", world.whole > 290)
+        took = world.now -% 0xFFFF_0000
+        say(out, "in good time ", took < 150_000)
+        is_rough = world.lost > 1000 and world.damaged > 500 and world.twice > 500
+        say(out, "all tried ", is_rough)
+
+        Linux::exit(0)
+    }
+}

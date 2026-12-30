@@ -1,0 +1,287 @@
+module Machine::Halves::NeededBits {
+    use Base::Wide
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Shape
+    use Work
+
+    whole: u8 = 64
+
+    type Rules: record {
+        shifts_words: bool
+        shifts_by_any: bool
+        compares_words: bool
+    } $ {
+        public
+    }
+
+    type Table: record {
+        list: Bounded<u8, 2_000_000>
+        has_grown: bool
+        rules: Rules
+    } $ {
+        public
+    }
+
+    find(change work: Work::Tables, rules: Rules) = none {
+        work.needed_bits.rules = rules
+
+        least: u8 = when work.settings.keeps_values {
+            true -> whole
+            false -> 0
+        }
+
+        Bounded::clear(work.needed_bits.list)
+        each(work.shape.values, (_) -> Bounded::append(work.needed_bits.list, least))
+
+        for _ in 1..100_000 {
+            work.needed_bits.has_grown = false
+            count: u32 = length(work.shape.values)
+            each(1..count, (back) -> read_from(work, count -% back))
+
+            when work.needed_bits.has_grown {
+                true -> none
+                false -> ret
+            }
+        }
+    } $ {
+        public
+    }
+
+    reads_only(work: Work::Tables, number: u32, width: u32) = bool {
+        work.needed_bits.list[Shape::index_of(work, number)] <= width *| 8
+    } $ {
+        public
+    }
+
+    keeps_needed(work: Work::Tables, number: u32, mask: u64) = bool {
+        needed = work.needed_bits.list[Shape::index_of(work, number)]
+        one: u64 = 1
+
+        when needed {
+            0..63 -> {
+                low = (one << needed) -% 1
+                (mask & low) == low
+            }
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    is_word_shift(work: Work::Tables, held: Program::Operation) = bool {
+        shifts_word(work, held) and reads_only(work, Shape::source(work, held.first), 4)
+    } $ {
+        public
+    }
+
+    shifts_word(work: Work::Tables, held: Program::Operation) = bool {
+        value = work.program.operations[Shape::source(work, held.first)]
+        by = work.program.operations[Shape::source(work, held.second)]
+        is_near = by.kind == Constant and by.constant >= 1 and by.constant <= 31
+        by_any = work.needed_bits.rules.shifts_by_any and held.kind == ShiftRightSigned
+        is_below_word = by_any and not by.negative and by.high <= 31
+
+        fits = when held.kind {
+            ShiftRight -> fits_unsigned(value)
+            ShiftRightSigned -> fits_signed(value)
+            _ -> false
+        }
+
+        work.needed_bits.rules.shifts_words and (is_near or is_below_word) and fits
+    }
+
+    fits_word(value: u64) = bool -> value <= 0x7FFF_FFFF or value >= 0xFFFF_FFFF_8000_0000
+
+    fits_signed(value: Program::Operation) = bool {
+        when value.negative {
+            true -> value.low >= 0xFFFF_FFFF_8000_0000 and fits_word(value.high)
+            false -> value.high <= 0x7FFF_FFFF
+        }
+    }
+
+    fits_unsigned(value: Program::Operation) = bool {
+        not value.negative and value.high <= 0xFFFF_FFFF
+    }
+
+    leading_zeros(value: u64) = u8 {
+        for by in 1..64 {
+            when (value >> (64 - by)) & 1 {
+                0 -> none
+                _ -> ret by - 1
+            }
+        }
+
+        64
+    }
+
+    read(change work: Work::Tables, operand: u32, bits: u8) = none {
+        _ = operand != 0 or ret
+        index = Shape::index_of(work, Shape::source(work, operand))
+
+        when work.needed_bits.list[index] < bits {
+            true -> {
+                work.needed_bits.list[index] = bits
+                work.needed_bits.has_grown = true
+            }
+            false -> none
+        }
+    }
+
+    read_from(change work: Work::Tables, index: u32) = none {
+        _ = work.shape.values[index].role != Dropped or ret
+        held = work.program.operations[work.shape.first +% index]
+        needed = work.needed_bits.list[index]
+        own = held.width *| 8
+
+        kept = when held.third {
+            1 -> min([needed, own])
+            _ -> needed
+        }
+
+        when held.kind {
+            Add -> read_both(work, held, kept)
+            Subtract -> read_both(work, held, kept)
+            Multiply -> read_both(work, held, kept)
+            OrBits -> read_both(work, held, needed)
+            XorBits -> read_both(work, held, needed)
+            AndBits -> read_masked(work, held, needed)
+            ShiftLeft -> {
+                read(work, held.first, left_bits(work, held, needed))
+                read(work, held.second, whole)
+            }
+            ShiftRight -> read_shifted(work, held, needed)
+            ShiftRightSigned -> read_shifted(work, held, whole)
+            ExtendSign -> read(work, held.first, min([needed, clamp(held.constant, u8)]))
+            TurnBytes -> read(work, held.first, wrap(held.constant, u8) *% 8)
+            Store -> {
+                read(work, held.first, whole)
+                read(work, held.second, own)
+            }
+            Merge -> for way in 0..(held.second - 1) {
+                place: u32 = held.first +% wrap(way *% 2, u32)
+                read(work, work.program.operands[place +% 1], needed)
+            }
+            Select -> {
+                read(work, held.first, whole)
+                read(work, held.second, needed)
+                read(work, held.third, needed)
+            }
+            Compare -> {
+                bits = compared_bits(work, held)
+                read(work, held.first, bits)
+                read(work, held.second, bits)
+            }
+            _ -> read_whole(work, held)
+        }
+    }
+
+    drops_bits(work: Work::Tables, held: Program::Operation) = bool {
+        value = work.program.operations[Shape::source(work, held.first)]
+        by = work.program.operations[Shape::source(work, held.second)]
+        factor = Wide::power_of_two(clamp(by.high, u32))
+        most = Wide::multiply(Program::high_of(value), factor)
+        least = Wide::multiply(Program::low_of(value), factor)
+
+        fits = (Wide::is_at_most(most, Program::high_of(held)) and
+            Wide::is_at_most(Program::low_of(held), least))
+
+        not fits
+    }
+
+    left_bits(work: Work::Tables, held: Program::Operation, needed: u8) = u8 {
+        when held.width < 8 and drops_bits(work, held) {
+            true -> min([needed, held.width *| 8])
+            false -> needed
+        }
+    }
+
+    read_both(change work: Work::Tables, held: Program::Operation, bits: u8) = none {
+        read(work, held.first, bits)
+        read(work, held.second, bits)
+    }
+
+    read_masked(change work: Work::Tables, held: Program::Operation, needed: u8) = none {
+        mask = work.program.operations[Shape::source(work, held.second)]
+        is_short = mask.kind == Constant and mask.constant <= 0x7FFF_FFFF
+
+        bits: u8 = when is_short {
+            true -> 64 -| leading_zeros(mask.constant)
+            false -> whole
+        }
+
+        read(work, held.first, min([needed, bits]))
+        read(work, held.second, whole)
+    }
+
+    read_shifted(change work: Work::Tables, held: Program::Operation, needed: u8) = none {
+        bits: u8 = when shifts_word(work, held) {
+            true -> 32
+            false -> whole
+        }
+
+        by = work.program.operations[Shape::source(work, held.second)]
+
+        reach: u8 = when by.kind == Constant and by.constant < 64 {
+            true -> min([needed +| by.constant, whole])
+            false -> whole
+        }
+
+        read(work, held.first, min([bits, reach]))
+        read(work, held.second, whole)
+    }
+
+    compared_bits(work: Work::Tables, held: Program::Operation) = u8 {
+        left = work.program.operations[Shape::source(work, held.first)]
+        right = work.program.operations[Shape::source(work, held.second)]
+
+        both_signed = fits_signed(left) and fits_signed(right)
+        fits = both_signed or (fits_unsigned(left) and fits_unsigned(right))
+
+        when work.needed_bits.rules.compares_words and fits {
+            true -> when tests_nothing_else(work, held) {
+                true -> left.width *| 8
+                false -> 32
+            }
+            false -> whole
+        }
+    }
+
+    tests_nothing_else(work: Work::Tables, held: Program::Operation) = bool {
+        left = work.program.operations[Shape::source(work, held.first)]
+        right = work.program.operations[Shape::source(work, held.second)]
+        is_equality = held.condition == Equal or held.condition == NotEqual
+        fills = (left.width == 1 and left.high <= 0xFF) or (left.width == 2 and left.high <= 0xFFFF)
+        is_zero = right.kind == Constant and right.constant == 0
+
+        is_equality and is_zero and fills and not left.negative
+    } $ {
+        public
+    }
+
+    read_whole(change work: Work::Tables, held: Program::Operation) = none {
+        reads = Reading::reads(held.kind)
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                read(work, work.program.operands[held.first +% index -% 1], whole)
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> read(work, held.first, whole)
+            false -> none
+        }
+
+        when reads.second {
+            true -> read(work, held.second, whole)
+            false -> none
+        }
+
+        when reads.third {
+            true -> read(work, held.third, whole)
+            false -> none
+        }
+    }
+}

@@ -1,0 +1,425 @@
+module LSP::Analysis::Checking {
+    use Check::Reactions::Order
+    use Diagnostics::Messages
+    use Kept::Paths
+    use LSP::Protocol::Documents
+    use LSP::Analysis::Edges
+    use LSP::Analysis::Fixing
+    use LSP::Analysis::Gathering
+    use LSP::Looking::Index
+    use LSP::Editing::Laying
+    use LSP::Looking::Measuring
+    use LSP::Analysis::Mending
+    use LSP::Analysis::Refreshing
+    use LSP::Analysis::Scratch
+    use LSP::Looking::Showing
+    use LSP::Analysis::Tipping
+    use LSP::Protocol::UnsavedTexts
+    use Project::Folders
+    use Project::Loading
+    use Project::Pipeline
+    use Source::Files
+    use Source::Words
+    use Work
+
+    type Table: record {
+        mending: Mending::Table
+        scratch: Scratch::Table
+        path: Bounded<u8, 4096>
+    } $ {
+        public
+    }
+
+    type Extra: record {
+        figures: bool
+        tips: bool
+        new_text: bool
+        path: Bounded<u8, 4096>
+        first: Bounded<u8, 4096>
+    } $ {
+        public
+    }
+
+    run(
+        change work: Work::Tables,
+        change checking: Table,
+        change index: Index::Table,
+        documents: Documents::Table,
+        disk: Files,
+        root: [u8; ..4096],
+        copied: Process::Copy,
+        is_loaded: bool,
+        extra: Extra,
+    ) = none {
+        Index::clear(index)
+        index.root = Index::copied(index, root, 0, length(root))
+        work.notes.is_wanted = true
+        UnsavedTexts::fill(work.unsaved, documents)
+        examine(work, checking, index, disk, root, is_loaded, copied, extra.first)
+        Process::tell(copied)
+        index_names(work, checking, index)
+        finish(work, checking, index, disk, extra)
+    } $ {
+        public
+    }
+
+    try_tip(
+        change work: Work::Tables,
+        change checking: Table,
+        change index: Index::Table,
+        documents: Documents::Table,
+        disk: Files,
+        before: Index::Table,
+        tip: u32,
+        is_loaded: bool,
+    ) = none {
+        Index::clear(index)
+        work.notes.is_wanted = true
+        UnsavedTexts::fill(work.unsaved, documents)
+        UnsavedTexts::apply(work.unsaved, before, before.tips[tip])
+        var root: Bounded<u8, 4096> = Bounded()
+
+        for at in 0..(min([before.root.count, 4096]) - 1) {
+            Bounded::append(root, before.letters[before.root.start + at])
+        }
+
+        examine(work, checking, index, disk, root, is_loaded, Process::none_running, Bounded())
+        index_names(work, checking, index)
+
+        finish(
+            work,
+            checking,
+            index,
+            disk,
+            Extra {
+                figures = true,
+                tips = false,
+                new_text = false,
+                path = Bounded(),
+                first = Bounded(),
+            },
+        )
+    } $ {
+        public
+    }
+
+    load(change work: Work::Tables, disk: Files, root: [u8; ..4096]) = none {
+        Pipeline::prepare(work)
+
+        when has_project(work, disk, root) {
+            true -> none
+            false -> work.settings.target_word = Words::name_linux_x86_64
+        }
+
+        each(root, (letter) -> Bounded::append(work.path, letter))
+        _ = Pipeline::load(work, disk)
+    } $ {
+        public
+    }
+
+    has_project(work: Work::Tables, disk: Files, root: [u8; ..4096]) = bool {
+        name: text = "build.ves"
+
+        when length(root) > 4000 {
+            true -> ret false
+            false -> none
+        }
+
+        var path: Bounded<u8, 4096> = Bounded()
+        each(root, (letter) -> Bounded::append(path, letter))
+        each(name, (letter) -> Bounded::append(path, letter))
+        var found: Bounded<u8, 65_536> = Bounded()
+
+        is_open = any(
+            work.unsaved.list,
+            (entry) -> (entry.path_count == length(path) and
+                Paths::has_letters(path, work.unsaved.paths, entry.path_start)),
+        )
+
+        is_open or Linux::read_file(disk, path, found)
+    }
+
+    load_unsaved(
+        change work: Work::Tables,
+        change checking: Table,
+        disk: Files,
+        root: [u8; ..4096],
+    ) = none {
+        for number in 0..(length(work.unsaved.list) - 1) {
+            entry = work.unsaved.list[number]
+            var path: Bounded<u8, 4096> = Bounded()
+
+            for at in 0..(min([entry.path_count, 4096]) - 1) {
+                letter = work.unsaved.paths[entry.path_start + at]
+                Bounded::append(path, letter)
+            }
+
+            when is_in_source(work, root, path) and not is_known(work, checking, path) {
+                true -> {
+                    _ = load_at(work, disk, path, Module)
+                }
+                false -> none
+            }
+        }
+    }
+
+    is_in_source(work: Work::Tables, root: [u8; ..4096], path: Bounded<u8, 4096>) = bool {
+        ending: text = ".ves"
+        start = length(root)
+        size = length(path)
+
+        when size > start + 5 {
+            true -> none
+            false -> ret false
+        }
+
+        starts = all(0..(start - 1), (at) -> path[at] == root[at])
+        has_folder = Folders::holds(work, path, start)
+        has_ending = all(0..3, (at) -> path[(size - 4) + at] == ending[at])
+
+        starts and has_folder and has_ending
+    }
+
+    is_known(work: Work::Tables, change checking: Table, path: Bounded<u8, 4096>) = bool {
+        any(
+            0..(length(work.files.list) - 1),
+            (number) -> is_file(work, checking, number as u16, path),
+        )
+    }
+
+    load_at(
+        change work: Work::Tables,
+        disk: Files,
+        path: Bounded<u8, 4096>,
+        kind: Files::FileKind,
+    ) = Maybe<u16> {
+        size: u32 = length(work.path)
+        Bounded::clear(work.path)
+        each(path, (letter) -> Bounded::append(work.path, letter))
+        found = Loading::load(work, disk, kind)
+        Bounded::shorten(work.path, min([size, length(work.path)]))
+
+        found
+    }
+
+    load_loose(
+        change work: Work::Tables,
+        change checking: Table,
+        disk: Files,
+        path: Bounded<u8, 4096>,
+    ) = none {
+        when length(path) == 0 or is_known(work, checking, path) {
+            true -> ret
+            false -> none
+        }
+
+        skip = work.shown_skip
+        work.shown_skip = 0
+        found = load_at(work, disk, path, Entry)
+        work.shown_skip = skip
+
+        when found {
+            Some(file) -> {
+                root = work.tree.nodes[work.files.list[file].tree]
+
+                when root.first {
+                    0 -> none
+                    _ -> work.files.list[file].kind = LibraryFile
+                }
+            }
+            Nothing -> none
+        }
+    }
+
+    is_file(
+        work: Work::Tables,
+        change checking: Table,
+        number: u16,
+        path: Bounded<u8, 4096>,
+    ) = bool {
+        held = work.files.list[number].path
+        Paths::tidy(work.files.paths, held.start, held.count, checking.path)
+
+        Paths::is_same(checking.path, path, 0, length(path))
+    }
+
+    examine(
+        change work: Work::Tables,
+        change checking: Table,
+        change index: Index::Table,
+        disk: Files,
+        root: [u8; ..4096],
+        is_loaded: bool,
+        copied: Process::Copy,
+        first: Bounded<u8, 4096>,
+    ) = none {
+        when is_loaded {
+            true -> Refreshing::refresh(work, checking.path)
+            false -> load(work, disk, root)
+        }
+
+        load_unsaved(work, checking, disk, root)
+        load_loose(work, checking, disk, first)
+        Gathering::keep_files(work, index, checking.path)
+        good = mend_files(work, checking, index)
+        Gathering::forget_messages(work)
+        index.has_messages = true
+
+        when good {
+            true -> none
+            false -> ret
+        }
+
+        Pipeline::declare_files(work)
+        index.awaits_link = Measuring::names_library(work)
+        Gathering::keep_messages(work, index, checking.mending)
+        Order::prepare(work)
+        check_first(work, checking, index, copied, first)
+        Order::check_rest(work)
+        Gathering::keep_messages(work, index, checking.mending)
+        index.is_checked = true
+    }
+
+    check_first(
+        change work: Work::Tables,
+        checking: Table,
+        change index: Index::Table,
+        copied: Process::Copy,
+        path: Bounded<u8, 4096>,
+    ) = none {
+        file = when Index::find_file(index, path) {
+            Some(number) -> number
+            Nothing -> ret
+        }
+
+        for number in 1..(length(work.names.list) - 1) {
+            module_number = work.names.list[number].module_number
+
+            when work.names.modules[module_number].file == file {
+                true -> Order::visit(work, number as u32)
+                false -> none
+            }
+        }
+
+        Gathering::keep_messages(work, index, checking.mending)
+        index.first_file = file +| 1
+        index.first_count = length(index.diagnostics)
+        Process::tell(copied)
+    }
+
+    index_names(
+        change work: Work::Tables,
+        change checking: Table,
+        change index: Index::Table,
+    ) = none {
+        when index.is_checked {
+            true -> none
+            false -> ret
+        }
+
+        Gathering::keep_files(work, index, checking.path)
+        Gathering::gather(work, index, checking.scratch)
+        Gathering::note_mended(work, index, checking.mending)
+        index.is_whole = true
+    }
+
+    finish(
+        change work: Work::Tables,
+        change checking: Table,
+        change index: Index::Table,
+        disk: Files,
+        extra: Extra,
+    ) = none {
+        when index.is_whole {
+            true -> index.is_whole = false
+            false -> ret
+        }
+
+        when Index::find_file(index, extra.path) {
+            Some(file) -> add_extra(work, checking, index, extra, file)
+            Nothing -> none
+        }
+
+        index.tried_figures = extra.figures
+        is_linked = extra.figures or index.awaits_link
+
+        when is_linked and not Measuring::has_errors(index) {
+            true -> {
+                Measuring::link(work, disk)
+
+                when extra.figures and work.messages.errors == 0 {
+                    true -> Measuring::measure(work, index, checking.scratch)
+                    false -> none
+                }
+
+                Gathering::keep_messages(work, index, checking.mending)
+            }
+            false -> none
+        }
+
+        index.is_whole = true
+    }
+
+    add_extra(
+        change work: Work::Tables,
+        change checking: Table,
+        change index: Index::Table,
+        extra: Extra,
+        file: u32,
+    ) = none {
+        Showing::gather(work, index, checking.scratch, file)
+
+        when extra.tips {
+            true -> Tipping::gather(work, index, checking.scratch, file)
+            false -> none
+        }
+
+        when extra.new_text {
+            true -> Laying::gather(work, index, checking.mending, file)
+            false -> none
+        }
+    }
+
+    mend_files(
+        change work: Work::Tables,
+        change checking: Table,
+        change index: Index::Table,
+    ) = bool {
+        count = length(work.messages.list)
+
+        good = for number in 0..(count - 1), reduce good: bool = true {
+            var message: Messages::Message = work.messages.list[number]
+            token = work.tokens.list[message.first]
+            message.first = Edges::typed_brace(work, message.first)
+
+            when message.first < work.messages.list[number].first {
+                true -> message.last = message.first
+                false -> none
+            }
+
+            Gathering::keep_message(work, index, message)
+            Fixing::keep_fixes(work, index, number as u32)
+            is_library = work.files.list[token.file].kind == LibraryFile
+            is_read = any(0..number, (at) -> at < number and file_of(work, at as u32) == token.file)
+
+            when is_library or is_read {
+                true -> good
+                false -> {
+                    mended = Mending::mend(work, checking.mending, token.file, token.start)
+                    good and mended
+                }
+            }
+        }
+
+        for number in count..(length(work.messages.list) - 1) {
+            Gathering::keep_message(work, index, work.messages.list[number])
+            Fixing::keep_fixes(work, index, number as u32)
+        }
+
+        good
+    }
+
+    file_of(work: Work::Tables, number: u32) = u16 {
+        work.tokens.list[work.messages.list[number].first].file
+    }
+}

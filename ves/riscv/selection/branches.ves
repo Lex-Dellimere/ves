@@ -1,0 +1,484 @@
+module RISCV::Selection::Branches {
+    use Image::Image
+    use IR::Arithmetic
+    use IR::Program
+    use Machine::Registers::Shape
+    use Machine::Registers::Unwritten
+    use Machine::Registers::Threads
+    use RISCV::Selection::Distances
+    use RISCV::Selection::Encoder
+    use RISCV::Calls::Frame
+    use RISCV::Selection::Numbers
+    use RISCV::Selection::Operands
+    use RISCV::Selection::Spares
+    use Work
+
+    type Test: record {
+        code: u8
+        first: u8
+        second: u8
+    } $ {
+        public
+    }
+
+    short_branch: u8 = 0
+    short_jump: u8 = 1
+    plain_branch: u8 = 2
+    plain_jump: u8 = 3
+
+    not_zero(register: u8) = Test -> Test { code = 1, first = register, second = Encoder::zero }
+
+    is_zero(register: u8) = Test -> Test { code = 0, first = register, second = Encoder::zero }
+
+    opposite(test: Test) = Test {
+        Test { code = test.code ^ 1, first = test.first, second = test.second }
+    } $ {
+        public
+    }
+
+    between(condition: Program::Condition, left: u8, right: u8) = Test {
+        code: u8 = when condition {
+            Equal -> 0
+            NotEqual -> 1
+            Less -> 4
+            Greater -> 4
+            GreaterOrEqual -> 5
+            LessOrEqual -> 5
+            Below -> 6
+            Above -> 6
+            AboveOrEqual -> 7
+            BelowOrEqual -> 7
+        }
+
+        swaps = when condition {
+            Greater -> true
+            LessOrEqual -> true
+            Above -> true
+            BelowOrEqual -> true
+            _ -> false
+        }
+
+        when swaps {
+            true -> Test { code = code, first = right, second = left }
+            false -> Test { code = code, first = left, second = right }
+        }
+    }
+
+    type Comparison: record {
+        condition: Program::Condition
+        left: u32
+        right: u32
+        number: u64
+        is_number: bool
+    } $ {
+        public
+    }
+
+    settle(work: Work::Tables, test: Program::Operation) = Comparison {
+        swaps = Operands::is_number(work, test.first)
+
+        (left, right) = when swaps {
+            true -> (test.second, test.first)
+            false -> (test.first, test.second)
+        }
+
+        condition = when swaps {
+            true -> Arithmetic::mirrored(test.condition)
+            false -> test.condition
+        }
+
+        var settled: Comparison = Comparison {
+            condition = condition,
+            left = left,
+            right = right,
+            number = 0,
+            is_number = false,
+        }
+
+        when Operands::number_of(work, right) {
+            Some(number) -> {
+                settled.number = number
+                settled.is_number = true
+                simpler(work, settled)
+            }
+            Nothing -> settled
+        }
+    } $ {
+        public
+    }
+
+    with_condition(given: Comparison, condition: Program::Condition, number: u64) = Comparison {
+        var changed: Comparison = given
+        changed.condition = condition
+        changed.number = number
+
+        changed
+    }
+
+    simpler(work: Work::Tables, given: Comparison) = Comparison {
+        minus_one: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        most = Numbers::canonical(work, minus_one)
+        next = given.number +% 1
+        is_last = given.number == most
+
+        when (given.condition, given.number) {
+            (Below, 1) -> with_condition(given, Equal, 0)
+            (AboveOrEqual, 1) -> with_condition(given, NotEqual, 0)
+            (Above, 0) -> with_condition(given, NotEqual, 0)
+            (BelowOrEqual, 0) -> with_condition(given, Equal, 0)
+            (Less, 1) -> with_condition(given, LessOrEqual, 0)
+            (GreaterOrEqual, 1) -> with_condition(given, Greater, 0)
+            (Greater, ^minus_one) -> with_condition(given, GreaterOrEqual, 0)
+            (LessOrEqual, ^minus_one) -> with_condition(given, Less, 0)
+            (Above, 1..0xFFFF_FFFF_FFFF_FFFF) -> when is_last or stays_better(work, given) {
+                true -> given
+                false -> with_condition(given, AboveOrEqual, next)
+            }
+            (BelowOrEqual, 1..0xFFFF_FFFF_FFFF_FFFF) -> when is_last or stays_better(work, given) {
+                true -> given
+                false -> with_condition(given, Below, next)
+            }
+            _ -> given
+        }
+    }
+
+    stays_better(work: Work::Tables, given: Comparison) = bool {
+        here = Numbers::size_of(work, given.number)
+        next = Numbers::size_of(work, given.number +% 1)
+        is_dearer = next > here and Numbers::power_of(given.number +% 1) >= 64
+
+        is_dearer or Operands::stands_in_register(work, given.right)
+    }
+
+    compare(change work: Work::Tables, user: u32, test: Program::Operation) = Test {
+        settled = settle(work, test)
+        left = Operands::in_register(work, settled.left)
+
+        when (settled.is_number, settled.number) {
+            (true, 0) -> between(settled.condition, left, Encoder::zero)
+            (true, 1..0xFFFF_FFFF_FFFF_FFFF) -> compare_number(work, user, settled, left)
+            (false, _) -> {
+                right = Operands::in_register(work, settled.right)
+                between(settled.condition, left, right)
+            }
+        }
+    } $ {
+        public
+    }
+
+    may_change(work: Work::Tables, user: u32, operand: u32, register: u8) = bool {
+        ends_here = when work.program.operations[user].kind {
+            Branch -> Spares::ends_at(work, operand, user)
+            FaultWhen -> Spares::ends_at(work, operand, user)
+            _ -> false
+        }
+
+        ends_here and register >= 8 and register <= 15
+    }
+
+    compare_number(change work: Work::Tables, user: u32, given: Comparison, left: u8) = Test {
+        size = Numbers::size_of(work, given.number)
+        in_place = may_change(work, user, given.left, left)
+        gains = in_place or (size > 2 and Spares::has_near(work))
+        less: u64 = 0 -% given.number
+        by_difference = Numbers::fits_six(less) or (Numbers::fits_twelve(less) and size > 2)
+        power = Numbers::power_of(given.number)
+
+        when (given.condition, gains and by_difference, gains and power < 64) {
+            (Equal, true, _) -> is_zero(difference(work, left, less, in_place))
+            (NotEqual, true, _) -> not_zero(difference(work, left, less, in_place))
+            (Below, _, true) -> is_zero(shifted(work, left, power, in_place))
+            (AboveOrEqual, _, true) -> not_zero(shifted(work, left, power, in_place))
+            _ -> {
+                right = Operands::with_value(work, given.right, given.number)
+                between(given.condition, left, right)
+            }
+        }
+    }
+
+    result_place(change work: Work::Tables, left: u8, in_place: bool) = u8 {
+        when in_place {
+            true -> left
+            false -> Spares::next(work)
+        }
+    }
+
+    difference(change work: Work::Tables, left: u8, less: u64, in_place: bool) = u8 {
+        to = result_place(work, left, in_place)
+        Encoder::with_number(work, Encoder::add_number, to, left, wrap(less, u32))
+
+        to
+    }
+
+    shifted(change work: Work::Tables, left: u8, power: u32, in_place: bool) = u8 {
+        to = result_place(work, left, in_place)
+        Encoder::with_number(work, Encoder::shift_right_number, to, left, power)
+
+        to
+    }
+
+    test(change work: Work::Tables, user: u32, operand: u32) = Test {
+        value = Shape::source(work, operand)
+
+        when Shape::role_of(work, value) {
+            Joined -> {
+                held = work.program.operations[value]
+                compare(work, user, held)
+            }
+            _ -> not_zero(Operands::in_register(work, value))
+        }
+    } $ {
+        public
+    }
+
+    return_label(work: Work::Tables) = u32 {
+        work.shape.block_count
+    } $ {
+        public
+    }
+
+    stub_label(work: Work::Tables, stub: u32) = u32 -> work.shape.block_count +% 1 +% stub
+
+    distance_to(change work: Work::Tables, label: u32) = u32 {
+        number = length(work.riscv.jumps)
+        Bounded::append(work.riscv.jumps, length(work.image.code))
+
+        when work.riscv.is_measured {
+            true -> work.riscv.old_labels[label] -% work.riscv.old_jumps[number]
+            false -> 0x4000_0000
+        }
+    }
+
+    wait_for(change work: Work::Tables, label: u32, form: u8) = none {
+        Bounded::append(
+            work.riscv.waiting,
+            Frame::Waiting { at = length(work.image.code), label = label, form = form },
+        )
+    }
+
+    jump(change work: Work::Tables, label: u32) = none {
+        distance = distance_to(work, label)
+
+        when Distances::fits(distance, 0x7FE) {
+            true -> {
+                wait_for(work, label, short_jump)
+                Encoder::half(work, 0xA001)
+            }
+            false -> {
+                wait_for(work, label, plain_jump)
+                Encoder::whole(work, 0x6F)
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_short(test: Test) = bool {
+        test.code < 2 and test.second == Encoder::zero and test.first >= 8 and test.first <= 15
+    }
+
+    short_code(test: Test) = u16 {
+        base: u16 = when test.code {
+            0 -> 0xC001
+            _ -> 0xE001
+        }
+
+        register: u16 = test.first & 7
+
+        base | (register << 7)
+    }
+
+    plain_code(test: Test) = u32 {
+        kind: u32 = test.code
+
+        Encoder::join(0x63, 0, test.first, test.second) | (kind << 12)
+    }
+
+    jump_if(change work: Work::Tables, test: Test, label: u32) = none {
+        distance = distance_to(work, label)
+        near = Distances::fits(distance, 0xFE) and is_short(test)
+
+        when (near, Distances::fits(distance, 0xFFE)) {
+            (true, _) -> {
+                wait_for(work, label, short_branch)
+                Encoder::half(work, short_code(test))
+            }
+            (false, true) -> {
+                wait_for(work, label, plain_branch)
+                Encoder::whole(work, plain_code(test))
+            }
+            (false, false) -> {
+                Encoder::whole(work, plain_code(opposite(test)) | Distances::branch(8))
+                wait_for(work, label, plain_jump)
+                Encoder::whole(work, 0x6F)
+            }
+        }
+    } $ {
+        public
+    }
+
+    open_skip(change work: Work::Tables, test: Test) = u32 {
+        at: u32 = length(work.image.code)
+
+        when is_short(test) {
+            true -> Encoder::half(work, short_code(test))
+            false -> Encoder::whole(work, plain_code(test))
+        }
+
+        at
+    } $ {
+        public
+    }
+
+    close_skip(change work: Work::Tables, at: u32) = none {
+        distance: u32 = wrap(length(work.image.code), u32) -% at
+
+        when work.image.code[at] & 3 {
+            3 -> add_bits(work, at, Distances::branch(distance))
+            _ -> add_bits(work, at, Distances::short_branch(distance))
+        }
+    } $ {
+        public
+    }
+
+    add_bits(change work: Work::Tables, at: u32, bits: u32) = none {
+        for index in 0..3 {
+            part: u8 = wrap(bits >> (index * 8), u8)
+
+            when part {
+                0 -> none
+                _ -> {
+                    held = work.image.code[at + index]
+                    work.image.code[at + index] = held | part
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    branch(
+        change work: Work::Tables,
+        number: u32,
+        operation: Program::Operation,
+        next: u32,
+    ) = none {
+        condition = test(work, number, operation.first)
+        holds = Threads::label_of(work, operation.second)
+        fails = Threads::label_of(work, operation.third)
+
+        following = when next {
+            0 -> 0xFFFF_FFFF
+            _ -> Threads::label_of(work, next)
+        }
+
+        when (holds == following, fails == following) {
+            (true, true) -> none
+            (true, false) -> jump_if(work, opposite(condition), fails)
+            (false, true) -> jump_if(work, condition, holds)
+            (false, false) -> {
+                jump_if(work, condition, holds)
+                jump(work, fails)
+            }
+        }
+    } $ {
+        public
+    }
+
+    fault_when(change work: Work::Tables, number: u32, operation: Program::Operation) = none {
+        condition = test(work, number, operation.first)
+        stub: u32 = length(work.riscv.stubs)
+
+        Bounded::append(
+            work.riscv.stubs,
+            Frame::Stub { code = wrap(operation.constant, u32), node = operation.node },
+        )
+
+        jump_if(work, condition, stub_label(work, stub))
+    } $ {
+        public
+    }
+
+    place_label(change work: Work::Tables, label: u32) = none {
+        work.riscv.labels[label] = length(work.image.code)
+    } $ {
+        public
+    }
+
+    write_stubs(change work: Work::Tables) = none {
+        for index in 0..(length(work.riscv.stubs) - 1) {
+            stub = work.riscv.stubs[index]
+            Bounded::append(work.riscv.labels, length(work.image.code))
+            call(work, work.image.fault_function, Encoder::return_address)
+
+            Bounded::append(
+                work.image.faults,
+                Image::FaultPlace {
+                    at = length(work.image.code),
+                    code = stub.code,
+                    node = stub.node,
+                },
+            )
+        }
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, function: u32, link: u8) = none {
+        when is_large(work) {
+            true -> call_far(work, function, link)
+            false -> {
+                Encoder::fixup(work, CallFixup, Encoder::jump_form, function, 0)
+                Encoder::whole(work, Encoder::join(0x6F, link, 0, 0))
+            }
+        }
+    } $ {
+        public
+    }
+
+    most_near_operations: usize = 150_000
+
+    is_large(work: Work::Tables) = bool -> length(work.program.operations) > most_near_operations
+
+    call_far(change work: Work::Tables, function: u32, link: u8) = none {
+        through = when link {
+            ^Encoder::zero -> Encoder::far_spare
+            _ -> link
+        }
+
+        Encoder::fixup(work, CallFixup, Encoder::far_jump_form, function, 0)
+        Encoder::whole(work, Encoder::join(0x17, through, 0, 0))
+        Encoder::whole(work, Encoder::join(0x67, link, through, 0))
+    }
+
+    check_reach(change work: Work::Tables, distance: u32) = none {
+        when Distances::fits(distance, 0x10_0000) {
+            true -> ret
+            false -> none
+        }
+
+        start = work.image.functions[work.shape.function].start
+        Unwritten::refuse(work, work.shape.function, start)
+    }
+
+    settle_jumps(change work: Work::Tables) = none {
+        for index in 0..(length(work.riscv.waiting) - 1) {
+            waiting = work.riscv.waiting[index]
+            distance = work.riscv.labels[waiting.label] -% waiting.at
+            check_reach(work, distance)
+
+            add_bits(
+                work,
+                waiting.at,
+                when waiting.form {
+                    ^short_branch -> Distances::short_branch(distance)
+                    ^short_jump -> Distances::short_jump(distance)
+                    ^plain_branch -> Distances::branch(distance)
+                    _ -> Distances::jump(distance)
+                },
+            )
+        }
+    } $ {
+        public
+    }
+}

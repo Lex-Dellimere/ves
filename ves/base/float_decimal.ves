@@ -1,0 +1,413 @@
+module Base::FloatDecimal {
+    use Base::Float
+    use Base::FloatLarge
+    use Base::Text
+
+    type Digits: record {
+        whole: u64
+        count: u32
+        exponent: i32
+    } $ {
+        public
+    }
+
+    type Decimal: record {
+        digits: FloatLarge::Number
+        count: u32
+        power: i32
+    }
+
+    from_decimal(
+        digits: u64,
+        decimals: u32,
+        format: Float::Format,
+        rounding: Float::Rounding,
+    ) = u64 {
+        number = Decimal {
+            digits = FloatLarge::from_unsigned(digits),
+            count = 20,
+            power = 0 -% wrap(min([decimals, 100_000]), i32),
+        }
+
+        Float::join(parts_of(number), format, rounding)
+    } $ {
+        public
+    }
+
+    from_text(bytes: [u8; ..268_435_456], start: u32, count: u32) = Float::Parts {
+        parts_of(read(bytes, start, count))
+    } $ {
+        public
+    }
+
+    read(bytes: [u8; ..268_435_456], start: u32, count: u32) = Decimal {
+        var number: Decimal = Decimal {
+            digits = FloatLarge::from_unsigned(0),
+            count = 0,
+            power = 0,
+        }
+
+        _ = for index in 0..(count - 1), reduce has_point: bool = false {
+            byte = bytes[start +% index]
+
+            when byte {
+                0x30..0x39 -> {
+                    add_digit(number, wrap(byte -% 0x30, u32), has_point)
+                    has_point
+                }
+                0x2E -> true
+                0x65 -> {
+                    power = read_power(bytes, start +% index +% 1, start +% count)
+                    number.power = number.power +% power
+
+                    ret number
+                }
+                _ -> has_point
+            }
+        }
+
+        number
+    }
+
+    add_digit(change number: Decimal, digit: u32, has_point: bool) = none {
+        FloatLarge::multiply_add(number.digits, 10, digit)
+
+        when FloatLarge::is_zero(number.digits) {
+            true -> none
+            false -> number.count = number.count +% 1
+        }
+
+        when has_point {
+            true -> number.power = number.power -% 1
+            false -> none
+        }
+    }
+
+    read_power(bytes: [u8; ..268_435_456], from: u32, end: u32) = i32 {
+        size = for at in from..(end - 1), reduce total: u32 = 0 {
+            byte = bytes[at]
+
+            when byte {
+                0x30..0x39 -> min([(total *% 10) +% (byte -% 0x30), 100_000])
+                _ -> total
+            }
+        }
+
+        when bytes[from] {
+            0x2D -> 0 -% wrap(size, i32)
+            _ -> wrap(size, i32)
+        }
+    }
+
+    parts_of(number: Decimal) = Float::Parts {
+        size = number.power +% wrap(number.count, i32)
+
+        when (FloatLarge::is_zero(number.digits), size) {
+            (true, _) -> ret Float::Parts { negative = false, exponent = 0, size = 0 }
+            (false, -340..340) -> none
+            (false, 341..2_147_483_647) -> {
+                ret Float::Parts { negative = false, exponent = 20_000, size = 1 }
+            }
+            _ -> ret Float::Parts { negative = false, exponent = -20_000, size = 1 }
+        }
+
+        var one: FloatLarge::Number = number.digits
+        var by: FloatLarge::Number = FloatLarge::from_unsigned(1)
+
+        when number.power >= 0 {
+            true -> {
+                FloatLarge::multiply_power_of_five(one, wrap(number.power, u32))
+            }
+            false -> {
+                FloatLarge::multiply_power_of_five(by, wrap(0 -% number.power, u32))
+            }
+        }
+
+        one_bits = FloatLarge::bit_count(one)
+        by_bits = FloatLarge::bit_count(by)
+        rest = FloatLarge::shift_left(one, by_bits -| one_bits)
+        divisor = FloatLarge::shift_left(by, one_bits -| by_bits)
+        distance = wrap(one_bits, i32) -% wrap(by_bits, i32)
+
+        Float::Parts {
+            negative = false,
+            exponent = (distance -% 63) +% number.power,
+            size = ratio(rest, divisor),
+        }
+    }
+
+    ratio(one: FloatLarge::Number, by: FloatLarge::Number) = u64 {
+        var rest: FloatLarge::Number = one
+        var whole: u64 = 0
+
+        for _ in 1..64 {
+            whole = whole << 1
+
+            when FloatLarge::is_less(rest, by) {
+                true -> none
+                false -> {
+                    FloatLarge::take_away(rest, by)
+                    whole = whole | 1
+                }
+            }
+
+            FloatLarge::double(rest)
+        }
+
+        whole | Float::flag(not FloatLarge::is_zero(rest))
+    }
+
+    type Search: record {
+        rest: FloatLarge::Number
+        above: FloatLarge::Number
+        below: FloatLarge::Number
+        by: FloatLarge::Number
+        takes_ends: bool
+    }
+
+    started(value: u64, format: Float::Format) = Search {
+        parts = Float::split(value, format)
+        one: u64 = 1
+        is_step = parts.size == (one << format.fraction_bits) and parts.exponent > format.lowest
+
+        wide: u32 = when is_step {
+            true -> 2
+            false -> 1
+        }
+
+        raised = wrap(max([parts.exponent, 0]), u32)
+        lowered = wrap(0 - min([parts.exponent, 0]), u32)
+
+        Search {
+            rest = FloatLarge::shift_left(FloatLarge::from_unsigned(parts.size), raised +% wide),
+            above = FloatLarge::shift_left(FloatLarge::from_unsigned(wide), raised),
+            below = FloatLarge::shift_left(FloatLarge::from_unsigned(1), raised),
+            by = FloatLarge::shift_left(FloatLarge::from_unsigned(1), lowered +% wide),
+            takes_ends = (parts.size & 1) == 0,
+        }
+    }
+
+    is_past(one: FloatLarge::Number, two: FloatLarge::Number, takes_ends: bool) = bool {
+        when takes_ends {
+            true -> not FloatLarge::is_less(one, two)
+            false -> FloatLarge::is_less(two, one)
+        }
+    }
+
+    reaches_next(search: Search) = bool {
+        var total: FloatLarge::Number = search.rest
+        FloatLarge::add(total, search.above)
+
+        is_past(total, search.by, search.takes_ends)
+    }
+
+    scale_up(change number: FloatLarge::Number, power: u32) = none {
+        FloatLarge::multiply_power_of_five(number, power)
+        number = FloatLarge::shift_left(number, power)
+    }
+
+    scale(change search: Search, value: u64, format: Float::Format) = i32 {
+        parts = Float::raise(Float::split(value, format))
+        scaled = (parts.exponent +% 63) *% 1233
+        guess = scaled >> 12
+
+        when guess >= 0 {
+            true -> scale_up(search.by, wrap(guess, u32))
+            false -> {
+                power = wrap(0 - guess, u32)
+                scale_up(search.rest, power)
+                scale_up(search.above, power)
+                scale_up(search.below, power)
+            }
+        }
+
+        for _ in 1..4, reduce point: i32 = guess {
+            when reaches_next(search) {
+                true -> {
+                    FloatLarge::multiply_add(search.by, 10, 0)
+                    point +% 1
+                }
+                false -> ret point
+            }
+        }
+    }
+
+    next_digit(change search: Search) = u64 {
+        FloatLarge::multiply_add(search.rest, 10, 0)
+        FloatLarge::multiply_add(search.above, 10, 0)
+        FloatLarge::multiply_add(search.below, 10, 0)
+
+        for _ in 1..10, reduce digit: u64 = 0 {
+            when FloatLarge::is_less(search.rest, search.by) {
+                true -> ret digit
+                false -> {
+                    FloatLarge::take_away(search.rest, search.by)
+                    digit +% 1
+                }
+            }
+        }
+    }
+
+    is_nearer_next(search: Search, digit: u64) = bool {
+        var twice: FloatLarge::Number = search.rest
+        FloatLarge::double(twice)
+
+        is_past(twice, search.by, (digit & 1) == 1)
+    }
+
+    shortest(value: u64, format: Float::Format) = Digits {
+        var search: Search = started(value, format)
+        point = scale(search, value, format)
+
+        _ = for count in 1..20, reduce so_far: u64 = 0 {
+            digit = next_digit(search)
+            whole = (so_far *% 10) +% digit
+            is_low = is_past(search.below, search.rest, search.takes_ends)
+            is_high = reaches_next(search)
+
+            last = when (is_low, is_high) {
+                (false, false) -> whole
+                (true, false) -> whole
+                (false, true) -> whole +% 1
+                (true, true) -> whole +% Float::flag(is_nearer_next(search, digit))
+            }
+
+            when is_low or is_high {
+                true -> ret Digits {
+                    whole = last,
+                    count = count,
+                    exponent = point -% wrap(count, i32),
+                }
+                false -> whole
+            }
+        }
+
+        Digits { whole = 0, count = 1, exponent = 0 }
+    } $ {
+        public
+    }
+
+    type Letters: record {
+        list: Bounded<u8, 64>
+    } $ {
+        public
+    }
+
+    put_byte(change letters: Letters, byte: u8) = none {
+        when length(letters.list) < 64 {
+            true -> Bounded::append(letters.list, byte)
+            false -> none
+        }
+    }
+
+    put(change letters: Letters, message: [u8; ..64]) = none {
+        each(message, (byte) -> put_byte(letters, byte))
+    }
+
+    put_number(change letters: Letters, number: u64) = none {
+        when number {
+            0..9 -> put_byte(letters, 0x30 + number)
+            _ -> {
+                put_number(letters, number / 10)
+                put_byte(letters, 0x30 + (number % 10))
+            }
+        }
+    } $ {
+        depth 160
+    }
+
+    write_zeros(change letters: Letters, count: i32) = none {
+        each(1..count, (_) -> put(letters, "0"))
+    }
+
+    write_digits(change letters: Letters, number: Digits, point: i32) = none {
+        for place in 1..number.count {
+            divisor = for _ in 1..(number.count - place), reduce power: u64 = 1 {
+                power *% 10
+            }
+
+            rest: u64 = number.whole / max([divisor, 1])
+            put_number(letters, rest % 10)
+
+            when place == point and place < number.count {
+                true -> put(letters, ".")
+                false -> none
+            }
+        }
+    }
+
+    write_plain(change letters: Letters, number: Digits, point: i32) = none {
+        when point <= 0 {
+            true -> {
+                put(letters, "0.")
+                write_zeros(letters, 0 -% point)
+            }
+            false -> none
+        }
+
+        write_digits(letters, number, point)
+
+        when point >= number.count {
+            true -> {
+                write_zeros(letters, number.exponent)
+                put(letters, ".0")
+            }
+            false -> none
+        }
+    }
+
+    write_power(change letters: Letters, number: Digits, power: i32) = none {
+        write_digits(letters, number, 1)
+        put(letters, "e")
+
+        when power < 0 {
+            true -> put(letters, "-")
+            false -> none
+        }
+
+        put_number(letters, wrap(max([power, 0 -% power]), u32))
+    }
+
+    letters_of(value: u64, format: Float::Format) = Letters {
+        var letters: Letters = Letters { list = Bounded() }
+
+        when Float::is_not_a_number(value, format) {
+            true -> {
+                put(letters, "not a number")
+
+                ret letters
+            }
+            false -> none
+        }
+
+        when Float::is_negative(value, format) {
+            true -> put(letters, "-")
+            false -> none
+        }
+
+        when (Float::is_number(value, format), Float::is_zero(value, format)) {
+            (false, _) -> put(letters, "infinity")
+            (true, true) -> put(letters, "0.0")
+            (true, false) -> {
+                number = shortest(value, format)
+                point = number.exponent +% wrap(number.count, i32)
+
+                when point {
+                    -3..16 -> write_plain(letters, number, point)
+                    _ -> write_power(letters, number, point -% 1)
+                }
+            }
+        }
+
+        letters
+    } $ {
+        public
+    }
+
+    write(change buffer: Text::Buffer, value: u64, format: Float::Format) = none {
+        letters = letters_of(value, format)
+        each(letters.list, (byte) -> Text::write_byte(buffer, byte))
+    } $ {
+        public
+    }
+}

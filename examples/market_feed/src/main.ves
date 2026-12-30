@@ -1,0 +1,227 @@
+use Net::Card::VirtIO
+use Net::Ethernet
+use Net::IP
+use Net::IP::Header
+use Net::UDP
+use Feed
+use ITCH
+use Ring
+
+network_card: VirtIO::Registers at 0x1000_1000
+
+feed_port: u16 = 26_400
+
+own_address: IP::Address = [10, 0, 2, 15]
+
+reply_room: usize = 1472
+
+@type """
+All that the card keeps: its network, the ring of orders, and the number of the first message it
+has not taken.
+"""
+type Card: record {
+    driver: VirtIO::Driver
+    port: Ethernet::Port<4>
+    host: IP::Host
+    ring: Ring::Ring
+    next: u64
+}
+
+var card_memory: Card $ {
+    zeroed
+}
+
+type Slot: layout {
+    id: u64 little
+    time_and_side: u64 little
+    stock: [u8; 8]
+    shares: u32 little
+    price: u32 little
+}
+
+add_bytes(change reply: Bounded<u8, reply_room>, bytes: [u8; ..32]) = none {
+    when length(reply) + length(bytes) <= reply_room {
+        true -> Bounded::append_all(reply, bytes)
+        false -> none
+    }
+}
+
+write_number(number: u64) = [u8; 8] -> map(0..7, (index) -> wrap(number >> (index * 8), u8))
+
+write_order(order: ITCH::Order) = [u8; 32] {
+    slot = Slot {
+        id = order.id,
+        time_and_side = order.time_and_side,
+        stock = order.stock,
+        shares = order.shares,
+        price = order.price,
+    }
+
+    Slot::pack(slot)
+}
+
+@function """
+Writes whether the feed is caught up, head and next, and as many orders from the ring as fit.
+"""
+write_reply(change card: Card, is_caught_up: bool, change reply: Bounded<u8, reply_room>) = none {
+    when is_caught_up {
+        true -> add_bytes(reply, [1])
+        false -> add_bytes(reply, [0])
+    }
+
+    add_bytes(reply, write_number(card.ring.head))
+    add_bytes(reply, write_number(card.next))
+
+    for _ in 1..45 {
+        when Ring::take_oldest(card.ring) {
+            Some(order) -> add_bytes(reply, write_order(order))
+            Nothing -> ret
+        }
+    }
+}
+
+send_packet(
+    running: VirtIO::Ready,
+    change card: Card,
+    change network: VirtIO::Registers,
+    change memory: Region,
+    packet: [u8; ..1500],
+    to: IP::Address,
+    now: u32,
+) = none {
+    when Ethernet::find_front(card.port, to, now) {
+        Some(front) -> {
+            _ = VirtIO::send(running, card.driver, network, memory, front, packet)
+        }
+        Nothing -> {
+            var question: Bounded<u8, 28> = Bounded()
+            front = Ethernet::ask(card.port, question, to)
+            _ = VirtIO::send(running, card.driver, network, memory, front, question)
+        }
+    }
+}
+
+@function """
+Takes a packet of the feed and answers its sender with the orders it gave.
+"""
+take_feed(
+    running: VirtIO::Ready,
+    change card: Card,
+    change network: VirtIO::Registers,
+    change memory: Region,
+    packet: Bounded<u8, 1500>,
+    message: UDP::Message,
+    now: u32,
+) = none {
+    end = message.first +| message.count
+
+    when message.count >= 1 and end <= length(packet) {
+        true -> none
+        false -> ret
+    }
+
+    is_caught_up = Feed::receive(card.ring, card.next, packet[message.first..(end - 1)])
+    var reply: Bounded<u8, reply_room> = Bounded()
+    write_reply(card, is_caught_up, reply)
+    var answer: Bounded<u8, 1500> = Bounded()
+
+    when UDP::write(card.host, answer, message.from, message.from_port, feed_port, reply) {
+        true -> send_packet(running, card, network, memory, answer, message.from, now)
+        false -> none
+    }
+}
+
+@function """
+Reads the frames that have come: answers for its address, and the packets of the feed.
+"""
+take_frames(
+    running: VirtIO::Ready,
+    change card: Card,
+    change network: VirtIO::Registers,
+    change memory: Region,
+    now: u32,
+) = none {
+    for _ in 1..32 {
+        var front: Ethernet::Front = map(0..13, (_) -> 0)
+        var packet: Bounded<u8, 1500> = Bounded()
+
+        when VirtIO::receive(running, card.driver, network, memory, front, packet) {
+            true -> none
+            false -> ret
+        }
+
+        var back: Ethernet::Front = front
+        var answer: Bounded<u8, 28> = Bounded()
+
+        when Ethernet::receive(card.port, front, packet, now, back, answer) {
+            NoNews -> none
+            Answer -> {
+                _ = VirtIO::send(running, card.driver, network, memory, back, answer)
+            }
+            Packet -> hear(running, card, network, memory, packet, now)
+        }
+    }
+}
+
+hear(
+    running: VirtIO::Ready,
+    change card: Card,
+    change network: VirtIO::Registers,
+    change memory: Region,
+    packet: Bounded<u8, 1500>,
+    now: u32,
+) = none {
+    var answer: Bounded<u8, 1500> = Bounded()
+
+    part = when IP::receive(card.host, packet, answer) {
+        NoNews -> ret
+        Answer -> {
+            to: IP::Address = map(0..3, (index) -> Header::read_byte(answer, index + 16))
+            send_packet(running, card, network, memory, answer, to, now)
+
+            ret
+        }
+        Came(part) -> part
+    }
+
+    when UDP::read(packet, part) {
+        Some(message) if message.to_port == feed_port -> {
+            take_feed(running, card, network, memory, packet, message, now)
+        }
+        _ -> none
+    }
+}
+
+@doc """
+A network card that takes the MoldUDP64 packets of a NASDAQ TotalView-ITCH 5.0 feed on UDP port
+26400, keeps the new Add Order messages in a ring, and answers each packet with the orders in 32
+bytes each, ready for the trading process on its host.
+"""
+reactor Handler {
+    owns network: VirtIO::Registers = network_card
+    owns memory: Region = packets
+    owns card: Card = card_memory
+    var ready: Maybe<VirtIO::Ready> = Nothing
+
+    on start {
+        ready = VirtIO::start(card.driver, network, memory)
+        Ethernet::open(card.port, VirtIO::read_name(network), own_address)
+        IP::open(card.host, own_address)
+        card.next = 1
+
+        when ready {
+            Some(_) -> Log::info("the feed handler runs")
+            Nothing -> Log::info("there is no network card")
+        }
+    }
+
+    on every 1ms {
+        when ready {
+            Some(running) -> {
+                now = wrap(Bare::time_now() / 1_000_000, u32)
+                take_frames(running, card, network, memory, now)
+            }
+            Nothing -> none
+        }
+    }
+}

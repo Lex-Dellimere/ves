@@ -1,0 +1,128 @@
+use Claims
+use Crypto::HKDF
+use Crypto::SHA256
+use Crypto::X25519
+use Published
+use TLS::Choices
+use TLS::Schedule
+use TLS::Traffic
+use TLS::Welcome
+
+is_secret(root: HKDF::Root, wanted: [u8; 32]) = bool {
+    all(0..31, (index) -> declassify(root.bytes[index]) == wanted[index])
+}
+
+@function """
+The digest of the two hellos and so many bytes of what the server says after them.
+"""
+make_digest(count: usize) = SHA256::Digest ? count <= 657 {
+    var hasher = SHA256::start()
+    SHA256::add(hasher, Published::client_hello)
+    SHA256::add(hasher, Published::server_hello)
+    each(1..count, (place) -> SHA256::add(hasher, [Published::flight[place - 1]]))
+
+    declassify(SHA256::finish(hasher))
+}
+
+@function """
+The three secrets of the handshake, each made from the one before.
+"""
+make_handshake_root() = HKDF::Root {
+    key = X25519::make_key(Published::client_private_key)
+
+    shared = when X25519::agree(key, Published::server_public_key) {
+        Some(shared) -> shared
+        Nothing -> Linux::exit(1)
+    }
+
+    early = Schedule::begin(map(0..31, (_) -> 0 as u8))
+
+    Schedule::go_on(early, shared.bytes)
+}
+
+try_secrets(change out: Stdout) = none {
+    early = Schedule::begin(map(0..31, (_) -> 0 as u8))
+    Claims::claim(out, "the first secret is the published one ", is_secret(early, Published::early))
+    handshake = make_handshake_root()
+    is_handshake = is_secret(handshake, Published::handshake)
+    Claims::claim(out, "and so is that of the handshake ", is_handshake)
+    master = Schedule::go_on(handshake, map(0..31, (_) -> 0 as u8))
+    Claims::claim(out, "and that for data ", is_secret(master, Published::master))
+    digest = make_digest(657)
+    client = Schedule::derive(master, "c ap traffic", digest)
+    server = Schedule::derive(master, "s ap traffic", digest)
+    is_digest = digest == Published::end_digest
+
+    is_data = (is_secret(client, Published::client_data) and
+        is_secret(server, Published::server_data))
+
+    Claims::claim(out, "both ends get the published secrets for data ", is_digest and is_data)
+}
+
+try_ends(change out: Stdout) = none {
+    handshake = make_handshake_root()
+    digest = make_digest(0)
+    client = Schedule::derive(handshake, "c hs traffic", digest)
+    server = Schedule::derive(handshake, "s hs traffic", digest)
+    is_client = is_secret(client, Published::client_handshake)
+    is_server = is_secret(server, Published::server_handshake)
+    is_digest = digest == Published::hello_digest
+    Claims::claim(out, "and those for the handshake ", is_digest and is_client and is_server)
+
+    var key: secret [u8; 16] = map(0..15, (_) -> 0)
+    var mask: secret [u8; 12] = map(0..11, (_) -> 0)
+    Schedule::expand(server, "key", "", key)
+    Schedule::expand(server, "iv", "", mask)
+    is_key = all(0..15, (index) -> declassify(key[index]) == Published::server_key[index])
+    is_mask = all(0..11, (index) -> declassify(mask[index]) == Published::server_mask[index])
+    Claims::claim(out, "the key and the mask are the published ones ", is_key and is_mask)
+
+    given: [u8; 32] = map(0..31, (index) -> Published::flight[index + 625])
+    taker = Traffic::make(server)
+    is_right = Traffic::is_proof(taker, make_digest(621), given)
+    is_early = Traffic::is_proof(taker, make_digest(620), given)
+    Claims::claim(out, "the end of the server proves the handshake ", is_right and not is_early)
+    sender = Traffic::make(client)
+    is_own = Traffic::make_proof(sender, make_digest(657)) == Published::client_end
+
+    Claims::claim(out, "and the client answers as published ", is_own)
+}
+
+try_messages(change out: Stdout) = none {
+    is_taken = when Welcome::read(Published::server_hello[4..89]) {
+        Some(_) -> true
+        Nothing -> false
+    }
+
+    Claims::claim(out, "a cipher that the client doesn't have is refused ", not is_taken)
+
+    var known = Published::server_hello
+    known[40] = 0x03
+
+    is_read = when Welcome::read(known[4..89]) {
+        Some(welcome) -> welcome.share == Published::server_public_key and not welcome.has_secret
+        Nothing -> false
+    }
+
+    Claims::claim(out, "with the other cipher the hello is read ", is_read)
+    no_protocol: Bounded<u8, 32> = Bounded()
+
+    is_most = when Choices::read(Published::flight[4..39], no_protocol) {
+        Some(choices) -> choices.most == 16_384 and not choices.has_protocol
+        Nothing -> false
+    }
+
+    Claims::claim(out, "and so are the choices ", is_most)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+
+    on start {
+        try_secrets(out)
+        try_ends(out)
+        try_messages(out)
+
+        Linux::exit(0)
+    }
+}

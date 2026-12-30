@@ -1,0 +1,159 @@
+module Check::Memory::Barriers {
+    use Base::Wide
+    use Check::Ownership::Faulting
+    use Check::States::Guards
+    use Check::Reactions::Overruns
+    use Check::Reactions::Reactors
+    use Check::Typing::Types
+    use IR::Builder
+    use IR::Program
+    use Source::Words
+    use Work
+
+    type Barrier: record {
+        reaction: u32
+        operation: u32
+    } $ {
+        public
+    }
+
+    open(change work: Work::Tables) = none {
+        when work.settings.ground == BareGround and Builder::is_reached(work) {
+            true -> none
+            false -> ret
+        }
+
+        var made: Program::Operation = Builder::ranged(Instruction, Wide::zero, Wide::zero)
+
+        made.constant = when work.settings.machine {
+            RISCVMachine -> Words::add_text(work.words, "0000 1111 1111 0000 0000 0000 0000 1111")
+            X86Machine -> Words::add_text(work.words, "0F AE F0")
+            _ -> Words::add_text(
+                work.words,
+                "1111 0011 1011 1111 1000 1111 0100 1111; 1111 0011 1011 1111 1000 1111 0110 1111",
+            )
+        }
+
+        made.first = length(work.program.operands)
+        made.device = true
+        operation = Builder::emit(work, made)
+
+        Bounded::append(
+            work.barriers,
+            Barrier { reaction = work.making.reaction_node, operation = operation },
+        )
+    } $ {
+        public
+    }
+
+    note_raw(change work: Work::Tables) = none {
+        function = work.building.function
+        is_known = any(work.raw_writers, (held) -> held == function)
+
+        when is_known {
+            true -> none
+            false -> Bounded::append(work.raw_writers, function)
+        }
+    } $ {
+        public
+    }
+
+    settle(change work: Work::Tables) = none {
+        for barrier in work.barriers {
+            when is_needed(work, barrier.reaction) {
+                true -> none
+                false -> {
+                    work.program.operations[barrier.operation].kind = Constant
+                    work.program.operations[barrier.operation].constant = 0
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    is_needed(change work: Work::Tables, node: u32) = bool {
+        when Guards::has_guards(work) {
+            true -> none
+            false -> ret false
+        }
+
+        for reaction in work.reactions {
+            when reaction.node == node {
+                true -> ret is_guarded(work, reaction) and writes_device(work, reaction.function)
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    is_guarded(change work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        Faulting::can_fault(work, reaction.function) or Overruns::is_watched(work, reaction)
+    }
+
+    writes_device(change work: Work::Tables, function: u32) = bool {
+        Bounded::clear(work.colours)
+        each(work.program.functions, (_) -> Bounded::append(work.colours, 0))
+        answer = reaches_device(work, function)
+        Bounded::clear(work.colours)
+
+        answer
+    }
+
+    reaches_device(change work: Work::Tables, function: u32) = bool {
+        work.colours[function] = 1
+        held = work.program.functions[function]
+        is_raw = any(work.raw_writers, (writer) -> writer == function)
+
+        when is_raw or not held.is_done {
+            true -> ret true
+            false -> none
+        }
+
+        for index in 1..held.operation_count {
+            operation = work.program.operations[held.first_operation +% index -% 1]
+
+            when operation.kind == Store and goes_out(work, operation) {
+                true -> ret true
+                false -> none
+            }
+
+            called = Program::called_by(operation)
+
+            when called != 0 and work.colours[called] == 0 {
+                true -> when reaches_device(work, called) {
+                    true -> ret true
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        depth 4000
+    }
+
+    goes_out(work: Work::Tables, operation: Program::Operation) = bool {
+        is_atomic = (work.types.list[operation.shown_type].marks & Types::mark_atomic) != 0
+
+        when operation.device and not is_atomic {
+            true -> none
+            false -> ret false
+        }
+
+        _ = for _ in 1..1000, reduce at: u32 = Builder::source_of(work, operation.first) {
+            held = work.program.operations[at]
+
+            when held.kind {
+                StaticAddress -> ret false
+                FrameAddress -> ret false
+                Add -> Builder::source_of(work, held.first)
+                _ -> ret true
+            }
+        }
+
+        true
+    }
+}

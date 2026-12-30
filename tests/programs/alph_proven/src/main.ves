@@ -1,0 +1,415 @@
+use Alph::Command
+use Alph::Once
+use Alph::Recovery
+use Alph::Startup
+use Alph::Watch
+use Answers
+use Crypto::Counters
+use Crypto::HKDF
+use Link
+use Link::Frame
+use Link::Parcel
+use Link::Seal
+use Time
+
+var smallest_left: Link::End<14, 1> $ {
+    zeroed
+}
+
+var smallest_right: Link::End<14, 1> $ {
+    zeroed
+}
+
+var largest_left: Link::End<128, 31> $ {
+    zeroed
+}
+
+var largest_right: Link::End<128, 31> $ {
+    zeroed
+}
+
+var plan_store: Recovery::Plan<32> $ {
+    zeroed
+}
+
+var ledger_store: Once::Ledger<u32, 1> $ {
+    zeroed
+}
+
+var starts_store: Startup::Starts $ {
+    zeroed
+}
+
+var asker_store: Command::Asker<121> $ {
+    zeroed
+}
+
+var numbers_store: Once::Ledger<Bounded<u8, 4>, 2> $ {
+    zeroed
+}
+
+pace: Link::Pace = Link::Pace { patience = 10, longest = 40, idle = 100 }
+
+seal_once(change message: Bounded<u8, room>) = u32 {
+    var counter: Counters::Counter = Counters::start_for_new_key(1, 100)
+    var one = begin_next_session(counter, 1, 2)
+    var two = begin_next_session(counter, 2, 1)
+    Seal::renew(one)
+    Seal::renew(two)
+
+    asked = when Seal::greet(one, 5, message) {
+        Sealed -> number_content(Seal::open(two, message))
+        _ -> 1000
+    }
+
+    met = when Seal::greet(two, 6, message) {
+        Sealed -> number_content(Seal::open(one, message))
+        _ -> 1000
+    }
+
+    Bounded::clear(message)
+
+    for _ in 1..(room -| 21) {
+        when length(message) < room {
+            true -> Bounded::append(message, 7)
+            false -> none
+        }
+    }
+
+    sealed = when Seal::seal(one, message) {
+        Sealed -> number_content(Seal::open(two, message))
+        _ -> 1000
+    }
+
+    asked +% met +% sealed
+}
+
+begin_next_session(change counter: Counters::Counter, board: u8, other: u8) = Seal::Session {
+    start = when Counters::take_next(counter, (_) -> true) {
+        Some(number) -> Seal::count(number)
+        Nothing -> Linux::exit(2)
+    }
+
+    when Seal::begin(HKDF::extract("salt", [1, 2, 3]), board, other, start, 0) {
+        Some(session) -> session
+        Nothing -> Linux::exit(1)
+    }
+}
+
+number_content(content: Seal::Content) = u32 {
+    when content {
+        Message -> 100
+        Update -> 500
+        Greeting -> 10
+        Refused -> 1000
+    }
+}
+
+exchange(change left: Link::End<room, kept>, change right: Link::End<room, kept>) = u32 {
+    longest: [u8; 121] = map(0..120, (index) -> index)
+    var message: Bounded<u8, 128> = Bounded()
+
+    for byte in longest {
+        when length(message) + 7 < room and length(message) < 121 {
+            true -> Bounded::append(message, byte)
+            false -> none
+        }
+    }
+
+    Link::open(left, 1, 1, pace, 0)
+    Link::open(right, 2, 1, pace, 0)
+    var arrived: u32 = 0
+
+    for now in 1..400 {
+        _ = Link::send(left, message)
+        _ = Link::update(right, message)
+        Link::pause(right, now < 50)
+        arrived = arrived +% carry(left, right, now as u32)
+        arrived = arrived +% carry(right, left, now as u32)
+    }
+
+    when (Link::is_open(left) and Link::count_waiting(left) <= kept and
+        Link::measure_silence(left, 400) < 100) {
+        true -> arrived
+        false -> 0
+    }
+}
+
+carry(change from: Link::End<room, kept>, change to: Link::End<room, kept>, now: u32) = u32 {
+    var line: Bounded<u8, 128> = Bounded()
+    _ = Link::transmit(from, now, line)
+
+    for byte in line, reduce total: u32 = 0 {
+        when Link::receive(to, byte, now) {
+            Message -> total +% 1
+            Update -> total +% 1
+            _ -> total
+        }
+    }
+}
+
+run_plan(change plan: Recovery::Plan<32>) = u32 {
+    parts: [Recovery::Part; 32] = for index in 0..31, collect {
+        needs: u32 = when index {
+            0 -> 0
+            _ -> 1
+        }
+
+        Recovery::Part { needs = needs, limit = 1, steady = 1000, pause = 1, patience = 10 }
+    }
+
+    _ = Recovery::begin(plan, parts, 0)
+
+    for now in 1..300, reduce count: u32 = 0 {
+        when now {
+            100 -> Recovery::note_failed(plan, 0, now as u32)
+            _ -> none
+        }
+
+        when Recovery::choose_step(plan, now as u32) {
+            Start(part) -> {
+                Recovery::note_started(plan, part)
+                count +% 1
+            }
+            Stop(part) -> {
+                Recovery::note_stopped(plan, part)
+                count +% 1
+            }
+            _ -> count
+        }
+    }
+}
+
+number_verdict(verdict: Once::Verdict<u32>) = u8 {
+    when verdict {
+        Run -> 1
+        Running -> 2
+        Answered(_) -> 3
+        InDoubt -> 4
+        Forgotten -> 5
+        Busy -> 6
+        Elsewhere(_) -> 7
+    }
+}
+
+send_command(change asker: Command::Asker<121>, change end: Link::End<128, 31>, now: u32) = none {
+    var message: Bounded<u8, 121> = Bounded()
+
+    when Command::transmit(asker, message, now) {
+        true -> {
+            _ = Link::send(end, message)
+        }
+        false -> none
+    }
+}
+
+serve_line(
+    change numbers: Once::Ledger<Bounded<u8, 4>, 2>,
+    change end: Link::End<128, 31>,
+    line: Bounded<u8, 128>,
+    now: u32,
+) = none {
+    var message: Bounded<u8, 121> = Bounded()
+
+    for byte in line {
+        when Link::receive(end, byte, now) {
+            Message -> when Command::serve(numbers, end.arrived.message, (_) -> true) {
+                Act(ticket) -> {
+                    _ = Command::finish(numbers, ticket, Answers::make_answer(0x8765_4321), message)
+                    _ = Link::send(end, message)
+                }
+                Answer -> {
+                    answer = end.arrived.message
+                    _ = Link::send(end, answer)
+                }
+                NoTask -> none
+            }
+            _ -> none
+        }
+    }
+}
+
+hear_line(
+    change asker: Command::Asker<121>,
+    change end: Link::End<128, 31>,
+    line: Bounded<u8, 128>,
+    now: u32,
+    found: u32,
+) = u32 {
+    for byte in line, reduce heard: u32 = found {
+        when Link::receive(end, byte, now) {
+            Message -> when Command::hear(asker, end.arrived.message) {
+                Answered -> Answers::read_number(end.arrived.message)
+                _ -> heard
+            }
+            Opened(_) -> {
+                Command::renew(asker)
+                heard
+            }
+            _ -> heard
+        }
+    }
+}
+
+run_command(
+    change asker: Command::Asker<121>,
+    change numbers: Once::Ledger<Bounded<u8, 4>, 2>,
+    change left: Link::End<128, 31>,
+    change right: Link::End<128, 31>,
+) = u32 {
+    Link::open(left, 1, 1, pace, 0)
+    Link::open(right, 2, 1, pace, 0)
+    Command::open(asker, 1, 1000)
+    Once::clear(numbers, 1)
+    longest: [u8; 112] = map(0..111, (index) -> index)
+
+    when Answers::is_taken(Command::ask(asker, longest)) {
+        true -> none
+        false -> ret 0
+    }
+
+    var line: Bounded<u8, 128> = Bounded()
+
+    for count in 1..200, reduce found: u32 = 0 {
+        now = count as u32
+        send_command(asker, left, now)
+        Bounded::clear(line)
+        _ = Link::transmit(left, now, line)
+        serve_line(numbers, right, line, now)
+        Bounded::clear(line)
+        _ = Link::transmit(right, now, line)
+
+        hear_line(asker, left, line, now, found)
+    }
+}
+
+longest_part: usize = 300
+
+empty_sender: Parcel::Sender = Parcel::Sender {
+    name = 0,
+    size = 0,
+    sum = 0,
+    next = 0,
+    progress = Empty,
+    is_due = false,
+    offered_at = 0,
+    patience = 0,
+}
+
+empty_taker: Parcel::Taker = Parcel::Taker {
+    name = 0,
+    size = 0,
+    sum = 0,
+    got = 0,
+    got_sum = 0,
+    coming = 0,
+    coming_sum = 0,
+    is_whole = false,
+    is_declined = false,
+    owes = NoAnswer,
+}
+
+count_arrival(change taker: Parcel::Taker, change message: Bounded<u8, 121>) = u32 {
+    when Parcel::hear_piece(taker, message) {
+        NewParcel(_) -> 1
+        Piece(_) -> when Parcel::finish_writing(taker) {
+            Whole -> 1000
+            _ -> 10
+        }
+        _ -> 0
+    }
+}
+
+carry_parcel(size: usize) = u32 {
+    var sender: Parcel::Sender = empty_sender
+    var taker: Parcel::Taker = empty_taker
+    Parcel::clear(taker)
+    count: u32 = clamp(size, u32)
+    sum = Parcel::make_sum(count, (place) -> wrap(place, u8))
+    Parcel::offer(sender, 5, count, sum, 10)
+    Parcel::renew(sender)
+    var message: Bounded<u8, 121> = Bounded()
+
+    for turn in 1..20, reduce events: u32 = 0 {
+        now = turn as u32
+
+        arrival: u32 = when Parcel::transmit(sender, message, now, (place) -> wrap(place, u8)) {
+            true -> count_arrival(taker, message)
+            false -> 0
+        }
+
+        when Parcel::reply(taker, message) {
+            true -> {
+                _ = Parcel::hear(sender, message)
+            }
+            false -> none
+        }
+
+        events +% arrival
+    }
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns small_left: Link::End<14, 1> = smallest_left
+    owns small_right: Link::End<14, 1> = smallest_right
+    owns large_left: Link::End<128, 31> = largest_left
+    owns large_right: Link::End<128, 31> = largest_right
+    owns plan: Recovery::Plan<32> = plan_store
+    owns ledger: Once::Ledger<u32, 1> = ledger_store
+    owns starts: Startup::Starts = starts_store
+    owns asker: Command::Asker<121> = asker_store
+    owns numbers: Once::Ledger<Bounded<u8, 4>, 2> = numbers_store
+
+    on start {
+        Show::truth(out, exchange(small_left, small_right) > 300)
+        Show::truth(out, exchange(large_left, large_right) > 300)
+        Show::truth(out, run_command(asker, numbers, large_left, large_right) == 0x8765_4321)
+        Show::truth(out, Link::find_sleep_time(large_left, 200) <= 100)
+        Show::truth(out, Command::find_sleep_time(asker, 200) > 1000)
+        Show::unsigned(out, carry_parcel(longest_part))
+        Show::truth(out, Link::has_room(small_left))
+        var shortest: Bounded<u8, 41> = Bounded()
+        var longest: Bounded<u8, 121> = Bounded()
+        Show::unsigned(out, seal_once(shortest))
+        Show::unsigned(out, seal_once(longest))
+        Show::unsigned(out, run_plan(plan))
+        Show::truth(out, Recovery::find_sleep_time(plan, 300) > 1000)
+        Show::truth(out, Recovery::is_up(plan))
+        Once::clear(ledger, 1)
+        Once::recover(ledger)
+        ticket: Once::Ticket = Once::Ticket { run = 3, number = 1, mark = 1 }
+        Show::unsigned(out, number_verdict(Once::ask(ledger, ticket, (_) -> true)))
+
+        Show::unsigned(
+            out,
+            number_verdict(Once::ask(ledger, Once::make_next_ticket(ticket), (_) -> true)),
+        )
+
+        Show::truth(out, Once::finish(ledger, ticket, 5))
+        _ = Startup::begin(starts, 3, 1)
+        Startup::settle(starts)
+        Show::truth(out, Startup::is_whole(starts))
+        Show::unsigned(out, Startup::run(starts))
+        var watch: Watch::Watch = Watch::start(5, 0)
+        Show::unsigned(out, Watch::find_sleep_time(watch, 0))
+        Show::truth(out, Watch::look(watch, 6) == WentQuiet)
+        Show::truth(out, Watch::hear(watch, 7) == CameBack)
+        Show::truth(out, Time::is_over(0, 5, 5))
+
+        var reader: Frame::Reader<9> = Frame::Reader {
+            message = Bounded(),
+            sum = 0,
+            held = 0,
+            count = 0,
+            left = 0,
+            has_begun = false,
+            is_long = false,
+        }
+
+        Frame::clear(reader)
+        Show::line(out)
+
+        Linux::exit(0)
+    }
+}

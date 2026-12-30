@@ -1,0 +1,159 @@
+use HTTP
+use HTTP::WebServer
+use Net::Card::W5500
+use Net::Ethernet
+use Page
+use Station
+
+var station_memory: Station::Station $ {
+    zeroed
+}
+
+cable_bus: SPI = spi0 $ {
+    pins gp16, gp18, gp19
+}
+
+select_pin: Pin = gp17 $ {
+    output high
+}
+
+@doc """
+Holds the W5500 in its reset until the program runs.
+"""
+reset_pin: Pin = gp20 $ {
+    output low
+}
+
+@doc """
+The W5500 has no address of its own. An even first number with a 2 in it marks one that a person
+has chosen, and no other card on the cable may have it.
+"""
+own_card: Ethernet::Card = [0x02, 0x56, 0x45, 0x53, 0x00, 0x01]
+
+@function """
+The temperature of the chip in hundredths of a degree Celsius, from 64 samples. The sensor gives
+706,000 microvolts at 27 degrees and 1,721 fewer for each degree more.
+"""
+measure(change converter: ADC in On) = i16 {
+    total = for _ in 1..64, reduce total: u32 = 0 {
+        when ADC::read(converter, 4) {
+            Done(steps) -> total +| (validate(steps) & 0xFFF)
+            Late -> total
+        }
+    }
+
+    microvolts: u32 = clamp((total as u64) *| 3_300_000 / (64 * 4096), u32)
+    above = clamp(microvolts, i32) -| 706_000
+
+    clamp(2700 - (above as i64) * 100 / 1721, i16)
+}
+
+answer(change station: Station::Station, ticket: WebServer::Ticket, hundredths: i16) = none {
+    seconds = wrap(Bare::time_now() / 1_000_000_000, u32)
+    var page: Bounded<u8, 1024> = Bounded()
+    is_reading = station.question.method == Get or station.question.method == Head
+
+    status: HTTP::Status = when (station.question.path == "/", is_reading) {
+        (true, true) -> Fine
+        (true, false) -> OnlyGet
+        (false, _) -> NotFound
+    }
+
+    when status {
+        Fine -> Page::write(page, hundredths, seconds)
+        _ -> Page::write_nothing(page)
+    }
+
+    _ = WebServer::answer(station.web, ticket, status, "text/html", page)
+}
+
+@doc """
+A web page over a network cable. A W5500 is joined to pins 21 to 26 of the Pico 2.
+"""
+reactor Main {
+    owns bus: SPI = cable_bus
+    owns select: Pin = select_pin
+    owns reset: Pin = reset_pin
+    owns converter: ADC = adc
+    owns station: Station::Station = station_memory
+    var card: W5500::Card = W5500::make_card(own_card)
+    var hundredths: i16 = 0
+
+    on start {
+        SPI::start(bus)
+        bus.control.slowdown = 2
+        converter = ADC::start(converter)
+        hundredths = measure(converter)
+        Station::open(station, bits(hundredths as i32, u32))
+        GPIO::high(reset)
+    }
+
+    on every 1ms {
+        now = wrap(Bare::time_now() / 1_000_000, u32)
+
+        when W5500::update(card, bus, select, now) {
+            NoNews -> none
+            Joined -> {
+                Log::info("the cable is in")
+                Station::begin(station, own_card)
+            }
+            Left -> Log::info("the cable is out")
+            Silent -> Log::info("no W5500 answers")
+        }
+
+        for _ in 1..4 {
+            when station.leaving.is_due {
+                true -> send_frame(station, card, bus, select, now)
+                false -> none
+            }
+
+            when station.leaving.is_due {
+                true -> ret
+                false -> take_turn(station, card, bus, select, now)
+            }
+        }
+
+        when WebServer::take_question(station.web, station.question) {
+            Some(ticket) -> answer(station, ticket, hundredths)
+            Nothing -> none
+        }
+    }
+
+    on every 1s {
+        hundredths = measure(converter)
+    }
+}
+
+send_frame(
+    change station: Station::Station,
+    change card: W5500::Card,
+    change bus: SPI,
+    change select: Pin,
+    now: u32,
+) = none {
+    front = station.leaving.front
+
+    station.leaving.is_due = not W5500::send(card, bus, select, front, station.leaving.packet, now)
+}
+
+@function """
+Reads the next frame, or finds the next one to send when none has come.
+"""
+take_turn(
+    change station: Station::Station,
+    change card: W5500::Card,
+    change bus: SPI,
+    change select: Pin,
+    now: u32,
+) = none {
+    var front: Ethernet::Front = map(0..13, (_) -> 0)
+    var packet: Bounded<u8, 1500> = Bounded()
+
+    when W5500::receive(card, bus, select, front, packet) {
+        true -> Station::hear(station, front, packet, now)
+        false -> when W5500::is_open(card) {
+            true -> Station::update(station, now)
+            false -> none
+        }
+    }
+}

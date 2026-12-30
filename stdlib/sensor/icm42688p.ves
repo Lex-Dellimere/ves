@@ -1,0 +1,207 @@
+@module """
+The ICM-42688-P, a sensor for flight that measures turns and pushes 1000 times a second over SPI.
+"""
+module Sensor::ICM42688P {
+    use Flight::Motion
+    use Sensor::ICM42688P::Reading
+    use Sensor::Placing
+    use Time
+
+    type Stage: choice -> u8 {
+        Asleep
+        Restarting
+        Waking
+        Measuring
+    }
+
+    @type """
+    since is the moment in which the stage began, or in which the sensor was last asked who it is.
+    warmth is that of the last measurement since then.
+    """
+    type Sensor: record {
+        placing: Placing::Placing
+        stage: Stage
+        since: Time::Moment
+        warmth: Maybe<Reading::Warmth>
+    } $ {
+        public
+    }
+
+    reads: u8 = 0x80
+
+    restart: u8 = 0x11
+
+    @doc """
+    The warmth of the chip stands before the pushes and the turns.
+    """
+    first_measurement: u8 = 0x1D
+
+    power: u8 = 0x4E
+
+    @doc """
+    Both sensors measure with little noise.
+    """
+    all_on: u8 = 0x0F
+
+    turn_range: u8 = 0x4F
+
+    push_range: u8 = 0x50
+
+    @doc """
+    The widest range, 2000 degrees a second and 16 g, 1000 times a second.
+    """
+    widest_at_1000_hertz: u8 = 0x06
+
+    identity: u8 = 0x75
+
+    own_identity: u8 = 0x47
+
+    @doc """
+    The datasheet asks for 1 ms after a restart, and 45 ms until the turning axes are steady.
+    """
+    restart_time: Time::Span = 3
+
+    waking_time: Time::Span = 60
+
+    @doc """
+    How often a sensor that measures has to say again who it is, and that it is still on.
+    """
+    asking_time: Time::Span = 100
+
+    @function """
+    placing says how the chip sits in the machine, such as Placing::flat.
+    """
+    make_sensor(placing: Placing::Placing) = Sensor ? Placing::is_possible(placing) {
+        Sensor { placing = placing, stage = Asleep, since = 0, warmth = Nothing }
+    } $ {
+        public
+    }
+
+    @function """
+    Call it once a millisecond. It wakes the sensor first, and again after a loss of power, and
+    gives Nothing until the sensor measures. The bus may run at up to 24 MHz.
+    """
+    read(
+        change sensor: Sensor,
+        change bus: SPI,
+        change select: Pin,
+        now: Time::Moment,
+    ) = Maybe<Motion::Motion> {
+        when sensor.stage {
+            Asleep -> {
+                write_register(bus, select, restart, 1)
+                go_to(sensor, Restarting, now)
+
+                Nothing
+            }
+            Restarting -> {
+                when Time::is_over(sensor.since, now, restart_time) {
+                    true -> go_to(sensor, set_up(bus, select), now)
+                    false -> none
+                }
+
+                Nothing
+            }
+            Waking -> {
+                when Time::is_over(sensor.since, now, waking_time) {
+                    true -> go_to(sensor, Measuring, now)
+                    false -> none
+                }
+
+                Nothing
+            }
+            Measuring -> measure(sensor, bus, select, now)
+        }
+    } $ {
+        public
+    }
+
+    go_to(change sensor: Sensor, stage: Stage, now: Time::Moment) = none {
+        sensor.stage = stage
+        sensor.since = now
+    }
+
+    @function """
+    Sets the ranges and turns the sensor on. One that doesn't answer sleeps on.
+    """
+    set_up(change bus: SPI, change select: Pin) = Stage {
+        when read_register(bus, select, identity) {
+            ^own_identity -> none
+            _ -> ret Asleep
+        }
+
+        write_register(bus, select, turn_range, widest_at_1000_hertz)
+        write_register(bus, select, push_range, widest_at_1000_hertz)
+        write_register(bus, select, power, all_on)
+
+        Waking
+    }
+
+    measure(
+        change sensor: Sensor,
+        change bus: SPI,
+        change select: Pin,
+        now: Time::Moment,
+    ) = Maybe<Motion::Motion> {
+        when Time::is_over(sensor.since, now, asking_time) {
+            true -> {
+                go_to(sensor, find_stage(bus, select), now)
+                sensor.warmth = Nothing
+
+                when sensor.stage {
+                    Measuring -> none
+                    _ -> ret Nothing
+                }
+            }
+            false -> none
+        }
+
+        bytes = read_measurement(bus, select)
+        warmth = Reading::find_warmth(bytes)
+
+        when Reading::is_dead(bytes) or not Reading::is_in_place(warmth, sensor.warmth) {
+            true -> ret Nothing
+            false -> sensor.warmth = Some(warmth)
+        }
+
+        Some(Reading::turn_to_machine(sensor.placing, bytes))
+    }
+
+    find_stage(change bus: SPI, change select: Pin) = Stage {
+        is_there = read_register(bus, select, identity) == own_identity
+        is_on = read_register(bus, select, power) == all_on
+
+        when is_there and is_on {
+            true -> Measuring
+            false -> Asleep
+        }
+    }
+
+    write_register(change bus: SPI, change select: Pin, place: u8, value: u8) = none {
+        GPIO::low(select)
+        _ = SPI::transfer(bus, place)
+        _ = SPI::transfer(bus, value)
+        GPIO::high(select)
+    }
+
+    @function """
+    Gives 255 when the bus does not get on, which no register that this module reads can hold.
+    """
+    read_register(change bus: SPI, change select: Pin, place: u8) = u8 {
+        GPIO::low(select)
+        _ = SPI::transfer(bus, place | reads)
+        value = wrap(SPI::transfer(bus, 0), u8)
+        GPIO::high(select)
+
+        value
+    }
+
+    read_measurement(change bus: SPI, change select: Pin) = Reading::Bytes {
+        GPIO::low(select)
+        _ = SPI::transfer(bus, first_measurement | reads)
+        bytes: Reading::Bytes = map(0..13, (_) -> wrap(SPI::transfer(bus, 0), u8))
+        GPIO::high(select)
+
+        bytes
+    }
+}

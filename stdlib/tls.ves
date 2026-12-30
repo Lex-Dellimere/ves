@@ -1,0 +1,334 @@
+@module """
+A client for TLS 1.3 (RFC 8446) over any stream. It knows the server by a public key or a secret.
+"""
+module TLS {
+    use Crypto::HKDF
+    use Crypto::SHA256
+    use Crypto::Secrets
+    use Crypto::X25519
+    use TLS::Buffer
+    use TLS::Hello
+    use TLS::Message
+    use TLS::Receiving
+    use TLS::Schedule
+    use TLS::Sending
+    use TLS::Signature
+    use TLS::Traffic
+
+    @type """
+    Which message of the server comes next.
+    """
+    type Stage: choice -> u8 {
+        Greeting
+        Choosing
+        Naming
+        Proving
+        Ending
+        Open
+        Over
+    } $ {
+        public
+    }
+
+    @type """
+    How the server proves who it is. The client reads no certificate, so it checks no chain, no name
+    and no date. The shared secret itself goes to open_by_secret only.
+    """
+    type Proof: choice -> u8 {
+        ByKey: Signature::Key
+        BySecret
+    } $ {
+        public
+    }
+
+    @type """
+    What the client has to send by itself, in this order. asks_for_keys goes with the new keys and
+    wants some of the server too. alert is a number of RFC 8446, 6.
+    """
+    type Debt: record {
+        has_certificate: bool
+        has_finish: bool
+        has_new_keys: bool
+        asks_for_keys: bool
+        has_alert: bool
+        alert: u8
+    } $ {
+        public
+    }
+
+    @type """
+    Why a stream ended early. NotProven: this is not the server that you want. Refused: refusal is
+    the number of the cause, and before Opened anybody on the way may have sent it.
+    """
+    type Trouble: choice -> u8 {
+        NoTrouble
+        NoAgreement
+        NotProven
+        Damaged
+        TooLong
+        Unexpected
+        Refused
+    } $ {
+        public
+    }
+
+    @type """
+    Opened: messages may go out. Arrived: buffer.body holds a message, which the next byte clears.
+    Ended: the server sends nothing more. Broken: trouble says why, and the stream has to end.
+    """
+    type News: choice -> u8 {
+        NoNews
+        Opened
+        Arrived
+        Ended
+        Broken
+    } $ {
+        public
+    }
+
+    @type """
+    root is the newest secret that both ends have, and most the longest message for one record.
+    has_protocol says that the server agreed to the protocol of the wish. Many servers name none.
+    """
+    type Client: record {
+        stage: Stage
+        proof: Proof
+        own_key: X25519::PrivateKey
+        root: HKDF::Root
+        sender: Traffic::Traffic
+        taker: Traffic::Traffic
+        transcript: SHA256::Hasher
+        message: Message::Message
+        digest: SHA256::Digest
+        own_proof: SHA256::Digest
+        debt: Debt
+        trouble: Trouble
+        refusal: u8
+        most: usize
+        protocol: Bounded<u8, 32>
+        has_protocol: bool
+        has_asked: bool
+        has_keys: bool
+        has_ended: bool
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @doc """
+    Nothing left to send for the handshake.
+    """
+    no_debt: Debt = Debt {
+        has_certificate = false,
+        has_finish = false,
+        has_new_keys = false,
+        asks_for_keys = false,
+        has_alert = false,
+        alert = 0,
+    } $ {
+        public
+    }
+
+    @doc """
+    How many bytes a record has more than its message.
+    """
+    overhead: usize = 22 $ {
+        public
+    }
+
+    @function """
+    Begins with a server that has this public key, and writes the first record into a line. seeds
+    are 64 new random bytes, whose first half nobody else may see. A wish for a secret gives false.
+    """
+    open_by_key(
+        change client: Client,
+        take seeds: Secrets::Held<u8, 64>,
+        wish: Hello::Wish,
+        key: Signature::Key,
+        change line: Bounded<u8, room>,
+    ) = bool ? room >= 600 {
+        var nobody: secret [u8; 32] = map(0..31, (_) -> 0)
+
+        when length(wish.secret_name) {
+            0 -> begin(client, seeds, wish, ByKey(key), nobody, line)
+            _ -> false
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Begins with a server that has the same secret, which wish.secret_name names. Fewer than 16 bytes
+    give false, and so do bytes that are all the same, as in memory where nobody has put any.
+    """
+    open_by_secret(
+        change client: Client,
+        take seeds: Secrets::Held<u8, 64>,
+        wish: Hello::Wish,
+        shared: secret [u8; ..64],
+        change line: Bounded<u8, room>,
+    ) = bool ? room >= 600 {
+        when length(wish.secret_name) > 0 and length(shared) >= 16 {
+            true -> none
+            false -> ret false
+        }
+
+        difference = for byte in shared, reduce found: secret u8 = 0 {
+            found | (byte ^ shared[0])
+        }
+
+        when declassify(difference == 0) {
+            true -> false
+            false -> begin(client, seeds, wish, BySecret, shared, line)
+        }
+    } $ {
+        public
+    }
+
+    begin(
+        change client: Client,
+        take seeds: Secrets::Held<u8, 64>,
+        wish: Hello::Wish,
+        proof: Proof,
+        shared: secret [u8; ..64],
+        change line: Bounded<u8, room>,
+    ) = bool {
+        own_key = X25519::make_key(seeds.items[0..31])
+        share = X25519::derive_public_key(own_key)
+        mark: [u8; 32] = map(0..31, (index) -> declassify(seeds.items[index + 32]))
+
+        when Hello::write(line, wish, mark, share) {
+            true -> none
+            false -> ret false
+        }
+
+        root = Schedule::begin(shared)
+
+        when proof {
+            BySecret -> Hello::prove(line, root)
+            ByKey(_) -> none
+        }
+
+        forget(client)
+        client = make_client(proof, Greeting, own_key, root)
+        client.protocol = wish.protocol
+
+        each(5..(length(line) - 1), (place) -> SHA256::add(client.transcript, [line[place]]))
+
+        true
+    }
+
+    make_client(
+        proof: Proof,
+        stage: Stage,
+        take own_key: X25519::PrivateKey,
+        take root: HKDF::Root,
+    ) = Client {
+        Client {
+            stage = stage,
+            proof = proof,
+            own_key = own_key,
+            root = root,
+            sender = Traffic::make_none(),
+            taker = Traffic::make_none(),
+            transcript = SHA256::start(),
+            message = Message::nothing_yet,
+            digest = Schedule::empty,
+            own_proof = Schedule::empty,
+            debt = no_debt,
+            trouble = NoTrouble,
+            refusal = 0,
+            most = 16_384,
+            protocol = Bounded(),
+            has_protocol = false,
+            has_asked = false,
+            has_keys = false,
+            has_ended = false,
+        }
+    }
+
+    @function """
+    A client without a server, which a program holds until it opens one.
+    """
+    make_closed() = Client {
+        make_client(BySecret, Over, make_no_key(), make_no_root())
+    } $ {
+        public
+    }
+
+    make_no_key() = X25519::PrivateKey {
+        X25519::make_key(map(0..31, (_) -> 0))
+    } $ {
+        public
+    }
+
+    @function """
+    A root that stands where no secret is yet.
+    """
+    make_no_root() = HKDF::Root {
+        HKDF::make_root(map(0..31, (_) -> 0))
+    } $ {
+        public
+    }
+
+    @function """
+    Erases all secrets of a stream that is over.
+    """
+    forget(take client: Client) = none {
+        X25519::forget(client.own_key)
+        HKDF::forget(client.root)
+        Traffic::forget(client.sender)
+        Traffic::forget(client.taker)
+
+        SHA256::forget(client.transcript)
+    } $ {
+        public
+    }
+
+    @function """
+    Reads the next byte of the stream.
+    """
+    receive(change client: Client, change buffer: Buffer::Buffer<room>, byte: untrusted u8) = News {
+        Receiving::take_byte(client, buffer, validate(byte))
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a record that the client owes to a line with 80 free bytes, and says whether there was one.
+    Call it after each news until it gives false. With the last record it erases the last keys.
+    """
+    transmit(change client: Client, change line: Bounded<u8, room>) = bool ? room >= 80 {
+        Sending::pay_debt(client, line)
+    } $ {
+        public
+    }
+
+    @function """
+    Adds a message to a line as one record, which has 22 bytes more. Gives false before the stream
+    is open, while transmit has something, and without room.
+    """
+    send(change client: Client, message: [u8; ..16_384], change line: Bounded<u8, room>) = bool {
+        Sending::send(client, message, line)
+    } $ {
+        public
+    }
+
+    @function """
+    Says that this end sends nothing more. transmit gives the record for that. A stream that ends
+    without one from the server may have been cut by somebody else.
+    """
+    end(change client: Client) = none {
+        when client.stage == Open and not client.has_ended {
+            true -> {
+                client.debt.has_alert = true
+                client.debt.alert = 0
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+}

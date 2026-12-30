@@ -1,0 +1,533 @@
+module ConstantTime::X86Effects {
+    use ConstantTime::Effects
+    use Figures::Counting::Steps
+    use Work
+
+    type Code: record {
+        place: u32
+        opcode: u32
+        rex: u8
+        is_half: bool
+        repeats: bool
+    }
+
+    type Named: record {
+        middle: u32
+        register: u32
+        address: u64
+        base: u32
+        distance: u32
+        is_memory: bool
+        is_exact: bool
+    }
+
+    bit(register: u32) = u64 -> Effects::bit(register) | Effects::bit(register +% 48)
+
+    low_byte(register: u32) = u64 -> Effects::bit(register)
+
+    vector(register: u32) = u64 -> Effects::bit(33 +% (register & 7))
+
+    code_at(work: Work::Tables, start: u32) = Code {
+        var code: Code = Code {
+            place = start,
+            opcode = 0,
+            rex = 0,
+            is_half = false,
+            repeats = false,
+        }
+
+        for _ in 1..8 {
+            held = Steps::byte_at(work, code.place)
+            code.place = code.place +% 1
+
+            when held {
+                0x66 -> code.is_half = true
+                0xF0 -> none
+                0xF2..0xF3 -> code.repeats = true
+                0x40..0x4F -> code.rex = held
+                0x0F -> {
+                    second: u32 = Steps::byte_at(work, code.place)
+                    code.opcode = 0x100 | second
+                    code.place = code.place +% 1
+
+                    ret code
+                }
+                _ -> {
+                    code.opcode = held
+
+                    ret code
+                }
+            }
+        }
+
+        code
+    }
+
+    high(code: Code, mask: u8) = u32 {
+        when code.rex & mask {
+            0 -> 0
+            _ -> 8
+        }
+    }
+
+    named_at(work: Work::Tables, code: Code) = Named {
+        fields: u32 = Steps::byte_at(work, code.place)
+        mode = fields >> 6
+        low = fields & 7
+        middle = ((fields >> 3) & 7) | high(code, 4)
+
+        when mode {
+            3 -> ret Named {
+                middle = middle,
+                register = low | high(code, 1),
+                address = 0,
+                base = 0,
+                distance = 0,
+                is_memory = false,
+                is_exact = false,
+            }
+            _ -> none
+        }
+
+        has_index = low == 4
+
+        more: u32 = when has_index {
+            true -> Steps::byte_at(work, code.place +% 1)
+            false -> low
+        }
+
+        index = ((more >> 3) & 7) | high(code, 2)
+        base = (more & 7) | high(code, 1)
+        has_base = (more & 7) != 5 or mode != 0
+
+        indexed: u64 = when has_index and index != 4 {
+            true -> bit(index)
+            false -> 0
+        }
+
+        based: u64 = when has_base {
+            true -> bit(base)
+            false -> 0
+        }
+
+        size: u32 = when has_index {
+            true -> 2
+            false -> 1
+        }
+
+        Named {
+            middle = middle,
+            register = 0,
+            address = indexed | based,
+            base = base,
+            distance = when mode {
+                1 -> Steps::signed_byte(work, code.place +% size)
+                2 -> Steps::word_at(work, code.place +% size)
+                _ -> 0
+            },
+            is_memory = true,
+            is_exact = has_base and indexed == 0,
+        }
+    }
+
+    width_of(code: Code, is_byte: bool) = u32 {
+        when is_byte {
+            true -> ret 1
+            false -> none
+        }
+
+        when ((code.rex & 8) != 0, code.is_half) {
+            (true, _) -> 8
+            (false, true) -> 2
+            (false, false) -> 4
+        }
+    }
+
+    reads_place(named: Named, reads: u64, writes: u64, width: u32) = Effects::Effect {
+        var effect: Effects::Effect = Effects::moves(reads, writes)
+
+        when named.is_memory {
+            true -> take_place(effect, named, Loads, width)
+            false -> effect.reads = reads | bit(named.register)
+        }
+
+        effect
+    }
+
+    take_place(
+        change effect: Effects::Effect,
+        named: Named,
+        access: Effects::Access,
+        width: u32,
+    ) = none {
+        effect.address = named.address
+        effect.access = access
+        effect.base = wrap(named.base, u8)
+        effect.distance = named.distance
+        effect.is_exact = named.is_exact
+        effect.width = width
+    }
+
+    writes_place(named: Named, reads: u64, width: u32) = Effects::Effect {
+        var effect: Effects::Effect = Effects::moves(reads, 0)
+
+        when named.is_memory {
+            true -> take_place(effect, named, Stores, width)
+            false -> effect.writes = bit(named.register)
+        }
+
+        effect
+    }
+
+    changes_place(named: Named, reads: u64, width: u32) = Effects::Effect {
+        var effect: Effects::Effect = Effects::moves(reads, Effects::flags)
+
+        when named.is_memory {
+            true -> take_place(effect, named, Both, width)
+            false -> {
+                effect.reads = reads | bit(named.register)
+                effect.writes = bit(named.register) | Effects::flags
+            }
+        }
+
+        effect
+    }
+
+    read(work: Work::Tables, at: u32) = Effects::Effect {
+        code = code_at(work, at)
+        named = named_at(work, code)
+        low = (code.opcode & 7) | high(code, 1)
+
+        when code.opcode {
+            0..0x3F -> arithmetic(code, named)
+            0x50..0x57 -> {
+                Effects::reaches_list(false, wrap(low_byte(low), u32), 4, 0 -% 8, 8)
+            }
+            0x58..0x5F -> Effects::reaches_list(true, wrap(low_byte(low), u32), 4, 0, 8)
+            0x63 -> reads_place(named, 0, bit(named.middle), 4)
+            0x69 -> times(reads_place(named, 0, bit(named.middle), width_of(code, false)))
+            0x6B -> times(reads_place(named, 0, bit(named.middle), width_of(code, false)))
+            0x70..0x7F -> Effects::tests(Effects::flags)
+            0x80..0x83 -> with_number(code, named)
+            0x84..0x85 -> {
+                reads_place(named, bit(named.middle), Effects::flags, width_of(code, false))
+            }
+            0x88 -> writes_place(named, bit(named.middle), 1)
+            0x89 -> writes_place(named, bit(named.middle), width_of(code, false))
+            0x8A -> reads_place(named, bit(named.middle), bit(named.middle), 1)
+            0x8B -> reads_place(named, 0, bit(named.middle), width_of(code, false))
+            0x8D -> Effects::moves(named.address, bit(named.middle))
+            0x90 -> Effects::nothing
+            0x98 -> Effects::moves(bit(0), bit(0))
+            0x99 -> Effects::moves(bit(0), bit(2))
+            0xA4..0xA5 -> repeated(code, bit(1) | bit(6) | bit(7))
+            0xAA..0xAB -> repeated(code, bit(1) | bit(7))
+            0xA8..0xA9 -> Effects::moves(bit(0), Effects::flags)
+            0xB0..0xBF -> Effects::gives_fixed(bit(low))
+            0xC0..0xC1 -> changes_place(named, 0, width_of(code, code.opcode == 0xC0))
+            0xC3 -> Effects::nothing
+            0xC6 -> writes_place(named, 0, 1)
+            0xC7 -> writes_place(named, 0, width_of(code, false))
+            0xCC -> Effects::nothing
+            0xD0..0xD1 -> changes_place(named, 0, width_of(code, code.opcode == 0xD0))
+            0xD2..0xD3 -> changes_place(named, bit(1), width_of(code, false))
+            0xE8..0xE9 -> Effects::nothing
+            0xEB -> Effects::nothing
+            0xEC -> by_number(2, 0, low_byte(0))
+            0xED -> reads_port(code)
+            0xEE..0xEF -> by_number(2, 0, 0)
+            0xF4 -> Effects::nothing
+            0xF6..0xF7 -> one_place(code, named)
+            0xFA..0xFB -> Effects::nothing
+            0xFE..0xFF -> count(code, named)
+            0x101..0x1FF -> second_kind(code, named)
+            _ -> Effects::unread()
+        }
+    } $ {
+        public
+    }
+
+    by_number(register: u32, reads: u64, writes: u64) = Effects::Effect {
+        var effect: Effects::Effect = Effects::moves(reads, writes)
+        effect.address = bit(register)
+
+        effect
+    }
+
+    reads_port(code: Code) = Effects::Effect {
+        kept = when code.is_half {
+            true -> bit(0)
+            false -> 0
+        }
+
+        by_number(2, kept, bit(0))
+    }
+
+    times(effect: Effects::Effect) = Effects::Effect {
+        var made: Effects::Effect = effect
+        made.writes = effect.writes | Effects::flags
+
+        made
+    }
+
+    repeated(code: Code, address: u64) = Effects::Effect {
+        var effect: Effects::Effect = Effects::nothing
+        effect.address = address
+
+        effect.access = when code.opcode {
+            0xAA..0xAB -> Stores
+            _ -> Both
+        }
+
+        effect.reads = when code.opcode {
+            0xAA..0xAB -> bit(0)
+            _ -> 0
+        }
+
+        effect
+    }
+
+    arithmetic(code: Code, named: Named) = Effects::Effect {
+        action = code.opcode >> 3
+        form = code.opcode & 7
+        width = width_of(code, (form & 1) == 0)
+
+        carry: u64 = when action {
+            2..3 -> Effects::flags
+            _ -> 0
+        }
+
+        is_same = not named.is_memory and named.register == named.middle
+        cancels = is_same and (action == 6 or action == 5)
+
+        when (form, action, cancels) {
+            (0..3, _, true) -> Effects::gives_fixed(bit(named.middle) | Effects::flags)
+            (0..3, 7, false) -> reads_place(named, bit(named.middle), Effects::flags, width)
+            (0..1, 0..6, false) -> changes_place(named, bit(named.middle) | carry, width)
+            (2..3, 0..6, false) -> {
+                both = bit(named.middle)
+                reads_place(named, both | carry, both | Effects::flags, width)
+            }
+            (4..7, 7, _) -> Effects::moves(bit(0), Effects::flags)
+            _ -> Effects::moves(bit(0) | carry, bit(0) | Effects::flags)
+        }
+    }
+
+    with_number(code: Code, named: Named) = Effects::Effect {
+        action = named.middle & 7
+        width = width_of(code, code.opcode == 0x80)
+
+        when action {
+            7 -> reads_place(named, 0, Effects::flags, width)
+            2..3 -> changes_place(named, Effects::flags, width)
+            _ -> changes_place(named, 0, width)
+        }
+    }
+
+    one_place(code: Code, named: Named) = Effects::Effect {
+        width = width_of(code, code.opcode == 0xF6)
+        wide_result = bit(0) | bit(2) | Effects::flags
+
+        when named.middle & 7 {
+            0..1 -> reads_place(named, 0, Effects::flags, width)
+            2..3 -> changes_place(named, 0, width)
+            4..5 -> {
+                var effect: Effects::Effect = reads_place(named, bit(0), wide_result, width)
+                effect.cost = MultipliesLong
+                effect
+            }
+            _ -> {
+                var effect: Effects::Effect = reads_place(
+                    named,
+                    bit(0) | bit(2),
+                    wide_result,
+                    width,
+                )
+
+                effect.cost = Divides
+                effect
+            }
+        }
+    }
+
+    count(code: Code, named: Named) = Effects::Effect {
+        when named.middle & 7 {
+            0..1 -> changes_place(named, 0, width_of(code, code.opcode == 0xFE))
+            2..5 -> {
+                var effect: Effects::Effect = Effects::nothing
+
+                effect.address = (named.address |
+                    (when named.is_memory {
+                        true -> 0
+                        false -> bit(named.register)
+                    }))
+
+                effect
+            }
+            _ -> Effects::unread()
+        }
+    }
+
+    second_kind(code: Code, named: Named) = Effects::Effect {
+        to = bit(named.middle)
+        both = vector(named.register) | vector(named.middle)
+        width = width_of(code, false)
+
+        when code.opcode & 0xFF {
+            0x05 -> Effects::gives_fixed(bit(0) | bit(1) | bit(11))
+            0x0B -> Effects::nothing
+            0x10 -> vector_load(named)
+            0x11 -> vector_store(named)
+            0x1F -> Effects::nothing
+            0x20 -> Effects::moves(0, bit(named.register))
+            0x22 -> Effects::nothing
+            0x28 -> vector_load(named)
+            0x29 -> vector_store(named)
+            0x30 -> by_number(1, 0, 0)
+            0x31 -> Effects::moves(0, bit(0) | bit(2))
+            0x32 -> by_number(1, 0, bit(0) | bit(2))
+            0x40..0x4F -> reads_place(named, to | Effects::flags, to, width)
+            0x57 -> when not named.is_memory and named.register == named.middle {
+                true -> Effects::gives_fixed(vector(named.middle))
+                false -> floats(named)
+            }
+            0x80..0x8F -> Effects::tests(Effects::flags)
+            0x90..0x9F -> set_byte(named)
+            0xA2 -> Effects::gives_fixed(bit(0) | bit(1) | bit(2) | bit(3))
+            0xA3 -> reads_place(named, to, Effects::flags, width)
+            0xA4 -> changes_place(named, to, width)
+            0xAC -> changes_place(named, to, width)
+            0xA5 -> changes_place(named, to | bit(1), width)
+            0xAD -> changes_place(named, to | bit(1), width)
+            0xAB -> changes_place(named, to, width)
+            0xAF -> times(reads_place(named, to, to, width))
+            0xB0..0xB1 -> changes_place(named, to | bit(0), width)
+            0xB6 -> widens_byte(named, to)
+            0xB7 -> reads_place(named, 0, to, 2)
+            0xBE -> widens_byte(named, to)
+            0xBF -> reads_place(named, 0, to, 2)
+            0xB8 -> reads_place(named, 0, to | Effects::flags, width)
+            0xBC..0xBD -> reads_place(named, 0, to | Effects::flags, width)
+            0xC0..0xC1 -> {
+                var effect: Effects::Effect = changes_place(named, to, width)
+                effect.writes = effect.writes | to
+                effect
+            }
+            0xC8..0xCF -> {
+                register = bit((code.opcode & 7) | high(code, 1))
+                Effects::moves(register, register)
+            }
+            0x2A -> counts(named, bit(named.register), vector(named.middle))
+            0x2C..0x2D -> counts(named, vector(named.register), bit(named.middle))
+            0x2E..0x2F -> counts(named, both, Effects::flags)
+            0x51..0x53 -> counts(named, vector(named.register), vector(named.middle))
+            0x5A..0x5B -> counts(named, vector(named.register), vector(named.middle))
+            0x54..0x56 -> counts(named, both, vector(named.middle))
+            0x58..0x59 -> counts(named, both, vector(named.middle))
+            0x5C..0x5F -> counts(named, both, vector(named.middle))
+            0x6E -> vector_from_register(code, named)
+            0x7E -> register_from_vector(code, named)
+            0x60..0x6D -> floats(named)
+            0x6F..0x7D -> floats(named)
+            0x7F -> floats(named)
+            0xAE -> Effects::nothing
+            _ -> Effects::unread()
+        }
+    }
+
+    set_byte(named: Named) = Effects::Effect {
+        var effect: Effects::Effect = writes_place(named, Effects::flags, 1)
+
+        when named.is_memory {
+            true -> none
+            false -> effect.writes = low_byte(named.register)
+        }
+
+        effect
+    }
+
+    widens_byte(named: Named, to: u64) = Effects::Effect {
+        var effect: Effects::Effect = reads_place(named, 0, to, 1)
+
+        when named.is_memory {
+            true -> none
+            false -> effect.reads = low_byte(named.register)
+        }
+
+        effect
+    }
+
+    counts(named: Named, reads: u64, gives: u64) = Effects::Effect {
+        kept = when named.is_memory {
+            true -> reads & (vector(named.register) ^ 0xFFFF_FFFF_FFFF_FFFF)
+            false -> reads
+        }
+
+        var effect: Effects::Effect = Effects::works(CountsInFloats, kept, gives)
+        effect.address = named.address
+
+        effect
+    }
+
+    vector_from_register(code: Code, named: Named) = Effects::Effect {
+        var effect: Effects::Effect = Effects::moves(0, vector(named.middle))
+
+        when named.is_memory {
+            true -> take_place(effect, named, Loads, width_of(code, false) | 4)
+            false -> effect.reads = bit(named.register)
+        }
+
+        effect
+    }
+
+    register_from_vector(code: Code, named: Named) = Effects::Effect {
+        when code.repeats {
+            true -> ret vector_load(named)
+            false -> none
+        }
+
+        var effect: Effects::Effect = Effects::moves(vector(named.middle), 0)
+
+        when named.is_memory {
+            true -> take_place(effect, named, Stores, width_of(code, false) | 4)
+            false -> effect.writes = bit(named.register)
+        }
+
+        effect
+    }
+
+    vector_load(named: Named) = Effects::Effect {
+        var effect: Effects::Effect = Effects::moves(0, vector(named.middle))
+
+        when named.is_memory {
+            true -> take_place(effect, named, Loads, 16)
+            false -> effect.reads = vector(named.register)
+        }
+
+        effect
+    }
+
+    vector_store(named: Named) = Effects::Effect {
+        var effect: Effects::Effect = Effects::moves(vector(named.middle), 0)
+
+        when named.is_memory {
+            true -> take_place(effect, named, Stores, 16)
+            false -> effect.writes = vector(named.register)
+        }
+
+        effect
+    }
+
+    floats(named: Named) = Effects::Effect {
+        reads = when named.is_memory {
+            true -> 0
+            false -> bit(named.register) | vector(named.register)
+        }
+
+        gives = bit(named.middle) | bit(named.register) | vector(named.middle) | Effects::flags
+        var effect: Effects::Effect = Effects::works(CountsInFloats, reads, gives)
+        effect.address = named.address
+
+        effect
+    }
+}

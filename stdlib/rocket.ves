@@ -1,0 +1,463 @@
+@module """
+The computer of a hobby rocket: it knows the parts of a flight, finds the highest point, and
+releases a small parachute there and a large one low above the ground. It does not steer.
+"""
+module Rocket {
+    use Flight::Attitude
+    use Flight::Motion
+    use Rocket::Charges
+    use Rocket::Climb
+    use Rocket::Fall
+    use Rocket::Pressing
+    use Rocket::Pushing
+    use Rocket::Witnesses
+    use Sensor::Air
+    use Time
+
+    @type """
+    opening_height is where the large parachute opens, in metres above the pad, and falling_speed
+    how fast the rocket comes down under the small one, in metres a second, rather too fast than too
+    slow. No charge fires before
+    earliest, which is longer than the motor burns. At latest the clock says that the rocket is past
+    its highest point: the time that a simulation of your rocket gives, and two seconds more. Both
+    count from the launch.
+    """
+    type Settings: record {
+        opening_height: Climb::Height
+        falling_speed: f32 ? 1.0..100.0
+        earliest: Time::Span
+        latest: Time::Span
+    } $ {
+        public
+    }
+
+    @type """
+    How far a flight has come.
+    """
+    type Stage: choice -> u8 {
+        OnPad
+        Boosting
+        Coasting
+        FallingFast
+        FallingSlowly
+        Landed
+    } $ {
+        public
+    }
+
+    @type """
+    Why a rocket on the pad is not ready. With NoPush, NoAir or NoCharge it still does what it can
+    when somebody launches it, since one parachute is better than none.
+    """
+    type Reason: choice -> u8 {
+        SwitchedOff
+        NoPush
+        NoAir
+        NotStill
+        NotUpright
+        NoCharge
+    } $ {
+        public
+    }
+
+    @type """
+    The axes are those of a machine that stands on its fins, so down points out of its motor.
+    has_charges says that both charges let a small current through.
+    """
+    type Measured: record {
+        motion: Maybe<Motion::Motion>
+        air: Maybe<Air::Air>
+        has_charges: bool
+        is_on: bool
+    } $ {
+        public
+    }
+
+    @type """
+    is_confirmed says that a second sign has shown the launch. has_height is false until climb and
+    fall have begun at a measured height, and resting_height and resting_since watch for the
+    landing.
+    """
+    type Rocket: record {
+        settings: Settings
+        seconds: Attitude::Period
+        stage: Stage
+        reason: Maybe<Reason>
+        pushing: Pushing::Pushing
+        pressing: Pressing::Pressing
+        climb: Climb::Climb
+        fall: Fall::Fall
+        charges: Charges::Charges
+        launched_at: Time::Moment
+        greatest_height: Climb::Height
+        resting_height: Climb::Height
+        resting_since: Time::Moment
+        has_height: bool
+        is_confirmed: bool
+    } $ {
+        public
+    }
+
+    @type """
+    The time from one step to the next.
+    """
+    type Period: u64 ? 200us..5ms $ {
+        public
+    }
+
+    @doc """
+    A launch pushes with more than two g for long enough to reach 5 metres a second. A weaker one
+    needs the barometer to say that the rocket flies.
+    """
+    launch_gain: f32 = 20.0
+
+    launch_speed: f32 = 5.0
+
+    @doc """
+    In metres a second. Near the speed of sound the air presses on the hole of the barometer in
+    other ways.
+    """
+    quietest_speed: f32 = 200.0
+
+    @doc """
+    The cosine of 30 degrees.
+    """
+    upright: f32 = 0.8660254
+
+    @doc """
+    A rocket that rests again after so long without a second sign has never left the pad.
+    """
+    doubting_time: Time::Span = 3000
+
+    longest_doubt: Time::Span = 20_000
+
+    longest_boost: Time::Span = 15_000
+
+    landing_time: Time::Span = 10_000
+
+    longest_flight: Time::Span = 1_200_000
+
+    landing_room: f32 = 4.0
+
+    @function """
+    period is the time from one step to the next.
+    """
+    make_rocket(settings: Settings, period: Period) = Rocket {
+        Rocket {
+            settings = settings,
+            seconds = clamp((period as f32) / 1_000_000_000.0, Attitude::Period),
+            stage = OnPad,
+            reason = Some(NoPush),
+            pushing = Pushing::make_pushing(),
+            pressing = Pressing::make_pressing(Nothing),
+            climb = Climb::begin_climb(0.0),
+            fall = Fall::begin_fall(0.0),
+            charges = Charges::make_charges(),
+            launched_at = 0,
+            greatest_height = 0.0,
+            resting_height = 0.0,
+            resting_since = 0,
+            has_height = false,
+            is_confirmed = false,
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes what the sensors say, or Nothing from one that has nothing new, and gives the outputs for
+    the charges. Call it at the pace of make_rocket. now is in milliseconds.
+    """
+    step(change rocket: Rocket, measured: Measured, now: Time::Moment) = Charges::Outputs {
+        is_on_pad = rocket.stage == OnPad
+        Pushing::feel(rocket.pushing, measured.motion, is_on_pad, rocket.seconds, now)
+        take_air(rocket, measured.air, is_on_pad, now)
+        Climb::rise(rocket.climb, rocket.pushing.gain, rocket.seconds)
+        heed_switch(rocket, measured.is_on, now)
+
+        when rocket.stage {
+            OnPad -> wait_for_launch(rocket, measured, now)
+            Boosting -> watch_boost(rocket, now)
+            Coasting -> watch_highest_point(rocket, now)
+            FallingFast -> watch_height(rocket, now)
+            FallingSlowly -> watch_landing(rocket, now)
+            Landed -> none
+        }
+
+        rocket.greatest_height = max([rocket.greatest_height, rocket.climb.height])
+
+        Charges::update(rocket.charges, now)
+    } $ {
+        public
+    }
+
+    take_air(
+        change rocket: Rocket,
+        air: Maybe<Air::Air>,
+        is_on_pad: bool,
+        now: Time::Moment,
+    ) = none {
+        seconds = when Pressing::hear(rocket.pressing, air, is_on_pad, now) {
+            Some(seconds) if is_quiet(rocket, now) -> seconds
+            _ -> ret
+        }
+
+        height = rocket.pressing.height
+
+        when rocket.has_height {
+            true -> {
+                Climb::believe(rocket.climb, height, seconds)
+                Fall::add(rocket.fall, height)
+            }
+            false -> {
+                rocket.climb = Climb::begin_climb(height)
+                rocket.fall = Fall::begin_fall(height)
+                rocket.has_height = true
+            }
+        }
+    }
+
+    @function """
+    Whether the barometer can be right at this speed. At latest no rocket is so fast any more, and a
+    push sensor that says so lies.
+    """
+    is_quiet(rocket: Rocket, now: Time::Moment) = bool {
+        rocket.stage == OnPad or rocket.pushing.speed < quietest_speed or is_late(rocket, now)
+    }
+
+    is_late(rocket: Rocket, now: Time::Moment) = bool {
+        Time::is_over(rocket.launched_at, now, rocket.settings.latest)
+    }
+
+    @function """
+    Nobody stands beside a rocket that flies, and the motor can shake a contact open. So the switch
+    counts on the pad, after the landing, and in a flight that nothing has confirmed in time.
+    """
+    heed_switch(change rocket: Rocket, is_on: bool, now: Time::Moment) = none {
+        is_young = not Time::is_over(rocket.launched_at, now, doubting_time)
+        is_flying = (rocket.is_confirmed or is_young) and rocket.stage != Landed
+
+        when is_on or is_flying or rocket.stage == OnPad {
+            true -> none
+            false -> return_to_pad(rocket)
+        }
+    }
+
+    return_to_pad(change rocket: Rocket) = none {
+        rocket.stage = OnPad
+        rocket.reason = Some(NotStill)
+        rocket.is_confirmed = false
+        rocket.pushing = Pushing::make_pushing()
+        rocket.pressing = Pressing::make_pressing(Nothing)
+        rocket.charges = Charges::make_charges()
+        forget_climb(rocket)
+    }
+
+    @function """
+    What a rocket did before it was ready is no climb.
+    """
+    forget_climb(change rocket: Rocket) = none {
+        rocket.climb = Climb::begin_climb(0.0)
+        rocket.has_height = false
+        Pushing::forget_speed(rocket.pushing)
+        rocket.greatest_height = 0.0
+    }
+
+    wait_for_launch(change rocket: Rocket, measured: Measured, now: Time::Moment) = none {
+        rocket.reason = find_reason(rocket, measured)
+
+        when may_leave(rocket.reason) {
+            true -> none
+            false -> {
+                forget_climb(rocket)
+
+                ret
+            }
+        }
+
+        when has_left(rocket) {
+            true -> {
+                rocket.stage = Boosting
+                rocket.launched_at = now
+                rocket.fall = Fall::begin_fall(rocket.fall.mean)
+            }
+            false -> none
+        }
+    }
+
+    @function """
+    A rocket that is carried, or whose switch is off, can't be launched.
+    """
+    may_leave(reason: Maybe<Reason>) = bool {
+        when reason {
+            Some(SwitchedOff) -> false
+            Some(NotStill) -> false
+            Some(NotUpright) -> false
+            _ -> true
+        }
+    }
+
+    @function """
+    While both sensors speak the barometer can't begin a flight alone.
+    """
+    has_left(rocket: Rocket) = bool {
+        is_high = Pressing::is_high(rocket.pressing)
+        is_pushed = rocket.pushing.gain > launch_gain or is_high
+
+        when Pushing::is_known(rocket.pushing) {
+            true -> is_pushed and rocket.pushing.speed > launch_speed
+            false -> is_high
+        }
+    }
+
+    @function """
+    A rocket that stood upright counts as upright while its motor pushes it off the pad.
+    """
+    find_reason(rocket: Rocket, measured: Measured) = Maybe<Reason> {
+        is_leaving = may_leave(rocket.reason) and rocket.pushing.gain > Pushing::leaving_gain
+        is_upright = Attitude::is_within(rocket.pushing.attitude, upright) or is_leaving
+
+        when (measured.is_on, rocket.pushing.hearing.is_heard) {
+            (false, _) -> ret Some(SwitchedOff)
+            (true, false) -> ret Some(NoPush)
+            (true, true) -> none
+        }
+
+        when (Pushing::is_known(rocket.pushing), is_upright) {
+            (false, _) -> ret Some(NotStill)
+            (true, false) -> ret Some(NotUpright)
+            (true, true) -> none
+        }
+
+        when (Pressing::is_heard(rocket.pressing), measured.has_charges) {
+            (false, _) -> Some(NoAir)
+            (true, false) -> Some(NoCharge)
+            (true, true) -> Nothing
+        }
+    }
+
+    watch_boost(change rocket: Rocket, now: Time::Moment) = none {
+        is_known = Pushing::is_known(rocket.pushing)
+        is_burnt_out = is_known and rocket.pushing.gain < -2.5
+        is_long = Time::is_over(rocket.launched_at, now, longest_boost)
+
+        when is_burnt_out or is_long or not is_known {
+            true -> rocket.stage = Coasting
+            false -> none
+        }
+
+        watch_launch(rocket, now)
+    }
+
+    @function """
+    Looks for the second sign that the rocket flies. A barometer in a bay without a hole never gives
+    one, so the push of a whole launch counts too. While the barometer is silent less is enough.
+    """
+    watch_launch(change rocket: Rocket, now: Time::Moment) = none {
+        is_felt = when Pressing::is_heard(rocket.pressing) {
+            true -> Pushing::is_thrown(rocket.pushing, now)
+            false -> Pushing::is_weightless(rocket.pushing, now)
+        }
+
+        when Pressing::is_high(rocket.pressing) or is_felt {
+            true -> rocket.is_confirmed = true
+            false -> none
+        }
+
+        is_resting = Pushing::is_calm(rocket.pushing, now) or not Pushing::is_known(rocket.pushing)
+        is_doubtful = is_resting and Time::is_over(rocket.launched_at, now, doubting_time)
+        is_wrong = is_doubtful or Time::is_over(rocket.launched_at, now, longest_doubt)
+
+        when is_wrong and not rocket.is_confirmed {
+            true -> return_to_pad(rocket)
+            false -> none
+        }
+    }
+
+    watch_highest_point(change rocket: Rocket, now: Time::Moment) = none {
+        when rocket.is_confirmed {
+            true -> none
+            false -> {
+                watch_launch(rocket, now)
+
+                ret
+            }
+        }
+
+        when Time::is_over(rocket.launched_at, now, rocket.settings.earliest) {
+            true -> none
+            false -> ret
+        }
+
+        words = Witnesses::Words {
+            is_flying = rocket.is_confirmed,
+            air = Pressing::is_heard(rocket.pressing) and Fall::is_falling(rocket.fall),
+            push = Pushing::is_known(rocket.pushing) and rocket.pushing.speed < 0.0,
+            clock = is_late(rocket, now),
+        }
+
+        when Witnesses::allow_first(words) {
+            Some(permission) -> {
+                Charges::fire_first(rocket.charges, permission)
+                rocket.stage = FallingFast
+            }
+            Nothing -> none
+        }
+    }
+
+    watch_height(change rocket: Rocket, now: Time::Moment) = none {
+        has_air = Pressing::is_heard(rocket.pressing) and rocket.has_height
+
+        descent = Witnesses::Descent {
+            since_first = Charges::count_since_first(rocket.charges, now),
+            longest_fall = find_longest_fall(rocket),
+            height = when has_air {
+                true -> Some(rocket.fall.mean)
+                false -> Nothing
+            },
+            opening_height = rocket.settings.opening_height,
+        }
+
+        when Witnesses::allow_second(descent) {
+            Some(permission) -> {
+                Charges::fire_second(rocket.charges, permission)
+                rocket.stage = FallingSlowly
+                rocket.resting_height = rocket.fall.mean
+                rocket.resting_since = now
+            }
+            Nothing -> none
+        }
+    }
+
+    @function """
+    How long the rocket needs from its highest point to half of opening_height. A barometer that
+    has not said anything low by then lies.
+    """
+    find_longest_fall(rocket: Rocket) = Time::Span {
+        way: f32 = max([rocket.fall.highest - rocket.settings.opening_height * 0.5, 0.0])
+
+        clamp(way / rocket.settings.falling_speed * 1000.0, Time::Span)
+    }
+
+    @function """
+    A rocket whose height stays the same for 10 seconds has landed.
+    """
+    watch_landing(change rocket: Rocket, now: Time::Moment) = none {
+        way: f32 = rocket.fall.mean - rocket.resting_height
+
+        when way > landing_room or way < 0.0 - landing_room {
+            true -> {
+                rocket.resting_height = rocket.fall.mean
+                rocket.resting_since = now
+            }
+            false -> none
+        }
+
+        is_resting = Time::is_over(rocket.resting_since, now, landing_time)
+
+        when is_resting or Time::is_over(rocket.launched_at, now, longest_flight) {
+            true -> rocket.stage = Landed
+            false -> none
+        }
+    }
+}

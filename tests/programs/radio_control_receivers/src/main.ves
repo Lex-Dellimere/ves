@@ -1,0 +1,257 @@
+use Claims
+use Dice
+use Radio
+use RadioControl
+use RadioControl::CRSF
+use RadioControl::SBUS
+
+@type """
+What a run of bytes has brought: how many frames, how many damaged ones, and the last sticks.
+"""
+type Heard: record {
+    frames: u32
+    damaged: u32
+    channels: RadioControl::Channels
+}
+
+listen(change reader: CRSF::Reader, bytes: [u8; ..64], now: u32) = Heard {
+    var heard: Heard = Heard { frames = 0, damaged = 0, channels = map(0..15, (_) -> 0) }
+
+    for byte in bytes {
+        when CRSF::receive(reader, byte, now) {
+            Sticks(channels) -> {
+                heard.frames = heard.frames +% 1
+                heard.channels = channels
+            }
+            Damaged -> heard.damaged = heard.damaged +% 1
+            _ -> none
+        }
+    }
+
+    heard
+}
+
+@doc """
+A frame of the specification, whose kind the library passes over.
+"""
+published: [u8; 9] = [0xC8, 0x07, 0x32, 0xEE, 0x13, 0x13, 0x01, 0x66, 0x06]
+
+try_published(change out: Stdout) = none {
+    var reader: CRSF::Reader = CRSF::make_reader()
+    is_sound = listen(reader, published, 0).damaged == 0
+    var wrong: [u8; 9] = published
+    wrong[6] = 2
+    is_noticed = listen(reader, wrong, 10).damaged == 1
+    Claims::claim(out, "a frame of the specification has the right sum ", is_sound and is_noticed)
+}
+
+try_sticks(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 11 }
+    var reader: CRSF::Reader = CRSF::make_reader()
+
+    right = for turn in 1..2000, reduce right: u32 = 0 {
+        channels = Radio::choose_channels(dice)
+        heard = listen(reader, Radio::make_crsf_frame(0x16, Radio::pack(channels)), turn *% 4)
+
+        when heard.frames == 1 and heard.channels == channels {
+            true -> right +% 1
+            false -> right
+        }
+    }
+
+    Claims::claim(out, "2000 frames of CRSF bring their sticks ", right == 2000)
+}
+
+@function """
+Turns each bit of a frame in its turn. A whole frame follows 4 milliseconds later.
+"""
+try_flipped_bits(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 12 }
+    var reader: CRSF::Reader = CRSF::make_reader()
+    channels = Radio::choose_channels(dice)
+    good = Radio::make_crsf_frame(0x16, Radio::pack(channels))
+    var believed: u32 = 0
+    var recovered: u32 = 0
+
+    for bit in 0..207 {
+        var bad: Bounded<u8, 64> = good
+        place: usize = bit / 8
+
+        when place < length(bad) {
+            true -> bad[place] = bad[place] ^ (1 << (bit % 8))
+            false -> none
+        }
+
+        first = listen(reader, bad, bit * 8)
+        second = listen(reader, good, bit * 8 + 4)
+        believed = believed +% first.frames
+
+        recovered = when second.frames == 1 and second.channels == channels {
+            true -> recovered +% 1
+            false -> recovered
+        }
+    }
+
+    Claims::claim(out, "no frame with a wrong bit is believed ", believed == 0)
+    Claims::claim(out, "and the next one comes through ", recovered == 208)
+}
+
+try_cut_frames(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 13 }
+    var reader: CRSF::Reader = CRSF::make_reader()
+    channels = Radio::choose_channels(dice)
+    good = Radio::make_crsf_frame(0x16, Radio::pack(channels))
+
+    right = for count in 1..25, reduce right: u32 = 0 {
+        when count <= length(good) {
+            true -> {
+                _ = listen(reader, good[0..(count - 1)], count * 10)
+            }
+            false -> none
+        }
+
+        when listen(reader, good, count * 10 + 4).frames {
+            1 -> right +% 1
+            _ -> right
+        }
+    }
+
+    Claims::claim(out, "a frame that was cut spoils none behind it ", right == 25)
+    noise: [u8; 6] = [0, 0xFF, 0xC8, 0xC8, 0x3F, 0x55]
+    _ = listen(reader, noise, 1000)
+    Claims::claim(out, "nor does noise ", listen(reader, good, 1004).frames == 1)
+    _ = listen(reader, [0xC8], 2000)
+    is_passed = listen(reader, good, 2000).frames == 1
+    Claims::claim(out, "nor a first byte that stands there twice ", is_passed)
+}
+
+try_link(change out: Stdout) = none {
+    var reader: CRSF::Reader = CRSF::make_reader()
+    payload: [u8; 10] = [60, 71, 98, 0xF6, 1, 2, 3, 80, 100, 9]
+    var is_right: bool = false
+
+    for byte in Radio::make_crsf_frame(0x14, payload) {
+        when CRSF::receive(reader, byte, 0) {
+            LinkState(link) -> is_right = (link.quality == 98 and link.strength == -71 and
+                link.noise_distance == -10)
+            _ -> none
+        }
+    }
+
+    Claims::claim(out, "the state of the link names the antenna in use ", is_right)
+}
+
+try_battery(change out: Stdout) = none {
+    var line: Bounded<u8, 14> = Bounded([1, 2])
+    is_written = CRSF::write_battery(line, 16_780, 23_456, 1_300, 74)
+    wanted = Radio::make_crsf_frame(0x08, [0, 167, 0, 234, 0, 5, 20, 74])
+    is_right = is_written and length(line) == 14 and same_behind(line, wanted)
+    Claims::claim(out, "the pilot sees 16.7 V, 23.4 A, 1300 mAh and 74 percent ", is_right)
+    is_refused = not CRSF::write_battery(line, 1, 1, 1, 1) and length(line) == 14
+    Claims::claim(out, "a line without room stays as it is ", is_refused)
+}
+
+same_behind(line: Bounded<u8, 14>, wanted: Bounded<u8, 64>) = bool {
+    all(
+        0..11,
+        (index) -> (index + 2 < length(line) and index < length(wanted) and
+            line[index + 2] == wanted[index]),
+    )
+}
+
+listen_to_sbus(change reader: SBUS::Reader, bytes: [u8; ..25], now: u32) = SBUS::News {
+    var news: SBUS::News = NoNews
+
+    for byte in bytes {
+        news = SBUS::receive(reader, byte, now)
+    }
+
+    news
+}
+
+try_sbus(change out: Stdout) = none {
+    var dice: Dice::Source = Dice::Source { state = 14 }
+    var reader: SBUS::Reader = SBUS::make_reader()
+
+    right = for turn in 0..1999, reduce right: u32 = 0 {
+        channels = Radio::choose_channels(dice)
+        flags: u8 = turn % 16
+
+        last: u8 = when turn % 3 {
+            0 -> 0
+            1 -> 0x04
+            _ -> 0x34
+        }
+
+        frame = Radio::make_sbus_frame(channels, flags, last)
+
+        when listen_to_sbus(reader, frame, turn * 7) {
+            Came(sticks) if fits(sticks, channels, flags) -> right +% 1
+            LostRadio if flags >= 8 -> right +% 1
+            _ -> right
+        }
+    }
+
+    Claims::claim(out, "2000 frames of SBUS bring sticks, or a lost radio ", right == 2000)
+    frame = Radio::make_sbus_frame(Radio::choose_channels(dice), 0, 0)
+    _ = listen_to_sbus(reader, [7, 0x0F, 3, 4], 50_000)
+    is_found = has_sticks(listen_to_sbus(reader, frame, 50_004))
+    Claims::claim(out, "a reader that starts in the middle finds the next frame ", is_found)
+    wrong = Radio::make_sbus_frame(Radio::choose_channels(dice), 0, 0x55)
+    is_refused = not has_sticks(listen_to_sbus(reader, wrong, 50_010))
+    Claims::claim(out, "one with a wrong end is refused ", is_refused)
+}
+
+has_sticks(news: SBUS::News) = bool {
+    when news {
+        Came(_) -> true
+        _ -> false
+    }
+}
+
+fits(sticks: SBUS::Sticks, channels: RadioControl::Channels, flags: u8) = bool {
+    switches = (sticks.first_switch == ((flags & 1) == 1) and
+        sticks.second_switch == ((flags & 2) == 2))
+
+    has_warning = sticks.is_lost == ((flags & 4) == 4)
+
+    sticks.channels == channels and switches and has_warning and flags < 8
+}
+
+try_readings(change out: Stdout) = none {
+    is_whole = all(0..2047, (channel) -> stays_between(channel))
+    Claims::claim(out, "a stick that moves on never reads less ", is_whole)
+    low = RadioControl::read_switch(172) == Low and RadioControl::read_switch(700) == Low
+    middle = RadioControl::read_switch(992) == Middle
+    high = RadioControl::read_switch(1811) == High and RadioControl::read_switch(1284) == High
+    Claims::claim(out, "a switch has three places ", low and middle and high)
+}
+
+stays_between(channel: RadioControl::Channel) = bool {
+    when channel {
+        0 -> true
+        _ -> {
+            before: RadioControl::Channel = channel - 1
+            stick = RadioControl::read_stick(channel) >= RadioControl::read_stick(before)
+            lever = RadioControl::read_lever(channel) >= RadioControl::read_lever(before)
+
+            stick and lever
+        }
+    }
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+
+    on start {
+        try_published(out)
+        try_sticks(out)
+        try_flipped_bits(out)
+        try_cut_frames(out)
+        try_link(out)
+        try_battery(out)
+        try_sbus(out)
+        try_readings(out)
+        Linux::exit(0)
+    }
+}

@@ -1,0 +1,739 @@
+use Alph::Cluster
+use Alph::Cluster::Plan
+use Alph::Command
+use Crypto::HKDF
+use Crypto::Random
+use Dice
+use HTTP
+use Link::Parcel
+use Link::Seal
+use MQTT
+use Marks
+use Net::Ethernet
+use Net::IP
+use Net::IP::Header
+use Net::IP::SLIP
+use Net::Router
+use Net::Router::Routes
+use Net::TCP
+use Net::TCP::Segment
+use Net::UDP
+use Readings
+
+@type """
+All that reads bytes from outside. Numbers that never change stand before and behind, so a write
+past an end is seen.
+"""
+type World: record {
+    before: [u32; 64]
+    streams: [TCP::Stream<256>; 4]
+    backlog: TCP::Backlog<3>
+    router: Router::Router<2, 8>
+    port: Ethernet::Port<3>
+    question: HTTP::Question<32>
+    client: MQTT::Client<64, 4>
+    slip: SLIP::Reader<64>
+    asker: Command::Asker<48>
+    sender: Parcel::Sender
+    taker: Parcel::Taker
+    store: Readings::Store<4, 6>
+    readings: Readings::Taker<6>
+    cluster: Cluster::Cluster<3, 1>
+    behind: [u32; 64]
+    now: u32
+    wrong: u32
+    came: u32
+    carried: u32
+}
+
+var world_memory: World $ {
+    zeroed
+}
+
+guard: u32 = 0x5AFE_5AFE
+
+own: IP::Address = [10, 7, 0, 2]
+
+other: IP::Address = [10, 7, 0, 1]
+
+routes: [Routes::Route; 2] = [
+    Routes::Route { network = [10, 7, 0, 0], bits = 24, side = 0, next = Routes::direct },
+    Routes::Route { network = [0, 0, 0, 0], bits = 0, side = 1, next = [10, 8, 0, 9] },
+]
+
+plan: [Plan::Duty<3>; 1] = [Plan::Duty { boards = [0, 1, 2], kind = Exclusive, load = 30 }]
+
+pace: Cluster::Pace = Cluster::Pace { beat = 50, silence = 200, settle = 250, lease = 300 }
+
+expect(change world: World, is_right: bool) = none {
+    when is_right {
+        true -> none
+        false -> world.wrong = world.wrong +| 1
+    }
+}
+
+is_guarded(world: World) = bool {
+    is_before = all(world.before, (word) -> word == guard)
+
+    is_before and all(world.behind, (word) -> word == guard)
+}
+
+say(change out: Stdout, words: [u8; ..64], is_right: bool) = none {
+    Linux::write_bytes(out, words)
+    Show::truth(out, is_right)
+
+    Linux::write(out, 0x0A)
+}
+
+begin(change world: World) = none {
+    world.before = map(0..63, (_) -> guard)
+    world.behind = map(0..63, (_) -> guard)
+    each(0..3, (index) -> TCP::clear(world.streams[index]))
+    Router::open(world.router)
+    world.router.sides[0] = Router::Side { address = [10, 7, 0, 9], most = 1500, hides = false }
+    world.router.sides[1] = Router::Side { address = [10, 8, 0, 1], most = 1500, hides = true }
+    Ethernet::open(world.port, [2, 0, 0, 0, 0, 1], own)
+    HTTP::clear(world.question)
+    MQTT::open(world.client, 60)
+    SLIP::clear(world.slip)
+    Command::open(world.asker, 7, 100)
+    Parcel::offer(world.sender, 1, 300, 0, 100)
+    Parcel::clear(world.taker)
+    Readings::open(world.store, 5, 100)
+    Readings::clear(world.readings)
+
+    Cluster::begin(world.cluster, plan, 0, 1, pace, 0)
+}
+
+@function """
+An answer to a ping carries as many bytes as the ping, also where there is little room for it.
+"""
+check_answer(change world: World, packet: Bounded<u8, 1500>, answer: Bounded<u8, 1500>) = none {
+    count: usize = when (Header::read(packet), Header::read(answer)) {
+        (Some(asked), Some(answered)) -> {
+            expect(world, asked.count == answered.count)
+            asked.count
+        }
+        _ -> {
+            expect(world, false)
+            0
+        }
+    }
+
+    var host: IP::Host = IP::Host { address = own, number = 0 }
+    var small: Bounded<u8, 50> = Bounded()
+
+    is_answered = when IP::receive(host, packet, small) {
+        Answer -> true
+        _ -> false
+    }
+
+    expect(world, is_answered == (count <= 30))
+}
+
+@function """
+Gives a packet to everything that reads packets. None of it may take more than there is.
+"""
+give(change world: World, packet: Bounded<u8, 1500>) = none {
+    var host: IP::Host = IP::Host { address = own, number = 0 }
+    var answer: Bounded<u8, 1500> = Bounded()
+    now = world.now
+
+    when IP::receive(host, packet, answer) {
+        NoNews -> none
+        Answer -> check_answer(world, packet, answer)
+        Came(part) -> {
+            world.came = world.came +| 1
+            end = part.first +| part.count
+            expect(world, part.first >= 20 and end <= length(packet))
+
+            when UDP::read(packet, part) {
+                Some(message) -> {
+                    said: usize = Header::read_pair(packet, part.first +| 4)
+                    is_inside = message.first +| message.count <= end and said >= 8
+                    expect(world, is_inside and message.count +| 8 == said)
+                }
+                Nothing -> none
+            }
+
+            when Segment::read(packet, part) {
+                Some(segment) -> {
+                    is_inside = segment.first +| segment.count == end and segment.first <= end
+                    expect(world, is_inside and segment.first >= part.first +| 20)
+                }
+                Nothing -> none
+            }
+
+            for index in 0..3 {
+                _ = TCP::receive(world.streams[index], packet, part, now)
+            }
+
+            _ = TCP::keep_wish(world.backlog, packet, part, 80, now)
+
+            when TCP::refuse(host, packet, part, answer) {
+                true -> expect(world, length(answer) == 40)
+                false -> none
+            }
+        }
+    }
+
+    for side in 0..1 {
+        var changed: Bounded<u8, 1500> = packet
+
+        decision = Router::forward(
+            world.router,
+            routes,
+            wrap(side, u8),
+            changed,
+            answer,
+            now,
+            (_) -> Pass,
+        )
+
+        when decision {
+            Leave -> none
+            Here -> none
+            Reply -> expect(world, length(answer) >= 28 and length(answer) <= 96)
+            Carry(_) -> {
+                world.carried = world.carried +| 1
+
+                is_whole = when Header::read(changed) {
+                    Some(part) -> {
+                        least: usize = when part.protocol {
+                            6 -> 20
+                            _ -> 8
+                        }
+
+                        is_trimmed = part.first +| part.count == length(changed)
+                        part.count >= least and is_trimmed
+                    }
+                    Nothing -> false
+                }
+
+                expect(world, is_whole and length(changed) <= length(packet))
+            }
+        }
+    }
+}
+
+@function """
+The first count bytes of a packet.
+"""
+copy_front(packet: Bounded<u8, 1500>, count: usize) = Bounded<u8, 1500> {
+    var part = packet
+
+    when count < length(part) {
+        true -> Bounded::shorten(part, count)
+        false -> none
+    }
+
+    part
+}
+
+@function """
+Every packet that is cut short, down to nothing, is left without a word. The part of the whole one
+is offered with it as well, since a program may keep that apart.
+"""
+try_cut(change out: Stdout, change world: World) = none {
+    var host: IP::Host = IP::Host { address = other, number = 0 }
+    var answer: Bounded<u8, 1500> = Bounded()
+    var packets: [Bounded<u8, 1500>; 2] = [Bounded(), Bounded()]
+    _ = UDP::write(host, packets[0], own, 7, 9, "hello there")
+
+    segment = Segment::Segment {
+        from_port = 9,
+        to_port = 80,
+        number = 1000,
+        answer = 0,
+        flags = 2,
+        window = 500,
+        most = 200,
+        first = 0,
+        count = 0,
+    }
+
+    Segment::begin(host, packets[1], own, segment)
+    Segment::finish(host, packets[1], own)
+    var is_left: bool = true
+
+    for which in 0..1 {
+        whole = packets[which]
+
+        part = when Header::read(whole) {
+            Some(part) -> part
+            Nothing -> {
+                is_left = false
+
+                ret
+            }
+        }
+
+        for count in 1..length(whole) {
+            cut = copy_front(whole, count -% 1)
+
+            is_silent = when IP::receive(host, cut, answer) {
+                NoNews -> true
+                _ -> false
+            }
+
+            is_message = when UDP::read(cut, part) {
+                Some(_) -> true
+                Nothing -> false
+            }
+
+            is_segment = when Segment::read(cut, part) {
+                Some(_) -> true
+                Nothing -> false
+            }
+
+            is_left = is_left and is_silent and not is_message and not is_segment
+            give(world, cut)
+        }
+    }
+
+    say(out, "a packet that is cut short is left ", is_left and world.came == 0)
+}
+
+@function """
+Random packets whose sums are right, so they get past the first look. Every length in them may lie.
+"""
+try_random(change out: Stdout, change world: World, change dice: Dice::Source) = none {
+    for round in 1..60_000 {
+        world.now = world.now +% Dice::take_below(dice, 40)
+        var packet: Bounded<u8, 1500> = Bounded()
+
+        for _ in 0..Dice::take_below(dice, 90) {
+            when length(packet) < 1500 {
+                true -> Bounded::append(packet, wrap(Dice::take_next(dice), u8))
+                false -> none
+            }
+        }
+
+        shape_packet(packet, dice)
+        give(world, packet)
+
+        when round % 64 {
+            0 -> open_again(world, dice)
+            _ -> none
+        }
+
+        for index in 0..3 {
+            var host: IP::Host = IP::Host { address = own, number = 0 }
+            var line: Bounded<u8, 300> = Bounded()
+            _ = TCP::transmit(world.streams[index], host, world.now, line)
+            var bytes: Bounded<u8, 100> = Bounded()
+            _ = TCP::read(world.streams[index], bytes)
+        }
+    }
+
+    is_tried = world.came > 5000 and world.carried > 1000
+    say(out, "random packets do no harm ", world.wrong == 0 and is_guarded(world))
+
+    say(out, "and enough of them got past the front ", is_tried)
+}
+
+open_again(change world: World, change dice: Dice::Source) = none {
+    now = world.now
+    TCP::listen(world.streams[0], 80, Dice::take_next(dice), now)
+    TCP::listen(world.streams[1], 7, Dice::take_next(dice), now)
+    TCP::open(world.streams[2], other, 9, 40, Dice::take_next(dice), now)
+    TCP::listen(world.streams[3], 80, Dice::take_next(dice), now)
+    TCP::take_wish(world.backlog, world.streams[3], now)
+    _ = TCP::write(world.streams[1], "some words to send")
+}
+
+@function """
+Gives a packet a front that is mostly right: version, addresses, a protocol that somebody reads, and
+right sums over the front and over what it carries.
+"""
+shape_packet(change packet: Bounded<u8, 1500>, change dice: Dice::Source) = none {
+    size = length(packet)
+
+    words: u8 = when Dice::take_below(dice, 8) {
+        0 -> wrap(Dice::take_below(dice, 16), u8)
+        _ -> 5
+    }
+
+    put(packet, 0, 0x40 | words)
+
+    total: usize = when Dice::take_below(dice, 6) {
+        0 -> Dice::take_below(dice, 120) as usize
+        _ -> size
+    }
+
+    Header::set_sum(packet, 2, wrap(total, u16))
+    Header::set_sum(packet, 6, 0x4000)
+
+    protocol: u8 = when Dice::take_below(dice, 7) {
+        0 -> 1
+        1..3 -> 6
+        4..5 -> 17
+        _ -> 47
+    }
+
+    put(packet, 9, protocol)
+
+    (from, to) = when Dice::take_below(dice, 4) {
+        0 -> (other, [10, 8, 0, 1] as IP::Address)
+        1 -> ([9, 9, 9, 9] as IP::Address, [10, 8, 0, 1] as IP::Address)
+        2 -> (other, [9, 9, 9, 9] as IP::Address)
+        _ -> (other, own)
+    }
+
+    for index in 0..3 {
+        put(packet, 12 + index, from[index])
+
+        put(packet, 16 + index, to[index])
+    }
+
+    first: usize = (words as usize) * 4
+    shape_ports(packet, dice, first, protocol)
+    Header::set_sum(packet, 10, 0)
+    Header::set_sum(packet, 10, Header::finish(Header::add_up(packet, 0, first, 0)))
+    count = min([total, size]) -| first
+
+    start: u32 = when protocol {
+        1 -> 0
+        _ -> Header::add_up_ends(from, to, protocol, count)
+    }
+
+    place: usize = (first +
+        when protocol {
+            1 -> 2
+            6 -> 16
+            _ -> 6
+        })
+
+    Header::set_sum(packet, place, 0)
+    has_none = protocol == 17 and Dice::take_below(dice, 2) == 0
+
+    when has_none {
+        true -> {
+            when Dice::take_below(dice, 2) {
+                0 -> Header::set_sum(packet, first +| 4, wrap(Dice::take_below(dice, 60), u16))
+                _ -> none
+            }
+        }
+        false -> {
+            total_sum = Header::add_up(packet, first, count, start)
+            Header::set_sum(packet, place, Header::finish(total_sum))
+        }
+    }
+}
+
+shape_ports(
+    change packet: Bounded<u8, 1500>,
+    change dice: Dice::Source,
+    first: usize,
+    protocol: u8,
+) = none {
+    when protocol {
+        1 -> {
+            kinds: [u8; 6] = [0, 3, 8, 11, 12, 13]
+            put(packet, first, kinds[Dice::take_below(dice, 6) % 6])
+        }
+        _ -> {
+            Header::set_sum(packet, first, 9)
+
+            port: u16 = when Dice::take_below(dice, 3) {
+                0 -> 80
+                1 -> 7
+                _ -> 40
+            }
+
+            Header::set_sum(packet, first +| 2, port)
+        }
+    }
+
+    when Dice::take_below(dice, 4) {
+        0 -> ret
+        _ -> none
+    }
+
+    when protocol {
+        6 -> {
+            put(packet, first +| 12, wrap(Dice::take_below(dice, 8) + 4, u8) << 4)
+            flags: [u8; 6] = [0x02, 0x12, 0x10, 0x11, 0x18, 0x04]
+            put(packet, first +| 13, flags[Dice::take_below(dice, 6) % 6])
+        }
+        17 -> Header::set_sum(packet, first +| 4, wrap(length(packet) -| first, u16))
+        _ -> none
+    }
+}
+
+put(change packet: Bounded<u8, 1500>, place: usize, byte: u8) = none {
+    when place < length(packet) {
+        true -> packet[place] = byte
+        false -> none
+    }
+}
+
+@function """
+Ethernet frames of every length, whole ones that are cut and random ones.
+"""
+try_frames(change out: Stdout, change world: World, change dice: Dice::Source) = none {
+    var asking: Ethernet::Port<3> = world.port
+    Ethernet::open(asking, [2, 0, 0, 0, 0, 2], other)
+    var question: Bounded<u8, 100> = Bounded()
+    var front: Ethernet::Front = Ethernet::ask(asking, question, own)
+    var is_left: bool = length(question) == 28
+    var back: Ethernet::Front = front
+    var answer: Bounded<u8, 100> = Bounded()
+
+    for count in 0..28 {
+        var cut = question
+        Bounded::shorten(cut, min([count, length(cut)]))
+        is_answer = Ethernet::receive(world.port, front, cut, 0, back, answer) == Answer
+        is_left = is_left and is_answer == (count == 28)
+    }
+
+    zero: IP::Address = [10, 7, 0, 0]
+    front = Ethernet::ask(asking, question, zero)
+    Ethernet::open(asking, [2, 0, 0, 0, 0, 3], zero)
+    Bounded::shorten(question, min([27, length(question)]))
+    is_none = Ethernet::receive(asking, front, question, 0, back, answer) == NoNews
+    is_left = is_left and is_none
+    say(out, "a cut question has no answer ", is_left)
+    front = Ethernet::ask(asking, question, own)
+    whole = question
+    var answers: u32 = 0
+
+    for _ in 1..40_000 {
+        kind: u8 = wrap(Dice::take_below(dice, 2) * 6, u8)
+
+        front = map(
+            0..13,
+            (index) -> when index {
+                0..5 -> 0xFF
+                12 -> 8
+                13 -> kind
+                _ -> wrap(Dice::take_next(dice), u8)
+            },
+        )
+
+        var frame: Bounded<u8, 100> = whole
+
+        when Dice::take_below(dice, 2) {
+            0 -> Bounded::clear(frame)
+            _ -> {
+                spot: usize = Dice::take_below(dice, 28)
+                Bounded::shorten(frame, min([Dice::take_below(dice, 60), length(frame)]))
+
+                when spot < length(frame) {
+                    true -> frame[spot] = wrap(Dice::take_next(dice), u8)
+                    false -> none
+                }
+            }
+        }
+
+        for _ in 0..Dice::take_below(dice, 40) {
+            when length(frame) < 100 {
+                true -> Bounded::append(frame, wrap(Dice::take_next(dice), u8))
+                false -> none
+            }
+        }
+
+        when Ethernet::receive(world.port, front, frame, 0, back, answer) {
+            NoNews -> none
+            Answer -> {
+                answers = answers +% 1
+                expect(world, kind == 6 and length(frame) >= 28 and length(answer) == 28)
+            }
+            Packet -> expect(world, kind == 0 and length(frame) > 0)
+        }
+    }
+
+    expect(world, answers > 100)
+
+    say(out, "random frames do no harm ", world.wrong == 0 and is_guarded(world))
+}
+
+@function """
+Readers that take one byte at a time: a question of a browser and a packet of a broker, cut at every
+length, and random bytes.
+"""
+try_bytes(change out: Stdout, change world: World, change dice: Dice::Source) = none {
+    asks = "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"
+    var is_left: bool = true
+
+    for count in 0..length(asks) {
+        HTTP::clear(world.question)
+        var is_whole: bool = false
+
+        for (index, letter) in enumerate(asks) {
+            when index < count {
+                true -> is_whole = HTTP::receive(world.question, letter) == Asked
+                false -> none
+            }
+        }
+
+        is_left = is_left and is_whole == (count == length(asks))
+    }
+
+    say(out, "half a question to a page is none ", is_left)
+    message: [u8; 11] = [0x32, 9, 0, 3, 0x61, 0x2F, 0x62, 0, 9, 0x68, 0x69]
+    is_left = true
+
+    for count in 0..11 {
+        join(world)
+        var came: bool = false
+
+        for (index, byte) in enumerate(message) {
+            when index < count {
+                true -> came = is_message(MQTT::receive(world.client, byte, 1))
+                false -> none
+            }
+        }
+
+        is_left = is_left and came == (count == 11)
+    }
+
+    say(out, "half a packet of a broker is none ", is_left)
+
+    for _ in 1..20_000 {
+        HTTP::clear(world.question)
+        join(world)
+
+        for index in 0..Dice::take_below(dice, 60) {
+            byte = wrap(Dice::take_next(dice), u8)
+            small = wrap(Dice::take_below(dice, 6), u8)
+
+            first: u8 = when small {
+                0 -> 0x20
+                1 -> 0x90
+                2 -> 0x40
+                3 -> 0xD0
+                _ -> 0x30 | (byte & 0x0F)
+            }
+
+            sent: u8 = when index {
+                0 -> first
+                1..3 -> small *% 9
+                _ -> byte
+            }
+
+            _ = MQTT::receive(world.client, sent, 1)
+            _ = HTTP::receive(world.question, byte)
+            _ = SLIP::receive(world.slip, byte)
+        }
+    }
+
+    say(out, "random bytes do no harm ", is_guarded(world))
+}
+
+is_message(news: MQTT::News) = bool {
+    when news {
+        Message -> true
+        _ -> false
+    }
+}
+
+join(change world: World) = none {
+    MQTT::open(world.client, 60)
+    _ = MQTT::begin(world.client, MQTT::make_card("me"), 0)
+    var line: Bounded<u8, 64> = Bounded()
+    _ = MQTT::transmit(world.client, 0, line)
+
+    for byte in [0x20, 2, 0, 0] as [u8; 4] {
+        _ = MQTT::receive(world.client, byte, 0)
+    }
+}
+
+@function """
+Messages of every length for the parts that talk between boards.
+"""
+try_messages(change out: Stdout, change world: World, change dice: Dice::Source) = none {
+    for round in 1..60_000 {
+        var message: Bounded<u8, 60> = Bounded()
+
+        for _ in 1..Dice::take_below(dice, 61) {
+            when length(message) < 60 {
+                true -> Bounded::append(message, wrap(Dice::take_next(dice), u8))
+                false -> none
+            }
+        }
+
+        last = length(message) -| 1
+
+        when last < length(message) and Dice::take_below(dice, 4) > 0 {
+            true -> message[last] = 0xA0 | wrap(Dice::take_below(dice, 0x50), u8)
+            false -> none
+        }
+
+        size = length(message)
+        var one = message
+        _ = Command::hear(world.asker, one)
+        var two = message
+        _ = Parcel::hear(world.sender, two)
+        var three = message
+        _ = Parcel::hear_piece(world.taker, three)
+        var four = message
+        _ = Readings::hear(world.store, four)
+        var five = message
+        _ = Readings::hear_store(world.readings, five)
+        _ = Readings::read_next(world.readings, five)
+        _ = Cluster::hear(world.cluster, message, wrap(round, u32))
+        are_short = length(one) <= size and length(two) <= size and length(three) <= size
+
+        expect(world, are_short and length(four) <= size and length(five) <= size)
+    }
+
+    say(out, "random messages do no harm ", world.wrong == 0 and is_guarded(world))
+}
+
+@function """
+A sealed message that is cut at any length is refused, and so are random ones.
+"""
+try_sealed(change out: Stdout, change dice: Dice::Source) = none {
+    var source = Marks::open_source(5)
+    var is_refused: bool = true
+    root = HKDF::extract("cut", "a secret")
+
+    when Seal::begin(root, 1, 2, Marks::draw(source), 0) {
+        Some(made) -> {
+            var session = made
+
+            for round in 1..6000 {
+                var message: Bounded<u8, 64> = Bounded()
+
+                for _ in 1..(round % 65) {
+                    when length(message) < 64 {
+                        true -> Bounded::append(message, wrap(Dice::take_next(dice), u8))
+                        false -> none
+                    }
+                }
+
+                is_left = when Seal::open(session, message) {
+                    Refused -> true
+                    _ -> false
+                }
+
+                is_refused = is_refused and is_left
+            }
+
+            Seal::close(session)
+        }
+        Nothing -> is_refused = false
+    }
+
+    say(out, "what nobody sealed is refused ", is_refused)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns world: World = world_memory
+
+    on start {
+        var dice: Dice::Source = Dice::Source { state = 11 }
+        begin(world)
+        open_again(world, dice)
+        try_cut(out, world)
+        try_random(out, world, dice)
+        try_frames(out, world, dice)
+        try_bytes(out, world, dice)
+        try_messages(out, world, dice)
+        try_sealed(out, dice)
+
+        Linux::exit(0)
+    }
+}

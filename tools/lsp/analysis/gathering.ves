@@ -1,0 +1,765 @@
+module LSP::Analysis::Gathering {
+    use Check::Typing::TypeReader
+    use Diagnostics::Messages
+    use IR::Program
+    use Kept::Notes
+    use Kept::Paths
+    use LSP::Editing::Branching
+    use LSP::Completion::Describing
+    use LSP::Analysis::Edges
+    use LSP::Analysis::Fixing
+    use LSP::Looking::Index
+    use LSP::Completion::Known
+    use LSP::Analysis::Mending
+    use LSP::Looking::Naming
+    use LSP::Colours::Painting
+    use LSP::Analysis::Reaching
+    use LSP::Analysis::Resolving
+    use LSP::Analysis::Scratch
+    use Show::Reorder
+    use Source::Files
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    keep_files(
+        change work: Work::Tables,
+        change index: Index::Table,
+        change path: Bounded<u8, 4096>,
+    ) = none {
+        for number in length(index.files)..(length(work.files.list) - 1) {
+            file = work.files.list[number]
+            Paths::tidy(work.files.paths, file.path.start, file.path.count, path)
+            start: u32 = length(index.bytes)
+            has_room = start +| file.count <= 33_554_432
+
+            for at in 0..(file.count - 1) {
+                when has_room {
+                    true -> Bounded::append(index.bytes, work.files.bytes[file.start + at])
+                    false -> none
+                }
+            }
+
+            Bounded::append(
+                index.files,
+                Index::File {
+                    path = Index::copied(index, path, 0, length(path)),
+                    start = start,
+                    count = (length(index.bytes) - start) as u32,
+                    marks = 0,
+                    mark_count = 0,
+                    facts = 0,
+                    fact_count = 0,
+                    symbols = 0,
+                    symbol_count = 0,
+                    is_library = file.kind == LibraryFile or file.kind == Generated,
+                    is_shared = file.kind == ProjectFile or file.kind == ChipFile,
+                    is_entry = file.kind == Entry,
+                    is_board = file.kind == BoardFile or file.kind == ChipFile,
+                    is_made = file.kind == Generated,
+                },
+            )
+        }
+    } $ {
+        public
+    }
+
+    keep_message(
+        work: Work::Tables,
+        change index: Index::Table,
+        message: Messages::Message,
+    ) = none {
+        when length(index.diagnostics) < 4096 {
+            true -> none
+            false -> ret
+        }
+
+        first = shown_token(work, message.first)
+        last = max([first, shown_token(work, message.last)])
+        token = Messages::shown_part(work.tokens.list[first], message.inner)
+        end = Messages::shown_part(work.tokens.list[last], message.inner)
+        start = work.files.list[token.file].start
+        letters = message.title_end -| message.title
+        rest = message.notes_end -| message.title_end
+
+        Bounded::append(
+            index.diagnostics,
+            Index::Diagnostic {
+                file = token.file,
+                start = token.start -| start,
+                end = (end.start +| end.count) -| start,
+                code = message.code,
+                is_warning = message.warning,
+                title = Index::copied(index, work.messages.letters, message.title, letters),
+                notes = Index::copied(index, work.messages.letters, message.title_end, rest),
+            },
+        )
+    } $ {
+        public
+    }
+
+    shown_token(work: Work::Tables, number: u32) = u32 {
+        token = work.tokens.list[number]
+
+        when token.kind == EndOfLine or token.kind == EndOfFile {
+            true -> none
+            false -> ret number
+        }
+
+        before = number -| 1
+        start = work.files.list[token.file].start
+        is_near = work.tokens.list[before].start >= start
+
+        when work.tokens.list[before].file == token.file and is_near {
+            true -> before
+            false -> number
+        }
+    }
+
+    is_repeated(work: Work::Tables, number: u32) = bool {
+        message = work.messages.list[number]
+        count = message.title_end -| message.title
+
+        for earlier in 0..(number - 1) {
+            other = work.messages.list[earlier]
+            is_near = other.first == message.first and other.last == message.last
+            is_alike = other.code == message.code and other.title_end -| other.title == count
+
+            when is_near and is_alike {
+                true -> when all(
+                    0..(count - 1),
+                    (at) -> (work.messages.letters[other.title + at] ==
+                        work.messages.letters[message.title + at]),
+                ) {
+                    true -> ret true
+                    false -> none
+                }
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    is_shown(
+        work: Work::Tables,
+        index: Index::Table,
+        mending: Mending::Table,
+        message: Messages::Message,
+    ) = bool {
+        token = work.tokens.list[message.first]
+
+        when Mending::is_mended(mending, token.file, token.start) {
+            true -> ret false
+            false -> none
+        }
+
+        when follows_type(message.code) and has_broken_type(index, work, mending) {
+            true -> ret false
+            false -> none
+        }
+
+        when message.code == 205 and Edges::lacks_header(mending, token.file) {
+            true -> ret false
+            false -> none
+        }
+
+        when message.code == 201 or message.code == 203 {
+            true -> none
+            false -> ret true
+        }
+
+        when message.code == 201 and names_lost_module(work, index, message) {
+            true -> ret false
+            false -> none
+        }
+
+        named = work.tokens.list[last_part(work, message.first)]
+
+        not names_removed(work, index, mending, token.file, named.start, named.count)
+    }
+
+    last_part(work: Work::Tables, first: u32) = u32 {
+        _ = for _ in 0..16, reduce part: u32 = first {
+            when has_mark_after(work, part) {
+                true -> part +| 2
+                false -> ret part
+            }
+        }
+
+        first
+    }
+
+    has_mark_after(work: Work::Tables, token: u32) = bool {
+        when token +| 2 < length(work.tokens.list) {
+            true -> work.tokens.list[token +| 1].word == Words::mark_path
+            false -> false
+        }
+    }
+
+    names_lost_module(work: Work::Tables, index: Index::Table, message: Messages::Message) = bool {
+        any(
+            message.first..last_part(work, message.first),
+            (at) -> (has_mark_after(work, at) and
+                any(
+                    work.names.modules,
+                    (entry) -> (is_lost_module(work, index, entry.file) and
+                        ends_path(work, entry.path, work.tokens.list[at].word)),
+                )),
+        )
+    }
+
+    is_lost_module(work: Work::Tables, index: Index::Table, file: u16) = bool {
+        held = work.files.list[file]
+        root = work.tree.nodes[held.tree]
+        is_empty = root.first == 0 and root.count == 0
+
+        (held.kind == Module and
+            (is_empty or any(index.diagnostics, (told) -> told.code == 205 and told.file == file)))
+    }
+
+    ends_path(work: Work::Tables, path: u32, word: u32) = bool {
+        whole = Words::size_of(work.words, path)
+        size = Words::size_of(work.words, word)
+
+        when size > 0 and size <= whole {
+            true -> none
+            false -> ret false
+        }
+
+        start: u32 = whole -| size
+        is_part = start == 0 or Words::letter(work.words, path, start -| 1) == 0x3A
+
+        (is_part and
+            all(
+                0..(size - 1),
+                (at) -> (Words::letter(work.words, path, start +| at as u32) ==
+                    Words::letter(work.words, word, at as u32)),
+            ))
+    }
+
+    follows_type(code: u16) = bool {
+        when code {
+            201 -> true
+            210 -> true
+            302 -> true
+            306 -> true
+            510 -> true
+            1104 -> true
+            _ -> false
+        }
+    }
+
+    has_broken_type(index: Index::Table, work: Work::Tables, mending: Mending::Table) = bool {
+        any(
+            mending.regions,
+            (region) -> starts_word(
+                index,
+                (index.files[region.file].start +|
+                    (region.start -| work.files.list[region.file].start)),
+                "type ",
+            ),
+        )
+    }
+
+    starts_word(index: Index::Table, first: u32, name: [u8; ..16]) = bool {
+        base = for at in first..(length(index.bytes) - 1), reduce start: u32 = first {
+            when index.bytes[at] {
+                0x20 -> start +| 1
+                _ -> ret begins(index, start, name)
+            }
+        }
+
+        begins(index, base, name)
+    }
+
+    begins(index: Index::Table, start: u32, name: [u8; ..16]) = bool {
+        when start +| length(name) as u32 <= length(index.bytes) {
+            true -> all(0..(length(name) - 1), (at) -> index.bytes[start + at] == name[at])
+            false -> false
+        }
+    }
+
+    names_removed(
+        work: Work::Tables,
+        index: Index::Table,
+        mending: Mending::Table,
+        from: u32,
+        start: u32,
+        count: u32,
+    ) = bool {
+        for region in mending.regions {
+            file = work.files.list[region.file]
+            held = index.files[region.file]
+            first = held.start +| (region.start -| file.start)
+            is_use = region.is_removed and region.file == from and starts_word(index, first, "use ")
+            has_name = has_word(work, index, first, region, start, count)
+
+            when is_use or has_name {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    has_word(
+        work: Work::Tables,
+        index: Index::Table,
+        first: u32,
+        region: Mending::Region,
+        start: u32,
+        count: u32,
+    ) = bool {
+        most: u32 = when region.is_removed {
+            true -> 200
+            false -> Mending::line_end(index.bytes, first, length(index.bytes)) -| first
+        }
+
+        size = min([region.end -| region.start, most]) as u32
+
+        when size > count {
+            true -> none
+            false -> ret false
+        }
+
+        for at in 0..(size - count) {
+            same = all(
+                0..(count - 1),
+                (step) -> index.bytes[first + at + step] == work.files.bytes[start + step],
+            )
+
+            after = at +| count
+
+            is_whole = ((at == 0 or not Edges::is_part(index.bytes[(first + at) -| 1])) and
+                (after >= size or not Edges::is_part(index.bytes[first + after])))
+
+            when same and is_whole {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    keep_messages(
+        change work: Work::Tables,
+        change index: Index::Table,
+        mending: Mending::Table,
+    ) = none {
+        for number in 0..(length(work.messages.list) - 1) {
+            message = work.messages.list[number]
+            is_new = not is_repeated(work, number as u32)
+
+            when is_new and is_shown(work, index, mending, message) {
+                true -> {
+                    keep_message(work, index, message)
+                    Fixing::keep_fixes(work, index, number as u32)
+                }
+                false -> none
+            }
+        }
+
+        forget_messages(work)
+    } $ {
+        public
+    }
+
+    forget_messages(change work: Work::Tables) = none {
+        Bounded::clear(work.messages.list)
+        Bounded::clear(work.messages.letters)
+        Bounded::clear(work.fixes)
+        work.messages.errors = 0
+        work.messages.quiet = false
+    } $ {
+        public
+    }
+
+    note_mended(work: Work::Tables, change index: Index::Table, mending: Mending::Table) = none {
+        each(mending.regions, (region) -> note_blanks(work, index, region))
+
+        for number in 1..(length(index.symbols) - 1) {
+            symbol = index.symbols[number]
+
+            when symbol.kind == ModuleSymbol {
+                true -> none
+                false -> ret
+            }
+
+            when Edges::lacks_header(mending, symbol.file) {
+                true -> {
+                    row = Edges::first_row(index, symbol.file)
+                    index.symbols[number].start = row.start
+                    index.symbols[number].end = row.start +| row.count
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_blanks(work: Work::Tables, change index: Index::Table, region: Mending::Region) = none {
+        file = work.files.list[region.file]
+        shown = index.files[region.file]
+        first = region.start -| file.start
+        last: u32 = min([region.end -| file.start, shown.count])
+
+        open = for at in first..(last - 1), reduce open: u32 = last {
+            letter = index.bytes[shown.start + at]
+            is_same = letter == work.files.bytes[file.start + at]
+
+            when (is_same, open == last) {
+                (false, true) -> at as u32
+                (true, false) -> when letter {
+                    0x20 -> open
+                    0x0A -> open
+                    0x0D -> open
+                    _ -> {
+                        keep_blank(index, region.file, open, at as u32)
+                        last
+                    }
+                }
+                _ -> open
+            }
+        }
+
+        when open < last {
+            true -> keep_blank(index, region.file, open, last)
+            false -> none
+        }
+    }
+
+    keep_blank(change index: Index::Table, file: u32, start: u32, end: u32) = none {
+        when length(index.blanks) < 4096 {
+            true -> Bounded::append(
+                index.blanks,
+                Index::Blank { file = file, start = start, end = end },
+            )
+            false -> none
+        }
+    }
+
+    keep_target(work: Work::Tables, change index: Index::Table) = none {
+        word = when work.settings.board_word {
+            0 -> work.settings.target_word
+            board_word -> board_word
+        }
+
+        when word {
+            0 -> none
+            _ -> index.target = Describing::word(index, work, word)
+        }
+    }
+
+    gather(
+        change work: Work::Tables,
+        change index: Index::Table,
+        change scratch: Scratch::Table,
+    ) = none {
+        keep_known_words(work, index)
+        Known::add_all(index)
+        Reaching::find(work, scratch)
+        Naming::add_all(work, index, scratch)
+        Resolving::resolve_all(work, index, scratch)
+        add_kinds(work, index, scratch)
+        keep_stored_cases(work, index, scratch)
+
+        keep_target(work, index)
+
+        when work.names.board {
+            0 -> none
+            _ -> {
+                index.board = scratch.module_symbol[work.names.board]
+                index.board_word = Describing::word(index, work, Words::name_board)
+            }
+        }
+
+        prelude = work.names.modules[work.names.prelude].file
+        index.files[prelude].is_shared = true
+
+        for file in 0..(length(work.files.list) - 1) {
+            Painting::paint_file(work, index, scratch, file as u32)
+
+            when index.files[file].is_library {
+                true -> none
+                false -> add_facts(work, index, file as u32)
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_members(
+        change work: Work::Tables,
+        change index: Index::Table,
+        scratch: Scratch::Table,
+        number: u32,
+    ) = none {
+        entry = work.types.list[number]
+
+        for at in 0..(entry.member_count - 1) {
+            member = work.types.members[entry.members + at]
+            symbol = Scratch::symbol_of(scratch, member.node)
+
+            Bounded::append(
+                index.members,
+                Index::Member {
+                    word = Describing::word(index, work, member.word),
+                    kind = member.kind,
+                    symbol = symbol,
+                    offset = clamp(member.offset, u32),
+                    value = clamp(member.value, u32),
+                    flags = wrap(member.flags, u8),
+                    width = member.width,
+                },
+            )
+
+            index.symbols[symbol].kind_number = when entry.form {
+                ChoiceForm -> number
+                _ -> member.kind
+            }
+        }
+    }
+
+    add_kind(
+        change work: Work::Tables,
+        change index: Index::Table,
+        scratch: Scratch::Table,
+        number: u32,
+        first_member: u32,
+    ) = none {
+        entry = work.types.list[number]
+        owner = work.names.list[entry.owner]
+
+        Bounded::append(
+            index.kinds,
+            Index::Kind {
+                name = Describing::kind_name(index, work, number),
+                form = entry.form,
+                plain = entry.plain,
+                base = entry.base,
+                item = entry.item,
+                symbol = when entry.owner {
+                    0 -> 0
+                    _ -> Scratch::symbol_of(scratch, owner.node)
+                },
+                scale = entry.scale,
+                low = entry.low,
+                high = entry.high,
+                members = first_member,
+                member_count = entry.member_count,
+                size = clamp(entry.size, u32),
+                align = clamp(entry.align, u8),
+                layout_size = clamp(entry.layout_size, u32),
+                better_size = clamp(Reorder::better_size(work, number), u32),
+            },
+        )
+    }
+
+    add_kinds(
+        change work: Work::Tables,
+        change index: Index::Table,
+        scratch: Scratch::Table,
+    ) = none {
+        for number in 0..(min([length(work.types.list), 100_000]) - 1) {
+            first_member: u32 = length(index.members)
+            add_members(work, index, scratch, number as u32)
+            add_kind(work, index, scratch, number as u32, first_member)
+        }
+    }
+
+    keep_stored_cases(
+        work: Work::Tables,
+        change index: Index::Table,
+        scratch: Scratch::Table,
+    ) = none {
+        for number in 0..(length(work.journals.list) - 1) {
+            stored = work.types.list[work.journals.list[number].kind]
+
+            for at in 0..(stored.member_count - 1) {
+                field = work.types.list[work.types.members[stored.members + at].kind]
+
+                kept: u32 = when field.form == ArrayForm {
+                    true -> field.base
+                    false -> work.types.members[stored.members + at].kind
+                }
+
+                store_cases(work, index, scratch, kept)
+            }
+        }
+    }
+
+    store_cases(
+        work: Work::Tables,
+        change index: Index::Table,
+        scratch: Scratch::Table,
+        kind: u32,
+    ) = none {
+        entry = work.types.list[kind]
+
+        when entry.form == ChoiceForm {
+            true -> for at in 0..(entry.member_count - 1) {
+                node = work.types.members[entry.members + at].node
+                symbol = Scratch::symbol_of(scratch, node)
+
+                when symbol {
+                    0 -> none
+                    _ -> index.symbols[symbol].is_stored = true
+                }
+            }
+            false -> none
+        }
+    }
+
+    origin_of(work: Work::Tables, value: u32) = Index::Origin {
+        when value < length(work.program.operations) {
+            true -> none
+            false -> ret NoOrigin
+        }
+
+        when work.program.operations[value].kind {
+            Constant -> LiteralOrigin
+            Known -> RowOrigin
+            Add -> SumOrigin
+            Subtract -> DifferenceOrigin
+            Multiply -> ProductOrigin
+            Load -> TypeOrigin
+            Parameter -> TypeOrigin
+            Call -> ResultOrigin
+            Merge -> JoinOrigin
+            Select -> JoinOrigin
+            _ -> OperatorOrigin
+        }
+    }
+
+    origin_start(work: Work::Tables, file: u32, value: u32) = u32 {
+        when value < length(work.program.operations) {
+            true -> none
+            false -> ret 0
+        }
+
+        node = work.program.operations[value].node
+        token = work.tokens.list[work.tree.nodes[node].token]
+
+        when node != 0 and token.file == file {
+            true -> token.start -| work.files.list[file].start
+            false -> 0
+        }
+    }
+
+    is_fact(kind: Tree::NodeKind) = bool {
+        when kind {
+            NameNode -> true
+            MemberNode -> true
+            NumberNode -> true
+            DecimalNode -> true
+            QuantityNode -> true
+            TextNode -> true
+            FieldNode -> true
+            IndexNode -> true
+            CallNode -> true
+            CaseNode -> true
+            RecordNode -> true
+            NegateNode -> true
+            NotNode -> true
+            RefNode -> true
+            CastNode -> true
+            BinaryNode -> true
+            TupleNode -> true
+            ListNode -> true
+            WhenNode -> true
+            ForNode -> true
+            _ -> false
+        }
+    }
+
+    fact_form(kind: Tree::NodeKind) = Index::FactForm {
+        when kind {
+            CallNode -> CallFact
+            WhenNode -> BlockFact
+            ForNode -> BlockFact
+            _ -> PlainFact
+        }
+    }
+
+    keep_words(work: Work::Tables, change index: Index::Table, from: u32, to: u32) = Index::Span {
+        first: u32 = length(index.letters)
+
+        for word in from..to {
+            _ = Describing::word(index, work, word as u32)
+            Index::letter(index, 0x20)
+        }
+
+        Index::span_from(index, first)
+    }
+
+    keep_known_words(work: Work::Tables, change index: Index::Table) = none {
+        index.reserved = keep_words(work, index, 1, Words::last_keyword)
+        index.small_types = keep_words(work, index, Words::word_u8, Words::word_vector3)
+        index.built_in = keep_words(work, index, Words::word_wrap, Words::word_enumerate)
+        first: u32 = length(index.letters)
+
+        for word in Words::last_keyword..Words::mark_close_brace {
+            is_made = Words::is_capital(work.words, word as u32)
+
+            when is_made and TypeReader::is_built_in(work, word as u32) {
+                true -> {
+                    _ = Describing::word(index, work, word as u32)
+                    Index::letter(index, 0x20)
+                }
+                false -> none
+            }
+        }
+
+        index.made_types = Index::span_from(index, first)
+    }
+
+    add_facts(work: Work::Tables, change index: Index::Table, file: u32) = none {
+        held = work.files.list[file]
+        first: u32 = length(index.facts)
+        index.files[file].facts = first
+
+        for node in held.first_node..(min([held.tree, Notes::most_nodes - 1])) {
+            when work.tree.nodes[node].kind == WhenNode {
+                true -> Branching::add_rows(work, index, file, node as u32)
+                false -> none
+            }
+
+            is_noted = work.notes.list[node].times > 0
+
+            when is_noted and is_fact(work.tree.nodes[node].kind) {
+                true -> add_fact(work, index, file, node as u32)
+                false -> none
+            }
+        }
+
+        index.files[file].fact_count = length(index.facts) -| first
+    }
+
+    add_fact(work: Work::Tables, change index: Index::Table, file: u32, node: u32) = none {
+        note = work.notes.list[min([node, Notes::most_nodes - 1])]
+        item = work.tree.nodes[node]
+
+        when length(index.facts) < 1_000_000 {
+            true -> Bounded::append(
+                index.facts,
+                Index::Fact {
+                    start = Naming::offset(work, file, item.token),
+                    end = Naming::offset_after(work, file, item.last),
+                    kind = note.kind,
+                    wanted = note.wanted,
+                    has_range = note.has_range,
+                    form = fact_form(item.kind),
+                    low = note.low,
+                    high = note.high,
+                    origin = origin_of(work, note.value),
+                    origin_start = origin_start(work, file, note.value),
+                },
+            )
+            false -> none
+        }
+    }
+}

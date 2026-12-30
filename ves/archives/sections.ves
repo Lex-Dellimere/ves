@@ -1,0 +1,351 @@
+module Archives::Sections {
+    use Archives::Bytes
+    use Archives::Choosing
+    use Archives::Contents
+    use Archives::Objects
+    use Archives::Places
+    use Archives::Refusing
+    use IR::Program
+    use Source::Words
+    use Work
+
+    is_in_memory: u64 = 2
+    is_per_thread: u64 = 0x400
+    most_data: u64 = 32_505_856
+    most_zeroed: u64 = 0x4000_0000
+    most_statics: u32 = 99_000
+
+    static_of(change work: Work::Tables, member: u32, section: u32) = Maybe<u32> {
+        held = work.archives.members[member]
+        slot = held.first_place +% section
+
+        when work.archives.places[slot] {
+            0 -> none
+            made -> ret Some(made)
+        }
+
+        facts = Bytes::section(work, held, section)
+        title = Objects::title_of(work, member, facts)
+        is_loaded = (facts.flags & is_in_memory) != 0 and (facts.flags & is_per_thread) == 0
+
+        when is_loaded {
+            true -> none
+            false -> {
+                Refusing::named(
+                    work,
+                    member,
+                    " uses a section this compiler gives no place in the image: ",
+                    title,
+                )
+
+                ret Nothing
+            }
+        }
+
+        home = Places::home_of(work, facts, title)
+
+        when home {
+            NoHome -> {
+                Refusing::named(
+                    work,
+                    member,
+                    " uses a section whose place only a linker script would tell: ",
+                    title,
+                )
+
+                ret Nothing
+            }
+            _ -> none
+        }
+
+        when add(work, member, facts, title, home) {
+            Some(number) -> {
+                work.archives.places[slot] = number
+                work.archives.members[member].is_used = true
+
+                Bounded::append(
+                    work.archives.pending,
+                    Contents::Piece { member = member, section = section, static_number = number },
+                )
+
+                Some(number)
+            }
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    add(
+        change work: Work::Tables,
+        member: u32,
+        facts: Contents::Section,
+        title: u32,
+        home: Places::Home,
+    ) = Maybe<u32> {
+        is_zeroed = facts.kind == Objects::no_bytes
+
+        room = when is_zeroed {
+            true -> most_zeroed
+            false -> most_data -| length(work.program.data)
+        }
+
+        when facts.size <= room and length(work.program.statics) < most_statics {
+            true -> none
+            false -> {
+                Refusing::named(work, member, " has a section too large for the image: ", title)
+
+                ret Nothing
+            }
+        }
+
+        number = new_static(work, facts.size, facts.align, is_zeroed, home == Changing)
+
+        work.program.statics[number].is_copied = home == Copied
+
+        shown = shown_name(work, work.archives.members[member].name, title)
+        work.program.statics[number].word = shown
+        file = work.archives.members[member].archive
+        work.program.statics[number].node = work.archives.files[file].item
+        first: u64 = (work.archives.members[member].start as u64) +% facts.offset
+
+        when is_zeroed {
+            true -> none
+            false -> for index in 1..facts.size {
+                byte = Bytes::byte(work, first +% (index -% 1))
+                Bounded::append(work.program.data, byte)
+            }
+        }
+
+        Some(number)
+    }
+
+    shown_name(change work: Work::Tables, name: u32, title: u32) = u32 {
+        size = Words::size_of(work.words, name) +% Words::size_of(work.words, title) +% 1
+        start: u32 = length(work.archives.bytes)
+
+        when size <= Contents::most_bytes -| start {
+            true -> none
+            false -> ret name
+        }
+
+        add_letters(work, name)
+        Bounded::append(work.archives.bytes, 0x20)
+        add_letters(work, title)
+        shown = Words::add(work.words, work.archives.bytes, start, size)
+        Bounded::shorten(work.archives.bytes, start)
+
+        shown
+    }
+
+    add_letters(change work: Work::Tables, word: u32) = none {
+        for index in 1..Words::size_of(work.words, word) {
+            letter = Words::letter(work.words, word, index -% 1)
+            Bounded::append(work.archives.bytes, letter)
+        }
+    }
+
+    new_static(
+        change work: Work::Tables,
+        size: u64,
+        align: u64,
+        zeroed: bool,
+        changes: bool,
+    ) = u32 {
+        number: u32 = length(work.program.statics)
+        var held: Program::Static = Program::empty_static
+        held.size = size
+        held.align = max([align, 1])
+        held.zeroed = zeroed
+        held.changes = changes
+        held.is_reached = true
+        held.data = length(work.program.data)
+        Bounded::append(work.program.statics, held)
+
+        number
+    }
+
+    add_jump(change work: Work::Tables) = u32 {
+        through_next_word: [u8; 8] = [0xDF, 0xF8, 0x00, 0xF0, 0, 0, 0, 0]
+
+        through_twelve: [u8; 16] = [
+            0x01, 0xB4, 0x02, 0x48, 0x84, 0x46, 0x01, 0xBC,
+            0x60, 0x47, 0x00, 0xBF, 0, 0, 0, 0,
+        ]
+
+        when work.settings.is_small {
+            true -> {
+                each(through_twelve, (byte) -> Bounded::append(work.program.data, byte))
+                16
+            }
+            false -> {
+                each(through_next_word, (byte) -> Bounded::append(work.program.data, byte))
+                8
+            }
+        }
+    }
+
+    bridge(change work: Work::Tables, place: Contents::Place, in_memory: bool) = Maybe<u32> {
+        for held in work.archives.bridges {
+            when held.place == place and held.in_memory == in_memory {
+                true -> ret Some(held.static_number)
+                false -> none
+            }
+        }
+
+        has_room = (length(work.archives.bridges) < Contents::most_entries and
+            length(work.program.statics) < most_statics and
+            length(work.program.data) +% 16 <= most_data)
+
+        when has_room {
+            true -> none
+            false -> ret Nothing
+        }
+
+        number = new_static(work, 0, 4, false, false)
+        size = add_jump(work)
+        work.program.statics[number].size = size
+        work.program.statics[number].is_copied = in_memory
+        work.program.statics[number].word = work.program.statics[place.static_number].word
+        work.program.statics[number].node = work.program.statics[place.static_number].node
+
+        Bounded::append(
+            work.archives.bridges,
+            Contents::Bridge { place = place, in_memory = in_memory, static_number = number },
+        )
+
+        Bounded::append(
+            work.archives.joints,
+            Contents::Joint {
+                static_number = number,
+                at = size -% 4,
+                target = place.static_number,
+                offset = place.offset | 1,
+                kind = Whole32,
+                member = 0,
+                is_absent = false,
+            },
+        )
+
+        Some(number)
+    } $ {
+        public
+    }
+
+    shared(change work: Work::Tables, definition: u32) = Maybe<u32> {
+        word = work.archives.definitions[definition -% 1].word
+
+        when work.archives.marks[word].shared {
+            0 -> none
+            made -> ret Some(made)
+        }
+
+        var size: u64 = 0
+        var align: u64 = 1
+        var at: u32 = work.archives.heads[word]
+
+        for _ in 1..length(work.archives.definitions) {
+            when at {
+                0 -> none
+                _ -> {
+                    held = work.archives.definitions[at -% 1]
+                    symbol = Bytes::symbol(work, work.archives.members[held.member], held.symbol)
+
+                    when held.strength == Common and Choosing::is_brought_in(work, held) {
+                        true -> {
+                            size = max([size, symbol.size])
+                            align = max([align, symbol.value])
+                        }
+                        false -> none
+                    }
+
+                    at = held.next
+                }
+            }
+        }
+
+        member = work.archives.definitions[definition -% 1].member
+
+        is_sound = (size <= most_zeroed and align <= 4096 and (align & (align -% 1)) == 0 and
+            length(work.program.statics) < most_statics)
+
+        when is_sound {
+            true -> none
+            false -> {
+                Refusing::named(work, member, " asks for too much room for ", word)
+
+                ret Nothing
+            }
+        }
+
+        number = new_static(work, size, align, true, true)
+        work.program.statics[number].word = word
+        file = work.archives.members[member].archive
+        work.program.statics[number].node = work.archives.files[file].item
+        work.archives.marks[word].shared = number
+
+        Some(number)
+    } $ {
+        public
+    }
+
+    address_slot(change work: Work::Tables, member: u32, place: Contents::Place) = Maybe<u32> {
+        heads: usize = place.static_number + 1
+
+        for _ in length(work.archives.slot_heads)..heads -% 1 {
+            Bounded::append(work.archives.slot_heads, 0)
+        }
+
+        var at: u32 = work.archives.slot_heads[place.static_number]
+
+        for _ in 1..length(work.archives.addresses) {
+            when at {
+                0 -> none
+                _ -> {
+                    held = work.archives.addresses[at -% 1]
+
+                    when held.place == place {
+                        true -> ret Some(held.static_number)
+                        false -> none
+                    }
+
+                    at = held.next
+                }
+            }
+        }
+
+        has_room = (length(work.archives.addresses) < Contents::most_shared and
+            length(work.program.statics) < most_statics and
+            length(work.program.data) +% 8 <= most_data)
+
+        when has_room {
+            true -> none
+            false -> {
+                Refusing::member(work, member, " needs more addresses than this compiler keeps")
+
+                ret Nothing
+            }
+        }
+
+        number = new_static(work, 8, 8, false, false)
+        file = work.archives.members[member].archive
+        work.program.statics[number].word = work.archives.files[file].word
+        work.program.statics[number].node = work.archives.files[file].item
+        each(1..8, (_) -> Bounded::append(work.program.data, 0))
+
+        Bounded::append(
+            work.archives.addresses,
+            Contents::Address {
+                place = place,
+                static_number = number,
+                next = work.archives.slot_heads[place.static_number],
+            },
+        )
+
+        work.archives.slot_heads[place.static_number] = length(work.archives.addresses)
+
+        Some(number)
+    } $ {
+        public
+    }
+}

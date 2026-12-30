@@ -1,0 +1,210 @@
+@module """
+What stands around a machine: the nearest thing in each part of the circle, and where the sensor
+could not see. The sensor has to give a point at least every 2 degrees.
+"""
+module Lidar::Surroundings {
+    use Lidar
+    use Time
+
+    @type """
+    Parts of 10 degrees each. Part 0 is the one from the front to 10 degrees to the right.
+    """
+    type Part: usize ? 0..35 $ {
+        public
+    }
+
+    @type """
+    What one turn saw of a part. places has a bit for each fifth of the part in which a point lay,
+    and has_dark says that two points in a row sent no light back.
+    """
+    type Look: record {
+        nearest: Maybe<Lidar::Distance>
+        places: Places
+        has_dark: bool
+    }
+
+    type Places: u8 ? 0..31
+
+    @type """
+    newest is what the last turn has seen of the part so far, and before what the turn before saw.
+    """
+    type Sector: record {
+        newest: Look
+        before: Look
+        looked_at: Time::Moment
+    }
+
+    @type """
+    was_dark says that the last point sent no light back.
+    """
+    type Surroundings: record {
+        sectors: [Sector; 36]
+        part: Part
+        was_dark: bool
+    } $ {
+        public
+    }
+
+    @type """
+    The nearest thing that was seen. With may_hide some of the light did not come back, so a black
+    or a shining thing may stand nearer.
+    """
+    type Thing: record {
+        distance: Lidar::Distance
+        may_hide: bool
+    } $ {
+        public
+    }
+
+    @type """
+    Blocked says that something was seen nearer than asked. Hidden says that nothing was, but that
+    some of the light did not come back, from a black or a shining thing or from too far away.
+    Unknown says that nobody has looked everywhere for too long, so stop as before a thing.
+    """
+    type Way: choice -> u8 {
+        Free
+        Blocked: Thing
+        Hidden
+        Unknown
+    } $ {
+        public
+    }
+
+    @doc """
+    Two turns of a sensor that turns 10 times a second, and a little more.
+    """
+    longest_age: Time::Span = 250
+
+    all_places: Places = 31
+
+    nothing_seen: Look = Look { nearest = Nothing, places = 0, has_dark = false }
+
+    unknown: Sector = Sector { newest = nothing_seen, before = nothing_seen, looked_at = 0 }
+
+    @function """
+    Gives a picture of 36 sectors of 10 degrees, in which nothing is known yet.
+    """
+    make_surroundings() = Surroundings {
+        Surroundings { sectors = map(0..35, (_) -> unknown), part = 0, was_dark = false }
+    } $ {
+        public
+    }
+
+    @function """
+    Takes one point. The points have to come in the order in which the sensor turns.
+    """
+    add(change surroundings: Surroundings, point: Lidar::Point, now: Time::Moment) = none {
+        part: Part = point.angle / 1000
+        previous = surroundings.part
+
+        when part == previous {
+            true -> none
+            false -> begin_part(surroundings, part)
+        }
+
+        note_place(surroundings, part, point.angle % 1000 / 200)
+        surroundings.sectors[part].looked_at = now
+
+        when point.sight {
+            Seen(distance) -> {
+                surroundings.was_dark = false
+                note_distance(surroundings, part, distance)
+            }
+            Unseen -> note_darkness(surroundings, previous, part)
+        }
+    } $ {
+        public
+    }
+
+    begin_part(change surroundings: Surroundings, part: Part) = none {
+        surroundings.part = part
+        surroundings.sectors[part].before = surroundings.sectors[part].newest
+        surroundings.sectors[part].newest = nothing_seen
+    }
+
+    type Place: u8 ? 0..4
+
+    note_place(change surroundings: Surroundings, part: Part, place: Place) = none {
+        places = surroundings.sectors[part].newest.places
+        surroundings.sectors[part].newest.places = (places | (1 << place)) & all_places
+    }
+
+    note_distance(change surroundings: Surroundings, part: Part, distance: Lidar::Distance) = none {
+        surroundings.sectors[part].newest.nearest = when surroundings.sectors[part].newest.nearest {
+            Some(other) -> Some(min([other, distance]))
+            Nothing -> Some(distance)
+        }
+    }
+
+    @function """
+    One point alone gets lost at many edges. Two in a row are a thing, also where two parts meet.
+    """
+    note_darkness(change surroundings: Surroundings, previous: Part, part: Part) = none {
+        when surroundings.was_dark {
+            true -> {
+                surroundings.sectors[previous].newest.has_dark = true
+                surroundings.sectors[part].newest.has_dark = true
+            }
+            false -> surroundings.was_dark = true
+        }
+    }
+
+    @function """
+    Looks at so many parts from the first one on, clockwise, for things nearer than the distance.
+    """
+    look(
+        change surroundings: Surroundings,
+        first: Part,
+        count: PartCount,
+        distance: Lidar::Distance,
+        now: Time::Moment,
+    ) = Way {
+        var nearest: Lidar::Distance = Lidar::Distance::high
+        var is_hidden: bool = false
+
+        for step in 0..(count - 1) {
+            part: Part = (first + step) % 36
+            sector = surroundings.sectors[part]
+            surroundings.sectors[part].looked_at = Time::make_aged(sector.looked_at, now)
+
+            when is_known(sector, now) {
+                true -> none
+                false -> ret Unknown
+            }
+
+            nearest = min([nearest, find_nearest(sector.newest), find_nearest(sector.before)])
+            is_hidden = is_hidden or sector.newest.has_dark or sector.before.has_dark
+        }
+
+        when (nearest < distance, is_hidden) {
+            (true, _) -> Blocked(Thing { distance = nearest, may_hide = is_hidden })
+            (false, true) -> Hidden
+            (false, false) -> Free
+        }
+    } $ {
+        public
+    }
+
+    @type """
+    In how many parts the look around is divided.
+    """
+    type PartCount: usize ? 1..36 $ {
+        public
+    }
+
+    @function """
+    A packet that was lost leaves a hole in one turn, which the other one fills.
+    """
+    is_known(sector: Sector, now: Time::Moment) = bool {
+        is_old = Time::is_over(sector.looked_at, now, longest_age)
+
+        (sector.newest.places | sector.before.places) == all_places and not is_old
+    }
+
+    find_nearest(look: Look) = Lidar::Distance {
+        when look.nearest {
+            Some(distance) -> distance
+            Nothing -> Lidar::Distance::high
+        }
+    }
+}

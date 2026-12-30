@@ -1,0 +1,379 @@
+@module """
+Keeps blocks of a drive in memory, between a file system and the driver of the drive. A block that
+was read comes from memory the next time. A written block waits in memory until flush, or until its
+place is needed.
+
+The drive gets the writes in the order in which the file system made them, so a loss of power leaves
+the drive as it was between two of them. A drive with a write cache of its own may change the order
+between two Settles, and settles_each asks for one behind every Store.
+"""
+module BlockCache {
+    @type """
+    How many blocks a cache holds. A search looks at all of them.
+    """
+    type Size: usize ? 2..4096 $ {
+        public
+    }
+
+    @type """
+    The number of a block in the cache.
+    """
+    type Place<count: Size>: usize ? 0..(count - 1) $ {
+        public
+    }
+
+    @type """
+    Whether a place holds a block, and whether the drive still has to get it.
+    """
+    type State: choice -> u8 {
+        Empty
+        Clean
+        Waiting
+    } $ {
+        public
+    }
+
+    @type """
+    What a place holds. touched and written count jobs and writes, so the smallest is the oldest.
+    """
+    type Slot: record {
+        number: u64
+        state: State
+        touched: u64
+        written: u64
+    } $ {
+        public
+    }
+
+    @type """
+    What the cache does with its device at the moment.
+    """
+    type Job: choice -> u8 {
+        Resting
+        Reading
+        Writing
+        Flushing
+    } $ {
+        public
+    }
+
+    @type """
+    What the program has asked the cache for.
+    """
+    type Asked: choice -> u8 {
+        NothingAsked
+        LoadAsked
+        StoreAsked
+        SettleAsked
+    } $ {
+        public
+    }
+
+    @type """
+    How a job ended. After Failed a write that waits is still there, and flush tries it again.
+    """
+    type Answer: choice -> u8 {
+        Finished
+        Failed
+        Unready
+    } $ {
+        public
+    }
+
+    @type """
+    What the program does next: read a block of the drive into blocks[place], write blocks[place] to
+    it, make the drive keep all it was given, or take the answer.
+    """
+    type Step: choice -> u8 {
+        Load: u64
+        Store: u64
+        Settle
+        Over: Answer
+    } $ {
+        public
+    }
+
+    @type """
+    A cache of count blocks. Zeroed memory is an empty one. After a read, blocks[place] holds it.
+    """
+    type Cache<count: Size>: record {
+        blocks: [[u8; 512]; count]
+        slots: [Slot; count]
+        incoming: [u8; 512]
+        place: Place<count>
+        number: u64
+        job: Job
+        asked: Asked
+        jobs: u64
+        writes: u64
+        hits: u64
+        misses: u64
+        is_unsettled: bool
+        settles_each: bool
+    } $ {
+        public
+    }
+
+    @function """
+    Says whether the cache has nothing to do with its device.
+    """
+    is_resting(cache: Cache<count>) = bool {
+        cache.job == Resting
+    } $ {
+        public
+    }
+
+    @function """
+    Begins to fetch a block. It counts as a hit when no Load is needed.
+    """
+    read(change cache: Cache<count>, number: u64) = none {
+        begin(cache, Reading, number)
+
+        when find(cache, number) {
+            Some(_) -> cache.hits = cache.hits +| 1
+            Nothing -> cache.misses = cache.misses +| 1
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Begins to keep a block. It is safe from a loss of power once flush has finished.
+    """
+    write(change cache: Cache<count>, number: u64, block: [u8; 512]) = none {
+        cache.incoming = block
+        begin(cache, Writing, number)
+    } $ {
+        public
+    }
+
+    @function """
+    Begins to bring every write that waits to the drive.
+    """
+    flush(change cache: Cache<count>) = none {
+        begin(cache, Flushing, 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Empties the cache, for a drive that was changed. Writes that wait are lost.
+    """
+    forget(change cache: Cache<count>) = none {
+        for index in 0..(count - 1) {
+            cache.slots[index].state = Empty
+        }
+
+        cache.job = Resting
+        cache.asked = NothingAsked
+        cache.is_unsettled = false
+    } $ {
+        public
+    }
+
+    @function """
+    Counts the blocks that were changed and do not stand on the device yet.
+    """
+    count_waiting(cache: Cache<count>) = usize {
+        for slot in cache.slots, reduce total: usize = 0 {
+            (total +|
+                when slot.state {
+                    Waiting -> 1
+                    _ -> 0
+                })
+        }
+    } $ {
+        public
+    }
+
+    begin(change cache: Cache<count>, job: Job, number: u64) = none {
+        cache.job = job
+        cache.asked = NothingAsked
+        cache.number = number
+        cache.jobs = cache.jobs +| 1
+    }
+
+    @function """
+    Gives the next step of the job that was begun last. was_done says whether the drive did the step
+    before it, and is true for the first one.
+    """
+    take_step(change cache: Cache<count>, was_done: bool) = Step {
+        when was_done {
+            true -> note_done(cache)
+            false -> ret end_job(cache, Failed)
+        }
+
+        when cache.settles_each and cache.is_unsettled {
+            true -> ret settle(cache)
+            false -> none
+        }
+
+        when cache.job {
+            Resting -> Over(Unready)
+            Reading -> step_read(cache)
+            Writing -> step_write(cache)
+            Flushing -> step_flush(cache)
+        }
+    } $ {
+        public
+    }
+
+    note_done(change cache: Cache<count>) = none {
+        when cache.asked {
+            NothingAsked -> none
+            LoadAsked -> hold(cache, Clean)
+            StoreAsked -> {
+                cache.slots[cache.place].state = Clean
+                cache.is_unsettled = true
+            }
+            SettleAsked -> cache.is_unsettled = false
+        }
+
+        cache.asked = NothingAsked
+    }
+
+    @function """
+    Notes that blocks[place] is the block that the job is about.
+    """
+    hold(change cache: Cache<count>, state: State) = none {
+        cache.slots[cache.place] = Slot {
+            number = cache.number,
+            state = state,
+            touched = cache.jobs,
+            written = cache.writes,
+        }
+    }
+
+    end_job(change cache: Cache<count>, answer: Answer) = Step {
+        cache.job = Resting
+        cache.asked = NothingAsked
+
+        Over(answer)
+    }
+
+    settle(change cache: Cache<count>) = Step {
+        cache.asked = SettleAsked
+
+        Settle
+    }
+
+    step_read(change cache: Cache<count>) = Step {
+        when find(cache, cache.number) {
+            Some(place) -> {
+                cache.place = place
+                cache.slots[place].touched = cache.jobs
+
+                ret end_job(cache, Finished)
+            }
+            Nothing -> none
+        }
+
+        when find_room(cache) {
+            Some(place) -> {
+                cache.place = place
+                cache.slots[place].state = Empty
+                cache.asked = LoadAsked
+
+                Load(cache.number)
+            }
+            Nothing -> store_oldest(cache)
+        }
+    }
+
+    @function """
+    A block that waits takes new content only while it is the newest write. Else it goes out first,
+    since the drive would get the new content before the writes in between.
+    """
+    step_write(change cache: Cache<count>) = Step {
+        room: Maybe<Place<count>> = when find(cache, cache.number) {
+            Some(place) -> when is_overtaken(cache, place) {
+                true -> Nothing
+                false -> Some(place)
+            }
+            Nothing -> find_room(cache)
+        }
+
+        when room {
+            Some(place) -> {
+                cache.place = place
+                cache.blocks[place] = cache.incoming
+                cache.writes = cache.writes +| 1
+                hold(cache, Waiting)
+
+                end_job(cache, Finished)
+            }
+            Nothing -> store_oldest(cache)
+        }
+    }
+
+    is_overtaken(cache: Cache<count>, place: Place<count>) = bool {
+        slot = cache.slots[place]
+
+        slot.state == Waiting and slot.written != cache.writes
+    }
+
+    step_flush(change cache: Cache<count>) = Step {
+        when find_oldest(cache, Waiting) {
+            Some(_) -> store_oldest(cache)
+            Nothing -> when cache.is_unsettled {
+                true -> settle(cache)
+                false -> end_job(cache, Finished)
+            }
+        }
+    }
+
+    store_oldest(change cache: Cache<count>) = Step {
+        when find_oldest(cache, Waiting) {
+            Some(place) -> {
+                cache.place = place
+                cache.asked = StoreAsked
+
+                Store(cache.slots[place].number)
+            }
+            Nothing -> end_job(cache, Unready)
+        }
+    }
+
+    find(cache: Cache<count>, number: u64) = Maybe<Place<count>> {
+        for (place, slot) in enumerate(cache.slots) {
+            when slot.state != Empty and slot.number == number {
+                true -> ret Some(place)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    @function """
+    Gives an empty place, or the one that was not used for the longest time and does not wait.
+    """
+    find_room(cache: Cache<count>) = Maybe<Place<count>> {
+        when find_oldest(cache, Empty) {
+            Some(place) -> Some(place)
+            Nothing -> find_oldest(cache, Clean)
+        }
+    }
+
+    find_oldest(cache: Cache<count>, state: State) = Maybe<Place<count>> {
+        var oldest: Maybe<Place<count>> = Nothing
+        var least: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+        for (place, slot) in enumerate(cache.slots) {
+            age = when state {
+                Waiting -> slot.written
+                _ -> slot.touched
+            }
+
+            when slot.state == state and age < least {
+                true -> {
+                    oldest = Some(place)
+                    least = age
+                }
+                false -> none
+            }
+        }
+
+        oldest
+    }
+}

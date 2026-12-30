@@ -1,0 +1,292 @@
+module X86::Lanes::LaneSteps {
+    use Machine::Vectors::VectorSteps
+    use Work
+    use X86::Lanes::LaneConversions
+    use X86::Lanes::LaneMemory
+    use X86::Lanes::LaneOperations
+    use X86::Lanes::LaneProducts
+    use X86::Lanes::LaneTotals
+    use X86::Lanes::VectorState
+
+    write(change work: Work::Tables, number: u32) = none {
+        step = VectorState::step_of(work, number)
+
+        when step.kind {
+            LoadLanes -> when waits(work, number, step) {
+                true -> work.vector_frame.homes[number].is_waiting = true
+                false -> LaneMemory::load(work, number, step)
+            }
+            StoreLanes -> LaneMemory::store(work, step)
+            WidenLanes -> LaneConversions::widen(work, number, step)
+            NarrowLanes -> LaneConversions::narrow(work, number, step)
+            HoldLanes -> LaneConversions::narrow(work, number, step)
+            MultiplyWideLanes -> LaneProducts::wide(work, number, step)
+            _ -> when VectorSteps::is_total(step.kind) {
+                true -> LaneTotals::add_step(work, step)
+                false -> write_parts(work, number, step)
+            }
+        }
+
+        VectorState::release(work, step.first)
+        VectorState::release(work, step.second)
+        VectorState::release(work, step.third)
+    } $ {
+        public
+    }
+
+    waits(work: Work::Tables, number: u32, step: VectorSteps::Step) = bool {
+        when step.use_count == 1 and work.settings.lanes != 128 {
+            true -> none
+            false -> ret false
+        }
+
+        for next in (number +% 1)..step.last_use {
+            held = VectorState::step_of(work, next)
+
+            when held.kind {
+                StoreLanes -> ret false
+                WidenLanes -> {
+                    fills_register = VectorState::bytes_of(work, held.width) >= 16
+                    is_last = next == step.last_use and not is_crossed(work, next)
+
+                    when is_last and fills_register {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+                _ -> none
+            }
+        }
+
+        false
+    }
+
+    is_crossed(work: Work::Tables, number: u32) = bool -> work.vector_frame.homes[number].is_crossed
+
+    write_parts(change work: Work::Tables, number: u32, step: VectorSteps::Step) = none {
+        size = VectorState::size_of(work, step.width)
+
+        for index in 1..VectorState::parts_of(work, step.width) {
+            part: u32 = index - 1
+            first = VectorState::part(work, step.first, part)
+            second = VectorState::part(work, step.second, part)
+            third = VectorState::part(work, step.third, part)
+            register = VectorState::take_result(work, step, part)
+            VectorState::set_part(work, number, part, register)
+            write_part(work, step, size, register, (first, second, third))
+        }
+    }
+
+    write_part(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        size: u32,
+        to: u8,
+        sources: (u8, u8, u8),
+    ) = none {
+        (first, second, third) = sources
+        width = step.width
+        is_signed = step.is_signed
+
+        when step.kind {
+            AddLanes -> {
+                code = LaneOperations::code_for(width, LaneOperations::sum_codes)
+                LaneOperations::three(work, code, size, to, first, second, true)
+            }
+            SubtractLanes -> {
+                code = LaneOperations::code_for(width, LaneOperations::difference_codes)
+                LaneOperations::three(work, code, size, to, first, second, false)
+            }
+            MultiplyLanes -> LaneProducts::product(work, width, size, to, first, second)
+            AndLanes -> {
+                LaneOperations::three(work, LaneOperations::and_code, size, to, first, second, true)
+            }
+            AndNotLanes -> {
+                LaneOperations::three(
+                    work,
+                    LaneOperations::and_not_code,
+                    size,
+                    to,
+                    first,
+                    second,
+                    false,
+                )
+            }
+            OrLanes -> {
+                LaneOperations::three(work, LaneOperations::or_code, size, to, first, second, true)
+            }
+            XorLanes -> {
+                LaneOperations::three(work, LaneOperations::xor_code, size, to, first, second, true)
+            }
+            AddHeldLanes -> held_sum(work, step, size, to, first, second)
+            SubtractHeldLanes -> held_sum(work, step, size, to, first, second)
+            ShiftLeftLanes -> shift(work, ShiftsLeft, step, size, to, first, second)
+            ShiftRightLanes -> shift(work, ShiftsRight, step, size, to, first, second)
+            ShiftRightSignedLanes -> shift(work, ShiftsRightSigned, step, size, to, first, second)
+            EqualLanes -> LaneOperations::equal(work, width, size, to, first, second)
+            GreaterLanes -> when finds_negatives(work, step) {
+                true -> LaneOperations::negatives(work, width, size, to, second)
+                false -> LaneOperations::greater(work, width, is_signed, size, to, first, second)
+            }
+            SelectLanes -> LaneOperations::choose(work, size, to, first, second, third)
+            LeastLanes -> {
+                LaneOperations::extreme(work, false, width, is_signed, size, to, first, second)
+            }
+            MostLanes -> {
+                LaneOperations::extreme(work, true, width, is_signed, size, to, first, second)
+            }
+            TruthLanes -> {
+                one = LaneOperations::splat(work, 1, width)
+
+                when is_signed {
+                    true -> {
+                        code = LaneOperations::code_for(width, LaneOperations::sum_codes)
+                        LaneOperations::three(work, code, size, to, first, one, true)
+                    }
+                    false -> LaneOperations::three(
+                        work,
+                        LaneOperations::and_code,
+                        size,
+                        to,
+                        first,
+                        one,
+                        true,
+                    )
+                }
+            }
+            _ -> VectorState::fail(work)
+        }
+    }
+
+    finds_negatives(work: Work::Tables, step: VectorSteps::Step) = bool {
+        first = VectorState::step_of(work, step.first)
+        is_nothing = first.kind == FillLanes and first.is_constant and first.constant == 0
+        is_long = work.settings.lanes == 512 and step.width >= 2
+
+        is_nothing and step.is_signed and (is_long or step.width == 8)
+    }
+
+    shift(
+        change work: Work::Tables,
+        kind: LaneOperations::Shift,
+        step: VectorSteps::Step,
+        size: u32,
+        to: u8,
+        first: u8,
+        second: u8,
+    ) = none {
+        when step.is_constant {
+            true -> {
+                count: u8 = clamp(step.constant, u8)
+                LaneOperations::shift(work, kind, step.width, size, to, first, count)
+            }
+            false -> {
+                LaneOperations::shift_by_register(work, kind, step.width, size, to, first, second)
+            }
+        }
+    }
+
+    held_sum(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        size: u32,
+        to: u8,
+        first: u8,
+        second: u8,
+    ) = none {
+        adds = step.kind == AddHeldLanes
+
+        code: u32 = when (step.width, step.is_signed, adds) {
+            (1, true, true) -> 0x11EC
+            (1, false, true) -> 0x11DC
+            (1, true, false) -> 0x11E8
+            (1, false, false) -> 0x11D8
+            (2, true, true) -> 0x11ED
+            (2, false, true) -> 0x11DD
+            (2, true, false) -> 0x11E9
+            (2, false, false) -> 0x11D9
+            _ -> 0
+        }
+
+        when code {
+            0 -> held_sum_of_words(work, step, size, to, first, second)
+            _ -> LaneOperations::three(work, code, size, to, first, second, adds)
+        }
+    }
+
+    held_sum_of_words(
+        change work: Work::Tables,
+        step: VectorSteps::Step,
+        size: u32,
+        to: u8,
+        first: u8,
+        second: u8,
+    ) = none {
+        when (step.is_signed, step.kind == AddHeldLanes) {
+            (true, adds) -> held_signed(work, step.width, adds, size, to, first, second)
+            (false, true) -> {
+                width = step.width
+                code = LaneOperations::code_for(width, LaneOperations::sum_codes)
+                sum = VectorState::new_register(work)
+                mask = VectorState::new_register(work)
+                LaneOperations::three(work, code, size, sum, first, second, true)
+                LaneOperations::greater(work, width, false, size, mask, first, sum)
+                LaneOperations::three(work, LaneOperations::or_code, size, to, sum, mask, true)
+                VectorState::free(work, sum)
+                VectorState::free(work, mask)
+            }
+            (false, false) -> {
+                width = step.width
+                code = LaneOperations::code_for(width, LaneOperations::difference_codes)
+                difference = VectorState::new_register(work)
+                mask = VectorState::new_register(work)
+                LaneOperations::three(work, code, size, difference, first, second, false)
+                LaneOperations::greater(work, width, false, size, mask, first, second)
+                and_code = LaneOperations::and_code
+                LaneOperations::three(work, and_code, size, to, difference, mask, true)
+                VectorState::free(work, difference)
+                VectorState::free(work, mask)
+            }
+        }
+    }
+
+    held_signed(
+        change work: Work::Tables,
+        width: u8,
+        adds: bool,
+        size: u32,
+        to: u8,
+        first: u8,
+        second: u8,
+    ) = none {
+        code = when adds {
+            true -> LaneOperations::code_for(width, LaneOperations::sum_codes)
+            false -> LaneOperations::code_for(width, LaneOperations::difference_codes)
+        }
+
+        xor_code = LaneOperations::xor_code
+        and_code = LaneOperations::and_code
+        most = LaneOperations::splat(work, LaneOperations::sign_of(width) -% 1, width)
+        whole = VectorState::new_register(work)
+        flow = VectorState::new_register(work)
+        end = VectorState::new_register(work)
+        count: u8 = (width *| 8) -| 1
+        LaneOperations::three(work, code, size, whole, first, second, adds)
+        LaneOperations::three(work, xor_code, size, flow, first, whole, true)
+
+        when adds {
+            true -> LaneOperations::three(work, xor_code, size, end, second, whole, true)
+            false -> LaneOperations::three(work, xor_code, size, end, first, second, true)
+        }
+
+        LaneOperations::three(work, and_code, size, flow, flow, end, true)
+        LaneOperations::shift(work, ShiftsRightSigned, width, size, flow, flow, count)
+        LaneOperations::shift(work, ShiftsRightSigned, width, size, end, first, count)
+        LaneOperations::three(work, xor_code, size, end, end, most, true)
+        LaneOperations::choose(work, size, flow, flow, end, whole)
+        LaneOperations::move(work, size, to, flow)
+        VectorState::free(work, whole)
+        VectorState::free(work, flow)
+        VectorState::free(work, end)
+    }
+}

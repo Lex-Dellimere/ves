@@ -1,0 +1,301 @@
+module Arm64::Selection::Comparisons {
+    use Arm64::Encoding::Encoder
+    use Arm64::Selection::Immediates
+    use Arm64::Selection::Numbers
+    use Arm64::Selection::Operands
+    use Arm64::Encoding::Registers
+    use Arm64::Selection::State
+    use Arm64::Plans::TestPlans
+    use Arm64::Selection::Units
+    use Arm64::Encoding::Writer
+    use Machine::Registers::Shape
+    use Work
+
+    type AnswerForm: choice -> u8 {
+        InFlags
+        InZero
+        InBit
+    } $ {
+        public
+    }
+
+    type Answer: record {
+        form: AnswerForm
+        condition: u8
+        register: u8
+        place: u32
+        is_wide: bool
+    } $ {
+        public
+    }
+
+    in_flags(condition: u8) = Answer {
+        Answer { form = InFlags, condition = condition, register = 0, place = 0, is_wide = false }
+    }
+
+    opposite(answer: Answer) = Answer {
+        var other: Answer = answer
+        other.condition = TestPlans::opposite(answer.condition)
+
+        other
+    } $ {
+        public
+    }
+
+    ask(change work: Work::Tables, operand: u32) = Answer {
+        value = Shape::source(work, operand)
+        plan = work.arm64.plans[Shape::index_of(work, value)]
+
+        when Shape::role_of(work, value) {
+            Joined -> none
+            _ -> ret Answer {
+                form = InZero,
+                condition = TestPlans::not_equal,
+                register = Operands::in_register(work, value),
+                place = 0,
+                is_wide = false,
+            }
+        }
+
+        when plan.form {
+            ZeroTest -> Answer {
+                form = InZero,
+                condition = plan.condition,
+                register = Operands::in_register(work, plan.first),
+                place = 0,
+                is_wide = plan.is_wide,
+            }
+            BitTest -> Answer {
+                form = InBit,
+                condition = plan.condition,
+                register = Operands::in_register(work, plan.first),
+                place = wrap(plan.number, u32),
+                is_wide = true,
+            }
+            _ -> in_flags(ask_flags(work, value))
+        }
+    } $ {
+        public
+    }
+
+    ask_flags(change work: Work::Tables, operand: u32) = u8 {
+        value = Shape::source(work, operand)
+
+        when work.arm64.flags_test == value {
+            true -> ret work.arm64.flags_condition
+            false -> none
+        }
+
+        condition = when Shape::role_of(work, value) {
+            Joined -> compare_plan(work, value)
+            _ -> {
+                register = Operands::in_register(work, value)
+                compare_zero(work, register, false)
+                TestPlans::not_equal
+            }
+        }
+
+        Registers::release(work)
+        work.arm64.flags_test = value
+        work.arm64.flags_condition = condition
+
+        condition
+    } $ {
+        public
+        depth 200
+    }
+
+    compare_zero(change work: Work::Tables, register: u8, is_wide: bool) = none {
+        code = Encoder::code(SubtractFlags, is_wide)
+        zero = Encoder::zero
+        Writer::put(work, Encoder::registers(code, zero, register, zero))
+    }
+
+    compare_plan(change work: Work::Tables, value: u32) = u8 {
+        plan = work.arm64.plans[Shape::index_of(work, value)]
+
+        when plan.form {
+            ZeroTest -> {
+                register = Operands::in_register(work, plan.first)
+                compare_zero(work, register, plan.is_wide)
+                plan.condition
+            }
+            BitTest -> {
+                register = Operands::in_register(work, plan.first)
+                mask = Immediates::ones(1) << clamp(plan.number, Immediates::Place)
+                Writer::put(work, bit_mask(mask) | ((register as u32) << 5))
+                plan.condition
+            }
+            BothTest -> compare_both(work, plan, true)
+            EitherTest -> compare_both(work, plan, false)
+            UnitTest -> Units::compare(work, plan)
+            _ -> {
+                compare_registers(work, plan)
+                plan.condition
+            }
+        }
+    } $ {
+        public
+        depth 200
+    }
+
+    bit_mask(mask: u64) = u32 {
+        is_wide = mask > 0xFFFF_FFFF
+
+        when Immediates::logic_field(mask, is_wide) {
+            Some(field) -> Encoder::code(AndNumberFlags, is_wide) | field | (Encoder::zero as u32)
+            Nothing -> 0
+        }
+    }
+
+    compare_registers(change work: Work::Tables, plan: State::Plan) = none {
+        first = Operands::in_register(work, plan.first)
+
+        when (plan.code, plan.second) {
+            (0, 0) -> compare_number(work, first, plan.number, plan.is_wide)
+            (0, 1..0xFFFF_FFFF) -> {
+                second = Operands::in_register(work, plan.second)
+                code = Encoder::code(SubtractFlags, plan.is_wide)
+                Writer::put(work, Encoder::registers(code, Encoder::zero, first, second))
+            }
+            (1..0xFFFF_FFFF, 0) -> Writer::put(
+                work,
+                Encoder::registers(plan.code, Encoder::zero, first, 0),
+            )
+            _ -> {
+                second = Operands::in_register(work, plan.second)
+                Writer::put(work, Encoder::registers(plan.code, Encoder::zero, first, second))
+            }
+        }
+    }
+
+    compare_number(change work: Work::Tables, first: u8, number: u64, is_wide: bool) = none {
+        whole = Immediates::ones(Encoder::width_of(is_wide))
+        field = Immediates::sum_field(number & whole)
+        less = Immediates::sum_field((0 -% number) & whole)
+        is_zero = first == Encoder::zero
+
+        code = when (field, less) {
+            (Some(found), _) if not is_zero -> Encoder::code(SubtractNumberFlags, is_wide) | found
+            (Nothing, Some(found)) if not is_zero -> Encoder::code(AddNumberFlags, is_wide) | found
+            _ -> {
+                spare = Registers::spare(work)
+                Numbers::load(work, spare, number)
+                plain = Encoder::code(SubtractFlags, is_wide)
+                Encoder::registers(plain, 0, 0, spare)
+            }
+        }
+
+        Writer::put(work, code | Encoder::registers(0, Encoder::zero, first, 0))
+    }
+
+    compare_both(change work: Work::Tables, plan: State::Plan, is_both: bool) = u8 {
+        before = ask_flags(work, plan.first)
+        Writer::forget_flags(work)
+
+        ask_next(work, plan.second, before, is_both)
+    } $ {
+        depth 200
+    }
+
+    failing_flags(condition: u8, is_both: bool) = u32 {
+        wanted = when is_both {
+            true -> TestPlans::opposite(condition)
+            false -> condition
+        }
+
+        when wanted {
+            0 -> 4
+            1 -> 0
+            2 -> 2
+            3 -> 0
+            4 -> 8
+            5 -> 0
+            6 -> 1
+            7 -> 0
+            8 -> 2
+            9 -> 0
+            10 -> 0
+            11 -> 8
+            12 -> 0
+            _ -> 4
+        }
+    }
+
+    ask_next(change work: Work::Tables, operand: u32, before: u8, is_both: bool) = u8 {
+        value = Shape::source(work, operand)
+        plan = work.arm64.plans[Shape::index_of(work, value)]
+        is_joined = Shape::role_of(work, value) == Joined
+        is_pair = plan.form == BothTest or plan.form == EitherTest
+
+        when is_joined and is_pair {
+            true -> {
+                middle = ask_next(work, plan.first, before, is_both)
+
+                ret ask_next(work, plan.second, middle, is_both)
+            }
+            false -> none
+        }
+
+        runs_on = when is_both {
+            true -> before
+            false -> TestPlans::opposite(before)
+        }
+
+        when is_joined {
+            true -> {
+                chain_plan(work, plan, runs_on, failing_flags(plan.condition, is_both))
+                plan.condition
+            }
+            false -> {
+                register = Operands::in_register(work, value)
+                other = failing_flags(TestPlans::not_equal, is_both)
+                code = Encoder::compare_number_if(CompareIf, false, runs_on, other, 0)
+                Writer::put(work, code | ((register as u32) << 5))
+                Registers::release(work)
+                TestPlans::not_equal
+            }
+        }
+    } $ {
+        depth 200
+    }
+
+    chain_plan(change work: Work::Tables, plan: State::Plan, runs_on: u8, otherwise: u32) = none {
+        first = Operands::in_register(work, plan.first)
+        less = 0 -% plan.number
+
+        code = when (plan.second, plan.number, less) {
+            (0, 0..31, _) -> {
+                number: u32 = wrap(plan.number, u32)
+                Encoder::compare_number_if(CompareIf, plan.is_wide, runs_on, otherwise, number)
+            }
+            (0, 32..0xFFFF_FFFF_FFFF_FFFF, 1..31) -> {
+                number: u32 = wrap(less, u32)
+                Encoder::compare_number_if(CompareMinusIf, plan.is_wide, runs_on, otherwise, number)
+            }
+            _ -> {
+                second = when plan.second {
+                    0 -> loaded(work, plan.number)
+                    _ -> Operands::in_register(work, plan.second)
+                }
+
+                Encoder::registers(
+                    Encoder::compare_if(CompareIf, plan.is_wide, runs_on, otherwise),
+                    0,
+                    0,
+                    second,
+                )
+            }
+        }
+
+        Writer::put(work, code | ((first as u32) << 5))
+        Registers::release(work)
+    }
+
+    loaded(change work: Work::Tables, number: u64) = u8 {
+        spare = Registers::spare(work)
+        Numbers::load(work, spare, number)
+
+        spare
+    }
+}

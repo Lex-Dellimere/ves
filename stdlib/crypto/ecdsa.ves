@@ -1,0 +1,277 @@
+@module """
+Signatures on P-256 with SHA-256, ECDSA of FIPS 186-5 with the numbers of RFC 6979.
+"""
+module Crypto::ECDSA {
+    use Crypto::HMACGenerator
+    use Crypto::P256Keys
+    use Crypto::Parts::Montgomery
+    use Crypto::Parts::Numbers
+    use Crypto::Parts::P256
+    use Crypto::Parts::P256Points
+    use Crypto::Secrets
+    use Crypto::SHA256
+
+    @type """
+    A secret scalar for signatures and no other use, with its public key. The build erases it where
+    its owner's path ends.
+    """
+    type SigningKey: record {
+        scalar: secret [u32; 8]
+        public_key: P256Keys::PublicKey
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    @type """
+    Secret random bytes for one signature.
+    """
+    type RandomBytes: record {
+        bytes: secret [u8; 32]
+    } $ {
+        public
+        sealed
+        linear
+        release forget_random
+    }
+
+    most_tries: u32 = 16
+
+    add_public_key(scalar: secret [u32; 8]) = Maybe<SigningKey> {
+        when P256Keys::derive_public_key(scalar) {
+            Some(found) -> Some(SigningKey { scalar = scalar, public_key = found })
+            Nothing -> Nothing
+        }
+    }
+
+    @function """
+    Makes a key from 32 random bytes. Gives Nothing for 0 and for a number that is not below the
+    order, which happens to about one try in 2^32.
+    """
+    make_key(bytes: secret [u8; 32]) = Maybe<SigningKey> {
+        var scalar: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+
+        when P256Keys::read_scalar(scalar.items, bytes) {
+            true -> add_public_key(scalar.items)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases a key that is not wanted any more.
+    """
+    forget(take key: SigningKey) = none {
+        key.scalar = map(0..7, (_) -> 0)
+    } $ {
+        public
+    }
+
+    @function """
+    Makes the random bytes for one signature from 32 bytes that a random source gave.
+    """
+    make_random_bytes(bytes: secret [u8; 32]) = RandomBytes {
+        RandomBytes { bytes = bytes }
+    } $ {
+        public
+    }
+
+    @function """
+    Erases random bytes that are not wanted any more.
+    """
+    forget_random(take random: RandomBytes) = none {
+        random.bytes = map(0..31, (_) -> 0)
+    } $ {
+        public
+    }
+
+    find_multiples(
+        change of_base: secret [u32; 8],
+        change of_key: secret [u32; 8],
+        message: secret [u32; 8],
+        commitment: secret [u32; 8],
+        response: secret [u32; 8],
+    ) = none {
+        var kept: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        var inverse: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        Montgomery::enter(kept.items, response, P256::order)
+        Montgomery::invert(inverse.items, kept.items, P256::order)
+        Montgomery::multiply(of_base, message, inverse.items, P256::order)
+
+        Montgomery::multiply(of_key, commitment, inverse.items, P256::order)
+    }
+
+    find_commitment(
+        change commitment: secret [u32; 8],
+        of_base: secret [u32; 8],
+        of_key: secret [u32; 8],
+        key: P256Keys::PublicKey,
+    ) = none {
+        var room = P256Points::open()
+        P256Points::add_multiples(room, of_base, of_key, key.point)
+        P256Points::read_x(commitment, room)
+
+        Montgomery::reduce_once(commitment, P256::order)
+    }
+
+    @function """
+    Tells whether the owner of a key signed a digest. For each right signature there is a second
+    one, so a signature is no name for a message.
+    """
+    verify(key: P256Keys::PublicKey, digest: SHA256::Digest, signature: [u8; 64]) = bool {
+        var commitment: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        var response: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        has_commitment = P256Keys::read_scalar(commitment.items, signature[0..31])
+        has_response = P256Keys::read_scalar(response.items, signature[32..63])
+
+        when has_commitment and has_response {
+            true -> none
+            false -> ret false
+        }
+
+        var message: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        Numbers::read(message.items, digest)
+        var of_base: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        var of_key: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        find_multiples(of_base.items, of_key.items, message.items, commitment.items, response.items)
+        var found: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        find_commitment(found.items, of_base.items, of_key.items, key)
+
+        declassify(Numbers::is_same(found.items, commitment.items))
+    } $ {
+        public
+    }
+
+    draw_number(change number: secret [u32; 8], change generator: HMACGenerator::Generator) = bool {
+        var bytes: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+
+        when HMACGenerator::generate(generator, [], bytes.items) {
+            true -> P256Keys::read_scalar(number, bytes.items)
+            false -> false
+        }
+    }
+
+    find_first_half(change commitment: secret [u32; 8], number: secret [u32; 8]) = none {
+        var room = P256Points::open()
+        P256Points::multiply_base(room, number)
+        P256Points::read_x(commitment, room)
+
+        Montgomery::reduce_once(commitment, P256::order)
+    }
+
+    find_second_half(
+        change response: secret [u32; 8],
+        scalar: secret [u32; 8],
+        number: secret [u32; 8],
+        message: secret [u32; 8],
+        commitment: secret [u32; 8],
+    ) = none {
+        var kept: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        var sum: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        Montgomery::enter(kept.items, scalar, P256::order)
+        Montgomery::multiply(sum.items, commitment, kept.items, P256::order)
+        Montgomery::add(sum.items, message, P256::order)
+        Montgomery::enter(kept.items, number, P256::order)
+        Montgomery::invert(response, kept.items, P256::order)
+        Montgomery::multiply(kept.items, sum.items, response, P256::order)
+
+        Numbers::set(response, kept.items)
+    }
+
+    try_number(
+        key: SigningKey,
+        message: secret [u32; 8],
+        number: secret [u32; 8],
+        change signature: secret [u8; 64],
+    ) = bool {
+        var commitment: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        var response: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        find_first_half(commitment.items, number)
+        find_second_half(response.items, key.scalar, number, message, commitment.items)
+        Numbers::write(signature[0..31], commitment.items)
+        Numbers::write(signature[32..63], response.items)
+
+        (declassify(Numbers::is_above_zero(commitment.items)) and
+            declassify(Numbers::is_above_zero(response.items)))
+    }
+
+    start_numbers(
+        key: SigningKey,
+        message: secret [u32; 8],
+        extra: secret [u8; ..1_073_741_824],
+    ) = HMACGenerator::Generator {
+        var scalar: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        var reduced: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        Numbers::write(scalar.items, key.scalar)
+        Numbers::write(reduced.items, message)
+
+        HMACGenerator::instantiate(scalar.items, reduced.items, extra)
+    }
+
+    make(
+        key: SigningKey,
+        digest: SHA256::Digest,
+        extra: secret [u8; ..1_073_741_824],
+        change signature: secret [u8; 64],
+    ) = bool {
+        var message: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+        Numbers::read(message.items, digest)
+        Montgomery::reduce_once(message.items, P256::order)
+        var generator = start_numbers(key, message.items, extra)
+        var number: Secrets::Held<u32, 8> = Secrets::Held { items = P256::zero }
+
+        for _ in 1..most_tries {
+            has_number = draw_number(number.items, generator)
+
+            when has_number and try_number(key, message.items, number.items, signature) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    sign_with(
+        key: SigningKey,
+        digest: SHA256::Digest,
+        extra: secret [u8; ..1_073_741_824],
+    ) = Maybe<[u8; 64]> {
+        var kept: Secrets::Held<u8, 64> = Secrets::Held { items = map(0..63, (_) -> 0) }
+
+        when make(key, digest, extra, kept.items) {
+            true -> none
+            false -> ret Nothing
+        }
+
+        signature: [u8; 64] = declassify(kept.items)
+
+        when verify(key.public_key, digest, signature) {
+            true -> Some(signature)
+            false -> Nothing
+        }
+    }
+
+    @function """
+    Signs a digest with random bytes mixed in, and gives r and s as 64 bytes. The signature is
+    checked first. Nothing means that a fault spoiled it.
+    """
+    sign(key: SigningKey, digest: SHA256::Digest, take random: RandomBytes) = Maybe<[u8; 64]> {
+        sign_with(key, digest, random.bytes)
+    } $ {
+        public
+    }
+
+    @function """
+    Signs without random bytes, as RFC 6979 is written. It is for tests and for devices that have no
+    random source. A digest always gets the same signature, which makes faults easier to use.
+    """
+    sign_without_random(key: SigningKey, digest: SHA256::Digest) = Maybe<[u8; 64]> {
+        sign_with(key, digest, [])
+    } $ {
+        public
+    }
+}

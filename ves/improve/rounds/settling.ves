@@ -1,0 +1,353 @@
+module Improve::Rounds::Settling {
+    use Improve::Storage::Alignments
+    use Improve::Storage::Copying
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::KeptNumbers
+    use Improve::Rounds::NearPlaces
+    use Improve::Arithmetic::Secrets
+    use Improve::Storage::UnusedSlots
+    use IR::Builder
+    use IR::Edges
+    use IR::Program
+    use IR::Reading
+    use IR::Verify
+    use Work
+
+    run(change work: Work::Tables) = none {
+        Graph::read_new(work)
+        NearPlaces::share(work)
+        mark(work)
+        KeptNumbers::find(work)
+        each(work.improve.order, (block) -> settle_block(work, block))
+        each(work.improve.order, (block) -> settle_ways(work, block))
+        Secrets::spread(work)
+        lay_out(work)
+        Edges::split(work, work.improve.function)
+        UnusedSlots::run(work)
+        Copying::close(work)
+        Verify::inspect(work, work.improve.function)
+        Alignments::inspect(work)
+    } $ {
+        public
+    }
+
+    mark(change work: Work::Tables) = none {
+        clear_marks(work)
+        find_needed(work)
+    } $ {
+        public
+    }
+
+    clear_marks(change work: Work::Tables) = none {
+        Bounded::clear(work.improve.values)
+
+        for _ in work.improve.first_operation..(length(work.program.operations) - 1) {
+            Bounded::append(work.improve.values, 0)
+        }
+    }
+
+    index_of(work: Work::Tables, value: u32) = u32 -> value -% work.improve.first_operation
+
+    is_needed(work: Work::Tables, value: u32) = bool {
+        work.improve.values[index_of(work, value)] != 0
+    } $ {
+        public
+    }
+
+    need(change work: Work::Tables, value: u32) = none {
+        index = index_of(work, value)
+
+        when value == 0 or work.improve.values[index] != 0 {
+            true -> none
+            false -> {
+                work.improve.values[index] = 1
+                Bounded::append(work.improve.pending, value)
+            }
+        }
+    }
+
+    find_needed(change work: Work::Tables) = none {
+        Bounded::clear(work.improve.pending)
+        each(work.improve.order, (block) -> need_effects(work, work.program.blocks[block].first))
+
+        for _ in 1..100_000_000 {
+            count = length(work.improve.pending)
+
+            when count {
+                0 -> ret
+                _ -> none
+            }
+
+            value = work.improve.pending[count - 1]
+            Bounded::shorten(work.improve.pending, count - 1)
+            held = work.program.operations[value]
+            need_operands(work, held)
+        }
+    }
+
+    need_effects(change work: Work::Tables, first: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            is_needed = Program::has_effect(held.kind) or held.device or held.kind == Parameter
+
+            when is_needed {
+                true -> need(work, at)
+                false -> none
+            }
+
+            held.next
+        }
+    }
+
+    need_operands(change work: Work::Tables, held: Program::Operation) = none {
+        when held.kind {
+            Merge -> {
+                for way in 1..held.second {
+                    place = held.first +% ((way -% 1) *% 2)
+
+                    when work.program.operands[place] {
+                        0 -> none
+                        _ -> need(work, work.program.operands[place +% 1])
+                    }
+                }
+
+                ret
+            }
+            _ -> none
+        }
+
+        reads = Reading::reads(held.kind)
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                need(work, work.program.operands[held.first +% index -% 1])
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> need(work, held.first)
+            false -> none
+        }
+
+        when reads.second {
+            true -> need(work, held.second)
+            false -> none
+        }
+
+        when reads.third {
+            true -> need(work, held.third)
+            false -> none
+        }
+    }
+
+    settle_block(change work: Work::Tables, block: u32) = none {
+        first = work.program.blocks[block].first
+        work.program.blocks[block].first = 0
+        work.program.blocks[block].last = 0
+        work.building.block = block
+        Bounded::clear(work.known)
+
+        _ = for _ in 0..10_000_000, reduce at: u32 = first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            next = work.program.operations[at].next
+
+            when work.improve.values[index_of(work, at)] {
+                0 -> none
+                _ -> settle_operation(work, at)
+            }
+
+            next
+        }
+    }
+
+    link(change work: Work::Tables, block: u32, number: u32) = none {
+        last = work.program.blocks[block].last
+        work.program.operations[number].next = 0
+
+        when last {
+            0 -> work.program.blocks[block].first = number
+            _ -> work.program.operations[last].next = number
+        }
+
+        work.program.blocks[block].last = number
+    } $ {
+        public
+    }
+
+    put_before(change work: Work::Tables, block: u32, before: u32, number: u32) = none {
+        first = work.program.blocks[block].first
+        work.program.operations[number].next = before
+
+        _ = for _ in 1..10_000_000, reduce state: (u32, u32) = (0, first) {
+            (prior, at) = state
+
+            when at == before {
+                true -> {
+                    when prior {
+                        0 -> work.program.blocks[block].first = number
+                        _ -> work.program.operations[prior].next = number
+                    }
+
+                    ret
+                }
+                false -> (at, work.program.operations[at].next)
+            }
+        }
+    } $ {
+        public
+    }
+
+    settle_operation(change work: Work::Tables, at: u32) = none {
+        held = work.program.operations[at]
+        reads = Reading::reads(held.kind)
+
+        when reads.many {
+            true -> for index in 1..held.second {
+                place = held.first +% index -% 1
+                given = placed(work, work.program.operands[place])
+                work.program.operands[place] = given
+            }
+            false -> none
+        }
+
+        when reads.first {
+            true -> {
+                given = placed(work, held.first)
+                work.program.operations[at].first = given
+            }
+            false -> none
+        }
+
+        when reads.second {
+            true -> {
+                given = placed(work, held.second)
+                work.program.operations[at].second = given
+            }
+            false -> none
+        }
+
+        when reads.third {
+            true -> {
+                given = placed(work, held.third)
+                work.program.operations[at].third = given
+            }
+            false -> none
+        }
+
+        when Program::is_end(held.kind) {
+            true -> KeptNumbers::write_due(work)
+            false -> none
+        }
+
+        link(work, work.building.block, at)
+    }
+
+    is_floating(kind: Program::OperationKind) = bool {
+        kind == Constant or kind == StaticAddress or kind == FrameAddress
+    }
+
+    copy_here(change work: Work::Tables, source: u32) = u32 {
+        for known in work.known {
+            is_same = work.program.operations[known].third == source
+
+            when is_same {
+                true -> ret known
+                false -> none
+            }
+        }
+
+        var made: Program::Operation = work.program.operations[source]
+        made.third = source
+        number = Folding::float(work, made)
+        Bounded::append(work.known, number)
+
+        number
+    }
+
+    placed(change work: Work::Tables, value: u32) = u32 {
+        source = Builder::source_of(work, value)
+
+        when value == 0 or not is_floating(work.program.operations[source].kind) {
+            true -> ret value
+            false -> none
+        }
+
+        kept = KeptNumbers::number_for(work, source, work.building.block)
+
+        when kept {
+            0 -> none
+            _ -> ret kept
+        }
+
+        count = length(work.known)
+        number = copy_here(work, source)
+
+        when length(work.known) == count {
+            true -> none
+            false -> link(work, work.building.block, number)
+        }
+
+        number
+    }
+
+    settle_ways(change work: Work::Tables, block: u32) = none {
+        first = work.program.blocks[block].first
+
+        _ = for _ in 0..1_000_000, reduce at: u32 = first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret
+            }
+
+            for way in 1..held.second {
+                place = held.first +% ((way -% 1) *% 2)
+                value = work.program.operands[place +% 1]
+                source = Builder::source_of(work, value)
+                is_fixed = is_floating(work.program.operations[source].kind)
+
+                when work.program.operands[place] != 0 and is_fixed {
+                    true -> {
+                        kept = KeptNumbers::number_for(work, source, work.program.operands[place])
+
+                        work.program.operands[place +% 1] = when kept {
+                            0 -> source
+                            _ -> kept
+                        }
+                    }
+                    false -> none
+                }
+            }
+
+            held.next
+        }
+    }
+
+    lay_out(change work: Work::Tables) = none {
+        count: u32 = length(work.improve.order)
+        function = work.improve.function
+
+        for index in 1..count {
+            block = work.improve.order[index -% 1]
+
+            work.program.blocks[block].next = when index == count {
+                true -> 0
+                false -> work.improve.order[index]
+            }
+        }
+
+        work.program.functions[function].last_block = work.improve.order[count -% 1]
+    }
+}

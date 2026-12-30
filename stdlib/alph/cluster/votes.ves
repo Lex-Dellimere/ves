@@ -1,0 +1,214 @@
+@module """
+The votes for Exclusive duties: those that this board gives, and those that it was given.
+"""
+module Alph::Cluster::Votes {
+    use Alph::Cluster
+    use Alph::Cluster::Beat
+    use Alph::Cluster::Choosing
+    use Alph::Cluster::Plan
+    use Time
+
+    @type """
+    until counts only while is_valid.
+    """
+    type Promise: record {
+        is_valid: bool
+        until: Time::Moment
+        board: u8
+    } $ {
+        public
+    }
+
+    @type """
+    A beat that this board sent, to tell how old an echo of it is.
+    """
+    type Sent: record {
+        is_known: bool
+        number: u16
+        at: Time::Moment
+    } $ {
+        public
+    }
+
+    @function """
+    Forgets all votes and what was sent.
+    """
+    clear(change cluster: Cluster::Cluster<boards, duties>) = none {
+        cluster.sent_place = 0
+
+        for place in 0..15 {
+            cluster.sent[place].is_known = false
+        }
+
+        for duty in 0..(duties - 1) {
+            cluster.grants[duty].is_valid = false
+
+            for board in 0..(boards - 1) {
+                cluster.votes[duty][board].is_valid = false
+            }
+        }
+    } $ {
+        public
+    }
+
+    note_sent(change cluster: Cluster::Cluster<boards, duties>, now: Time::Moment) = none {
+        sent = Sent { is_known = true, number = cluster.number, at = now }
+        cluster.sent[cluster.sent_place & 15] = sent
+        cluster.sent_place = (cluster.sent_place +% 1) & 15
+    } $ {
+        public
+    }
+
+    @function """
+    Counts each vote from the time of the beat that its board had heard. A board votes only for one
+    that it hears, so the echo beside a vote is never old.
+    """
+    take_votes(
+        change cluster: Cluster::Cluster<boards, duties>,
+        packet: [u8; ..128],
+        voter: usize,
+        now: Time::Moment,
+    ) = none ? voter < boards {
+        sent_at = when find_sent(cluster, Beat::read_echo(packet, cluster.me)) {
+            Some(moment) -> moment
+            Nothing -> ret
+        }
+
+        until = sent_at +% cluster.lease
+        is_long = is_worth_taking(until -% now, cluster.beat, cluster.lease)
+        own_name = Beat::make_name(cluster.me % 8, cluster.start)
+
+        for duty in 0..(duties - 1) {
+            is_mine = Beat::read_vote(packet, boards, duty) == own_name
+
+            when is_mine and (is_long or is_running(cluster.votes[duty][voter], now)) {
+                true -> extend(cluster.votes[duty][voter], until)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    find_sent(cluster: Cluster::Cluster<boards, duties>, number: u16) = Maybe<Time::Moment> {
+        for sent in cluster.sent {
+            when sent.is_known and sent.number == number {
+                true -> ret Some(sent.at)
+                false -> none
+            }
+        }
+
+        Nothing
+    }
+
+    @function """
+    A first vote has to last until the next beat can come, or the duty would come and go.
+    """
+    is_worth_taking(left: u32, beat: Time::Span, lease: Time::Span) = bool {
+        left >= beat +| beat / 4 and left <= lease
+    }
+
+    extend(change promise: Promise, until: Time::Moment) = none {
+        is_later = until -% promise.until < 0x8000_0000
+
+        when is_later or not promise.is_valid {
+            true -> {
+                promise.is_valid = true
+                promise.until = until
+            }
+            false -> none
+        }
+    }
+
+    is_running(promise: Promise, now: Time::Moment) = bool {
+        left: u32 = promise.until -% now
+
+        promise.is_valid and left > 0 and left < 0x8000_0000
+    }
+
+    @function """
+    Gives the vote of this board for an Exclusive duty, or 255 for nobody. A board that has started
+    may have voted before, so it waits until such votes are over.
+    """
+    give(
+        change cluster: Cluster::Cluster<boards, duties>,
+        planned: Plan::Duty<places>,
+        duty: usize,
+        now: Time::Moment,
+    ) = u8 ? duty < duties {
+        given_for = find_term_of_votes(cluster.lease)
+        chosen = Choosing::choose_voted(cluster, planned, duty, now)
+        is_bound = is_running(cluster.grants[duty], now) and cluster.grants[duty].board != chosen
+
+        when Time::is_over(cluster.started_at, now, given_for) and chosen < 8 and not is_bound {
+            true -> none
+            false -> ret Plan::nobody
+        }
+
+        cluster.grants[duty] = Promise { is_valid = true, until = now +% given_for, board = chosen }
+        me: usize = cluster.me
+
+        when chosen == cluster.me and me < boards {
+            true -> extend(cluster.votes[duty][me], now +% cluster.lease)
+            false -> none
+        }
+
+        chosen
+    } $ {
+        public
+    }
+
+    @function """
+    Votes last longer for the board that gives them, because clocks differ by up to 5 percent.
+    """
+    find_term_of_votes(lease: Time::Span) = Time::Span -> lease +| (lease / 8) +| 2
+
+    @function """
+    The byte in which a beat names the board that this one votes for, and the start that it hears.
+    """
+    name_chosen(cluster: Cluster::Cluster<boards, duties>, chosen: u8) = u8 {
+        place: usize = chosen
+
+        when chosen == cluster.me {
+            true -> ret Beat::make_name(cluster.me % 8, cluster.start)
+            false -> none
+        }
+
+        when place < boards and place < 8 {
+            true -> Beat::make_name(chosen % 8, cluster.heard[place].start)
+            false -> Plan::nobody
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether more than half of the boards vote for this one.
+    """
+    has_most(
+        cluster: Cluster::Cluster<boards, duties>,
+        duty: usize,
+        now: Time::Moment,
+    ) = bool ? duty < duties {
+        given = count(cluster.votes[duty], (vote) -> is_running(vote, now))
+
+        given >= Plan::find_majority(clamp(boards, u8))
+    } $ {
+        public
+    }
+
+    @function """
+    Drops the promises that are over, so that none looks valid again when the clock wraps.
+    """
+    drop_old(change cluster: Cluster::Cluster<boards, duties>, now: Time::Moment) = none {
+        for duty in 0..(duties - 1) {
+            cluster.grants[duty].is_valid = is_running(cluster.grants[duty], now)
+
+            for board in 0..(boards - 1) {
+                cluster.votes[duty][board].is_valid = is_running(cluster.votes[duty][board], now)
+            }
+        }
+    } $ {
+        public
+    }
+}

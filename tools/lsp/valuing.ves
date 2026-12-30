@@ -1,0 +1,256 @@
+module LSP::Valuing {
+    use Base::Float
+    use Base::FloatDecimal
+    use Base::Wide
+    use Check::Reactions::Order
+    use Check::Typing::Types
+    use IR::Builder
+    use LSP::Protocol::Page
+    use LSP::Looking::Ranges
+    use Project::Loading
+    use Project::Pipeline
+    use Project::ProjectReader
+    use Source::Words
+    use Work
+
+    run(
+        change work: Work::Tables,
+        change page: Page::Page,
+        disk: Files,
+        path: Bounded<u8, 4096>,
+    ) = bool {
+        Pipeline::prepare(work)
+        ProjectReader::read_target(work, 0, Words::name_linux_x86_64)
+        Pipeline::load_library(work, disk)
+        Pipeline::load_target(work, disk)
+        each(path, (letter) -> Bounded::append(work.path, letter))
+        found = Loading::load(work, disk, Entry)
+
+        when found {
+            Some(_) -> none
+            Nothing -> {
+                Loading::add_path(work, " can't be read\n")
+                each(work.path, (letter) -> Bounded::append(work.errors.bytes, letter))
+
+                ret false
+            }
+        }
+
+        Types::prepare(work.types, work.settings.address_bits)
+        Pipeline::declare_files(work)
+
+        when work.messages.errors {
+            0 -> Order::check_all(work)
+            _ -> none
+        }
+
+        when work.messages.errors {
+            0 -> write_all(work, page)
+            _ -> Pipeline::report(work, 20)
+        }
+
+        work.messages.errors == 0
+    } $ {
+        public
+    }
+
+    write_all(work: Work::Tables, change page: Page::Page) = none {
+        Page::clear(page)
+        Page::open_object(page)
+
+        for number in 1..(length(work.names.list) - 1) {
+            declaration = work.names.list[number]
+            is_value = declaration.kind == ValueName or declaration.kind == BoundName
+
+            when is_value and declaration.module_number == work.names.entry {
+                true -> {
+                    write_name(work, page, declaration.word)
+
+                    when declaration.is_constant {
+                        true -> write_number(
+                            work,
+                            page,
+                            declaration.kind_number,
+                            declaration.constant,
+                        )
+                        false -> write_static(work, page, declaration.number)
+                    }
+                }
+                false -> none
+            }
+        }
+
+        Page::close_object(page)
+        Page::byte(page, 0x0A)
+    }
+
+    write_name(work: Work::Tables, change page: Page::Page, word: u32) = none {
+        write_word(work, page, word)
+        Page::byte(page, 0x3A)
+        page.wants_comma = false
+    }
+
+    write_word(work: Work::Tables, change page: Page::Page, word: u32) = none {
+        held = work.words.spans[word]
+        Page::letters(page, work.words.letters, held.start, held.count)
+    }
+
+    write_static(work: Work::Tables, change page: Page::Page, number: u32) = none {
+        held = work.program.statics[number]
+
+        when held.zeroed {
+            true -> Page::word(page, "null")
+            false -> write_value(work, page, held.shown_type, held.data)
+        }
+    }
+
+    read_bytes(work: Work::Tables, place: u64, size: u64) = u64 {
+        for back in 1..size, reduce total: u64 = 0 {
+            (total << 8) | work.program.data[(place +| size) -| back]
+        }
+    }
+
+    signed(value: u64, size: u64) = Wide::Wide {
+        bits: u32 = clamp(size, u8) * 8
+
+        when bits {
+            8..56 -> {
+                mask: u64 = 0xFFFF_FFFF_FFFF_FFFF >> (64 - bits)
+                plain = Wide::from_unsigned(value & mask)
+                half = Wide::power_of_two(bits - 1)
+
+                when Wide::is_less(plain, half) {
+                    true -> plain
+                    false -> Wide::subtract(plain, Wide::power_of_two(bits))
+                }
+            }
+            _ -> Wide::from_signed(value)
+        }
+    }
+
+    write_number(work: Work::Tables, change page: Page::Page, kind: u32, value: u64) = none {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            BoolForm -> Page::truth(page, value != 0)
+            ChoiceForm -> write_case(work, page, kind, value, 0)
+            FloatForm -> {
+                letters = FloatDecimal::letters_of(value, Float::format_of(entry.bits / 8))
+                Page::word(page, "")
+                each(letters.list, (letter) -> Page::byte(page, letter))
+                page.wants_comma = true
+            }
+            _ -> {
+                number = when entry.low.negative {
+                    true -> signed(value, entry.size)
+                    false -> Builder::read_bits(value, false)
+                }
+
+                Page::word(page, "")
+                page.wants_comma = false
+                Ranges::write_scaled(page, number, entry.scale)
+                page.wants_comma = true
+            }
+        }
+    }
+
+    write_case(
+        work: Work::Tables,
+        change page: Page::Page,
+        kind: u32,
+        tag: u64,
+        place: u64,
+    ) = none {
+        entry = work.types.list[kind]
+
+        for at in 0..(entry.member_count - 1) {
+            member = work.types.members[entry.members + at]
+
+            when member.value == tag {
+                true -> {
+                    when member.kind {
+                        0 -> write_word(work, page, member.word)
+                        _ -> {
+                            Page::open_object(page)
+                            write_name(work, page, member.word)
+                            write_value(work, page, member.kind, place +| member.offset)
+                            Page::close_object(page)
+                        }
+                    }
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        Page::word(page, "null")
+    } $ {
+        depth 64
+    }
+
+    write_items(
+        work: Work::Tables,
+        change page: Page::Page,
+        kind: u32,
+        place: u64,
+        count: u64,
+    ) = none {
+        size = work.types.list[kind].size
+        Page::open_list(page)
+
+        for at in 0..(min([count, 1_000_000]) - 1) {
+            write_value(work, page, kind, place +| (size *| at))
+        }
+
+        Page::close_list(page)
+    } $ {
+        depth 64
+    }
+
+    write_value(work: Work::Tables, change page: Page::Page, kind: u32, place: u64) = none {
+        entry = work.types.list[kind]
+
+        when entry.form {
+            RecordForm -> {
+                Page::open_object(page)
+
+                for at in 0..(entry.member_count - 1) {
+                    member = work.types.members[entry.members + at]
+                    write_name(work, page, member.word)
+                    write_value(work, page, member.kind, place +| member.offset)
+                }
+
+                Page::close_object(page)
+            }
+            TupleForm -> {
+                Page::open_list(page)
+
+                for at in 0..(entry.member_count - 1) {
+                    member = work.types.members[entry.members + at]
+                    write_value(work, page, member.kind, place +| member.offset)
+                }
+
+                Page::close_list(page)
+            }
+            TextForm -> {
+                start = clamp(place, u32)
+                Page::letters(page, work.program.data, start, clamp(entry.count, u32))
+            }
+            ArrayForm -> write_items(work, page, entry.item, place, entry.count)
+            BoundedForm -> {
+                room = work.types.list[Types::size_type].size
+                count = read_bytes(work, place, room)
+                first = place +| Types::items_offset(work.types, kind)
+                write_items(work, page, entry.item, first, count)
+            }
+            ChoiceForm -> {
+                tag = read_bytes(work, place, work.types.list[entry.item].size)
+                write_case(work, page, kind, tag, place)
+            }
+            _ -> write_number(work, page, kind, read_bytes(work, place, entry.size))
+        }
+    } $ {
+        depth 64
+    }
+}

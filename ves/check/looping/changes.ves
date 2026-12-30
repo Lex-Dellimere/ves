@@ -1,0 +1,563 @@
+module Check::Looping::Changes {
+    use Check::Calling::Functions
+    use Check::Naming::Lookup
+    use Check::Looping::Places
+    use Check::Contracts::Rules
+    use Check::Naming::Scope
+    use Check::Evaluation::Statements
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Source::Stream
+    use Source::Tokens
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Target: record {
+        root: u32
+        local: u32
+        field: u32
+    } $ {
+        public
+    }
+
+    target_of(work: Work::Tables, term: Terms::Term) = Target {
+        local = when term.local {
+            0 -> term.owner
+            _ -> term.local
+        }
+
+        root = when term.root == 0 and term.owner != 0 {
+            true -> work.locals[term.owner].root
+            false -> term.root
+        }
+
+        Target { root = root, local = local, field = first_field(work, term.node) }
+    } $ {
+        public
+    }
+
+    is_target(work: Work::Tables, word: u32, target: Target) = bool {
+        number = when word {
+            0 -> 0
+            _ -> Scope::find(work, word)
+        }
+
+        when number {
+            0 -> false
+            _ -> (number == target.local or
+                (target.root != 0 and Scope::stands_on(work, number, target.root)))
+        }
+    }
+
+    first_field(work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+        base = work.tree.nodes[item.first]
+
+        when item.kind {
+            FieldNode -> when base.kind {
+                NameNode -> item.word
+                _ -> first_field(work, item.first)
+            }
+            IndexNode -> first_field(work, item.first)
+            GroupNode -> first_field(work, item.first)
+            _ -> 0
+        }
+    } $ {
+        public
+        depth 512
+    }
+
+    extent_of(work: Work::Tables, number: u32, field: u32) = Maybe<Places::Extent> {
+        local = work.locals[number]
+
+        when local.form {
+            PlaceLocal -> none
+            _ -> ret Nothing
+        }
+
+        (kind, offset) = when Types::find_member(work.types, local.kind, field) {
+            Some(place) -> {
+                member = Types::member(work.types, local.kind, place)
+                (member.kind, member.offset)
+            }
+            Nothing -> (local.kind, 0)
+        }
+
+        size = work.types.list[kind].size
+
+        Some(Places::extent_of(work, local.value, local.offset +| offset, size))
+    }
+
+    is_apart(work: Work::Tables, word: u32, field: u32, target: Target) = bool {
+        number = Scope::find(work, word)
+
+        when number == target.local or target.local == 0 {
+            true -> ret field != 0 and target.field != 0 and field != target.field
+            false -> none
+        }
+
+        when (extent_of(work, number, field), extent_of(work, target.local, target.field)) {
+            (Some(one), Some(two)) -> Places::are_apart(work, one, two)
+            _ -> false
+        }
+    }
+
+    reaches(work: Work::Tables, node: u32, target: Target) = bool {
+        name = Statements::root_name(work, node)
+
+        is_target(work, name, target) and not is_apart(work, name, first_field(work, node), target)
+    } $ {
+        public
+    }
+
+    is_beside(work: Work::Tables, at: u32, target: Target) = bool {
+        name = work.tokens.list[at]
+        dot = work.tokens.list[at + 1]
+        next = work.tokens.list[at + 2]
+
+        field = when Stream::has_word(dot, Words::mark_dot) and next.kind == Word {
+            true -> next.word
+            false -> 0
+        }
+
+        is_apart(work, name.word, field, target)
+    }
+
+    names(work: Work::Tables, node: u32, target: Target) = bool {
+        item = work.tree.nodes[node]
+
+        for at in item.token..item.last {
+            token = work.tokens.list[at]
+            is_name = token.kind == Word and token.word > Words::last_keyword
+
+            when (is_name and is_target(work, token.word, target) and
+                not is_beside(work, at, target)) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    }
+
+    changes_here(change work: Work::Tables, node: u32, target: Target) = bool {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            AssignNode -> reaches(work, item.first, target)
+            CallNode -> call_changes(work, node, item, target)
+            WaitNode -> true
+            AsmNode -> true
+            SpliceNode -> true
+            _ -> false
+        }
+    } $ {
+        public
+        depth 64
+    }
+
+    no_token: u32 = 0xFFFF_FFFF
+
+    first_change(change work: Work::Tables, node: u32, target: Target) = u32 {
+        start = work.tree.nodes[node].token
+
+        for back in 0..node, reduce first: u32 = no_token {
+            at = node -% back
+            item = work.tree.nodes[at]
+
+            when item.token < start {
+                true -> ret first
+                false -> none
+            }
+
+            is_earlier = item.token < first and changes_here(work, at, target)
+
+            when is_earlier {
+                true -> item.token
+                false -> first
+            }
+        }
+    }
+
+    statement_start(work: Work::Tables, node: u32, token: u32) = u32 {
+        body = work.tree.nodes[node]
+
+        for back in 0..node, reduce start: u32 = body.token {
+            item = work.tree.nodes[node -% back]
+
+            when item.token < body.token {
+                true -> ret start
+                false -> none
+            }
+
+            holds_it = (item.kind == BlockNode and item.token <= token and token <= item.last and
+                item.count > 0)
+
+            when holds_it {
+                true -> max([start, child_start(work, item, token)])
+                false -> start
+            }
+        }
+    }
+
+    child_start(work: Work::Tables, block: Tree::Node, token: u32) = u32 {
+        for index in 0..(block.count - 1), reduce start: u32 = block.token {
+            child = work.tree.nodes[Tree::child(work.tree, block, index)]
+
+            when child.token <= token {
+                true -> max([start, child.token])
+                false -> start
+            }
+        }
+    }
+
+    is_read_behind(change work: Work::Tables, node: u32, target: Target, word: u32) = bool {
+        first = first_change(work, node, target)
+        body = work.tree.nodes[node]
+
+        when first {
+            ^no_token -> ret false
+            _ -> none
+        }
+
+        statement = statement_start(work, node, first)
+
+        for back in 0..node {
+            item = work.tree.nodes[node -% back]
+
+            when item.token < body.token {
+                true -> ret false
+                false -> none
+            }
+
+            is_named = item.kind == NameNode and item.word == word
+
+            repeats = ((item.kind == ForNode or item.kind == LambdaNode) and item.last >= first and
+                Statements::mentions(work, node -% back, word))
+
+            when repeats or (is_named and item.token >= statement) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    happen(change work: Work::Tables, node: u32, target: Target) = bool {
+        start = work.tree.nodes[node].token
+
+        for back in 0..node {
+            at = node -% back
+            item = work.tree.nodes[at]
+
+            when item.token < start {
+                true -> ret false
+                false -> none
+            }
+
+            when changes_here(work, at, target) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+        depth 64
+    }
+
+    call_changes(change work: Work::Tables, node: u32, item: Tree::Node, target: Target) = bool {
+        local = when item.first {
+            0 -> Scope::find(work, item.word)
+            _ -> 0
+        }
+
+        is_given = local != 0 and work.locals[local].form == FunctionLocal
+        term = Scope::term_of(work, local)
+
+        when is_given and written_changes(work, term, target) {
+            true -> ret true
+            false -> none
+        }
+
+        number = when is_given {
+            true -> name_of_given(work, term)
+            false -> quiet_name(work, work.scope.module_number, item)
+        }
+
+        declared = work.names.list[number]
+        is_declared = declared.kind == FunctionName or declared.kind == ForeignName
+        hands_on = hands_on_a_change(work, item)
+
+        for index in 0..(item.count - 1) {
+            given = Tree::child(work.tree, item, index)
+
+            by_change = when is_declared {
+                true -> hands_on or gets_hold(work, declared.node, index)
+                false -> hands_on or item.first != 0
+            }
+
+            when by_change and reaches(work, given, target) {
+                true -> ret true
+                false -> none
+            }
+
+            when handed_on(work, given) {
+                0 -> none
+                held -> when written_changes(work, Scope::term_of(work, held), target) {
+                    true -> ret true
+                    false -> none
+                }
+            }
+        }
+
+        false
+    } $ {
+        depth 64
+    }
+
+    handed_on(work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NameNode -> none
+            GroupNode -> ret handed_on(work, item.first)
+            _ -> ret 0
+        }
+
+        local = Scope::find(work, item.word)
+
+        when local != 0 and work.locals[local].form == FunctionLocal {
+            true -> local
+            false -> 0
+        }
+    } $ {
+        public
+        depth 512
+    }
+
+    quiet_name(change work: Work::Tables, home: u32, item: Tree::Node) = u32 {
+        quiet = work.messages.quiet
+        work.messages.quiet = true
+
+        number = when item.first {
+            0 -> Lookup::find(work, home, item.word)
+            _ -> Lookup::find_member(work, home, item.first, item.word)
+        }
+
+        work.messages.quiet = quiet
+
+        number
+    }
+
+    name_of_given(change work: Work::Tables, given: Terms::Term) = u32 {
+        item = work.tree.nodes[given.value]
+
+        when item.kind == NameNode or item.kind == MemberNode {
+            true -> none
+            false -> ret 0
+        }
+
+        outside = Rules::stand_at(work, given.count, given.root)
+        number = quiet_name(work, work.scope.module_number, item)
+        Rules::leave(work, outside)
+
+        number
+    } $ {
+        public
+    }
+
+    is_changed_by(work: Work::Tables, number: u32, index: u32) = bool {
+        declared = work.names.list[number]
+
+        declared.kind == FunctionName and takes_change(work, declared.node, index)
+    } $ {
+        public
+    }
+
+    hands_on_a_change(change work: Work::Tables, item: Tree::Node) = bool {
+        for index in 0..(item.count - 1) {
+            number = function_named(work, Tree::child(work.tree, item, index))
+
+            when changes_a_parameter(work, number) {
+                true -> ret true
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    hands_on_in(change work: Work::Tables, home: u32, item: Tree::Node, function: u32) = bool {
+        for index in 0..(item.count - 1) {
+            given = work.tree.nodes[Tree::child(work.tree, item, index)]
+            is_name = given.kind == NameNode or given.kind == MemberNode
+
+            when is_name and takes_function(work, item, function, index) {
+                true -> {
+                    number = quiet_name(work, home, given)
+                    is_known = work.names.list[number].kind == FunctionName
+
+                    when not is_known or changes_a_parameter(work, number) {
+                        true -> ret true
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    takes_function(work: Work::Tables, item: Tree::Node, function: u32, index: u32) = bool {
+        when function {
+            0 -> index > 0 and item.first == 0 and goes_over_a_list(item.word)
+            _ -> {
+                parameter = Functions::parameter_node(work, work.tree.nodes[function], index)
+                kind = work.tree.nodes[work.tree.nodes[parameter].first].kind
+                parameter != 0 and kind == FunctionType
+            }
+        }
+    }
+
+    goes_over_a_list(word: u32) = bool {
+        when word {
+            ^Words::word_each -> true
+            ^Words::word_any -> true
+            ^Words::word_all -> true
+            ^Words::word_count -> true
+            ^Words::word_find -> true
+            ^Words::word_map -> true
+            ^Words::word_reduce -> true
+            ^Words::word_keep -> true
+            _ -> false
+        }
+    }
+
+    function_named(change work: Work::Tables, node: u32) = u32 {
+        item = work.tree.nodes[node]
+
+        when item.kind {
+            NameNode -> when Scope::find(work, item.word) {
+                0 -> quiet_name(work, work.scope.module_number, item)
+                local -> when work.locals[local].form {
+                    FunctionLocal -> name_of_given(work, Scope::term_of(work, local))
+                    _ -> 0
+                }
+            }
+            MemberNode -> quiet_name(work, work.scope.module_number, item)
+            GroupNode -> function_named(work, item.first)
+            _ -> 0
+        }
+    } $ {
+        depth 512
+    }
+
+    changes_a_parameter(work: Work::Tables, number: u32) = bool {
+        declared = work.names.list[number]
+        item = work.tree.nodes[declared.node]
+
+        (declared.kind == FunctionName and
+            any(
+                Tree::function_parameters..(item.count - 1),
+                (at) -> (work.tree.nodes[Tree::child(work.tree, item, at)].value ==
+                    Tree::mode_change),
+            ))
+    }
+
+    takes_change(work: Work::Tables, function: u32, index: u32) = bool {
+        item = work.tree.nodes[function]
+        node = Functions::parameter_node(work, item, index)
+
+        node != 0 and work.tree.nodes[node].value == Tree::mode_change
+    }
+
+    gets_hold(work: Work::Tables, function: u32, index: u32) = bool {
+        item = work.tree.nodes[function]
+        node = Functions::parameter_node(work, item, index)
+        mode = work.tree.nodes[node].value
+
+        node != 0 and (mode == Tree::mode_change or mode == Tree::mode_take)
+    }
+
+    written_changes(change work: Work::Tables, given: Terms::Term, target: Target) = bool {
+        when work.tree.nodes[given.value].kind == LambdaNode {
+            true -> none
+            false -> ret false
+        }
+
+        outside = Rules::stand_at(work, given.count, given.root)
+        found = happen(work, given.value, target)
+        Rules::leave(work, outside)
+
+        found
+    } $ {
+        public
+        depth 64
+    }
+
+    written_names(change work: Work::Tables, given: Terms::Term, target: Target) = bool {
+        when work.tree.nodes[given.value].kind == LambdaNode {
+            true -> none
+            false -> ret false
+        }
+
+        outside = Rules::stand_at(work, given.count, given.root)
+        found = names(work, given.value, target)
+        Rules::leave(work, outside)
+
+        found
+    } $ {
+        public
+    }
+
+    names_function(work: Work::Tables, token: Tokens::Token) = bool {
+        when token.kind == Word and token.word > Words::last_keyword {
+            true -> {
+                local = Scope::find(work, token.word)
+                local != 0 and work.locals[local].form == FunctionLocal
+            }
+            false -> false
+        }
+    } $ {
+        public
+    }
+
+    runs_function(work: Work::Tables, node: u32) = bool {
+        item = work.tree.nodes[node]
+
+        any(item.token..item.last, (at) -> names_function(work, work.tokens.list[at]))
+    } $ {
+        public
+    }
+
+    may_reach(change work: Work::Tables, word: u32, number: u32) = bool {
+        given = Scope::term_of(work, Scope::find(work, word))
+
+        when work.tree.nodes[given.value].kind == LambdaNode {
+            true -> none
+            false -> ret false
+        }
+
+        outside = Rules::stand_at(work, given.count, given.root)
+
+        found = (runs_function(work, given.value) or
+            names(work, given.value, Target { root = 0, local = number, field = 0 }))
+
+        Rules::leave(work, outside)
+
+        found
+    } $ {
+        public
+    }
+}

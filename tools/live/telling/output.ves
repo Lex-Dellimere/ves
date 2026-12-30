@@ -1,0 +1,372 @@
+module Live::Telling::Output {
+    use Linux::Handles
+    use Live::Telling::Explaining
+    use Live::Hardware::Putting
+    use Live::Telling::Sending
+    use Live::Telling::Signs
+    use Live::Session
+    use LSP::Looking::Index
+    use LSP::Protocol::Page
+
+    longest_wait: u64 = 100
+
+    write_lines(
+        change page: Page::Page,
+        change session: Session::Table,
+        number: usize,
+        start: usize,
+        end: usize,
+        is_open: bool,
+        place: Session::Place,
+    ) = none {
+        Sending::start_event(page, "output")
+        Sending::write_time(page, Session::now(session))
+        Page::name(page, "stream")
+        Page::sentence(page, session.streams[number].name)
+        Page::name(page, "text")
+        first = clamp(start, u32)
+        count = clamp(end -| start, u32)
+        Page::open_letters(page)
+        Page::letters_part(page, session.streams[number].held, first, count)
+        Page::close_letters(page)
+
+        when is_open {
+            true -> {
+                Page::name(page, "open")
+                Page::truth(page, true)
+            }
+            false -> none
+        }
+
+        Sending::write_place(page, place)
+        Sending::finish(page, session)
+    }
+
+    last_line_end(session: Session::Table, number: usize) = usize {
+        size = length(session.streams[number].held)
+
+        for back in 1..size {
+            when session.streams[number].held[size - back] {
+                0x0A -> ret (size - back) + 1
+                _ -> none
+            }
+        }
+
+        0
+    }
+
+    drop_front(change session: Session::Table, number: usize, count: usize) = none {
+        size = length(session.streams[number].held)
+        rest = size -| count
+
+        for at in 1..rest {
+            letter = session.streams[number].held[(count +| at) -| 1]
+            session.streams[number].held[at - 1] = letter
+        }
+
+        Bounded::shorten(session.streams[number].held, rest)
+    }
+
+    whole_letters(session: Session::Table, number: usize) = usize {
+        size = length(session.streams[number].held)
+
+        for back in 1..(min([size, 3])) {
+            letter = session.streams[number].held[size - back]
+
+            wanted: usize = when letter {
+                0xC0..0xDF -> 2
+                0xE0..0xEF -> 3
+                0xF0..0xF7 -> 4
+                0x80..0xBF -> 0
+                _ -> ret size
+            }
+
+            when wanted > back {
+                true -> ret size - back
+                false -> none
+            }
+        }
+
+        size
+    }
+
+    says_taken(session: Session::Table, number: usize, end: usize) = bool {
+        size = length(Putting::taken_sentence)
+
+        any(
+            1..end,
+            (next) -> (next +| size <= end +| 1 and
+                all(
+                    0..(size - 1),
+                    (place) -> (session.streams[number].held[(next -% 1) +| place] ==
+                        Putting::taken_sentence[place]),
+                )),
+        )
+    }
+
+    emit(
+        change page: Page::Page,
+        change session: Session::Table,
+        build: Session::Build,
+        index: Index::Table,
+        number: usize,
+    ) = none {
+        end = last_line_end(session, number)
+
+        when end {
+            0 -> none
+            _ -> {
+                stream = (session.streams[number].is_log, session.streams[number].holds_faults)
+
+                when stream {
+                    (true, _) -> emit_log(page, session, build, index, number, end)
+                    (false, true) -> emit_with_faults(page, session, build, index, number, end)
+                    (false, false) -> write_lines(
+                        page,
+                        session,
+                        number,
+                        0,
+                        end,
+                        false,
+                        Session::no_place,
+                    )
+                }
+
+                when session.phase == Loading and says_taken(session, number, end) {
+                    true -> Sending::tell_state(page, session, Running, "run")
+                    false -> none
+                }
+
+                drop_front(session, number, end)
+                session.streams[number].since = Process::clock()
+            }
+        }
+    }
+
+    emit_with_faults(
+        change page: Page::Page,
+        change session: Session::Table,
+        build: Session::Build,
+        index: Index::Table,
+        number: usize,
+        end: usize,
+    ) = none {
+        _ = for _ in 0..end, reduce shown: usize = 0 {
+            first = Explaining::find_fault(session.streams[number].held, shown, end, false)
+
+            when first > shown {
+                true -> {
+                    session.fault.is_last = false
+                    write_lines(page, session, number, shown, first, false, Session::no_place)
+                }
+                false -> none
+            }
+
+            when first >= end {
+                true -> ret
+                false -> none
+            }
+
+            line_end = Explaining::line_end(session.streams[number].held, first, end)
+            emit_log_line(page, session, build, index, number, first, line_end)
+            line_end +| 1
+        }
+    }
+
+    emit_log(
+        change page: Page::Page,
+        change session: Session::Table,
+        build: Session::Build,
+        index: Index::Table,
+        number: usize,
+        end: usize,
+    ) = none {
+        _ = for next in 1..end, reduce first: usize = 0 {
+            at = next -% 1
+
+            when session.streams[number].held[at] {
+                0x0A -> {
+                    emit_log_line(page, session, build, index, number, first, at)
+                    next
+                }
+                _ -> first
+            }
+        }
+    }
+
+    emit_log_line(
+        change page: Page::Page,
+        change session: Session::Table,
+        build: Session::Build,
+        index: Index::Table,
+        number: usize,
+        first: usize,
+        end: usize,
+    ) = none {
+        var line: Bounded<u8, 4096> = Bounded()
+
+        for turn in 1..min([end -| first, 4096]) {
+            Bounded::append(line, session.streams[number].held[first +| (turn -| 1)])
+        }
+
+        var fault: Session::Fault = session.fault
+        root = session.built_root
+        is_fault = Explaining::read_line(line, build, index, root, fault)
+        session.fault.is_last = is_fault
+
+        when is_fault {
+            true -> {
+                fault.happened = true
+                fault.is_last = true
+                fault.time = Session::now(session)
+                session.fault = fault
+                tell_fault(page, session, number)
+            }
+            false -> write_lines(page, session, number, first, end, false, Session::no_place)
+        }
+    }
+
+    write_sentence(change page: Page::Page, words: Bounded<u8, 1024>) = none {
+        Page::name(page, "sentence")
+        Page::open_letters(page)
+
+        for (at, letter) in enumerate(words) {
+            is_small = at == 0 and letter >= 0x61 and letter <= 0x7A
+
+            Page::byte(
+                page,
+                when is_small {
+                    true -> letter -| 0x20
+                    false -> letter
+                },
+            )
+        }
+
+        Page::byte(page, 0x2E)
+        Page::close_letters(page)
+    } $ {
+        public
+    }
+
+    write_fault(change page: Page::Page, fault: Session::Fault) = none {
+        var words: Bounded<u8, 1024> = Bounded()
+        Explaining::explain(fault.code, words)
+        Sending::write_time(page, fault.time)
+        Page::name(page, "code")
+        Page::open_letters(page)
+        Page::byte(page, 0x56)
+        divisors: [u32; 4] = [1000, 100, 10, 1]
+        each(divisors, (divisor) -> Page::byte(page, (0x30 + (fault.code / divisor) % 10) as u8))
+        Page::close_letters(page)
+        Page::name(page, "rule")
+        Page::sentence(page, words)
+        write_sentence(page, words)
+        Sending::write_place(page, fault.place)
+    } $ {
+        public
+    }
+
+    tell_fault(change page: Page::Page, change session: Session::Table, number: usize) = none {
+        var words: Bounded<u8, 8192> = Bounded()
+        Explaining::write_line(session.fault, words)
+        Sending::start_event(page, "output")
+        Sending::write_time(page, session.fault.time)
+        Page::name(page, "stream")
+
+        when session.streams[number].holds_faults {
+            true -> Page::sentence(page, "log")
+            false -> Page::sentence(page, session.streams[number].name)
+        }
+
+        Page::name(page, "text")
+        Page::letters(page, words, 0, length(words))
+        Sending::write_place(page, session.fault.place)
+        Sending::finish(page, session)
+
+        when session.fault.is_told {
+            true -> {
+                session.fault.is_told = false
+
+                ret
+            }
+            false -> none
+        }
+
+        Sending::start_event(page, "fault")
+        write_fault(page, session.fault)
+        Sending::finish(page, session)
+    }
+
+    cut_signs(change session: Session::Table, number: usize, first: usize) = none {
+        _ = session.starts_from_firmware or ret
+        Signs::cut(session.streams[number].held, first, session.streams[number].signs)
+    }
+
+    read(
+        change page: Page::Page,
+        change session: Session::Table,
+        build: Session::Build,
+        index: Index::Table,
+        number: usize,
+    ) = bool {
+        before = length(session.streams[number].held)
+
+        when before {
+            0 -> session.streams[number].since = Process::clock()
+            _ -> none
+        }
+
+        handle = session.streams[number].handle
+
+        when Handles::read(handle, session.streams[number].held, Session::most_held) {
+            Bytes(_) -> {
+                cut_signs(session, number, before)
+                emit(page, session, build, index, number)
+
+                when length(session.streams[number].held) >= Session::most_held {
+                    true -> flush(page, session, number)
+                    false -> none
+                }
+
+                true
+            }
+            NotNow -> true
+            Ended -> false
+        }
+    } $ {
+        public
+    }
+
+    flush(change page: Page::Page, change session: Session::Table, number: usize) = none {
+        end = whole_letters(session, number)
+
+        when end {
+            0 -> none
+            _ -> {
+                write_lines(page, session, number, 0, end, true, Session::no_place)
+                drop_front(session, number, end)
+            }
+        }
+    }
+
+    flush_late(change page: Page::Page, change session: Session::Table, is_end: bool) = none {
+        time = Process::clock()
+
+        for number in 0..(length(session.streams) - 1) {
+            is_late = time -| session.streams[number].since >= longest_wait
+
+            when is_late or is_end {
+                true -> flush(page, session, number)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_open_line(session: Session::Table) = bool {
+        any(session.streams, (held) -> length(held.held) > 0)
+    } $ {
+        public
+    }
+}

@@ -1,0 +1,193 @@
+module Figures::Reading::ThumbReader {
+    use Figures::Counting::Steps
+    use Figures::Reading::ThumbLong
+    use Figures::Counting::Walk
+    use Work
+
+    is_for_coprocessor(first: u32, second: u32) = bool {
+        (first & 0xEC00) == 0xEC00 and (second & 0x800) == 0
+    } $ {
+        public
+    }
+
+    count_bits(value: u32) = u32 {
+        reduce(0..15, 0, (total, place) -> total +% ((value >> place) & 1))
+    } $ {
+        public
+    }
+
+    plain_size(work: Work::Tables, at: u32) = u32 {
+        when Steps::byte_at(work, at +% 1) {
+            0..0x1F -> 2
+            0x28..0x43 -> 2
+            0x50..0xAF -> 2
+            0xC0..0xCF -> 2
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    read(work: Work::Tables, at: u32) = Steps::Step {
+        code = Steps::half_at(work, at)
+
+        when code {
+            0x2000..0x27FF -> {
+                Steps::loading(2, WholeLoad, wrap(code >> 8, u8) & 7, code & 0xFF)
+            }
+            0x4695 -> returns_to_guard(work, at)
+            0x4400..0x4684 -> high_registers(code)
+            0x4685 -> calls_apart(work, at)
+            0x4686..0x468C -> high_registers(code)
+            0x468D -> restarts_from_fault(work, at)
+            0x468E..0x4694 -> high_registers(code)
+            0x4696..0x47FF -> high_registers(code)
+            0x4800..0x4FFF -> {
+                place = ((at +% 4) & 0xFFFF_FFFC) +% ((code & 0xFF) *% 4)
+                register: u8 = wrap(code >> 8, u8) & 7
+                Steps::loading_literal(work, 2, register, place)
+            }
+            0xB000..0xB07F -> Steps::pushing(2, 0 -% ((code & 0x7F) *% 4))
+            0xB080..0xB0FF -> Steps::pushing(2, (code & 0x7F) *% 4)
+            0xB100..0xB1FF -> zero_test(code, at)
+            0xB300..0xB3FF -> zero_test(code, at)
+            0xB400..0xB5FF -> Steps::pushing(2, count_bits(code & 0x1FF) *% 4)
+            0xB900..0xB9FF -> zero_test(code, at)
+            0xBB00..0xBBFF -> zero_test(code, at)
+            0xBC00..0xBDFF -> give_back(2, count_bits(code & 0x1FF), (code & 0x100) != 0)
+            0xBF00..0xBFFF -> choosing(code)
+            0xD000..0xDDFF -> {
+                distance: u32 = ((code & 0xFF) ^ 0x80) -% 0x80
+                Steps::going(2, Branches, (at +% 4) +% (distance *% 2))
+            }
+            0xDE00..0xDEFF -> Steps::of_kind(2, Stops)
+            0xDF00..0xDFFF -> Steps::of_kind(2, AsksSystem)
+            0xE000..0xE7FF -> {
+                distance: u32 = ((code & 0x7FF) ^ 0x400) -% 0x400
+                Steps::going(2, Jumps, (at +% 4) +% (distance *% 2))
+            }
+            0xE800..0xFFFF -> settle_far(work, at, code, ThumbLong::read(work, at, code))
+            _ -> Steps::passing(2)
+        }
+    } $ {
+        public
+    }
+
+    settle_far(work: Work::Tables, at: u32, first: u32, step: Steps::Step) = Steps::Step {
+        is_jump = (work.settings.is_small and step.kind == Calls and
+            Walk::called_at(work, at, step.size) == 0)
+
+        when is_jump {
+            true -> {
+                second = Steps::half_at(work, at +% 2)
+                Steps::going(step.size, Jumps, ThumbLong::far_target(at, first, second))
+            }
+            false -> step
+        }
+    }
+
+    give_back(size: u32, count: u32, returns: bool) = Steps::Step {
+        var step: Steps::Step = Steps::pushing(size, 0 -% (count *% 4))
+
+        step.kind = when returns {
+            true -> Returns
+            false -> Passes
+        }
+
+        step
+    } $ {
+        public
+    }
+
+    choosing(code: u32) = Steps::Step {
+        var step: Steps::Step = Steps::passing(2)
+        mask = code & 15
+
+        when mask {
+            0 -> none
+            _ -> {
+                step.kind = Chooses
+
+                step.number = when (mask & 1, mask & 2, mask & 4) {
+                    (1, _, _) -> 4
+                    (0, 2, _) -> 3
+                    (0, 0, 4) -> 2
+                    _ -> 1
+                }
+            }
+        }
+
+        step
+    }
+
+    zero_test(code: u32, at: u32) = Steps::Step {
+        distance: u32 = ((code >> 2) & 0x3E) | ((code >> 3) & 0x40)
+
+        Steps::going(2, Branches, (at +% 4) +% distance)
+    }
+
+    restarts_from_fault(work: Work::Tables, at: u32) = Steps::Step {
+        writes_frame = (Steps::word_at(work, at +% 2) == 0x618A_6008 and
+            Steps::half_at(work, at +% 6) == 0x61CB)
+
+        leaves = (Steps::word_at(work, at +% 8) == 0x8F4F_F3BF and
+            Steps::half_at(work, at +% 12) == 0x4770)
+
+        when writes_frame and leaves {
+            true -> Steps::of_kind(14, Stops)
+            false -> Steps::of_kind(2, Unread)
+        }
+    }
+
+    calls_apart(work: Work::Tables, at: u32) = Steps::Step {
+        when Steps::half_at(work, at +% 2) {
+            0x4708 -> ret Steps::of_kind(4, Stops)
+            _ -> none
+        }
+
+        is_call = (Steps::half_at(work, at +% 4) & 0xD000) == 0xD000
+        comes_back = Steps::word_at(work, at +% 6) == way_back(work)
+        keeps_old = Steps::half_at(work, at -% 2) == 0x6001
+
+        when is_call and comes_back and keeps_old {
+            true -> {
+                var step: Steps::Step = Steps::of_kind(10, CallsApart)
+                step.number = 8
+                step
+            }
+            false -> Steps::of_kind(2, Unread)
+        }
+    }
+
+    way_back(work: Work::Tables) = u32 {
+        when work.settings.is_small {
+            true -> 0x468D_9900
+            false -> 0xD000_F8DD
+        }
+    }
+
+    returns_to_guard(work: Work::Tables, at: u32) = Steps::Step {
+        when Steps::word_at(work, at +% 2) {
+            0x4718_2001 -> Steps::of_kind(6, Stops)
+            _ -> Steps::of_kind(2, Unread)
+        }
+    }
+
+    high_registers(code: u32) = Steps::Step {
+        to: u32 = ((code >> 4) & 8) | (code & 7)
+        from: u8 = wrap(code >> 3, u8) & 15
+
+        when ((code >> 8) & 3, to) {
+            (0, 13) -> Steps::moving_stack(2, from, false)
+            (0, 15) -> Steps::of_kind(2, Unread)
+            (2, 13) -> Steps::of_kind(2, Unread)
+            (2, 15) -> Steps::of_kind(2, Unread)
+            (3, _) -> when code {
+                0x4770 -> Steps::of_kind(2, Returns)
+                0x4780..0x47FF -> Steps::of_kind(2, CallsAddress)
+                _ -> Steps::of_kind(2, Unread)
+            }
+            _ -> Steps::passing(2)
+        }
+    }
+}

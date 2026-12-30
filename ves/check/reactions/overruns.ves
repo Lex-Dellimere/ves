@@ -1,0 +1,213 @@
+module Check::Reactions::Overruns {
+    use Check::Evaluation::Constants
+    use Check::Reactions::Levels
+    use Check::Calling::LibraryCalls
+    use Check::Looping::Places
+    use Check::Reactions::Reactors
+    use Check::Reactions::Schedule
+    use Check::Evaluation::Terms
+    use Check::Typing::Types
+    use Diagnostics::Report
+    use IR::Builder
+    use IR::Program
+    use Source::Tree
+    use Source::Words
+    use Work
+
+    type Overrun: choice -> u8 {
+        KeepsAll
+        DropsNew
+        KeepsLatest
+        Faults
+        NotKnown
+    } $ {
+        public
+    }
+
+    of_claims(work: Work::Tables, claims_node: u32) = Overrun {
+        claim = work.tree.nodes[Levels::claim_with(work, claims_node, Words::word_overrun)]
+
+        when claim.word == Words::word_overrun {
+            true -> none
+            false -> ret KeepsAll
+        }
+
+        when claim.count {
+            1 -> when work.tree.nodes[Tree::child(work.tree, claim, 0)].word {
+                ^Words::word_drop -> DropsNew
+                ^Words::word_latest -> KeepsLatest
+                ^Words::word_fault -> Faults
+                _ -> NotKnown
+            }
+            _ -> NotKnown
+        }
+    } $ {
+        public
+    }
+
+    inspect(change work: Work::Tables, node: u32) = none {
+        claim = work.tree.nodes[node]
+
+        is_known = (claim.count == 1 and
+            is_way(work.tree.nodes[Tree::child(work.tree, claim, 0)].word))
+
+        when is_known {
+            true -> none
+            false -> Report::simple(work, 110, node, "overrun takes drop, latest or fault")
+        }
+    } $ {
+        public
+    }
+
+    is_way(word: u32) = bool {
+        word == Words::word_drop or word == Words::word_latest or word == Words::word_fault
+    }
+
+    wrapping(
+        change work: Work::Tables,
+        kind: Program::OperationKind,
+        first: u32,
+        second: u32,
+    ) = u32 {
+        entry = work.types.list[Types::unsigned_64]
+        var operation: Program::Operation = Builder::ranged(kind, entry.low, entry.high)
+        operation.first = first
+        operation.second = second
+        operation.third = 1
+
+        Builder::pure(work, operation)
+    }
+
+    skip_late(change work: Work::Tables, place: Terms::Term, period: u64, overrun: Overrun) = none {
+        when overrun == DropsNew or overrun == KeepsLatest {
+            true -> none
+            false -> ret
+        }
+
+        now = Schedule::time_now(work)
+        due = Places::load(work, place)
+        next = Schedule::open_run(work, Builder::compare(work, BelowOrEqual, due, now))
+        entry = work.types.list[Types::unsigned_64]
+        step = Builder::number(work, period)
+        passed = wrapping(work, Subtract, now, due)
+        count = Builder::binary(work, DivideUnsigned, passed, step, entry.low, entry.high)
+        latest = wrapping(work, Add, due, wrapping(work, Multiply, count, step))
+
+        when overrun {
+            DropsNew -> Places::store(work, place, wrapping(work, Add, latest, step))
+            _ -> Places::store(work, place, latest)
+        }
+
+        Builder::jump(work, next)
+        Places::forget_all(work)
+        Builder::start_block(work, next)
+    } $ {
+        public
+    }
+
+    forget_missed(change work: Work::Tables, owner: u32) = none {
+        for index in 0..(length(work.reactions) - 1) {
+            reaction = work.reactions[index]
+            is_own = reaction.trigger == Tree::on_every and reaction.owner == owner
+
+            when is_own and is_watched(work, reaction) {
+                true -> {
+                    period = Constants::quantity(work.tree.nodes[reaction.detail])
+                    place = Schedule::due_place(work, reaction.due)
+                    skip_late(work, place, max([period, 1]), DropsNew)
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    fail(change work: Work::Tables, claims_node: u32, condition: u32) = none {
+        outer = work.building.node
+        work.building.node = Levels::claim_with(work, claims_node, Words::word_overrun)
+        Builder::fault_when(work, condition, 1511)
+        work.building.node = outer
+    } $ {
+        public
+    }
+
+    call_pending(change work: Work::Tables, word: u32, line: u32) = Terms::Term {
+        mark: u32 = length(work.terms)
+        number = Builder::number(work, line)
+        Bounded::append(work.terms, Terms::value_of(Types::size_type, number))
+        term = LibraryCalls::call_library(work, 0, Words::name_pending, word, mark)
+        Bounded::shorten(work.terms, mark)
+
+        term
+    }
+
+    clear_line(change work: Work::Tables, line: u32) = none {
+        _ = call_pending(work, Words::word_clear, line)
+    } $ {
+        public
+    }
+
+    set_line(change work: Work::Tables, line: u32) = none {
+        _ = call_pending(work, Words::word_set, line)
+    } $ {
+        public
+    }
+
+    stop_again(change work: Work::Tables, claims_node: u32, line: u32) = none {
+        waits = call_pending(work, Words::word_is_set, line)
+
+        when waits.form {
+            ValueTerm -> fail(work, claims_node, waits.value)
+            _ -> none
+        }
+    } $ {
+        public
+    }
+
+    is_watched(work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        faults = of_claims(work, work.tree.nodes[reaction.node].third) == Faults
+
+        faults and reaction.trigger != Tree::on_start
+    } $ {
+        public
+    }
+
+    may_end_late(work: Work::Tables, node: u32) = bool {
+        reaction = work.tree.nodes[node]
+        can_wait = reaction.value == Tree::on_every or reaction.value == Tree::on_interrupt
+
+        can_wait and of_claims(work, reaction.third) == Faults
+    } $ {
+        public
+    }
+
+    is_strict(work: Work::Tables, reaction: Reactors::Reaction) = bool {
+        may_run_late = reaction.trigger == Tree::on_every or reaction.is_wired
+
+        may_run_late and may_end_late(work, reaction.node)
+    } $ {
+        public
+    }
+
+    stop_late(change work: Work::Tables, reaction: Reactors::Reaction) = none {
+        when is_strict(work, reaction) {
+            true -> none
+            false -> ret
+        }
+
+        claims = work.tree.nodes[reaction.node].third
+
+        when reaction.trigger == Tree::on_every {
+            true -> {
+                now = Schedule::time_now(work)
+                next_due = Places::load(work, Schedule::due_place(work, reaction.due))
+                is_late = Builder::compare(work, BelowOrEqual, next_due, now)
+                fail(work, claims, is_late)
+            }
+            false -> stop_again(work, claims, reaction.line)
+        }
+    } $ {
+        public
+    }
+}

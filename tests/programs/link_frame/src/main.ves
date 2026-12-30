@@ -1,0 +1,319 @@
+use Link::Frame
+use Link::Frame::Check
+use Random
+
+var held: Frame::Reader<64> $ {
+    zeroed
+}
+
+bit_masks: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128]
+
+type Tally: record {
+    tried: u64
+    wrong: u64
+    lost: u64
+}
+
+is_same(one: [u8; ..128], two: [u8; ..128]) = bool {
+    when length(one) == length(two) {
+        true -> all(zip(one, two), ((left, right)) -> left == right)
+        false -> false
+    }
+}
+
+send_damaged(
+    change reader: Frame::Reader<64>,
+    change tally: Tally,
+    line: [u8; ..128],
+    message: [u8; ..128],
+    flips: [u16; 5],
+) = none {
+    _ = Frame::receive(reader, 0)
+
+    for (place, byte) in enumerate(line) {
+        damaged = for flip in flips, reduce value: u8 = byte {
+            when flip / 8 == place {
+                true -> value ^ bit_masks[flip % 8]
+                false -> value
+            }
+        }
+
+        when Frame::receive(reader, damaged) {
+            true -> when Frame::open(reader) {
+                true -> {
+                    (first, last) = Frame::remove_two(reader)
+                    is_right = is_same(reader.message, message) and first == 0x81 and last == 0x42
+
+                    when is_right {
+                        true -> none
+                        false -> tally.wrong = tally.wrong +% 1
+                    }
+                }
+                false -> none
+            }
+            false -> none
+        }
+    }
+
+    tally.tried = tally.tried +% 1
+}
+
+try_flips(
+    change reader: Frame::Reader<64>,
+    change source: Random::Source,
+    change tally: Tally,
+    size: usize,
+) = none {
+    var message: Bounded<u8, 64> = Bounded()
+    var line: Bounded<u8, 72> = Bounded()
+    Random::make_message(source, message, size)
+    _ = Frame::write(line, message, 0x81, 0x42)
+    bits: usize = length(line) * 8
+
+    for first in 0..(bits - 1) {
+        send_damaged(reader, tally, line, message, [first as u16, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF])
+
+        for second in 0..(first - 1) {
+            pair: [u16; 5] = [first as u16, second as u16, 0xFFFF, 0xFFFF, 0xFFFF]
+            send_damaged(reader, tally, line, message, pair)
+
+            for third in 0..(second - 1) {
+                flips: [u16; 5] = [first as u16, second as u16, third as u16, 0xFFFF, 0xFFFF]
+                send_damaged(reader, tally, line, message, flips)
+            }
+        }
+    }
+}
+
+try_many_flips(
+    change reader: Frame::Reader<64>,
+    change source: Random::Source,
+    change tally: Tally,
+    tries: u32,
+) = none {
+    var message: Bounded<u8, 64> = Bounded()
+    var line: Bounded<u8, 72> = Bounded()
+
+    for turn in 1..tries {
+        Random::make_message(source, message, turn % 57)
+        Bounded::clear(line)
+        _ = Frame::write(line, message, 0x81, 0x42)
+        bits = wrap(length(line), u32) *% 8
+
+        flips: [u16; 5] = [
+            wrap(Random::take_below(source, bits), u16),
+            wrap(Random::take_below(source, bits), u16),
+            wrap(Random::take_below(source, bits), u16),
+            wrap(Random::take_below(source, bits), u16),
+            wrap(Random::take_below(source, bits), u16),
+        ]
+
+        send_damaged(reader, tally, line, message, flips)
+    }
+}
+
+send_burst(
+    change reader: Frame::Reader<64>,
+    change tally: Tally,
+    line: [u8; ..128],
+    message: [u8; ..128],
+    pattern: u64,
+    start: usize,
+) = none {
+    _ = Frame::receive(reader, 0)
+
+    for (place, byte) in enumerate(line) {
+        behind: usize = place -| (start / 8)
+        is_hit = place >= start / 8 and behind <= 3
+
+        damaged: u8 = when is_hit {
+            true -> byte ^ wrap((pattern << (start % 8)) >> ((behind & 3) * 8), u8)
+            false -> byte
+        }
+
+        when Frame::receive(reader, damaged) {
+            true -> when Frame::open(reader) {
+                true -> tally.wrong = tally.wrong +% 1
+                false -> none
+            }
+            false -> none
+        }
+    }
+
+    tally.tried = tally.tried +% 1
+}
+
+try_bursts(
+    change reader: Frame::Reader<64>,
+    change source: Random::Source,
+    change tally: Tally,
+    tries: u32,
+) = none {
+    var message: Bounded<u8, 64> = Bounded()
+    var line: Bounded<u8, 72> = Bounded()
+
+    for turn in 1..tries {
+        Random::make_message(source, message, turn % 57)
+        Bounded::clear(line)
+        _ = Frame::write(line, message, 0x81, 0x42)
+        size: u32 = Random::take_below(source, 21)
+        ends: u64 = 1 | ((1 as u64) << size)
+        inside: u64 = Random::take_next(source) & (((1 as u64) << size) -% 1)
+        most: u32 = (wrap(length(line), u32) *% 8) -| (size +% 9)
+        start: usize = Random::take_below(source, most + 1)
+
+        send_burst(reader, tally, line, message, ends | inside, start)
+    }
+}
+
+round_trip(
+    change out: Stdout,
+    change reader: Frame::Reader<64>,
+    change source: Random::Source,
+    change tally: Tally,
+    size: usize,
+    is_shown: bool,
+) = none {
+    var message: Bounded<u8, 64> = Bounded()
+    var line: Bounded<u8, 72> = Bounded()
+    Random::make_message(source, message, size)
+    first: Frame::Mark = clamp(Random::take_next(source) & 0xFF, Frame::Mark)
+    last: Frame::Mark = clamp(Random::take_next(source) & 0xFF, Frame::Mark)
+    _ = Frame::write(line, message, first, last)
+
+    is_found = for byte in line, reduce found: bool = false {
+        when Frame::receive(reader, byte) {
+            true -> {
+                is_whole = Frame::open(reader)
+                (right_first, right_last) = Frame::remove_two(reader)
+                is_tail = right_first == first and right_last == last
+                is_whole and is_tail and is_same(reader.message, message)
+            }
+            false -> found
+        }
+    }
+
+    when is_found {
+        true -> none
+        false -> tally.lost = tally.lost +% 1
+    }
+
+    when is_shown {
+        true -> none
+        false -> ret
+    }
+
+    Show::unsigned(out, first)
+    Show::unsigned(out, last)
+    each(message, (byte) -> Show::unsigned(out, byte))
+    Show::words(out, "| ")
+    each(line, (byte) -> Show::unsigned(out, byte))
+
+    Show::line(out)
+}
+
+@function """
+Sends more bytes than a frame can have, some zeros, and then a good frame, which must arrive.
+"""
+try_long(change reader: Frame::Reader<64>, change tally: Tally, size: usize) = none {
+    for index in 1..size {
+        _ = Frame::receive(reader, wrap(index % 255, u8) +| 1)
+    }
+
+    when Frame::receive(reader, 0) and Frame::open(reader) {
+        true -> tally.wrong = tally.wrong +% 1
+        false -> none
+    }
+
+    for _ in 1..3 {
+        when Frame::receive(reader, 0) {
+            true -> tally.wrong = tally.wrong +% 1
+            false -> none
+        }
+    }
+
+    message: [u8; 3] = [7, 0, 9]
+    var line: Bounded<u8, 16> = Bounded()
+    _ = Frame::write(line, message, 1, 2)
+
+    is_found = for byte in line, reduce found: bool = false {
+        found or (Frame::receive(reader, byte) and Frame::open(reader))
+    }
+
+    when is_found and length(reader.message) == 5 {
+        true -> none
+        false -> tally.lost = tally.lost +% 1
+    }
+}
+
+is_taken(change reader: Frame::Reader<64>, bytes: [u8; ..128]) = bool {
+    _ = Frame::receive(reader, 0)
+
+    for byte in bytes, reduce found: bool = false {
+        found or (Frame::receive(reader, byte) and Frame::open(reader))
+    }
+}
+
+fits(change reader: Frame::Reader<64>, size: usize) = bool {
+    var message: Bounded<u8, 64> = Bounded()
+    var line: Bounded<u8, 72> = Bounded()
+
+    for _ in 1..size {
+        when length(message) < 64 {
+            true -> Bounded::append(message, 5)
+            false -> none
+        }
+    }
+
+    _ = Frame::write(line, message, 0x81, 0x42)
+
+    is_taken(reader, line)
+}
+
+@function """
+A frame may hold 64 bytes before its zero, which is a message of 58. Three bytes that are the sum of
+nothing are no frame.
+"""
+test_edges(change out: Stdout, change reader: Frame::Reader<64>) = none {
+    Show::words(out, "the longest frame is taken ")
+    Show::truth(out, fits(reader, 58))
+    Show::words(out, "one byte more is refused ")
+    Show::truth(out, not fits(reader, 59))
+    [low, middle, high] = Check::split_sum(Check::start)
+    Show::words(out, "a frame without a message is refused ")
+    Show::truth(out, not is_taken(reader, [low, middle, high, 0]))
+
+    Show::line(out)
+}
+
+reactor Main {
+    owns out: Stdout = stdout
+    owns reader: Frame::Reader<64> = held
+    owns given: Arguments = arguments
+
+    on start {
+        var source: Random::Source = Random::Source { state = 7 }
+        var tally: Tally = Tally { tried = 0, wrong = 0, lost = 0 }
+
+        shown: usize = when Linux::argument_count(given) {
+            0..1 -> 12
+            _ -> 1020
+        }
+
+        each(0..1019, (turn) -> round_trip(out, reader, source, tally, turn % 58, turn < shown))
+        each(0..6, (size) -> try_flips(reader, source, tally, size))
+        each(60..200, (size) -> try_long(reader, tally, size))
+        try_many_flips(reader, source, tally, 100_000)
+        try_bursts(reader, source, tally, 100_000)
+        test_edges(out, reader)
+        Show::words(out, "all tried ")
+        Show::truth(out, tally.tried > 500_000)
+        Show::words(out, "wrong ")
+        Show::unsigned(out, tally.wrong)
+        Show::words(out, "lost ")
+        Show::unsigned(out, tally.lost)
+        Show::line(out)
+
+        Linux::exit(0)
+    }
+}

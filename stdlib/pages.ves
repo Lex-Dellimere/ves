@@ -1,0 +1,424 @@
+@module """
+Page tables of x86-64 with four levels, for a kernel or a boot loader. They map virtual addresses to
+physical ones in pages of 2 MB where both addresses allow it, and of 4 KB elsewhere.
+
+No page can be written and run at once. The bit for that needs EFER.NXE, which the kernel sets
+before CR3. After unmap the kernel has to run INVLPG for each page, or load CR3 again.
+
+A map that a kernel loads keeps the first 4 GB mapped to themselves, since the program and the
+interrupt controller lie there.
+"""
+module Pages {
+    @doc """
+    The bytes of a page.
+    """
+    page_size: u64 = 4096 $ {
+        public
+    }
+
+    @doc """
+    The bytes of a large page, 2 MiB.
+    """
+    large_size: u64 = 0x20_0000 $ {
+        public
+    }
+
+    @type """
+    How many tables there is room for. Identity maps of 1 GB in large pages take three.
+    """
+    type Size: usize ? 1..262_144 $ {
+        public
+    }
+
+    type Index: usize ? 0..511
+
+    type PageSize: u64 ? 0x1000..0x20_0000
+
+    @type """
+    How the processor caches a page. Registers of a device need Uncached.
+    """
+    type Caching: choice -> u8 {
+        WriteBack
+        WriteThrough
+        Uncached
+    } $ {
+        public
+    }
+
+    @type """
+    What a page is for. Code is run and read, Data is written and read, and Constants are read.
+    """
+    type Use: choice -> u8 {
+        Constants
+        Code
+        Data
+    } $ {
+        public
+    }
+
+    @type """
+    What a page is for, whether programs of a user may reach it, and how the processor caches it.
+    """
+    type Rights: record {
+        use_as: Use
+        is_for_user: bool
+        caching: Caching
+    } $ {
+        public
+    }
+
+    @type """
+    Misplaced means an address or a size that is no multiple of 4 KB, that x86-64 does not have, or
+    that cuts a large page. After any answer but Finished the same pages are mapped as before.
+    """
+    type Answer: choice -> u8 {
+        Finished
+        NoRoom
+        Taken
+        Misplaced
+    } $ {
+        public
+    }
+
+    @type """
+    The tables, of which the first is the outermost one. start is the physical address of tables, a
+    multiple of 4 KB, and goes into CR3. Zeroed memory with a start maps nothing. The first 4 GB
+    take seven tables.
+    """
+    type Tables<count: Size>: record {
+        tables: [[u64; 512]; count]
+        start: u64
+        used: usize ? 0..count
+    } $ {
+        public
+        align 4096
+    }
+
+    @function """
+    Notes where the tables lie, for memory that is mapped to itself, as it is after a start.
+    """
+    find_start(change tables: Tables<count>) = none {
+        tables.start = bits(ref tables.tables, usize) as u64
+    } $ {
+        public
+    }
+
+    @function """
+    Takes every page out of the tables. No core may use them while this runs.
+    """
+    forget_all(change tables: Tables<count>) = none {
+        for index in 0..511 {
+            tables.tables[0][index] = 0
+        }
+
+        tables.used = 0
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the tables to the core, which walks them from the next instruction on. They have to map
+    the program, its memory and the devices that it uses.
+    """
+    use_now(change core: Core, tables: Tables<count>) = none {
+        X86::write_cr3(core, tables.start)
+    } $ {
+        public
+    }
+
+    present: u64 = 1
+
+    writable: u64 = 2
+
+    for_user: u64 = 4
+
+    written_through: u64 = 8
+
+    uncached: u64 = 16
+
+    is_large: u64 = 0x80
+
+    never_run: u64 = 0x8000_0000_0000_0000
+
+    address_bits: u64 = 0x000F_FFFF_FFFF_F000
+
+    @function """
+    Maps size bytes from a virtual address on to those from a physical one on.
+    """
+    map_range(
+        change tables: Tables<count>,
+        virtual: u64,
+        physical: u64,
+        size: u64,
+        rights: Rights,
+    ) = Answer {
+        _ = is_range(virtual, size) or ret Misplaced
+        _ = is_physical(tables.start, 4096) or ret Misplaced
+        _ = is_physical(physical, size) or ret Misplaced
+        tables.used = max([tables.used, 1])
+
+        var done: u64 = 0
+
+        for _ in 1..(size / 4096) {
+            _ = done < size or ret Finished
+            here = virtual +% done
+            there = physical +% done
+            is_wide = (here | there) % large_size == 0 and size -| done >= large_size
+
+            answer = map_page(tables, here, there | encode(rights), is_wide)
+
+            when answer {
+                Finished -> none
+                _ -> {
+                    clear(tables, virtual, done)
+
+                    ret answer
+                }
+            }
+
+            done = (done +|
+                when is_wide {
+                    true -> large_size
+                    false -> page_size
+                })
+        }
+
+        Finished
+    } $ {
+        public
+    }
+
+    @function """
+    Takes size bytes from a virtual address on out of the tables. What was not mapped stays so.
+    """
+    unmap(change tables: Tables<count>, virtual: u64, size: u64) = Answer {
+        _ = is_range(virtual, size) or ret Misplaced
+        _ = is_whole(tables, virtual) or ret Misplaced
+        _ = is_whole(tables, virtual +% size) or ret Misplaced
+
+        clear(tables, virtual, size)
+
+        Finished
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the physical address behind a virtual one, or Nothing when no page is there.
+    """
+    find(tables: Tables<count>, virtual: u64) = Maybe<u64> {
+        when look_up(tables, virtual) {
+            Some((entry, size)) -> {
+                place = entry & address_bits
+
+                Some((place -% (place % size)) | (virtual % size))
+            }
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Gives the physical address behind a virtual one where a program of a user may read, or may also
+    write. It gives Nothing for a page of the kernel and where no page is.
+    """
+    find_for_user(tables: Tables<count>, virtual: u64, is_written: bool) = Maybe<u64> {
+        when look_up(tables, virtual) {
+            Some((entry, _)) -> {
+                is_open = has(entry, writable) or not is_written
+                _ = (has(entry, for_user) and is_open) or ret Nothing
+
+                find(tables, virtual)
+            }
+            Nothing -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether an address does not lie inside a large page.
+    """
+    is_whole(tables: Tables<count>, virtual: u64) = bool {
+        when look_up(tables, virtual) {
+            Some((_, size)) -> virtual % size == 0
+            Nothing -> true
+        }
+    }
+
+    @function """
+    x86-64 has the lowest and the highest 128 TB of addresses, and nothing between them.
+    """
+    is_range(virtual: u64, size: u64) = bool {
+        is_even = (virtual | size) % 4096 == 0 and size > 0
+        last = virtual +% (size -% 1)
+        is_one_half = (last >> 47) == (virtual >> 47)
+
+        is_even and last >= virtual and is_one_half and has_address(virtual)
+    }
+
+    has_address(virtual: u64) = bool {
+        half: u64 = virtual >> 47
+
+        half == 0 or half == 0x1_FFFF
+    }
+
+    has(entry: u64, bits: u64) = bool -> (entry & bits) != 0
+
+    is_physical(address: u64, size: u64) = bool {
+        address % 4096 == 0 and address +| size <= 0x10_0000_0000_0000
+    }
+
+    encode(rights: Rights) = u64 {
+        use_bits: u64 = when rights.use_as {
+            Constants -> never_run
+            Code -> 0
+            Data -> never_run | writable
+        }
+
+        cache_bits: u64 = when rights.caching {
+            WriteBack -> 0
+            WriteThrough -> written_through
+            Uncached -> written_through | uncached
+        }
+
+        user_bits: u64 = when rights.is_for_user {
+            true -> for_user
+            false -> 0
+        }
+
+        present | use_bits | cache_bits | user_bits
+    }
+
+    @function """
+    Gives which entry of a table an address uses. Level 1 is the innermost one.
+    """
+    find_index(virtual: u64, level: u32) = Index {
+        when level {
+            4 -> ((virtual >> 39) % 512) as usize
+            3 -> ((virtual >> 30) % 512) as usize
+            2 -> ((virtual >> 21) % 512) as usize
+            _ -> ((virtual >> 12) % 512) as usize
+        }
+    }
+
+    @function """
+    Gives the number of the table that an entry leads to.
+    """
+    find_table(tables: Tables<count>, entry: u64) = usize {
+        clamp(((entry & address_bits) -% tables.start) / 4096, usize)
+    }
+
+    @function """
+    Gives the entry of the page that holds an address, and the size of the page.
+    """
+    look_up(tables: Tables<count>, virtual: u64) = Maybe<(u64, PageSize)> {
+        _ = has_address(virtual) or ret Nothing
+
+        var table: usize = 0
+
+        for depth in 0..3 {
+            _ = table < count or ret Nothing
+            entry = tables.tables[table][find_index(virtual, 4 -% depth)]
+            _ = has(entry, present) or ret Nothing
+            _ = depth < 3 or ret Some((entry, page_size))
+            _ = not has(entry, is_large) or ret Some((entry, large_size))
+
+            table = find_table(tables, entry)
+        }
+
+        Nothing
+    }
+
+    @function """
+    Writes the entry of one page, and makes the tables that lead to it. The page alone decides what
+    is allowed, so the entries above it allow all.
+    """
+    map_page(change tables: Tables<count>, virtual: u64, entry: u64, is_wide: bool) = Answer {
+        last: u32 = when is_wide {
+            true -> 2
+            false -> 1
+        }
+
+        var table: usize = 0
+
+        for depth in 0..3 {
+            level: u32 = 4 -% depth
+            index = find_index(virtual, level)
+            _ = table < count or ret NoRoom
+            held = tables.tables[table][index]
+
+            when level == last {
+                true -> {
+                    _ = not has(held, present) or ret Taken
+
+                    tables.tables[table][index] = when is_wide {
+                        true -> entry | is_large
+                        false -> entry
+                    }
+
+                    ret Finished
+                }
+                false -> none
+            }
+
+            when has(held, present) {
+                false -> {
+                    fresh = tables.used
+                    _ = fresh < count or ret NoRoom
+                    tables.used = fresh + 1
+                    tables.tables[fresh] = map(0..511, (_) -> 0)
+                    place = tables.start +% ((fresh as u64) *% 4096)
+                    tables.tables[table][index] = place | present | writable | for_user
+                    table = fresh
+                }
+                true -> {
+                    _ = not has(held, is_large) or ret Taken
+                    table = find_table(tables, held)
+                }
+            }
+        }
+
+        NoRoom
+    }
+
+    clear(change tables: Tables<count>, virtual: u64, size: u64) = none {
+        var done: u64 = 0
+
+        for _ in 1..(size / 4096) {
+            _ = done < size or ret
+
+            done = done +| clear_page(tables, virtual +% done)
+        }
+    }
+
+    @function """
+    Empties the entry of the page at an address, and gives how far the next page is.
+    """
+    clear_page(change tables: Tables<count>, virtual: u64) = u64 {
+        var table: usize = 0
+
+        for depth in 0..3 {
+            level: u32 = 4 -% depth
+            index = find_index(virtual, level)
+            _ = table < count or ret page_size
+            entry = tables.tables[table][index]
+            _ = has(entry, present) or ret page_size
+
+            when level == 1 or has(entry, is_large) {
+                true -> {
+                    tables.tables[table][index] = 0
+
+                    ret when level {
+                        1 -> page_size
+                        _ -> large_size
+                    }
+                }
+                false -> table = find_table(tables, entry)
+            }
+        }
+
+        page_size
+    }
+}

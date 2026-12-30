@@ -1,0 +1,354 @@
+module Improve::Arithmetic::Numbering {
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Storage::Memory
+    use Improve::Storage::Objects
+    use Improve::Flow::State
+    use IR::Program
+    use Work
+
+    run(change work: Work::Tables) = none {
+        Bounded::clear(work.improve.entries)
+        Memory::prepare(work)
+
+        for block in work.improve.order {
+            Memory::enter(work, block)
+            number_block(work, block)
+            Memory::leave(work, block)
+        }
+    } $ {
+        public
+    }
+
+    number_block(change work: Work::Tables, block: u32) = none {
+        _ = for _ in 0..10_000_000, reduce at: u32 = work.program.blocks[block].first {
+            when at {
+                0 -> ret
+                _ -> none
+            }
+
+            held = work.program.operations[at]
+            number_operation(work, block, at, held)
+            held.next
+        }
+    }
+
+    turn_known(change work: Work::Tables, at: u32, value: u32) = none {
+        work.program.operations[at].kind = Known
+        work.program.operations[at].first = value
+        work.program.operations[at].second = 0
+        work.program.operations[at].third = 0
+        work.program.operations[at].constant = 0
+        work.improve.changed = true
+    }
+
+    number_operation(
+        change work: Work::Tables,
+        block: u32,
+        at: u32,
+        held: Program::Operation,
+    ) = none {
+        when held.kind {
+            Load -> load(work, at, held)
+            Store -> store(work, held)
+            CopyMemory -> {
+                Memory::change_at(work, Objects::reach_of(work, held.first, 0, held.constant))
+            }
+            ClearMemory -> {
+                Memory::change_at(work, Objects::reach_of(work, held.first, 0, held.constant))
+            }
+            Call -> Memory::change_all(work)
+            Native -> Memory::change_all(work)
+            Instruction -> when held.device {
+                true -> none
+                false -> Memory::change_all(work)
+            }
+            AtomicAdd -> Memory::change_all(work)
+            AtomicSwap -> Memory::change_all(work)
+            Compare -> calculate(work, block, at, held)
+            Select -> calculate(work, block, at, held)
+            ExtendSign -> calculate(work, block, at, held)
+            FaultWhen -> fault_when(work, block, at, held)
+            Branch -> branch(work, block, at, held)
+            _ -> when Folding::is_calculation(held.kind) {
+                true -> calculate(work, block, at, held)
+                false -> none
+            }
+        }
+    }
+
+    load(change work: Work::Tables, at: u32, held: Program::Operation) = none {
+        when held.device {
+            true -> {
+                Memory::change_all(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        reach = Objects::reach_of(work, held.first, held.constant, held.second)
+        found = Memory::find(work, reach, held)
+
+        when found {
+            0 -> Memory::keep(work, reach, at)
+            _ -> turn_known(work, at, found)
+        }
+    }
+
+    store(change work: Work::Tables, held: Program::Operation) = none {
+        when held.device {
+            true -> {
+                Memory::change_all(work)
+
+                ret
+            }
+            false -> none
+        }
+
+        reach = Objects::reach_of(work, held.first, held.constant, held.width)
+        Memory::change_at(work, reach)
+        Memory::keep(work, reach, held.second)
+    }
+
+    known_truth(work: Work::Tables, block: u32, value: u32) = u32 {
+        wanted = Folding::plain_source(work, value)
+
+        _ = for _ in 1..32, reduce at: u32 = block {
+            from = Graph::only_way(work, at)
+            end = work.program.operations[work.program.blocks[from].last]
+
+            decides = (from != 0 and end.kind == Branch and end.second != end.third and
+                Folding::plain_source(work, end.first) == wanted)
+
+            when decides {
+                true -> ret when end.second == at {
+                    true -> 2
+                    false -> 1
+                }
+                false -> none
+            }
+
+            above = work.improve.places[Graph::index_of(work, at)].above
+
+            when above {
+                0 -> ret 0
+                _ -> above
+            }
+        }
+
+        0
+    }
+
+    branch(change work: Work::Tables, block: u32, at: u32, held: Program::Operation) = none {
+        truth = when Folding::is_number(work, held.first) {
+            true -> 1 + clamp(Folding::bits_of(work, held.first), Truth)
+            false -> known_truth(work, block, held.first)
+        }
+
+        when truth {
+            0 -> ret
+            _ -> none
+        }
+
+        work.program.operations[at].kind = Jump
+
+        work.program.operations[at].first = when truth {
+            1 -> held.third
+            _ -> held.second
+        }
+
+        work.program.operations[at].second = 0
+        work.program.operations[at].third = 0
+        work.improve.changed = true
+    }
+
+    type Truth: u32 ? 0..1
+
+    fault_when(change work: Work::Tables, block: u32, at: u32, held: Program::Operation) = none {
+        when Folding::is_number(work, held.first) {
+            true -> when Folding::bits_of(work, held.first) {
+                0 -> turn_known(work, at, held.first)
+                _ -> none
+            }
+            false -> {
+                var made: Program::Operation = Program::empty
+                made.kind = FaultWhen
+                made.first = held.first
+
+                when find(work, block, at, made) {
+                    0 -> none
+                    _ -> turn_known(work, at, held.first)
+                }
+            }
+        }
+    }
+
+    calculate(change work: Work::Tables, block: u32, at: u32, held: Program::Operation) = none {
+        var kept: Program::Operation = held
+        Folding::put_number_last(work, kept)
+
+        simpler = when known_compare(work, block, kept) {
+            0 -> Folding::simpler(work, kept)
+            1 -> Folding::number(work, 0, false)
+            _ -> Folding::number(work, 1, false)
+        }
+
+        when simpler {
+            0 -> none
+            _ -> {
+                turn_known(work, at, simpler)
+
+                ret
+            }
+        }
+
+        work.program.operations[at].first = kept.first
+        work.program.operations[at].second = kept.second
+        work.program.operations[at].condition = kept.condition
+        found = find(work, block, at, kept)
+
+        when found {
+            0 -> none
+            _ -> turn_known(work, at, found)
+        }
+    }
+
+    known_compare(work: Work::Tables, block: u32, held: Program::Operation) = u32 {
+        is_equality = held.condition == Equal or held.condition == NotEqual
+
+        when held.kind == Compare and is_equality and Folding::is_number(work, held.second) {
+            true -> none
+            false -> ret 0
+        }
+
+        value = work.program.operations[held.first]
+        is_truth = value.low == 0 and value.high == 1 and not value.negative
+
+        when is_truth {
+            true -> none
+            false -> ret 0
+        }
+
+        truth = known_truth(work, block, held.first)
+
+        when truth {
+            0 -> ret 0
+            _ -> none
+        }
+
+        is_same = truth -% 1 == Folding::bits_of(work, held.second)
+
+        when is_same == (held.condition == Equal) {
+            true -> 2
+            false -> 1
+        }
+    }
+
+    key_of(work: Work::Tables, held: Program::Operation) = Program::Operation {
+        var key: Program::Operation = Program::empty
+        key.kind = held.kind
+        key.condition = held.condition
+        key.constant = held.constant
+        key.is_secret = held.is_secret
+
+        key.third = when held.kind {
+            Select -> Folding::plain_source(work, held.third)
+            _ -> held.third
+        }
+
+        first = Folding::plain_source(work, held.first)
+
+        second = when held.kind {
+            ExtendSign -> 0
+            FaultWhen -> 0
+            _ -> Folding::plain_source(work, held.second)
+        }
+
+        is_exact = (held.third == 0 and
+            (held.kind == Add or held.kind == Subtract or held.kind == Multiply or
+                held.kind == Compare or held.kind == Select))
+
+        when is_exact {
+            true -> none
+            false -> {
+                key.width = held.width
+                key.negative = held.negative
+            }
+        }
+
+        swaps = second < first and Folding::may_swap(held.kind)
+
+        key.first = when swaps {
+            true -> second
+            false -> first
+        }
+
+        key.second = when swaps {
+            true -> first
+            false -> second
+        }
+
+        key
+    }
+
+    shelf_of(key: Program::Operation) = u32 {
+        mixed: u32 = (key.first *% 31) ^ (key.second *% 1009) ^ (key.third *% 7)
+        bits: u32 = wrap(key.constant, u32) *% 13
+
+        (mixed ^ bits ^ (mixed >> 12)) & 8191
+    }
+
+    is_same(one: Program::Operation, two: Program::Operation) = bool {
+        (one.kind == two.kind and one.first == two.first and one.second == two.second and
+            one.third == two.third and one.constant == two.constant and one.width == two.width and
+            one.condition == two.condition and one.negative == two.negative and
+            one.is_secret == two.is_secret)
+    }
+
+    find(change work: Work::Tables, block: u32, at: u32, held: Program::Operation) = u32 {
+        key = key_of(work, held)
+        shelf = shelf_of(key)
+        head = work.improve.shelves[shelf]
+        is_ours = head < length(work.improve.entries) and work.improve.entries[head].shelf == shelf
+
+        first = when is_ours {
+            true -> head +% 1
+            false -> 0
+        }
+
+        _ = for _ in 1..64, reduce next: u32 = first {
+            when next {
+                0 -> {
+                    add_entry(work, block, at, shelf, first)
+
+                    ret 0
+                }
+                _ -> none
+            }
+
+            entry = work.improve.entries[next -% 1]
+            kept = work.program.operations[entry.value]
+            is_equal = is_same(key_of(work, kept), key) and Folding::lies_inside(held, kept)
+
+            when is_equal and Graph::dominates(work, entry.block, block) {
+                true -> ret entry.value
+                false -> entry.next
+            }
+        }
+
+        add_entry(work, block, at, shelf, first)
+
+        0
+    }
+
+    add_entry(change work: Work::Tables, block: u32, at: u32, shelf: u32, next: u32) = none {
+        number: u32 = length(work.improve.entries)
+        work.improve.shelves[shelf] = number
+
+        Bounded::append(
+            work.improve.entries,
+            State::Entry { value = at, block = block, shelf = shelf, next = next },
+        )
+    }
+}

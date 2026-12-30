@@ -1,0 +1,224 @@
+@module """
+The memory of one program of a user: its map, and the frames behind it. A kernel maps its own
+ranges into the tables first, then loads a program, runs it with UserMode, and empties the space
+when the program has ended.
+
+The kernel runs with a map that leads each address of RAM to the place with the same number.
+"""
+module Pages::UserSpace {
+    use ELF
+    use Pages
+    use Pages::Frames
+
+    @type """
+    How many frames a program can have.
+    """
+    type Room: usize ? 1..65_536 $ {
+        public
+    }
+
+    @type """
+    A map and the frames of a program. Zeroed memory is an empty space. Before anything else goes
+    into it, call Pages::find_start with its tables.
+    """
+    type Space<count: Pages::Size, room: Room>: record {
+        tables: Pages::Tables<count>
+        frames: Bounded<u64, room>
+    } $ {
+        public
+    }
+
+    @type """
+    Misplaced means an address or a size that no program can have. NoProgram means a file that is
+    no program for this processor, or one with a part that is written and run.
+    """
+    type Answer: choice -> u8 {
+        Finished
+        NoMemory
+        Taken
+        Misplaced
+        NoProgram
+    } $ {
+        public
+    }
+
+    end_of_half: u64 = 0x8000_0000_0000
+
+    clear_frame(frame: u64) = none {
+        each(0..511, (index) -> Native::store_word(wrap(frame +% (index as u64) *% 8, usize), 0))
+    }
+
+    add_page(
+        change space: Space<count, room>,
+        change frames: Frames::Frames<words>,
+        address: u64,
+        rights: Pages::Rights,
+    ) = Answer {
+        _ = length(space.frames) < room or ret NoMemory
+
+        frame = when Frames::take_row(frames, 1) {
+            Some(place) -> place
+            Nothing -> ret NoMemory
+        }
+
+        clear_frame(frame)
+
+        when Pages::map_range(space.tables, address, frame, Pages::page_size, rights) {
+            Finished -> none
+            trouble -> {
+                Frames::give(frames, frame, Pages::page_size)
+
+                ret when trouble {
+                    NoRoom -> NoMemory
+                    Taken -> Taken
+                    _ -> Misplaced
+                }
+            }
+        }
+
+        when length(space.frames) < room {
+            true -> Bounded::append(space.frames, frame)
+            false -> none
+        }
+
+        Finished
+    }
+
+    @function """
+    Gives a program memory of its own, filled with 0, from the page of an address to the page of
+    the last byte. After any answer but Finished some of the pages may be there, so empty the space
+    then.
+    """
+    add(
+        change space: Space<count, room>,
+        change frames: Frames::Frames<words>,
+        address: u64,
+        size: u64,
+        use_as: Pages::Use,
+    ) = Answer {
+        _ = address < end_of_half or ret Misplaced
+        _ = size <= end_of_half - address or ret Misplaced
+        first = address -% (address % Pages::page_size)
+        end = address +| size
+        rights = Pages::Rights { use_as = use_as, is_for_user = true, caching = WriteBack }
+
+        for number in 1..room {
+            here = first +| (number -% 1) *% Pages::page_size
+            _ = here < end or ret Finished
+
+            when add_page(space, frames, here, rights) {
+                Finished -> none
+                trouble -> ret trouble
+            }
+        }
+
+        when end -| first <= (room as u64) *% Pages::page_size {
+            true -> Finished
+            false -> NoMemory
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Copies bytes of a file into pages of a program, also into those that it may only read.
+    """
+    fill(tables: Pages::Tables<count>, address: u64, file: [u8; ..size], part: ELF::Part) = bool {
+        var there: u64 = 0
+
+        for index in 1..part.filled {
+            here = address +% (index -% 1)
+            at = part.first +% (index -% 1)
+
+            there = when index == 1 or here % Pages::page_size == 0 {
+                true -> when Pages::find_for_user(tables, here, false) {
+                    Some(place) -> place
+                    Nothing -> ret false
+                }
+                false -> there +% 1
+            }
+
+            when at < length(file) {
+                true -> Native::store_byte(wrap(there, usize), file[at])
+                false -> ret false
+            }
+        }
+
+        true
+    }
+
+    use_of(part: ELF::Part) = Maybe<Pages::Use> {
+        when (part.is_code, part.is_written) {
+            (true, true) -> Nothing
+            (true, false) -> Some(Code)
+            (false, true) -> Some(Data)
+            (false, false) -> Some(Constants)
+        }
+    }
+
+    load_part(
+        change space: Space<count, room>,
+        change frames: Frames::Frames<words>,
+        file: [u8; ..size],
+        part: ELF::Part,
+    ) = Answer {
+        use_as = when use_of(part) {
+            Some(found) -> found
+            Nothing -> ret NoProgram
+        }
+
+        when add(space, frames, part.address, part.size, use_as) {
+            Finished -> none
+            trouble -> ret trouble
+        }
+
+        when fill(space.tables, part.address, file, part) {
+            true -> Finished
+            false -> NoProgram
+        }
+    }
+
+    @function """
+    Puts a program from a file into its space. ELF::read_head tells where it begins. After any
+    answer but Finished empty the space.
+    """
+    load(
+        change space: Space<count, room>,
+        change frames: Frames::Frames<words>,
+        file: [u8; ..size],
+    ) = Answer {
+        head = when ELF::read_head(file) {
+            Some(found) -> found
+            Nothing -> ret NoProgram
+        }
+
+        for number in 0..0xFFFF {
+            _ = number < head.part_count or ret Finished
+
+            when ELF::read_part(file, head, number) {
+                Loaded(part) -> when load_part(space, frames, file, part) {
+                    Finished -> none
+                    trouble -> ret trouble
+                }
+                NotLoaded -> none
+                Damaged -> ret NoProgram
+            }
+        }
+
+        Finished
+    } $ {
+        public
+    }
+
+    @function """
+    Takes all of a program out of memory, its map as well. The kernel's ranges go too, so map them
+    again for the next program.
+    """
+    empty(change space: Space<count, room>, change frames: Frames::Frames<words>) = none {
+        each(space.frames, (frame) -> Frames::give(frames, frame, Pages::page_size))
+        Bounded::clear(space.frames)
+        Pages::forget_all(space.tables)
+    } $ {
+        public
+    }
+}

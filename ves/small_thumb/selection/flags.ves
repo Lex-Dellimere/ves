@@ -1,0 +1,351 @@
+module SmallThumb::Selection::Flags {
+    use IR::Builder
+    use IR::Program
+    use Machine::Registers::Shape
+    use SmallThumb::Selection::Codes
+    use SmallThumb::Selection::Constants
+    use SmallThumb::Selection::Fits
+    use SmallThumb::Selection::OperandOrder
+    use SmallThumb::Selection::Skips
+    use SmallThumb::Selection::Spares
+    use SmallThumb::Selection::Values
+    use Thumb::Selection::Compares
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Work
+
+    not_equal: u8 = 1
+
+    test(change work: Work::Tables, operand: u32) = u8 {
+        value = Shape::source(work, operand)
+        held = work.program.operations[value]
+        is_wide = held.kind == CompareWide
+
+        when (Shape::role_of(work, value), is_wide) {
+            (Joined, true) -> compare_wide(work, held)
+            (Joined, false) -> compare(work, held)
+            _ -> {
+                compare_with_nothing(work, value)
+                not_equal
+            }
+        }
+    } $ {
+        public
+    }
+
+    has_open_flags(work: Work::Tables, value: u32, register: u8) = bool {
+        Encoder::has_flags(work, register) and not Builder::is_secret(work, value)
+    }
+
+    compare_with_nothing(change work: Work::Tables, value: u32) = none {
+        register = Values::low(work, value)
+
+        when has_open_flags(work, value, register) {
+            true -> none
+            false -> Codes::compare_byte(work, register, 0)
+        }
+    }
+
+    compare(change work: Work::Tables, held: Program::Operation) = u8 {
+        is_swapped = Patterns::faces_other_way(work, held)
+
+        (first, second, condition) = when is_swapped {
+            true -> (held.second, held.first, Patterns::mirrored(held.condition))
+            false -> (held.first, held.second, held.condition)
+        }
+
+        when Values::number_of(work, second) {
+            Some(number) -> {
+                value = number +% wrap(held.constant, u32)
+
+                ret compare_known(work, (first, second), value, condition)
+            }
+            Nothing -> none
+        }
+
+        left = Values::any_register(work, first)
+        right = Values::any_register(work, second)
+
+        when Compares::known_order(work, left, right, condition) {
+            Some(code) -> ret code
+            Nothing -> Codes::compare(work, left, right)
+        }
+
+        Compares::code_of(condition)
+    } $ {
+        public
+    }
+
+    settle_known(condition: Program::Condition, value: u32) = (Program::Condition, u32) {
+        when (condition, value) {
+            (Below, 1) -> (Equal, 0)
+            (AboveOrEqual, 1) -> (NotEqual, 0)
+            (BelowOrEqual, 0) -> (Equal, 0)
+            (Above, 0) -> (NotEqual, 0)
+            (Below, 256) -> (BelowOrEqual, 255)
+            (AboveOrEqual, 256) -> (Above, 255)
+            (Less, 256) -> (LessOrEqual, 255)
+            (GreaterOrEqual, 256) -> (Greater, 255)
+            _ -> (condition, value)
+        }
+    } $ {
+        public
+    }
+
+    compare_known(
+        change work: Work::Tables,
+        operands: (u32, u32),
+        given: u32,
+        asked: Program::Condition,
+    ) = u8 {
+        (first, second) = operands
+        (condition, value) = settle_known(asked, given)
+
+        when value == 0 and Operands::is_joined(work, first) {
+            true -> ret test_bits(work, Values::inner(work, first), condition)
+            false -> none
+        }
+
+        left = Values::low(work, first)
+
+        when value == 0 and has_open_flags(work, first, left) {
+            true -> when Compares::flags_for(condition) {
+                Some(code) -> ret code
+                Nothing -> none
+            }
+            false -> none
+        }
+
+        compare_with(work, left, second, value)
+
+        Compares::code_of(condition)
+    }
+
+    compare_number(change work: Work::Tables, operands: (u32, u32), value: u32) = none {
+        (first, second) = operands
+        left = Values::low(work, first)
+        compare_with(work, left, second, value)
+    } $ {
+        public
+    }
+
+    compare_with(change work: Work::Tables, left: u8, second: u32, value: u32) = none {
+        less = 0 -% value
+
+        when (Fits::is_byte(value), less < 8) {
+            (true, _) -> Codes::compare_byte(work, left, value)
+            (false, true) -> {
+                spare = Spares::next(work)
+                Codes::set(work, spare, less)
+                Codes::logic(work, Codes::compare_sum, left, spare)
+            }
+            (false, false) -> {
+                right = compared_register(work, second, value)
+                Codes::compare(work, left, right)
+            }
+        }
+    }
+
+    low_number(change work: Work::Tables, second: u32, value: u32) = u8 {
+        held = compared_register(work, second, value)
+        _ = not Encoder::is_low(held) or ret held
+        spare = Spares::next(work)
+        Codes::move(work, spare, held)
+
+        spare
+    } $ {
+        public
+    }
+
+    compared_register(change work: Work::Tables, second: u32, value: u32) = u8 {
+        is_plain = when Values::number_of(work, second) {
+            Some(number) -> number == value
+            Nothing -> false
+        }
+
+        when is_plain {
+            true -> Values::any_register(work, second)
+            false -> {
+                spare = Spares::next(work)
+                Constants::load(work, spare, value)
+                spare
+            }
+        }
+    } $ {
+        public
+    }
+
+    test_bits(
+        change work: Work::Tables,
+        held: Program::Operation,
+        condition: Program::Condition,
+    ) = u8 {
+        (first, second) = OperandOrder::ordered(work, held)
+        left = Values::low(work, first)
+
+        when Values::number_of(work, second) {
+            Some(mask) -> when Fits::is_field(mask) or Fits::is_power(mask) {
+                true -> ret test_field(work, left, mask, condition)
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        right = Values::low(work, second)
+        Codes::logic(work, Codes::test_logic, left, right)
+
+        Compares::code_of(condition)
+    }
+
+    test_field(change work: Work::Tables, left: u8, mask: u32, condition: Program::Condition) = u8 {
+        spare = Spares::next(work)
+        power = Immediates::power_of(mask)
+        low = Immediates::low_bits(mask)
+        high = Immediates::low_bits(Immediates::opposite(mask))
+
+        when (power < 32, low, high) {
+            (true, _, _) -> {
+                Encoder::short_shift(work, LeftShift, spare, left, 31 -% power)
+
+                ret when condition {
+                    Equal -> 5
+                    _ -> 4
+                }
+            }
+            (false, 0, 0) -> when mask {
+                0 -> Codes::set(work, spare, 0)
+                _ -> Codes::compare_byte(work, left, 0)
+            }
+            (false, 0, 1..0xFFFF_FFFF) -> {
+                Codes::shift(work, RightShift, spare, left, high)
+            }
+            (false, 1..0xFFFF_FFFF, _) -> {
+                Codes::shift(work, LeftShift, spare, left, 32 -% low)
+            }
+        }
+
+        Compares::code_of(condition)
+    }
+
+    compare_wide(change work: Work::Tables, held: Program::Operation) = u8 {
+        lower = work.program.operations[held.third]
+        is_equality = held.condition == Equal or held.condition == NotEqual
+
+        when is_equality {
+            true -> compare_halves(work, held, lower)
+            false -> compare_through(work, held, lower)
+        }
+
+        Compares::code_of(held.condition)
+    } $ {
+        public
+    }
+
+    type Half: record {
+        left: u8
+        right: u8
+        number: u32
+        has_number: bool
+    }
+
+    half_of(change work: Work::Tables, first: u32, second: u32) = Half {
+        number = when Values::number_of(work, second) {
+            Some(value) -> value
+            Nothing -> 256
+        }
+
+        when Fits::is_byte(number) {
+            true -> Half {
+                left = Values::low(work, first),
+                right = 0,
+                number = number,
+                has_number = true,
+            }
+            false -> Half {
+                left = Values::any_register(work, first),
+                right = Values::any_register(work, second),
+                number = 0,
+                has_number = false,
+            }
+        }
+    }
+
+    compare_half(change work: Work::Tables, half: Half) = none {
+        when half.has_number {
+            true -> Codes::compare_byte(work, half.left, half.number)
+            false -> Codes::compare(work, half.left, half.right)
+        }
+    }
+
+    compare_halves(
+        change work: Work::Tables,
+        held: Program::Operation,
+        lower: Program::Operation,
+    ) = none {
+        high = half_of(work, held.first, held.second)
+        low = half_of(work, lower.first, lower.second)
+        compare_half(work, low)
+        skip = Skips::open_skip(work, not_equal)
+        compare_half(work, high)
+        Skips::close_skip(work, skip)
+    }
+
+    difference_wide(change work: Work::Tables, held: Program::Operation) = u8 {
+        lower = work.program.operations[held.third]
+        one = Spares::next(work)
+        before = work.thumb.taken
+        difference_half(work, lower.first, lower.second, one)
+        Spares::release(work, before)
+        three = Spares::next(work)
+        difference_half(work, held.first, held.second, three)
+        Codes::logic(work, Codes::or_logic, one, three)
+
+        one
+    } $ {
+        public
+    }
+
+    difference_half(change work: Work::Tables, first: u32, second: u32, to: u8) = none {
+        when Values::number_of(work, second) {
+            Some(0) -> {
+                Values::into(work, first, to)
+
+                ret
+            }
+            _ -> none
+        }
+
+        other = Values::low(work, second)
+        Values::into(work, first, to)
+        Codes::logic(work, Codes::xor_logic, to, other)
+    }
+
+    compare_through(
+        change work: Work::Tables,
+        held: Program::Operation,
+        lower: Program::Operation,
+    ) = none {
+        low_first = Values::any_register(work, lower.first)
+        rest = Spares::next(work)
+        high_second = Values::low(work, held.second)
+        Values::into(work, held.first, rest)
+
+        when Values::number_of(work, lower.second) {
+            Some(value) -> when Fits::is_byte(value) and Encoder::is_low(low_first) {
+                true -> Codes::compare_byte(work, low_first, value)
+                false -> {
+                    low_second = Values::any_register(work, lower.second)
+                    Codes::compare(work, low_first, low_second)
+                }
+            }
+            Nothing -> {
+                low_second = Values::any_register(work, lower.second)
+                Codes::compare(work, low_first, low_second)
+            }
+        }
+
+        Codes::logic(work, Codes::subtract_carry, rest, high_second)
+    }
+}

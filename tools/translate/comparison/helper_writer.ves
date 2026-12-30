@@ -1,0 +1,558 @@
+module Translate::Comparison::HelperWriter {
+    use Translate::Writing::CallWriter
+    use Translate::Reading::CTypes
+    use Translate::Firmware::DeviceWriter
+    use Translate::Failing
+    use Translate::Reading::Jumps
+    use Translate::Writing::Lines
+    use Translate::Study::LoopShapes
+    use Translate::Writing::LoopWriter
+    use Translate::Writing::Naming
+    use Translate::Writing::Output
+    use Translate::Writing::SignatureWriter
+    use Translate::Store
+    use Translate::Study::Walking
+
+    type Passes: record {
+        list: Bounded<Store::Passed, 64>
+    }
+
+    result_of(store: Store::Table) = u32 {
+        CTypes::item_of(store, store.symbols[store.function].c_type)
+    }
+
+    find_kind(store: Store::Table, number: u32) = Store::HelperKind {
+        when Jumps::has_return(store, number) {
+            true -> when CTypes::kind_of(store, result_of(store)) {
+                VoidType -> TruthHelper
+                _ -> ValueHelper
+            }
+            false -> PlainHelper
+        }
+    }
+
+    count_own(store: Store::Table, number: u32, symbol: u32) = u32 {
+        node = store.nodes[number]
+
+        when node.kind {
+            ForNode -> {
+                counted = LoopShapes::find_count(store, number)
+
+                when counted.is_good and counted.symbol == symbol {
+                    true -> ret Walking::count_names(store, number, symbol)
+                    false -> none
+                }
+            }
+            _ -> none
+        }
+
+        var total: u32 = 0
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = node.first {
+            when held {
+                0 -> ret total
+                _ -> none
+            }
+
+            total = total +| count_own(store, held, symbol)
+            store.nodes[held].next
+        }
+
+        total
+    } $ {
+        depth 1024
+    }
+
+    declares(store: Store::Table, number: u32, symbol: u32) = bool {
+        node = store.nodes[number]
+
+        when node.kind == DeclareNode and node.symbol == symbol {
+            true -> ret true
+            false -> none
+        }
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = node.first {
+            when held {
+                0 -> ret false
+                _ -> none
+            }
+
+            when declares(store, held, symbol) {
+                true -> ret true
+                false -> none
+            }
+
+            store.nodes[held].next
+        }
+
+        false
+    } $ {
+        depth 1024
+    }
+
+    moves(store: Store::Table, number: u32, symbol: u32) = bool {
+        node = store.nodes[number]
+        target = store.nodes[node.first]
+
+        is_move = when node.kind {
+            StepNode -> target.kind == NameNode and target.symbol == symbol
+            AssignNode -> target.kind == NameNode and target.symbol == symbol
+            _ -> false
+        }
+
+        when is_move {
+            true -> ret true
+            false -> none
+        }
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = node.first {
+            when held {
+                0 -> ret false
+                _ -> none
+            }
+
+            when moves(store, held, symbol) {
+                true -> ret true
+                false -> none
+            }
+
+            store.nodes[held].next
+        }
+
+        false
+    } $ {
+        depth 1024
+    }
+
+    add_pass(change store: Store::Table, change passes: Passes, given: Store::Passed) = none {
+        for at in 0..(length(passes.list) - 1) {
+            held = passes.list[at]
+
+            when held.symbol == given.symbol and held.is_offset == given.is_offset {
+                true -> {
+                    passes.list[at].changes = held.changes or given.changes
+
+                    ret
+                }
+                false -> none
+            }
+        }
+
+        when length(passes.list) < 64 {
+            true -> Bounded::append(passes.list, given)
+            false -> Failing::fail(store, 0, "this loop uses more than 64 names from outside")
+        }
+    }
+
+    pass_name(
+        change store: Store::Table,
+        change passes: Passes,
+        loop_node: u32,
+        number: u32,
+    ) = none {
+        symbol = store.symbols[number]
+
+        is_outer = when symbol.kind {
+            LocalSymbol -> not declares(store, loop_node, number)
+            ParameterSymbol -> true
+            _ -> false
+        }
+
+        is_own = (symbol.is_loop_only and
+            count_own(store, loop_node, number) == Walking::count_names(store, loop_node, number))
+
+        is_unread = symbol.kind == LocalSymbol and symbol.reads == 0
+
+        when is_own or is_unread {
+            true -> ret
+            false -> none
+        }
+
+        changes = Walking::is_changed(store, loop_node, number)
+
+        when Walking::is_pointer(store, symbol.c_type) {
+            true -> pass_pointer(store, passes, loop_node, number, is_outer)
+            false -> when is_outer {
+                true -> add_pass(
+                    store,
+                    passes,
+                    Store::Passed { symbol = number, is_offset = false, changes = changes },
+                )
+                false -> none
+            }
+        }
+    }
+
+    pass_pointer(
+        change store: Store::Table,
+        change passes: Passes,
+        loop_node: u32,
+        number: u32,
+        is_outer: bool,
+    ) = none {
+        symbol = store.symbols[number]
+        changes = symbol.changes_target and Walking::is_changed(store, loop_node, number)
+
+        when symbol.offset_name != 0 and is_outer {
+            true -> add_pass(
+                store,
+                passes,
+                Store::Passed {
+                    symbol = number,
+                    is_offset = true,
+                    changes = moves(store, loop_node, number),
+                },
+            )
+            false -> none
+        }
+
+        when symbol.kind {
+            ParameterSymbol -> add_pass(
+                store,
+                passes,
+                Store::Passed { symbol = number, is_offset = false, changes = changes },
+            )
+            _ -> {
+                root = Walking::root_symbol(store, symbol.base)
+
+                when root == number or root == 0 {
+                    true -> none
+                    false -> pass_root(store, passes, loop_node, root, changes)
+                }
+            }
+        }
+    }
+
+    pass_root(
+        change store: Store::Table,
+        change passes: Passes,
+        loop_node: u32,
+        root: u32,
+        changes: bool,
+    ) = none {
+        symbol = store.symbols[root]
+
+        when symbol.kind {
+            GlobalSymbol -> none
+            _ -> when Walking::is_pointer(store, symbol.c_type) and symbol.kind == LocalSymbol {
+                true -> pass_pointer(store, passes, loop_node, root, true)
+                false -> add_pass(
+                    store,
+                    passes,
+                    Store::Passed {
+                        symbol = root,
+                        is_offset = false,
+                        changes = changes or Walking::is_changed(store, loop_node, root),
+                    },
+                )
+            }
+        }
+    } $ {
+        depth 16
+    }
+
+    gather_passes(
+        change store: Store::Table,
+        change passes: Passes,
+        loop_node: u32,
+        number: u32,
+    ) = none {
+        node = store.nodes[number]
+
+        when node.kind {
+            NameNode -> pass_name(store, passes, loop_node, node.symbol)
+            _ -> none
+        }
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = node.first {
+            when held {
+                0 -> ret
+                _ -> none
+            }
+
+            gather_passes(store, passes, loop_node, held)
+            store.nodes[held].next
+        }
+    } $ {
+        depth 1024
+    }
+
+    touches(store: Store::Table, number: u32, module_number: u32) = (bool, bool) {
+        node = store.nodes[number]
+        symbol = store.symbols[node.symbol]
+        is_call = node.kind == CallNode
+        callee = Walking::callee_of(store, number)
+
+        is_here = (node.kind == NameNode and symbol.kind == GlobalSymbol and symbol.is_state and
+            symbol.module_number == module_number)
+
+        is_called = is_call and SignatureWriter::needs(store, callee, module_number)
+        is_changing = is_call and Walking::changes_module(store, callee, module_number)
+        var found: (bool, bool) = (is_here or is_called, is_changing)
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = node.first {
+            when held {
+                0 -> ret found
+                _ -> none
+            }
+
+            (uses, changes) = touches(store, held, module_number)
+            (used, changed) = found
+            found = (used or uses, changed or changes)
+            store.nodes[held].next
+        }
+
+        found
+    } $ {
+        depth 1024
+    }
+
+    touches_device(store: Store::Table, number: u32, device: u32) = (bool, bool) {
+        node = store.nodes[number]
+        is_named = node.kind == NameNode and store.symbols[node.symbol].device == device
+
+        var found: (bool, bool) = when node.kind {
+            CallNode -> when CallWriter::find_device_need(
+                store,
+                Walking::callee_of(store, number),
+                device,
+            ) {
+                Some(need) -> (true, need.changes)
+                Nothing -> (false, false)
+            }
+            _ -> (is_named, false)
+        }
+
+        _ = for _ in 1..Store::most_nodes, reduce held: u32 = node.first {
+            when held {
+                0 -> ret found
+                _ -> none
+            }
+
+            (uses, changes) = touches_device(store, held, device)
+            (used, changed) = found
+            found = (used or uses, changed or changes)
+            store.nodes[held].next
+        }
+
+        found
+    } $ {
+        depth 1024
+    }
+
+    write_devices(
+        change store: Store::Table,
+        number: u32,
+        is_signature: bool,
+        follows: bool,
+    ) = bool {
+        var has_any: bool = follows
+
+        for place in 1..(length(store.devices) - 1) {
+            device = place as u32
+            (uses, changes) = touches_device(store, number, device)
+
+            when uses {
+                true -> {
+                    write_comma(store, has_any)
+                    has_any = true
+                    symbol = store.devices[device].symbol
+
+                    when is_signature {
+                        true -> DeviceWriter::write_parameter(
+                            store,
+                            device,
+                            changes or Walking::is_changed(store, number, symbol),
+                        )
+                        false -> DeviceWriter::write_name(store, device)
+                    }
+                }
+                false -> none
+            }
+        }
+
+        has_any
+    }
+
+    changes_state(store: Store::Table, loop_node: u32, module_number: u32) = bool {
+        any(
+            1..(length(store.symbols) - 1),
+            (number) -> (store.symbols[number].is_state and
+                store.symbols[number].module_number == module_number and
+                Walking::is_changed(store, loop_node, number as u32)),
+        )
+    }
+
+    write_comma(change store: Store::Table, has_any: bool) = none {
+        when has_any {
+            true -> Output::write(store, ", ")
+            false -> none
+        }
+    }
+
+    write_states(change store: Store::Table, number: u32, is_signature: bool) = bool {
+        var has_any: bool = false
+
+        for module_number in 1..(length(store.modules) - 1) {
+            place = module_number as u32
+
+            (uses, changes) = when store.modules[module_number].has_state {
+                true -> touches(store, number, place)
+                false -> (false, false)
+            }
+
+            when uses {
+                true -> {
+                    write_comma(store, has_any)
+                    has_any = true
+
+                    when is_signature {
+                        true -> SignatureWriter::write_state_parameter(
+                            store,
+                            place,
+                            changes or changes_state(store, number, place),
+                        )
+                        false -> SignatureWriter::write_state_name(store, place)
+                    }
+                }
+                false -> none
+            }
+        }
+
+        has_any
+    }
+
+    write_passes(
+        change store: Store::Table,
+        passes: Passes,
+        is_signature: bool,
+        has_state: bool,
+    ) = none {
+        var has_any: bool = has_state
+
+        for held in passes.list {
+            write_comma(store, has_any)
+            has_any = true
+            symbol = store.symbols[held.symbol]
+
+            when is_signature and held.changes {
+                true -> Output::write(store, "change ")
+                false -> none
+            }
+
+            when held.is_offset {
+                true -> Output::write_word(store, symbol.offset_name)
+                false -> Output::write_word(store, symbol.name)
+            }
+
+            when (is_signature, held.is_offset) {
+                (true, true) -> Output::write(store, ": u32")
+                (true, false) -> {
+                    Output::write(store, ": ")
+                    SignatureWriter::write_parameter_type(store, held.symbol)
+                }
+                (false, _) -> none
+            }
+        }
+    }
+
+    name_helper(change store: Store::Table, number: u32) = u32 {
+        front = store.symbols[store.function].name
+
+        Naming::name_for(store, store.nodes[number].first, front, "_loop", true)
+    }
+
+    keep_helper(change store: Store::Table, number: u32, kind: Store::HelperKind) = none {
+        when any(store.helpers, (held) -> held.node == number) {
+            true -> ret
+            false -> none
+        }
+
+        when length(store.helpers) < 4096 {
+            true -> Bounded::append(
+                store.helpers,
+                Store::Helper { node = number, function = store.function, kind = kind },
+            )
+            false -> store.is_full = true
+        }
+    }
+
+    write_helper_call(change store: Store::Table, number: u32) = none {
+        kind = find_kind(store, number)
+        word = name_helper(store, number)
+        var passes: Passes = Passes { list = Bounded() }
+        gather_passes(store, passes, number, number)
+        keep_helper(store, number, kind)
+
+        when kind {
+            PlainHelper -> none
+            _ -> Output::write(store, "when ")
+        }
+
+        Output::write_word(store, word)
+        Output::write(store, "(")
+        has_state = write_states(store, number, false)
+        has_any = write_devices(store, number, false, has_state)
+        write_passes(store, passes, false, has_any)
+        Output::write(store, ")")
+
+        when (kind, store.context.helper) {
+            (PlainHelper, _) -> none
+            (ValueHelper, ValueHelper) -> Output::write(
+                store,
+                " \{\nSome(result) -> ret Some(result)\nNothing -> none\n\}",
+            )
+            (ValueHelper, NoHelper) -> Output::write(
+                store,
+                " \{\nSome(result) -> ret result\nNothing -> none\n\}",
+            )
+            (TruthHelper, NoHelper) -> Output::write(store, " \{\ntrue -> ret\nfalse -> none\n\}")
+            _ -> Output::write(store, " \{\ntrue -> ret true\nfalse -> none\n\}")
+        }
+
+        Lines::end_line(store, true)
+    } $ {
+        public
+    }
+
+    write_helper(change store: Store::Table, helper: Store::Helper) = none {
+        store.function = helper.function
+        store.has_failed = false
+        Lines::clear_changes(store)
+        Bounded::clear(store.counting)
+        Bounded::shorten(store.frames, 1)
+        store.context.helper = helper.kind
+        store.context.leave = HelperLeave
+        store.context.breaks_switch = false
+        var passes: Passes = Passes { list = Bounded() }
+        gather_passes(store, passes, helper.node, helper.node)
+        word = name_helper(store, helper.node)
+        Output::write_word(store, word)
+        Output::write(store, "(")
+        has_state = write_states(store, helper.node, true)
+        has_any = write_devices(store, helper.node, true, has_state)
+        write_passes(store, passes, true, has_any)
+        Output::write(store, ") = ")
+
+        when helper.kind {
+            ValueHelper -> {
+                Output::write(store, "Maybe<")
+                SignatureWriter::write_result(store, helper.function)
+                Output::write(store, ">")
+            }
+            TruthHelper -> Output::write(store, "bool")
+            _ -> Output::write(store, "none")
+        }
+
+        Output::write(store, " \{\n")
+        start = Output::end_of(store)
+        LoopWriter::write_whole(store, helper.node)
+        Lines::finish(store, start, 0)
+        LoopWriter::write_end(store)
+        Output::write(store, "\}")
+        SignatureWriter::write_facts(store, helper.function, false)
+        Output::write(store, "\n")
+    } $ {
+        public
+    }
+}

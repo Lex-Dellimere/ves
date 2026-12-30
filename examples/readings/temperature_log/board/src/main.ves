@@ -1,0 +1,168 @@
+use Link
+use Measurement
+use Readings::Kept
+use Time
+
+pace: Link::Pace = Link::Pace { patience = 20, longest = 200, idle = 500 }
+
+var store_memory: Kept::Store<12> $ {
+    zeroed
+}
+
+var end_memory: Link::End<128, 4> $ {
+    zeroed
+}
+
+@function """
+The temperature of the chip in hundredths of a degree Celsius, from 64 samples. The sensor gives
+706,000 microvolts at 27 degrees and 1,721 fewer for each degree more.
+"""
+measure(change converter: ADC in On) = i16 {
+    total = for _ in 1..64, reduce total: u32 = 0 {
+        when ADC::read(converter, 4) {
+            Done(steps) -> total +| (validate(steps) & 0xFFF)
+            Late -> total
+        }
+    }
+
+    microvolts: u32 = clamp((total as u64) *| 3_300_000 / (64 * 4096), u32)
+    above = clamp(microvolts, i32) -| 706_000
+
+    clamp(2700 - (above as i64) * 100 / 1721, i16)
+}
+
+@doc """
+Measures the temperature of the chip once a second and keeps it in flash, with or without a
+computer. The light flashes for each measurement that is kept. A computer on the USB cable gets all
+that it doesn't have yet.
+"""
+reactor Main {
+    owns led: Pin = Board::led
+    owns converter: ADC = adc
+    owns space: Region = measurements
+    owns store: Kept::Store<12> = store_memory
+    owns end: Link::End<128, 4> = end_memory
+    var start: u16 = 1
+    var has_link: bool = false
+    var told_at: Time::Moment = 0
+    var flash: u32 = 0
+
+    on start {
+        converter = ADC::start(converter)
+
+        mark = for _ in 1..64, reduce mark: u32 = 1 {
+            mark *% 31 +% bits(measure(converter) as i32, u32)
+        }
+
+        _ = Kept::open(store, space, mark, 1000)
+
+        when Kept::find_last(store) {
+            Some(reading) -> when Measurement::Bytes::view(reading.bytes) {
+                Ok(last) -> start = max([last.start +% 1, 1])
+                Bad(_) -> none
+            }
+            Nothing -> none
+        }
+    }
+
+    on every 1s {
+        milliseconds: u64 = Bare::time_now() / 1_000_000
+        bytes = Measurement::pack(start, measure(converter), milliseconds)
+
+        when Kept::add(store, space, bytes) {
+            true -> {
+                flash = 30
+                GPIO::high(led)
+            }
+            false -> none
+        }
+    }
+
+    on every 1ms {
+        when flash {
+            0 -> none
+            1 -> {
+                flash = 0
+                GPIO::low(led)
+            }
+            _ -> flash = flash -| 1
+        }
+
+        time = Bare::time_now()
+        now = wrap(time / 1_000_000, u32)
+
+        for _ in 1..64 {
+            when LogPort::read() {
+                Some(byte) -> hear(store, end, has_link, byte, time)
+                Nothing -> none
+            }
+        }
+
+        when has_link {
+            true -> none
+            false -> ret
+        }
+
+        when Time::is_over(told_at, now, 500) {
+            true -> {
+                told_at = now
+                tell_time(end, start, time / 1_000_000)
+            }
+            false -> none
+        }
+
+        var message: Bounded<u8, 121> = Bounded()
+
+        when Link::is_open(end) and Link::has_room(end) and Kept::transmit(store, message, now) {
+            true -> {
+                _ = Link::send(end, message)
+            }
+            false -> none
+        }
+
+        var line: Bounded<u8, 128> = Bounded()
+
+        when Link::transmit(end, now, line) {
+            true -> each(line, (byte) -> LogPort::write_byte(byte))
+            false -> none
+        }
+    }
+}
+
+@function """
+Tells the computer which start this is, and how long ago it was. So the computer can give each
+measurement of this start its time of day.
+"""
+tell_time(change end: Link::End<128, 4>, start: u16, milliseconds: u64) = none {
+    _ = Link::update(end, Measurement::pack(start, 0, milliseconds))
+}
+
+@function """
+Takes a byte from the computer. The link opens at the first one, and the moment it comes at makes
+the run, since it differs from one start to the next.
+"""
+hear(
+    change store: Kept::Store<12>,
+    change end: Link::End<128, 4>,
+    change has_link: bool,
+    byte: untrusted u8,
+    time: u64,
+) = none {
+    now = wrap(time / 1_000_000, u32)
+
+    when has_link {
+        true -> none
+        false -> {
+            has_link = true
+            Link::open(end, 2, max([wrap(time >> 10, u16), 1]), pace, now)
+        }
+    }
+
+    when Link::receive(end, byte, now) {
+        Message -> {
+            _ = Kept::hear(store, end.arrived.message)
+        }
+        Opened(_) -> Kept::renew(store)
+        _ -> none
+    }
+}

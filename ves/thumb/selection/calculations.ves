@@ -1,0 +1,675 @@
+module Thumb::Selection::Calculations {
+    use IR::Program
+    use Machine::Registers::Shape
+    use Thumb::Encoding::Encoder
+    use Thumb::Encoding::Fields
+    use Thumb::Calls::Frame
+    use Thumb::Encoding::Immediates
+    use Thumb::Selection::LongSums
+    use Thumb::Selection::Numbers
+    use Thumb::Selection::Operands
+    use Thumb::Selection::Patterns
+    use Thumb::Encoding::Registers
+    use Thumb::Selection::Sums
+    use Thumb::Selection::WideCalculations
+    use Work
+
+    write(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when held.kind {
+            Add -> add(work, number, held)
+            Subtract -> subtract(work, number, held)
+            Multiply -> multiply(work, number, held)
+            AndBits -> logic(work, number, held, AndLogic)
+            OrBits -> when write_fields(work, number, held) {
+                true -> none
+                false -> logic(work, number, held, OrLogic)
+            }
+            XorBits -> logic(work, number, held, XorLogic)
+            ShiftLeft -> shift(work, number, held, LeftShift)
+            ShiftRight -> shift(work, number, held, RightShift)
+            ShiftRightSigned -> shift(work, number, held, SignedShift)
+            DivideUnsigned -> divide(work, number, held)
+            DivideSigned -> divide(work, number, held)
+            RemainderUnsigned -> rest(work, number, held)
+            RemainderSigned -> rest(work, number, held)
+            ExtendSign -> extend_sign(work, number, held)
+            TurnBytes -> turn_bytes(work, number, held)
+            _ -> WideCalculations::write(work, number, held)
+        }
+    } $ {
+        public
+    }
+
+    write_fields(change work: Work::Tables, number: u32, held: Program::Operation) = bool {
+        when Fields::reversed(work, number, held) {
+            Some(root) -> {
+                from = Operands::in_register(work, root)
+                to = Operands::target(work, number)
+                Encoder::reverse_bytes(work, to, from)
+                Operands::keep(work, number, to)
+
+                ret true
+            }
+            Nothing -> none
+        }
+
+        when Fields::insert(work, held) {
+            Some(found) -> {
+                Fields::write_insert(work, number, found)
+
+                ret true
+            }
+            Nothing -> none
+        }
+
+        when Fields::rotation(work, held) {
+            Some(turn) -> {
+                write_turn(work, number, turn)
+                true
+            }
+            Nothing -> false
+        }
+    }
+
+    write_turn(change work: Work::Tables, number: u32, turn: Fields::Turn) = none {
+        from = Operands::in_register(work, turn.value)
+
+        when turn.by {
+            0 -> {
+                by = Operands::in_register(work, turn.register)
+                to = Operands::target(work, number)
+                Encoder::shift_register(work, RotateShift, to, from, by)
+                Operands::keep(work, number, to)
+            }
+            by -> {
+                to = Operands::target(work, number)
+                Encoder::shift_number(work, RotateShift, to, from, by)
+                Operands::keep(work, number, to)
+            }
+        }
+    }
+
+    finish(change work: Work::Tables, number: u32, held: Program::Operation, register: u8) = none {
+        when Patterns::is_cut(held) {
+            true -> Encoder::extend(work, held.width, held.negative, register, register)
+            false -> none
+        }
+
+        Operands::keep(work, number, register)
+    }
+
+    joined_kind(work: Work::Tables, operand: u32) = Program::OperationKind {
+        when Operands::is_joined(work, operand) {
+            true -> Operands::inner(work, operand).kind
+            false -> Empty
+        }
+    }
+
+    add(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        (first, second) = Patterns::ordered(work, held)
+
+        when Patterns::is_low_half(work, number) {
+            true -> {
+                when LongSums::write_start(work, number) {
+                    true -> none
+                    false -> WideCalculations::write_low(work, number, first, second, AddLogic)
+                }
+
+                ret
+            }
+            false -> none
+        }
+
+        when Operands::number_of(work, second) {
+            Some(value) -> when Immediates::fits_sum(value) {
+                true -> {
+                    _ = not add_to_place(work, number, held, (first, value)) or ret
+                    from = Operands::in_register(work, first)
+                    to = Operands::target(work, number)
+                    Sums::add_number(work, to, from, value)
+                    finish(work, number, held, to)
+
+                    ret
+                }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        when Operands::is_joined(work, second) {
+            true -> join(work, number, held, (first, second), AddLogic)
+            false -> {
+                one = Operands::in_register(work, first)
+                two = Operands::in_register(work, second)
+                to = Operands::target(work, number)
+                Encoder::add_registers(work, to, one, two)
+                finish(work, number, held, to)
+            }
+        }
+    }
+
+    add_to_place(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        operands: (u32, u32),
+    ) = bool {
+        (first, value) = operands
+        inner = Operands::inner(work, first)
+        is_loose = Operands::held_register(work, first) == Operands::nowhere
+        _ = (inner.kind == FrameAddress and is_loose) or ret false
+        distance = Frame::slot_distance(work, inner.constant) +% work.thumb.pushed +% value
+        _ = Immediates::fits_sum(distance) or ret false
+        to = Operands::target(work, number)
+        Sums::add_number(work, to, Encoder::stack, distance)
+        finish(work, number, held, to)
+
+        true
+    }
+
+    subtract(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        when Patterns::is_low_half(work, number) {
+            true -> {
+                WideCalculations::write_low(work, number, held.first, held.second, SubtractLogic)
+
+                ret
+            }
+            false -> none
+        }
+
+        when Operands::number_of(work, held.second) {
+            Some(value) -> when Immediates::fits_sum(value) {
+                true -> {
+                    from = Operands::in_register(work, held.first)
+                    to = Operands::target(work, number)
+                    Sums::add_number(work, to, from, 0 -% value)
+                    finish(work, number, held, to)
+
+                    ret
+                }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        when Operands::is_joined(work, held.second) {
+            true -> join(work, number, held, (held.first, held.second), SubtractLogic)
+            false -> subtract_plain(work, number, held)
+        }
+    }
+
+    subtract_plain(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from_nothing = when Operands::number_of(work, held.first) {
+            Some(value) -> value == 0
+            Nothing -> false
+        }
+
+        two = Operands::in_register(work, held.second)
+
+        when from_nothing {
+            true -> {
+                to = Operands::target(work, number)
+                is_short = Encoder::is_low(to) and Encoder::is_low(two)
+
+                when is_short and Encoder::may_set_flags(work) {
+                    true -> Encoder::short_logic(work, 9, to, two)
+                    false -> Encoder::logic_number(work, ReverseLogic, false, to, two, 0)
+                }
+
+                finish(work, number, held, to)
+
+                ret
+            }
+            false -> none
+        }
+
+        one = Operands::in_register(work, held.first)
+        to = Operands::target(work, number)
+        Encoder::subtract_registers(work, to, one, two)
+        finish(work, number, held, to)
+    }
+
+    join(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        operands: (u32, u32),
+        logic_kind: Encoder::Logic,
+    ) = none {
+        (first, second) = operands
+        inner = Operands::inner(work, second)
+
+        when Patterns::shifted(work, inner) {
+            Some(shift) -> {
+                one = Operands::in_register(work, first)
+                two = Operands::in_register(work, shift.value)
+                to = Operands::target(work, number)
+                Encoder::logic_shifted(work, logic_kind, false, to, one, two, shift.kind, shift.by)
+
+                finish(work, number, held, to)
+
+                ret
+            }
+            Nothing -> none
+        }
+
+        (left, right) = Patterns::ordered(work, inner)
+        one = Operands::in_register(work, left)
+        two = Operands::in_register(work, right)
+        sum = Operands::in_register(work, first)
+        to = Operands::target(work, number)
+
+        base: u32 = when logic_kind {
+            AddLogic -> 0
+            _ -> 0x10
+        }
+
+        Encoder::three(work, 0xFB00, one, base | ((sum as u32) *% 4096), to, two)
+        finish(work, number, held, to)
+    }
+
+    multiply(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        (first, second) = Patterns::ordered(work, held)
+
+        when WideCalculations::writes_both(work, number, held) {
+            true -> ret
+            false -> none
+        }
+
+        power: u32 = when Operands::number_of(work, second) {
+            Some(value) -> Immediates::power_of(value)
+            Nothing -> 32
+        }
+
+        one = Operands::in_register(work, first)
+
+        when power {
+            32 -> {
+                two = Operands::in_register(work, second)
+                to = Operands::target(work, number)
+                Encoder::multiply(work, to, one, two)
+                finish(work, number, held, to)
+            }
+            _ -> {
+                to = Operands::target(work, number)
+                Encoder::shift_number(work, LeftShift, to, one, power)
+                finish(work, number, held, to)
+            }
+        }
+    }
+
+    logic(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        logic_kind: Encoder::Logic,
+    ) = none {
+        (first, second) = Patterns::ordered(work, held)
+
+        when Operands::number_of(work, second) {
+            Some(value) -> when Patterns::fits_logic(held.kind, value) {
+                true -> {
+                    logic_known(work, number, held, first, value)
+
+                    ret
+                }
+                false -> none
+            }
+            Nothing -> none
+        }
+
+        when Operands::is_joined(work, second) {
+            true -> when Patterns::is_turned(work, Operands::inner(work, second)) {
+                true -> {
+                    clear_bits(work, number, held, first, second)
+
+                    ret
+                }
+                false -> none
+            }
+            false -> none
+        }
+
+        when Operands::is_joined(work, second) {
+            true -> {
+                join(work, number, held, (first, second), logic_kind)
+
+                ret
+            }
+            false -> none
+        }
+
+        one = Operands::in_register(work, first)
+        two = Operands::in_register(work, second)
+        to = Operands::target(work, number)
+        all_low = Encoder::is_low(to) and Encoder::is_low(one) and Encoder::is_low(two)
+
+        code: u32 = when logic_kind {
+            AndLogic -> 0
+            OrLogic -> 12
+            _ -> 1
+        }
+
+        when (all_low and Encoder::may_set_flags(work), to == one, to == two) {
+            (true, true, _) -> Encoder::short_logic(work, code, to, two)
+            (true, false, true) -> Encoder::short_logic(work, code, to, one)
+            _ -> Encoder::logic_registers(work, logic_kind, to, one, two)
+        }
+
+        finish(work, number, held, to)
+    }
+
+    clear_bits(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        first: u32,
+        second: u32,
+    ) = none {
+        one = Operands::in_register(work, first)
+        two = Operands::in_register(work, Operands::inner(work, second).first)
+        to = Operands::target(work, number)
+        is_short = Encoder::is_low(to) and Encoder::is_low(two) and to == one
+
+        when is_short and Encoder::may_set_flags(work) {
+            true -> Encoder::short_logic(work, 14, to, two)
+            false -> Encoder::logic_registers(work, ClearLogic, to, one, two)
+        }
+
+        finish(work, number, held, to)
+    }
+
+    logic_known(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        first: u32,
+        value: u32,
+    ) = none {
+        when held.kind == AndBits and Immediates::low_bits(value) > 0 {
+            true -> {
+                take_low_bits(work, number, held, first, value)
+
+                ret
+            }
+            false -> none
+        }
+
+        from = Operands::in_register(work, first)
+        to = Operands::target(work, number)
+
+        when held.kind == AndBits and value == 0xFFFF_FFFF {
+            true -> {
+                Encoder::move(work, to, from)
+                finish(work, number, held, to)
+
+                ret
+            }
+            false -> none
+        }
+
+        turned = Immediates::encode(Immediates::opposite(value))
+
+        when (held.kind, Immediates::encode(value), turned) {
+            (AndBits, Some(field), _) -> {
+                Encoder::logic_noted(work, AndLogic, to, from, field)
+            }
+            (OrBits, Some(field), _) -> {
+                Encoder::logic_noted(work, OrLogic, to, from, field)
+            }
+            (XorBits, Some(field), _) -> when value {
+                0xFFFF_FFFF -> Encoder::move_not(work, to, from)
+                _ -> Encoder::logic_noted(work, XorLogic, to, from, field)
+            }
+            (AndBits, Nothing, Some(field)) -> {
+                Encoder::logic_noted(work, ClearLogic, to, from, field)
+            }
+            (OrBits, Nothing, Some(field)) -> {
+                Encoder::logic_noted(work, OrNotLogic, to, from, field)
+            }
+            _ -> work.thumb.failed = true
+        }
+
+        finish(work, number, held, to)
+    }
+
+    take_low_bits(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        first: u32,
+        mask: u32,
+    ) = none {
+        count = Immediates::low_bits(mask)
+
+        when joined_kind(work, first) {
+            Empty -> none
+            _ -> {
+                take_field(work, number, held, first, false, count)
+
+                ret
+            }
+        }
+
+        from = Operands::in_register(work, first)
+        to = Operands::target(work, number)
+
+        when count {
+            8 -> Encoder::extend(work, 1, false, to, from)
+            16 -> Encoder::extend(work, 2, false, to, from)
+            1..7 -> Encoder::logic_noted(work, AndLogic, to, from, mask)
+            _ -> Encoder::take_bits(work, false, to, from, 0, count)
+        }
+
+        finish(work, number, held, to)
+    }
+
+    take_field(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        operand: u32,
+        is_signed: bool,
+        count: u32,
+    ) = none {
+        inner = Operands::inner(work, operand)
+
+        when Patterns::shifted(work, inner) {
+            Some(shift) -> {
+                from = Operands::in_register(work, shift.value)
+                to = Operands::target(work, number)
+                left: u32 = 32 -% shift.by
+
+                when left < count and (is_signed or shift.kind == SignedShift) {
+                    true -> {
+                        Encoder::shift_number(work, shift.kind, to, from, shift.by)
+                        write_mask(work, to, count, is_signed)
+                    }
+                    false -> {
+                        Encoder::take_bits(work, is_signed, to, from, shift.by, min([count, left]))
+                    }
+                }
+
+                finish(work, number, held, to)
+            }
+            Nothing -> work.thumb.failed = true
+        }
+    }
+
+    write_mask(change work: Work::Tables, to: u8, count: u32, is_signed: bool) = none {
+        Encoder::take_bits(work, is_signed, to, to, 0, count)
+    }
+
+    shift(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        kind: Encoder::ShiftKind,
+    ) = none {
+        drops = held.kind == ShiftLeft and Patterns::drops_bits(work, held)
+        from = Operands::in_register(work, held.first)
+
+        when Operands::number_of(work, held.second) {
+            Some(by) -> {
+                to = Operands::target(work, number)
+                shift_known(work, to, from, kind, by)
+                finish_shift(work, number, held, to, drops)
+            }
+            Nothing -> {
+                by = Operands::in_register(work, held.second)
+                to = Operands::target(work, number)
+                Encoder::shift_register(work, kind, to, from, by)
+                finish_shift(work, number, held, to, drops)
+            }
+        }
+    }
+
+    finish_shift(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        to: u8,
+        drops: bool,
+    ) = none {
+        when drops {
+            true -> Encoder::extend(work, held.width, held.negative, to, to)
+            false -> none
+        }
+
+        Operands::keep(work, number, to)
+    }
+
+    shift_known(
+        change work: Work::Tables,
+        to: u8,
+        from: u8,
+        kind: Encoder::ShiftKind,
+        by: u32,
+    ) = none {
+        when (by > 31, kind) {
+            (false, _) -> Encoder::shift_number(work, kind, to, from, by)
+            (true, SignedShift) -> Encoder::shift_number(work, kind, to, from, 31)
+            (true, LeftShift) -> Encoder::logic_number(work, AndLogic, false, to, from, 0)
+            (true, RightShift) -> Encoder::logic_number(work, AndLogic, false, to, from, 0)
+            (true, RotateShift) -> Encoder::shift_number(work, kind, to, from, by & 31)
+        }
+    }
+
+    divide(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from = Operands::in_register(work, held.first)
+
+        power: u32 = when Operands::number_of(work, held.second) {
+            Some(value) -> Immediates::power_of(value)
+            Nothing -> 32
+        }
+
+        when power < 32 and held.kind == DivideUnsigned {
+            true -> {
+                to = Operands::target(work, number)
+                Encoder::shift_number(work, RightShift, to, from, power)
+                finish(work, number, held, to)
+
+                ret
+            }
+            false -> none
+        }
+
+        by = Operands::in_register(work, held.second)
+        to = Operands::target(work, number)
+        write_division(work, held.kind == DivideSigned, to, from, by)
+        finish(work, number, held, to)
+    }
+
+    write_division(change work: Work::Tables, is_signed: bool, to: u8, from: u8, by: u8) = none {
+        start: u32 = when is_signed {
+            true -> 0xFB90
+            false -> 0xFBB0
+        }
+
+        Encoder::three(work, start, from, 0xF0F0, to, by)
+    }
+
+    rest(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        mask: u32 = when Operands::number_of(work, held.second) {
+            Some(value) -> when Immediates::power_of(value) {
+                1..31 -> value -% 1
+                _ -> 0
+            }
+            Nothing -> 0
+        }
+
+        is_masked = mask > 0 and held.kind == RemainderUnsigned
+
+        when is_masked and Patterns::fits_logic(AndBits, mask) {
+            true -> {
+                take_low_bits(work, number, held, held.first, mask)
+
+                ret
+            }
+            false -> none
+        }
+
+        divides_all = when Operands::number_of(work, held.second) {
+            Some(value) -> value == 1
+            Nothing -> false
+        }
+
+        when divides_all {
+            true -> {
+                to = Operands::target(work, number)
+                Numbers::load(work, to, 0)
+                Operands::keep(work, number, to)
+
+                ret
+            }
+            false -> none
+        }
+
+        from = Operands::in_register(work, held.first)
+        by = Operands::in_register(work, held.second)
+        quotient = Registers::spare(work)
+        to = Operands::target(work, number)
+        write_division(work, held.kind == RemainderSigned, quotient, from, by)
+        Encoder::three(work, 0xFB00, quotient, 0x10 | ((from as u32) *% 4096), to, by)
+        finish(work, number, held, to)
+    }
+
+    turn_bytes(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        from = Operands::in_register(work, held.first)
+        to = Operands::target(work, number)
+        Encoder::reverse_bytes(work, to, from)
+
+        when held.constant {
+            2 -> Encoder::shift_number(work, RightShift, to, to, 16)
+            _ -> none
+        }
+
+        Operands::keep(work, number, to)
+    }
+
+    extend_sign(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        count: u32 = clamp(held.constant, u32)
+
+        when Operands::is_joined(work, held.first) {
+            true -> {
+                take_field(work, number, held, held.first, true, count)
+
+                ret
+            }
+            false -> none
+        }
+
+        from = Operands::in_register(work, held.first)
+        to = Operands::target(work, number)
+
+        when count {
+            8 -> Encoder::extend(work, 1, true, to, from)
+            16 -> Encoder::extend(work, 2, true, to, from)
+            0 -> Encoder::move(work, to, from)
+            32..0xFFFF_FFFF -> Encoder::move(work, to, from)
+            _ -> Encoder::take_bits(work, true, to, from, 0, count)
+        }
+
+        Operands::keep(work, number, to)
+    }
+}

@@ -1,0 +1,340 @@
+@module """
+An ESP32 with ESP-Hosted, as far as this test needs one.
+"""
+module Chip {
+    use Encoding::Protobuf
+
+    @type """
+    heard holds the frame that arrives, and says the bytes that wait for the board. refusal is the
+    number of a request that gets the code 12298 for its answer, or 0 for none. is_joined is what
+    the ESP32 says when the board looks, and asked the number of the last request.
+    """
+    type Chip: record {
+        heard: Bounded<u8, 1536>
+        says: Bounded<u8, 2048>
+        steps: Bounded<u32, 16>
+        packet: Bounded<u8, 1514>
+        packets: u32
+        wrong: u32
+        read: u32
+        most_waiting: u32
+        refusal: u32
+        is_mute: bool
+        is_joined: bool
+        asked: u32
+        number: u16
+    } $ {
+        public
+    }
+
+    unit: u32 = 256
+
+    window: u16 = 7936
+
+    start(change chip: Chip) = none {
+        Bounded::clear(chip.heard)
+        Bounded::clear(chip.says)
+        Bounded::clear(chip.steps)
+        chip.packets = 0
+        chip.wrong = 0
+        chip.read = 0
+        chip.refusal = 0
+        chip.is_mute = false
+        chip.is_joined = false
+    } $ {
+        public
+    }
+
+    put(change chip: Chip, byte: u8) = none {
+        when length(chip.says) < 2048 {
+            true -> Bounded::append(chip.says, byte)
+            false -> chip.wrong = chip.wrong +% 1
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Sends a frame with a body and the right sum. mark stands in its last byte.
+    """
+    send(change chip: Chip, kind: u8, mark: u8, body: [u8; ..1514]) = none {
+        chip.number = chip.number +% 1
+        units: u32 = chip.read / unit
+        credit = wrap(units << 2, u8)
+        size = length(body)
+
+        front: [u8; 12] = [
+            kind,
+            0,
+            wrap(size, u8),
+            wrap(size >> 8, u8),
+            12,
+            0,
+            0,
+            0,
+            wrap(chip.number, u8),
+            wrap(chip.number >> 8, u8),
+            credit,
+            mark,
+        ]
+
+        of_front = reduce(front, 0 as u16, (sum, byte) -> sum +% byte)
+        sum = reduce(body, of_front, (sum, byte) -> sum +% byte)
+
+        for (index, byte) in enumerate(front) {
+            when index {
+                6 -> put(chip, wrap(sum, u8))
+                7 -> put(chip, wrap(sum >> 8, u8))
+                _ -> put(chip, byte)
+            }
+        }
+
+        each(body, (byte) -> put(chip, byte))
+    } $ {
+        public
+    }
+
+    @function """
+    The first words of the chip: an ESP32-C6 that speaks the second version, takes frames of 1,600
+    bytes and counts in units of 256.
+    """
+    greet(change chip: Chip, version: u8) = none {
+        body: [u8; 23] = [
+            0x22,
+            21,
+            0x12,
+            1,
+            0x0D,
+            0x11,
+            1,
+            0x80,
+            0x1A,
+            1,
+            version,
+            0x1C,
+            4,
+            0x40,
+            6,
+            0,
+            0,
+            0x1D,
+            4,
+            0,
+            1,
+            0,
+            31,
+        ]
+
+        send(chip, 5, 0x33, body)
+    } $ {
+        public
+    }
+
+    @function """
+    Takes a byte from the board. The line in this direction loses nothing.
+    """
+    hear(change chip: Chip, byte: u8) = none {
+        chip.read = chip.read +% 1
+
+        when length(chip.heard) < 1536 {
+            true -> Bounded::append(chip.heard, byte)
+            false -> chip.wrong = chip.wrong +% 1
+        }
+
+        when length(chip.heard) > 11 {
+            true -> {
+                size: usize = chip.heard[2] | ((chip.heard[3] as usize) << 8)
+
+                when length(chip.heard) == 12 +| size {
+                    true -> {
+                        take_frame(chip)
+                        Bounded::clear(chip.heard)
+                    }
+                    false -> none
+                }
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    take_frame(change chip: Chip) = none {
+        when length(chip.heard) > 13 {
+            true -> none
+            false -> ret
+        }
+
+        told: u16 = chip.heard[6] | ((chip.heard[7] as u16) << 8)
+        all = reduce(chip.heard, 0 as u16, (sum, byte) -> sum +% byte)
+        sum = all -% chip.heard[6] -% chip.heard[7]
+
+        when sum == told and chip.heard[4] == 12 {
+            true -> none
+            false -> chip.wrong = chip.wrong +% 1
+        }
+
+        when chip.heard[0] {
+            1 -> take_packet(chip)
+            3 -> take_request(chip)
+            5 -> take_greeting(chip)
+            _ -> chip.wrong = chip.wrong +% 1
+        }
+    } $ {
+        public
+    }
+
+    take_packet(change chip: Chip) = none {
+        chip.packets = chip.packets +% 1
+        Bounded::clear(chip.packet)
+
+        for (index, byte) in enumerate(chip.heard) {
+            when index > 11 and length(chip.packet) < 1514 {
+                true -> Bounded::append(chip.packet, byte)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    The board has to name this chip, a largest frame of 1,536 bytes and the second version.
+    """
+    take_greeting(change chip: Chip) = none {
+        wanted: [u8; 26] = [
+            0x22, 24, 0x44, 1, 0, 0x45, 1, 0x0D,
+            0x46, 1, 0, 0x47, 1, 0, 0x48, 1,
+            0, 0x49, 4, 0, 6, 0, 0, 0x1A,
+            1, 2,
+        ]
+
+        is_right = when length(chip.heard) {
+            38 -> chip.heard[12..37] == wanted and chip.heard[11] == 0x33
+            _ -> false
+        }
+
+        when is_right {
+            true -> none
+            false -> chip.wrong = chip.wrong +% 1
+        }
+    } $ {
+        public
+    }
+
+    take_request(change chip: Chip) = none {
+        var span: Protobuf::Span = Protobuf::Span { first = 24, count = length(chip.heard) -| 24 }
+        kind = take_number(chip.heard, span)
+        id: u32 = take_number(chip.heard, span)
+        number = take_number(chip.heard, span)
+        chip.asked = number
+
+        when kind == 1 and length(chip.steps) < 16 {
+            true -> Bounded::append(chip.steps, id)
+            false -> chip.wrong = chip.wrong +% 1
+        }
+
+        when chip.is_mute {
+            true -> none
+            false -> answer(chip, id, number)
+        }
+    } $ {
+        public
+    }
+
+    take_number(bytes: [u8; ..1536], change span: Protobuf::Span) = u32 {
+        when Protobuf::read(bytes, span).value {
+            Number(number) -> wrap(number, u32)
+            _ -> 0
+        }
+    } $ {
+        public
+    }
+
+    answer(change chip: Chip, id: u32, number: u32) = none {
+        var writer: Protobuf::Writer<128> = Protobuf::make_empty()
+        reply_id = clamp(id +| 256, Protobuf::Field)
+        Protobuf::write_number(writer, 1, 2)
+        Protobuf::write_number(writer, 2, reply_id)
+        Protobuf::write_number(writer, 3, number)
+        place = Protobuf::begin_message(writer, reply_id)
+
+        when id == chip.refusal {
+            true -> Protobuf::write_number(writer, 1, 12298)
+            false -> none
+        }
+
+        when id {
+            257 -> Protobuf::write_bytes(writer, 1, [2, 0, 0, 0, 0, 0x0C])
+            294 -> describe_network(writer, chip.is_joined)
+            _ -> none
+        }
+
+        Protobuf::end_message(writer, place)
+        say(chip, "RPCRsp", writer.bytes)
+    } $ {
+        public
+    }
+
+    describe_network(change writer: Protobuf::Writer<128>, is_joined: bool) = none {
+        when is_joined {
+            true -> {
+                place = Protobuf::begin_message(writer, 2)
+                Protobuf::write_bytes(writer, 1, [2, 0, 0, 0, 0, 1])
+                Protobuf::write_bytes(writer, 2, "home")
+                Protobuf::write_number(writer, 3, 6)
+                Protobuf::write_number(writer, 5, wrap(-52 as i64, u64))
+                Protobuf::end_message(writer, place)
+            }
+            false -> Protobuf::write_number(writer, 1, 12303)
+        }
+    }
+
+    say(change chip: Chip, receiver: [u8; ..16], message: [u8; ..128]) = none {
+        var body: Bounded<u8, 140> = Bounded()
+        lengths: [u8; 3] = [2, wrap(length(message), u8), 0]
+        join(body, [1, 6, 0])
+        join(body, receiver)
+        join(body, lengths)
+        join(body, message)
+        send(chip, 3, 0, body)
+    } $ {
+        public
+    }
+
+    join(change body: Bounded<u8, 140>, bytes: [u8; ..128]) = none {
+        for byte in bytes {
+            when length(body) < 140 {
+                true -> Bounded::append(body, byte)
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Tells that the station has joined its network, or has lost it for a reason.
+    """
+    tell(change chip: Chip, id: Protobuf::Field, reason: u8) = none {
+        chip.is_joined = id == 775
+        var writer: Protobuf::Writer<128> = Protobuf::make_empty()
+        Protobuf::write_number(writer, 1, 3)
+        Protobuf::write_number(writer, 2, id)
+        place = Protobuf::begin_message(writer, id)
+        inner = Protobuf::begin_message(writer, 2)
+        Protobuf::write_bytes(writer, 1, "home")
+        Protobuf::write_number(writer, 2, 4)
+
+        when reason {
+            0 -> none
+            _ -> Protobuf::write_number(writer, 4, reason)
+        }
+
+        Protobuf::end_message(writer, inner)
+        Protobuf::end_message(writer, place)
+        say(chip, "RPCEvt", writer.bytes)
+    } $ {
+        public
+    }
+}

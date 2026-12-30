@@ -1,0 +1,313 @@
+module Machine::Halves::HalfCalls {
+    use IR::Builder
+    use IR::Program
+    use Machine::Halves::HalfValues
+    use Work
+
+    callee_of(work: Work::Tables, function: u32) = Program::Function {
+        when function == work.halves.function {
+            true -> work.halves.kept
+            false -> work.program.functions[function]
+        }
+    }
+
+    takes_wide(work: Work::Tables, function: u32) = bool {
+        callee = callee_of(work, function)
+
+        _ = for index in 1..callee.operation_count, reduce seen: u32 = 0 {
+            when seen == callee.parameter_count {
+                true -> ret false
+                false -> none
+            }
+
+            held = work.program.operations[(callee.first_operation +% index) -% 1]
+
+            when held.kind {
+                Parameter -> {
+                    when HalfValues::is_wide(held) {
+                        true -> ret true
+                        false -> none
+                    }
+
+                    seen +% 1
+                }
+                _ -> seen
+            }
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    call(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        function: u32 = wrap(held.constant, u32)
+        callee = callee_of(work, function)
+        Bounded::clear(work.halves.arguments)
+
+        when callee.block_count {
+            0 -> {
+                for index in 1..held.second {
+                    add_argument(work, work.program.operands[held.first +% index -% 1], false)
+                }
+
+                finish_call(work, number, held, callee)
+
+                ret
+            }
+            _ -> none
+        }
+
+        _ = for index in 1..callee.operation_count, reduce seen: u32 = 0 {
+            at = (callee.first_operation +% index) -% 1
+            parameter = work.program.operations[at]
+
+            when seen < held.second and parameter.kind == Parameter {
+                true -> {
+                    value = work.program.operands[held.first +% seen]
+                    add_argument(work, value, HalfValues::is_wide(parameter))
+                    seen +% 1
+                }
+                false -> when seen < held.second {
+                    true -> seen
+                    false -> {
+                        finish_call(work, number, held, callee)
+
+                        ret
+                    }
+                }
+            }
+        }
+
+        finish_call(work, number, held, callee)
+    } $ {
+        public
+    }
+
+    add_argument(change work: Work::Tables, value: u32, is_wide: bool) = none {
+        low_half = HalfValues::low(work, value)
+        Bounded::append(work.halves.arguments, low_half)
+
+        when is_wide {
+            true -> {
+                high_half = HalfValues::high(work, value)
+                Bounded::append(work.halves.arguments, high_half)
+            }
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    write_call(change work: Work::Tables, call: Program::Operation) = u32 {
+        var made: Program::Operation = call
+        made.first = length(work.program.operands)
+        made.second = length(work.halves.arguments)
+        each(work.halves.arguments, (value) -> Bounded::append(work.program.operands, value))
+
+        Builder::emit(work, made)
+    } $ {
+        public
+    }
+
+    finish_call(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        callee: Program::Function,
+    ) = none {
+        var made: Program::Operation = held
+
+        when (HalfValues::is_wide(held), HalfValues::gives_wide(callee)) {
+            (true, true) -> {
+                keep_wide(work, number, held)
+
+                ret
+            }
+            (true, false) -> {
+                given = Builder::ranged(Call, callee.low, callee.high)
+                HalfValues::read_as(made, given)
+            }
+            _ -> none
+        }
+
+        low_half = write_call(work, made)
+
+        when HalfValues::is_wide(held) {
+            true -> {
+                high_half = extended(work, low_half, made.negative)
+                HalfValues::keep(work, number, low_half, high_half)
+            }
+            false -> HalfValues::keep(work, number, low_half, 0)
+        }
+    }
+
+    extended(change work: Work::Tables, low_half: u32, negative: bool) = u32 {
+        when negative {
+            true -> {
+                count = Builder::number(work, 31)
+                HalfValues::emit(work, ShiftRightSigned, low_half, count)
+            }
+            false -> Builder::number(work, 0)
+        }
+    }
+
+    keep_wide(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        var made: Program::Operation = held
+        made.negative = false
+        made.low = 0
+        made.high = HalfValues::word_end
+        made.width = 4
+        low_half = write_call(work, made)
+        var upper: Program::Operation = HalfValues::word(HighResult, low_half, 0)
+        HalfValues::read_as_high(upper, held)
+        high_half = Builder::emit(work, upper)
+        HalfValues::keep(work, number, low_half, high_half)
+    }
+
+    is_large(held: Program::Operation) = bool {
+        not held.negative and held.high > 0x7FFF_FFFF_FFFF_FFFF
+    }
+
+    helper_for(work: Work::Tables, held: Program::Operation, kind: Program::OperationKind) = u32 {
+        gives_rest = kind == RemainderUnsigned or kind == RemainderSigned
+        one_large = is_large(work.program.operations[held.first])
+        two_large = is_large(work.program.operations[held.second])
+        is_unsigned = kind == DivideUnsigned or kind == RemainderUnsigned
+
+        form: u32 = when (is_unsigned, one_large, two_large) {
+            (true, _, _) -> 0
+            (false, false, false) -> 2
+            (false, true, _) -> 4
+            (false, false, true) -> 6
+        }
+
+        when gives_rest {
+            true -> form +% 1
+            false -> form
+        }
+    }
+
+    divide(
+        change work: Work::Tables,
+        number: u32,
+        held: Program::Operation,
+        kind: Program::OperationKind,
+    ) = none {
+        Bounded::clear(work.halves.arguments)
+        add_argument(work, held.first, true)
+        add_argument(work, held.second, true)
+        var made: Program::Operation = held
+        made.kind = Call
+        made.third = 0
+        made.constant = work.halves.helpers[helper_for(work, held, kind)]
+
+        when HalfValues::is_wide(held) {
+            true -> keep_wide(work, number, made)
+            false -> {
+                low_half = write_call(work, made)
+                HalfValues::keep(work, number, low_half, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    multiply_high(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        Bounded::clear(work.halves.arguments)
+        add_argument(work, held.first, true)
+        add_argument(work, held.second, true)
+        var made: Program::Operation = held
+        made.kind = Call
+        made.third = 0
+        made.constant = work.halves.helpers[8]
+
+        when HalfValues::is_wide(held) {
+            true -> keep_wide(work, number, made)
+            false -> {
+                low_half = write_call(work, made)
+                HalfValues::keep(work, number, low_half, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    native(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        Bounded::clear(work.halves.arguments)
+
+        for index in 1..held.second {
+            value = work.program.operands[(held.first +% index) -% 1]
+            add_argument(work, value, false)
+        }
+
+        when HalfValues::is_wide(held) {
+            true -> {
+                var made: Program::Operation = held
+                made.negative = true
+                made.low = 0xFFFF_FFFF_8000_0000
+                made.high = 0x7FFF_FFFF
+                made.width = 4
+                low_half = write_call(work, made)
+                high_half = extended(work, low_half, true)
+                HalfValues::keep(work, number, low_half, high_half)
+            }
+            false -> {
+                low_half = write_call(work, held)
+                HalfValues::keep(work, number, low_half, 0)
+            }
+        }
+    } $ {
+        public
+    }
+
+    parameter(change work: Work::Tables, number: u32, held: Program::Operation) = none {
+        index = work.halves.parameter
+        var made: Program::Operation = held
+        made.constant = index
+
+        when HalfValues::is_wide(held) {
+            true -> none
+            false -> {
+                work.halves.parameter = index +% 1
+                only = Builder::emit(work, made)
+                HalfValues::keep(work, number, only, 0)
+
+                ret
+            }
+        }
+
+        work.halves.parameter = index +% 2
+        made.negative = false
+        made.low = 0
+        made.high = HalfValues::word_end
+        made.width = 4
+        low_half = Builder::emit(work, made)
+        HalfValues::read_as_high(made, held)
+        made.constant = index + 1
+        high_half = Builder::emit(work, made)
+        HalfValues::keep(work, number, low_half, high_half)
+    } $ {
+        public
+    }
+
+    give_back(change work: Work::Tables, held: Program::Operation) = none {
+        var made: Program::Operation = held
+
+        when held.first {
+            0 -> none
+            _ -> {
+                made.first = HalfValues::low(work, held.first)
+
+                when HalfValues::gives_wide(work.halves.kept) {
+                    true -> made.second = HalfValues::high(work, held.first)
+                    false -> none
+                }
+            }
+        }
+
+        _ = Builder::emit(work, made)
+    } $ {
+        public
+    }
+}

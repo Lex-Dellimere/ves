@@ -1,0 +1,415 @@
+module Image::Headers {
+    use Archives::ShownNames
+    use Image::Homes
+    use Image::HostTables
+    use Image::Image
+    use Image::Parts
+    use Image::Writing
+    use Kept::Keeping
+    use Machine::Registers::Backend
+    use Source::Words
+    use Work
+
+    type Section: record {
+        title: u32
+        kind: u32
+        flags: u64
+        start: u64
+        place: u32
+        size: u64
+        link: u32
+        entry_size: u32
+    }
+
+    is_wide(work: Work::Tables) = bool {
+        work.settings.address_bits == 64
+    } $ {
+        public
+    }
+
+    either(work: Work::Tables, wide: u32, narrow: u32) = u32 {
+        when is_wide(work) {
+            true -> wide
+            false -> narrow
+        }
+    }
+
+    size(work: Work::Tables, more_segments: u32) = u32 {
+        either(work, 0xE8, 0x94) +% (more_segments *% either(work, 56, 32))
+    } $ {
+        public
+    }
+
+    address(change work: Work::Tables, value: u64) = none {
+        when is_wide(work) {
+            true -> Writing::long(work, value)
+            false -> Writing::word(work, wrap(value, u32))
+        }
+    }
+
+    patch_address(change work: Work::Tables, place: u32, value: u64) = none {
+        when is_wide(work) {
+            true -> Writing::patch_long(work, place, value)
+            false -> Writing::patch_word(work, place, wrap(value, u32))
+        }
+    } $ {
+        public
+    }
+
+    write(change work: Work::Tables, entry: u64, sections: u32) = none {
+        class: u32 = either(work, 0x0001_0102, 0x0001_0101)
+        Writing::patch_word(work, 0, 0x464C_457F)
+        Writing::patch_word(work, 4, class)
+        Writing::patch_half(work, 16, 2)
+        machine = Backend::elf_machine(work)
+        Writing::patch_half(work, 18, machine)
+        Writing::patch_word(work, 20, 1)
+        patch_address(work, 24, entry)
+        step: u32 = either(work, 8, 4)
+        header: u32 = either(work, 64, 52)
+        patch_address(work, 24 +% step, header)
+        patch_address(work, 24 +% (step *% 2), sections)
+        rest: u32 = 24 +% (step *% 3)
+        flags = Backend::elf_flags(work)
+        Writing::patch_word(work, rest, flags)
+        segment_size = either(work, 56, 32)
+        section_size = either(work, 64, 40)
+        Writing::patch_half(work, rest +% 4, wrap(header, u16))
+        Writing::patch_half(work, rest +% 6, wrap(segment_size, u16))
+        Writing::patch_half(work, rest +% 8, 3)
+        Writing::patch_half(work, rest +% 10, wrap(section_size, u16))
+
+        first_part: usize = when work.settings.keeps_values {
+            true -> 7
+            false -> 6
+        }
+
+        count = first_part +% length(work.image.parts)
+        Writing::patch_half(work, rest +% 12, count as u16)
+        Writing::patch_half(work, rest +% 14, 3)
+        write_stack_segment(work, header +% (segment_size *% 2))
+    } $ {
+        public
+    }
+
+    count_segments(change work: Work::Tables, count: u16) = none {
+        Writing::patch_half(work, either(work, 56, 44), count)
+    } $ {
+        public
+    }
+
+    write_stack_segment(change work: Work::Tables, at: u32) = none {
+        Writing::patch_word(work, at, 0x6474_E551)
+
+        when is_wide(work) {
+            true -> {
+                Writing::patch_word(work, at +% 4, 6)
+                Writing::patch_long(work, at +% 48, 16)
+            }
+            false -> {
+                Writing::patch_word(work, at +% 24, 6)
+                Writing::patch_word(work, at +% 28, 16)
+            }
+        }
+    }
+
+    write_segment(
+        change work: Work::Tables,
+        index: u32,
+        place: u32,
+        start: u64,
+        sizes: (u32, u64),
+        rights: u32,
+    ) = none {
+        (file_size, memory_size) = sizes
+        at = either(work, 64 +% (index *% 56), 52 +% (index *% 32))
+        Writing::patch_word(work, at, 1)
+        first = either(work, at +% 8, at +% 4)
+        step = either(work, 8, 4)
+        patch_address(work, first, place)
+        patch_address(work, first +% step, start)
+        patch_address(work, first +% (step *% 2), start)
+        patch_address(work, first +% (step *% 3), file_size)
+        patch_address(work, first +% (step *% 4), memory_size)
+        rights_place = either(work, at +% 4, at +% 24)
+        Writing::patch_word(work, rights_place, rights)
+        patch_address(work, either(work, at +% 48, at +% 28), 4096)
+    } $ {
+        public
+    }
+
+    load_segment_at(change work: Work::Tables, index: u32, address: u64) = none {
+        at = either(work, 64 +% (index *% 56), 52 +% (index *% 32))
+        patch_address(work, either(work, at +% 24, at +% 12), address)
+    } $ {
+        public
+    }
+
+    write_symbols(change work: Work::Tables, code_place: u32, code_start: u64) = u32 {
+        faults = HostTables::write_faults(work, code_start)
+        functions = HostTables::write_functions(work, code_start)
+
+        kept = when work.settings.keeps_values {
+            true -> Keeping::write(work, code_start)
+            false -> functions
+        }
+
+        Writing::fill_to(work, 8)
+        table: u32 = length(work.image.file)
+        each(1..either(work, 24, 16), (_) -> Writing::byte(work, 0))
+
+        first = for number in 1..(length(work.image.functions) - 1), reduce name: u32 = 1 {
+            placed = work.image.functions[number]
+
+            when placed.size {
+                0 -> name
+                _ -> {
+                    run = Homes::run_of(work, code_start, placed.start)
+                    start = Backend::called_at(work, run)
+                    write_symbol(work, name, start, placed.size)
+                    spelling = work.program.functions[number].word
+                    name +% Words::size_of(work.words, spelling) +% 1
+                }
+            }
+        }
+
+        _ = for index in 1..length(work.archives.shown), reduce name: u32 = first {
+            held = work.archives.shown[index -% 1]
+            start = ShownNames::start_of(work, held)
+            write_symbol(work, name, start, held.size)
+            name +% Words::size_of(work.words, held.word) +% 1
+        }
+
+        names: u32 = length(work.image.file)
+        Writing::byte(work, 0)
+
+        for number in 1..(length(work.image.functions) - 1) {
+            when work.image.functions[number].size {
+                0 -> none
+                _ -> write_name(work, work.program.functions[number].word)
+            }
+        }
+
+        for index in 1..length(work.archives.shown) {
+            held = work.archives.shown[index -% 1]
+            write_name(work, held.word)
+        }
+
+        titles = section_titles(work, names)
+
+        write_sections(
+            work,
+            code_place,
+            code_start,
+            table,
+            names,
+            titles,
+            (faults, functions, kept),
+        )
+    } $ {
+        public
+    }
+
+    write_symbol(change work: Work::Tables, name: u32, start: u64, size: u32) = none {
+        Writing::word(work, name)
+
+        when is_wide(work) {
+            true -> {
+                Writing::word(work, 0x0001_0002)
+                Writing::long(work, start)
+                Writing::long(work, size)
+            }
+            false -> {
+                Writing::word(work, wrap(start, u32))
+                Writing::word(work, size)
+                Writing::word(work, 0x0001_0002)
+            }
+        }
+    }
+
+    write_name(change work: Work::Tables, spelling: u32) = none {
+        for index in 0..(Words::size_of(work.words, spelling) - 1) {
+            letter = Words::letter(work.words, spelling, index)
+            Writing::byte(work, letter)
+        }
+
+        Writing::byte(work, 0)
+    }
+
+    write_sections(
+        change work: Work::Tables,
+        code_place: u32,
+        code_start: u64,
+        table: u32,
+        names: u32,
+        titles: u32,
+        spans: (HostTables::Span, HostTables::Span, HostTables::Span),
+    ) = u32 {
+        end: u32 = length(work.image.file)
+        Writing::fill_to(work, 8)
+        headers: u32 = length(work.image.file)
+
+        write_section(
+            work,
+            Section {
+                title = 0,
+                kind = 0,
+                flags = 0,
+                start = 0,
+                place = 0,
+                size = 0,
+                link = 0,
+                entry_size = 0,
+            },
+        )
+
+        write_section(
+            work,
+            Section {
+                title = title_place(titles, 0),
+                kind = 1,
+                flags = 6,
+                start = code_start,
+                place = code_place,
+                size = ShownNames::code_size(work, code_start),
+                link = 0,
+                entry_size = 0,
+            },
+        )
+
+        write_section(
+            work,
+            Section {
+                title = title_place(titles, 1),
+                kind = 2,
+                flags = 0,
+                start = 0,
+                place = table,
+                size = names -| table,
+                link = 3,
+                entry_size = either(work, 24, 16),
+            },
+        )
+
+        write_section(
+            work,
+            Section {
+                title = title_place(titles, 2),
+                kind = 3,
+                flags = 0,
+                start = 0,
+                place = names,
+                size = end -| names,
+                link = 0,
+                entry_size = 0,
+            },
+        )
+
+        (faults, functions, kept) = spans
+        write_host_table(work, title_place(titles, 3), faults)
+        write_host_table(work, title_place(titles, 4), functions)
+
+        when work.settings.keeps_values {
+            true -> write_host_table(work, title_place(titles, 5), kept)
+            false -> none
+        }
+
+        part_titles = titles +% (length(titles_written) as u32) +% kept_title_size(work)
+        each(work.image.parts, (part) -> write_part(work, part, part_titles))
+
+        headers
+    }
+
+    titles_written: text = ".text\0.symtab\0.strtab\0.ves.faults\0.ves.functions\0"
+    title_sizes: [u32; 5] = [6, 8, 8, 12, 15]
+    title_kept: text = ".ves.debug\0"
+
+    section_titles(change work: Work::Tables, names: u32) = u32 {
+        first = (length(work.image.file) -| names) as u32
+        each(titles_written, (letter) -> Writing::byte(work, letter))
+
+        when work.settings.keeps_values {
+            true -> each(title_kept, (letter) -> Writing::byte(work, letter))
+            false -> none
+        }
+
+        each(Parts::titles, (letter) -> Writing::byte(work, letter))
+
+        first
+    }
+
+    kept_title_size(work: Work::Tables) = u32 {
+        when work.settings.keeps_values {
+            true -> length(title_kept) as u32
+            false -> 0
+        }
+    }
+
+    write_part(change work: Work::Tables, part: Image::Part, titles: u32) = none {
+        write_section(
+            work,
+            Section {
+                title = titles +% Parts::title_of(part.kind),
+                kind = Parts::type_of(part.kind),
+                flags = Parts::flags_of(part.kind),
+                start = part.start,
+                place = part.place,
+                size = part.size,
+                link = 0,
+                entry_size = 0,
+            },
+        )
+    }
+
+    title_place(titles: u32, index: u32) = u32 {
+        reduce(1..index, titles, (place, before) -> place +% title_sizes[before -% 1])
+    }
+
+    write_host_table(change work: Work::Tables, title: u32, span: HostTables::Span) = none {
+        write_section(
+            work,
+            Section {
+                title = title,
+                kind = 1,
+                flags = 0,
+                start = 0,
+                place = span.place,
+                size = span.size,
+                link = 0,
+                entry_size = 0,
+            },
+        )
+    }
+
+    align_of(section: Section) = u64 {
+        largest = section.start | 4096
+
+        when (section.kind == 0, section.start == 0) {
+            (true, _) -> 0
+            (false, true) -> 8
+            (false, false) -> largest & (0 -% largest)
+        }
+    }
+
+    write_section(change work: Work::Tables, section: Section) = none {
+        Writing::word(work, section.title)
+        Writing::word(work, section.kind)
+        address(work, section.flags)
+        address(work, section.start)
+        address(work, section.place)
+        address(work, section.size)
+        Writing::word(work, section.link)
+
+        Writing::word(
+            work,
+            when section.link {
+                0 -> 0
+                _ -> wrap(section.size / max([section.entry_size, 1]), u32)
+            },
+        )
+
+        address(work, align_of(section))
+
+        address(work, section.entry_size)
+    }
+}

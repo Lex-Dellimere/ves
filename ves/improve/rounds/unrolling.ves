@@ -1,0 +1,516 @@
+module Improve::Rounds::Unrolling {
+    use Improve::Flow::Choosing
+    use Improve::Arithmetic::Folding
+    use Improve::Flow::Graph
+    use Improve::Rounds::Loops
+    use Improve::Rounds::RoundCounts
+    use Improve::Rounds::SettledRounds
+    use Improve::Rounds::Threading
+    use IR::Program
+    use IR::Reading
+    use Machine::Registers::Backend
+    use Work
+
+    most_rounds: u64 = 8
+
+    most_merges: u32 = 60
+
+    most_for_own_lists: u64 = 96
+
+    most_for_bytes: u64 = 64
+
+    not_copied: u64 = 100_000
+
+    type Round: record {
+        head: u32
+        foot: u32
+        first_arm: u32
+        second_arm: u32
+        first_way: u32
+        second_way: u32
+        latch: u32
+        front: u32
+        after: u32
+        rounds: u64
+    } $ {
+        public
+    }
+
+    run(change work: Work::Tables) = bool {
+        Graph::find_homes(work)
+
+        for index in 1..length(work.improve.order), reduce changed: bool = false {
+            block = work.improve.order[length(work.improve.order) - index]
+
+            turn = when turn_at(work, block) {
+                Some(turn) -> turn
+                Nothing -> no_round
+            }
+
+            when turn.rounds {
+                0 -> changed
+                _ -> {
+                    unroll(work, turn)
+                    true
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    no_round: Round = Round {
+        head = 0,
+        foot = 0,
+        first_arm = 0,
+        second_arm = 0,
+        first_way = 0,
+        second_way = 0,
+        latch = 0,
+        front = 0,
+        after = 0,
+        rounds = 0,
+    } $ {
+        public
+    }
+
+    may_copy(held: Program::Operation) = bool {
+        is_whole = (held.kind == Merge or held.kind == Call or held.kind == Native or
+            held.kind == Instruction or held.kind == VectorLoop or held.kind == HighResult)
+
+        not is_whole and not held.device
+    }
+
+    is_own_item(work: Work::Tables, address: u32) = bool {
+        first = Folding::plain_source(work, address)
+
+        _ = for _ in 1..64, reduce state: (u32, bool) = (first, false) {
+            (at, varies) = state
+            held = work.program.operations[at]
+
+            when held.kind {
+                FrameAddress -> ret varies
+                Add -> {
+                    is_fixed = Folding::is_number(work, held.second)
+                    (Folding::plain_source(work, held.first), varies or not is_fixed)
+                }
+                _ -> ret false
+            }
+        }
+
+        false
+    }
+
+    walks_own_list(work: Work::Tables, block: u32) = bool {
+        _ = for _ in 0..10_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret false
+            held = work.program.operations[at]
+            is_access = held.kind == Load or held.kind == Store
+            _ = not (is_access and is_own_item(work, held.first)) or ret true
+
+            held.next
+        }
+
+        false
+    }
+
+    is_joined_total(work: Work::Tables, merge: Program::Operation, latch: u32) = bool {
+        _ = merge.kind == Merge or ret false
+        next = Folding::plain_source(work, Threading::way_value(work, merge, latch))
+
+        work.program.operations[next].kind == OrBits
+    }
+
+    gathers_bytes(work: Work::Tables, block: u32, latch: u32) = bool {
+        (_, loads, totals) = for _ in 0..64, reduce state: (u32, u32, u32) = (
+            work.program.blocks[block].first,
+            0,
+            0,
+        ) {
+            (at, loads, totals) = state
+            held = work.program.operations[at]
+            is_other = held.kind == Store or (held.kind == Load and held.second != 1)
+            _ = not is_other or ret false
+
+            when at {
+                0 -> ret loads == 1 and totals == 1
+                _ -> none
+            }
+
+            new_loads = when held.kind {
+                Load -> loads +% 1
+                _ -> loads
+            }
+
+            new_totals = when is_joined_total(work, held, latch) {
+                true -> totals +% 1
+                false -> totals
+            }
+
+            (held.next, new_loads, new_totals)
+        }
+
+        loads == 1 and totals == 1
+    }
+
+    most_for(work: Work::Tables, round: Round) = u64 {
+        most = Backend::most_unrolled(work)
+        walks = walks_own_list(work, round.head)
+
+        when (walks, gathers_bytes(work, round.head, round.latch)) {
+            (true, _) -> max([most, most_for_own_lists])
+            (false, true) -> max([most, most_for_bytes])
+            (false, false) -> most
+        }
+    }
+
+    count_merges(work: Work::Tables, block: u32) = u32 {
+        (_, count) = for _ in 0..most_merges, reduce state: (u32, u32) = (
+            work.program.blocks[block].first,
+            0,
+        ) {
+            (at, count) = state
+            held = work.program.operations[at]
+            _ = (at != 0 and held.kind == Merge) or ret count
+
+            (held.next, count +% 1)
+        }
+
+        most_merges +| count
+    }
+
+    weigh(work: Work::Tables, block: u32) = u64 {
+        (_, size) = for _ in 0..200, reduce state: (u32, u64) = (
+            work.program.blocks[block].first,
+            0,
+        ) {
+            (at, size) = state
+            held = work.program.operations[at]
+
+            when at == work.program.blocks[block].last {
+                true -> ret size
+                false -> none
+            }
+
+            is_free = held.kind == Merge or held.kind == Known or held.kind == Constant
+
+            when (is_free, may_copy(held)) {
+                (true, _) -> (held.next, size)
+                (false, true) -> (held.next, size +| 1)
+                (false, false) -> ret not_copied
+            }
+        }
+
+        not_copied +| size
+    } $ {
+        public
+    }
+
+    end_of(work: Work::Tables, block: u32) = Program::Operation {
+        work.program.operations[work.program.blocks[block].last]
+    }
+
+    own_arm(arm: u32, foot: u32) = u32 {
+        when arm == foot {
+            true -> 0
+            false -> arm
+        }
+    }
+
+    body_at(work: Work::Tables, block: u32) = Maybe<Round> {
+        end = end_of(work, block)
+        _ = (end.kind == Branch and end.second != end.third) or ret Nothing
+        var round: Round = no_round
+        round.head = block
+
+        when latch_of(work, block, block, end.second) {
+            0 -> none
+            latch -> {
+                round.foot = block
+                round.latch = latch
+                round.after = end.third
+
+                ret Some(round)
+            }
+        }
+
+        fork = when Choosing::fork_at(work, block) {
+            Some(fork) -> fork
+            Nothing -> ret Nothing
+        }
+
+        foot_end = end_of(work, fork.after)
+        ways = work.improve.places[Graph::index_of(work, fork.after)].way_count
+        is_shared = fork.keeps_first or fork.keeps_second
+        turns = foot_end.kind == Branch and foot_end.second != foot_end.third
+        _ = (turns and ways == 2 and not is_shared) or ret Nothing
+        round.foot = fork.after
+        round.first_arm = own_arm(fork.first, fork.after)
+        round.second_arm = own_arm(fork.second, fork.after)
+        round.first_way = fork.first_way
+        round.second_way = fork.second_way
+        round.latch = latch_of(work, block, fork.after, foot_end.second)
+        round.after = foot_end.third
+
+        when round.latch {
+            0 -> Nothing
+            _ -> Some(round)
+        }
+    }
+
+    round_at(work: Work::Tables, block: u32) = Maybe<Round> {
+        _ = Graph::is_reached(work, block) or ret Nothing
+        held = work.improve.places[Graph::index_of(work, block)]
+        _ = held.way_count == 2 or ret Nothing
+
+        var round: Round = when body_at(work, block) {
+            Some(round) -> round
+            Nothing -> ret Nothing
+        }
+
+        round.front = Loops::front_of(work, block)
+        _ = round.front != 0 or ret Nothing
+        test = Folding::plain_source(work, end_of(work, round.foot).first)
+        ways = (round.front, round.latch)
+        tested = work.program.operations[test]
+        round.rounds = RoundCounts::rounds_of(work, ways, block, tested)
+
+        Some(round)
+    } $ {
+        public
+    }
+
+    turn_at(work: Work::Tables, block: u32) = Maybe<Round> {
+        round = when round_at(work, block) {
+            Some(round) -> round
+            Nothing -> ret Nothing
+        }
+
+        _ = round.head == round.foot or ret Nothing
+        weight = weigh(work, block)
+        most = most_for(work, round)
+        may_grow = count_merges(work, block) <= most_merges and weight < not_copied
+        is_short = round.rounds >= 1 and round.rounds <= most_rounds
+        is_small = is_short and weight *| round.rounds <= most
+
+        when may_grow and (is_small or SettledRounds::is_worth(work, round, most)) {
+            true -> Some(round)
+            false -> Nothing
+        }
+    } $ {
+        public
+    }
+
+    latch_of(work: Work::Tables, head: u32, foot: u32, next: u32) = u32 {
+        _ = next != head or ret foot
+        held = work.program.blocks[next]
+        end = work.program.operations[held.last]
+        is_empty = held.first == held.last and end.kind == Jump and end.first == head
+        is_ours = work.improve.places[Graph::index_of(work, next)].way_count == 1
+
+        when is_empty and is_ours {
+            true -> next
+            false -> 0
+        }
+    }
+
+    place_in(work: Work::Tables, value: u32) = u32 {
+        value -% work.improve.first_operation
+    } $ {
+        public
+    }
+
+    settled(work: Work::Tables, value: u32) = u32 {
+        index = place_in(work, value)
+
+        when (value != 0 and index < length(work.improve.values) and
+            work.improve.values[index] != 0) {
+            true -> work.improve.values[index]
+            false -> value
+        }
+    } $ {
+        public
+    }
+
+    forget_values(change work: Work::Tables) = none {
+        Bounded::clear(work.improve.values)
+
+        for _ in work.improve.first_operation..(length(work.program.operations) - 1) {
+            Bounded::append(work.improve.values, 0)
+        }
+    } $ {
+        public
+    }
+
+    list_operations(change work: Work::Tables, block: u32) = none {
+        Bounded::clear(work.improve.pending)
+
+        _ = for _ in 0..10_000, reduce at: u32 = work.program.blocks[block].first {
+            _ = at != 0 or ret
+            Bounded::append(work.improve.pending, at)
+            work.program.operations[at].next
+        }
+    } $ {
+        public
+    }
+
+    take_values(change work: Work::Tables, block: u32, from: u32) = none {
+        var given: Bounded<(u32, u32), 64> = Bounded()
+
+        _ = for _ in 0..64, reduce at: u32 = work.program.blocks[block].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge and length(given) < 64 {
+                true -> {
+                    value = settled(work, Threading::way_value(work, held, from))
+                    Bounded::append(given, (at, value))
+                    held.next
+                }
+                false -> {
+                    give_values(work, given)
+
+                    ret
+                }
+            }
+        }
+    }
+
+    give_values(change work: Work::Tables, given: Bounded<(u32, u32), 64>) = none {
+        for (merge, value) in given {
+            index = place_in(work, merge)
+
+            when index < length(work.improve.values) {
+                true -> work.improve.values[index] = value
+                false -> none
+            }
+        }
+    }
+
+    with_values(work: Work::Tables, held: Program::Operation) = Program::Operation {
+        reads = Reading::reads(held.kind)
+        var made: Program::Operation = held
+
+        when reads.first {
+            true -> made.first = settled(work, held.first)
+            false -> none
+        }
+
+        when reads.second {
+            true -> made.second = settled(work, held.second)
+            false -> none
+        }
+
+        when reads.third {
+            true -> made.third = settled(work, held.third)
+            false -> none
+        }
+
+        made
+    } $ {
+        public
+    }
+
+    append(change work: Work::Tables, block: u32, last: u32, number: u32) = u32 {
+        work.program.operations[number].next = 0
+
+        when last {
+            0 -> work.program.blocks[block].first = number
+            _ -> work.program.operations[last].next = number
+        }
+
+        number
+    }
+
+    copy_round(change work: Work::Tables, block: u32, end: u32, given: u32) = u32 {
+        count = length(work.improve.pending)
+
+        for index in 0..(count - 1), reduce last: u32 = given {
+            at = work.improve.pending[index]
+            held = work.program.operations[at]
+
+            when at == end or held.kind == Merge {
+                true -> last
+                false -> {
+                    copied = with_values(work, held)
+                    number = Folding::float(work, copied)
+                    place = place_in(work, at)
+                    work.improve.values[place] = number
+                    append(work, block, last, number)
+                }
+            }
+        }
+    }
+
+    keep_round(change work: Work::Tables, turn: Round, end: u32, given: u32) = none {
+        last = for at in work.improve.pending, reduce last: u32 = given {
+            held = work.program.operations[at]
+
+            when at == end {
+                true -> last
+                false -> {
+                    work.program.operations[at] = when held.kind {
+                        Merge -> known_as(held, settled(work, at))
+                        _ -> with_values(work, held)
+                    }
+
+                    work.improve.values[place_in(work, at)] = 0
+                    append(work, turn.head, last, at)
+                }
+            }
+        }
+
+        var jump: Program::Operation = Program::empty
+        jump.kind = Jump
+        jump.first = turn.after
+        jump.node = work.program.operations[end].node
+        work.program.operations[end] = jump
+        _ = append(work, turn.head, last, end)
+        work.program.blocks[turn.head].last = end
+    }
+
+    known_as(merge: Program::Operation, value: u32) = Program::Operation {
+        var known: Program::Operation = merge
+        known.kind = Known
+        known.first = value
+        known.second = 0
+        known.third = 0
+        known.constant = 0
+
+        known
+    } $ {
+        public
+    }
+
+    unroll(change work: Work::Tables, turn: Round) = none {
+        forget_values(work)
+        list_operations(work, turn.head)
+        end = work.program.blocks[turn.head].last
+        take_values(work, turn.head, turn.front)
+        var last: u32 = 0
+
+        for _ in 2..turn.rounds {
+            last = copy_round(work, turn.head, end, last)
+            take_values_after(work, turn.latch)
+        }
+
+        keep_round(work, turn, end, last)
+    }
+
+    take_values_after(change work: Work::Tables, latch: u32) = none {
+        var given: Bounded<(u32, u32), 64> = Bounded()
+
+        for at in work.improve.pending {
+            held = work.program.operations[at]
+
+            when held.kind == Merge and length(given) < 64 {
+                true -> {
+                    value = settled(work, Threading::way_value(work, held, latch))
+                    Bounded::append(given, (at, value))
+                }
+                false -> none
+            }
+        }
+
+        give_values(work, given)
+    }
+}

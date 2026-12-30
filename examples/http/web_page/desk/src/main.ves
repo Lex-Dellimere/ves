@@ -1,0 +1,184 @@
+use Linux::Handles
+use Linux::Sockets
+use Linux::Sockets::Sleep
+use Net::IP
+use Net::IP::SLIP
+use Net::TCP
+
+@type """
+One browser on this computer, and the stream that carries its bytes to the board and back.
+"""
+type Pair: record {
+    near: Sockets::Stream<2048>
+    far: TCP::Stream<4096>
+}
+
+var pair_memory: [Pair; 4] $ {
+    zeroed
+}
+
+var reader_memory: SLIP::Reader<1500> $ {
+    zeroed
+}
+
+here: Sockets::Address = Sockets::Address { host = [127, 0, 0, 1], port = 8010 }
+
+@doc """
+Lets a browser on this computer reach the page of the board. The cable is standard input and
+output. Whatever connects to 127.0.0.1:8010 gets a stream to port 80 of 10.7.0.2.
+"""
+reactor Main {
+    owns cable_in: Stdin = stdin
+    owns cable_out: Stdout = stdout
+    owns pairs: [Pair; 4] = pair_memory
+    owns reader: SLIP::Reader<1500> = reader_memory
+    var listener: Sockets::Listener = Sockets::Listener { handle = 0 }
+    var host: IP::Host = IP::Host { address = [10, 7, 0, 1], number = 0 }
+    var next_port: u16 = 0
+
+    on start {
+        Sockets::clear_listener(listener)
+
+        for index in 0..3 {
+            Sockets::clear(pairs[index].near)
+            TCP::clear(pairs[index].far)
+        }
+
+        when Sockets::listen(listener, here) {
+            true -> Log::info("the page is at http://127.0.0.1:8010")
+            false -> {
+                Log::info("another program uses the port 8010")
+                Linux::exit(1)
+            }
+        }
+    }
+
+    on every 1ms {
+        now = wrap(Linux::time_now() / 1_000_000, u32)
+        var is_busy: bool = false
+        var bytes: Bounded<u8, 4096> = Bounded()
+        _ = Linux::read_input(cable_in, bytes)
+
+        for byte in bytes {
+            when SLIP::receive(reader, byte) {
+                true -> hear(reader.packet, host, pairs, now)
+                false -> none
+            }
+        }
+
+        for index in 0..3 {
+            _ = TCP::update_stage(pairs[index].far, now)
+            is_free = TCP::is_idle(pairs[index].far) and pairs[index].near.stage == Closed
+
+            when is_free and Sockets::accept(listener, pairs[index].near) {
+                true -> {
+                    next_port = (next_port +% 1) & 0x3FFF
+                    port = 0xC000 | next_port
+                    start = wrap(Linux::time_now() / 4000, u32)
+                    TCP::open(pairs[index].far, [10, 7, 0, 2], 80, port, start, now)
+                }
+                false -> none
+            }
+
+            carry(pairs[index])
+
+            for _ in 1..4 {
+                var packet: Bounded<u8, 576> = Bounded()
+
+                when TCP::transmit(pairs[index].far, host, now, packet) {
+                    true -> {
+                        var line: Bounded<u8, 1154> = Bounded()
+                        SLIP::write(line, packet)
+                        Linux::write_bytes(cable_out, line)
+                        is_busy = true
+                    }
+                    false -> none
+                }
+            }
+        }
+
+        when is_busy {
+            true -> none
+            false -> sleep(listener, pairs)
+        }
+    } $ {
+        overrun drop
+    }
+}
+
+@function """
+Sleeps until the board or a browser sends something. An open stream has clocks of its own, so then
+it sleeps for 10 milliseconds at most.
+"""
+sleep(listener: Sockets::Listener, pairs: [Pair; 4]) = none {
+    var list: Bounded<Handles::Watched, 32> = Bounded()
+    var longest: u32 = 1000
+    Handles::watch(list, 0, Handles::can_read)
+    Sleep::add_listener(list, listener)
+
+    for pair in pairs {
+        Sleep::add_stream(list, pair.near, TCP::count_free_bytes(pair.far) >= 1024)
+
+        when TCP::is_idle(pair.far) {
+            true -> none
+            false -> longest = 10
+        }
+    }
+
+    Handles::wait_for_any(list, longest)
+}
+
+@function """
+Passes bytes on in both directions, and the end of each. When the browser breaks off, so does the
+stream to the board.
+"""
+carry(change pair: Pair) = none {
+    when TCP::count_free_bytes(pair.far) >= 1024 {
+        true -> {
+            var question: Bounded<u8, 1024> = Bounded()
+            _ = Sockets::read(pair.near, question)
+            _ = TCP::write(pair.far, question)
+        }
+        false -> none
+    }
+
+    when Sockets::is_free(pair.near) {
+        true -> {
+            var answer: Bounded<u8, 2048> = Bounded()
+            _ = TCP::read(pair.far, answer)
+            _ = Sockets::write(pair.near, answer)
+        }
+        false -> none
+    }
+
+    when Sockets::has_ended(pair.near) {
+        true -> TCP::close(pair.far)
+        false -> none
+    }
+
+    when TCP::has_ended(pair.far) {
+        true -> Sockets::close(pair.near)
+        false -> none
+    }
+
+    is_broken = Sockets::update_stage(pair.near) == Closed and not TCP::is_idle(pair.far)
+
+    when is_broken {
+        true -> TCP::cut(pair.far)
+        false -> none
+    }
+}
+
+hear(packet: Bounded<u8, 1500>, change host: IP::Host, change pairs: [Pair; 4], now: u32) = none {
+    var answer: Bounded<u8, 64> = Bounded()
+
+    when IP::receive(host, packet, answer) {
+        Came(part) -> for index in 0..3 {
+            when TCP::receive(pairs[index].far, packet, part, now) {
+                true -> ret
+                false -> none
+            }
+        }
+        _ -> none
+    }
+}

@@ -1,0 +1,692 @@
+module Machine::Vectors::VectorWriting {
+    use Base::Wide
+    use IR::Builder
+    use IR::Program
+    use Machine::Vectors::LanePlaces
+    use Machine::Vectors::LeavingValues
+    use Machine::Vectors::LoopEnds
+    use Machine::Vectors::LoopShapes
+    use Machine::Registers::Shape
+    use Machine::Vectors::VectorChoice
+    use Machine::Vectors::VectorNodes
+    use Machine::Vectors::VectorPasses
+    use Machine::Vectors::VectorSteps
+    use Work
+
+    type State: record {
+        block: u32
+        from: u32
+        totals: [u32; 8]
+    } $ {
+        public
+    }
+
+    type Ways: record {
+        count: u32
+        list: [State; 4]
+    }
+
+    type Blocks: record {
+        first: u32
+        first_done: u32
+        first_rest: u32
+        low: u32
+        from_low: u32
+        from_first: u32
+        second: u32
+        second_done: u32
+        second_rest: u32
+        skip: u32
+        left: u32
+        leave: u32
+        after: u32
+    }
+
+    type Plan: record {
+        blocks: Blocks
+        start: u32
+        whole: u32
+        available: u32
+        good: u32
+        scalar: Ways
+        inner: Ways
+    }
+
+    no_state: State = State { block = 0, from = 0, totals = [0, 0, 0, 0, 0, 0, 0, 0] }
+    no_ways: Ways = Ways { count = 0, list = [no_state, no_state, no_state, no_state] }
+
+    new_blocks(change work: Work::Tables) = Blocks {
+        Blocks {
+            first = Builder::new_block(work),
+            first_done = Builder::new_block(work),
+            first_rest = Builder::new_block(work),
+            low = Builder::new_block(work),
+            from_low = Builder::new_block(work),
+            from_first = Builder::new_block(work),
+            second = Builder::new_block(work),
+            second_done = Builder::new_block(work),
+            second_rest = Builder::new_block(work),
+            skip = Builder::new_block(work),
+            left = Builder::new_block(work),
+            leave = Builder::new_block(work),
+            after = Builder::new_block(work),
+        }
+    }
+
+    write(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        loop_number: u32,
+        sizes: VectorChoice::Sizes,
+        count: LoopEnds::Count,
+        setup: u32,
+    ) = none {
+        held = work.vectors.loops[loop_number]
+        Bounded::append(work.vectors.loops, held)
+
+        var plan: Plan = Plan {
+            blocks = new_blocks(work),
+            start = LanePlaces::settled(work, LanePlaces::place_of(work, shape, shape.start)),
+            whole = count.whole,
+            available = count.available,
+            good = all_tests(work, sizes.items),
+            scalar = no_ways,
+            inner = no_ways,
+        }
+
+        var begin: State = no_state
+        begin.block = setup
+        begin.from = Builder::number(work, 0)
+        begin.totals = start_totals(work)
+        blocks = plan.blocks
+        VectorPasses::note_rest(work, shape.header, sizes, count.is_bounded)
+        enters(work, plan, sizes.items, blocks.first, blocks.low)
+        start_in(work, blocks.first)
+        ended = write_stage(work, shape, plan, loop_number, sizes.items, begin)
+        finish_stage(work, shape, plan, ended, blocks.first_done, blocks.first_rest)
+
+        when sizes.rest_items {
+            0 -> write_no_second(work, shape, plan, begin, ended)
+            _ -> {
+                write_ways_in(work, shape, plan, sizes.rest_items, begin, ended)
+                write_second(work, shape, plan, loop_number +% 1, sizes)
+            }
+        }
+
+        change_merges(work, shape, plan)
+        write_after(work, shape, blocks)
+        link(work, shape, blocks, setup)
+    } $ {
+        public
+    }
+
+    start_in(change work: Work::Tables, block: u32) = none {
+        Bounded::shorten(work.known, work.building.first_known)
+
+        work.building.block = when work.program.blocks[block].is_target {
+            true -> block
+            false -> 0
+        }
+    }
+
+    add_way(change ways: Ways, state: State) = none {
+        ways.list[ways.count & 3] = state
+        ways.count = ways.count +% 1
+    }
+
+    start_totals(change work: Work::Tables) = [u32; 8] {
+        var totals: [u32; 8] = no_state.totals
+
+        for index in 1..length(work.vectors.carried) {
+            value = work.vectors.carried[index - 1].start
+            totals[(index - 1) & 7] = LanePlaces::outside(work, value)
+        }
+
+        totals
+    }
+
+    all_tests(change work: Work::Tables, items: u32) = u32 {
+        yes = Builder::number(work, 1)
+
+        for index in 1..length(work.vectors.tests), reduce so_far: u32 = yes {
+            test = test_at(work, index - 1)
+            good = write_test(work, test, items)
+            both(work, so_far, good)
+        }
+    }
+
+    both(change work: Work::Tables, one: u32, two: u32) = u32 {
+        when (Builder::is_constant(work, one), Builder::is_constant(work, two)) {
+            (_, true) -> when work.program.operations[two].constant {
+                0 -> two
+                _ -> one
+            }
+            (true, false) -> when work.program.operations[one].constant {
+                0 -> one
+                _ -> two
+            }
+            (false, false) -> Builder::binary(work, AndBits, one, two, Wide::zero, Wide::one)
+        }
+    }
+
+    test_at(work: Work::Tables, index: usize) = VectorNodes::OverlapTest {
+        work.vectors.tests[index]
+    }
+
+    write_test(change work: Work::Tables, test: VectorNodes::OverlapTest, items: u32) = u32 {
+        ahead = wrapped(work, Subtract, test.second, test.first)
+        shift = (test.second_distance -% test.first_distance) -% 1
+        by = Builder::number(work, shift)
+        before = wrapped(work, Add, ahead, by)
+        span = Builder::number(work, (items * test.size) -| 1)
+
+        Builder::compare(work, AboveOrEqual, before, span)
+    }
+
+    wrapped(
+        change work: Work::Tables,
+        kind: Program::OperationKind,
+        first: u32,
+        second: u32,
+    ) = u32 {
+        var operation: Program::Operation = Builder::address_range(work, kind)
+        operation.first = first
+        operation.second = second
+        operation.third = 1
+
+        Builder::pure(work, operation)
+    }
+
+    enters(change work: Work::Tables, plan: Plan, items: u32, holds: u32, fails: u32) = none {
+        least = Builder::number(work, items)
+        enough = LoopEnds::compare(work, plan.available, least, false)
+        condition = both(work, enough, plan.good)
+        Builder::branch(work, condition, holds, fails)
+    }
+
+    mask_for(high: Wide::Wide, items: u32) = u64 {
+        all = for power in 1..63, reduce found: u64 = 1 {
+            limit: u64 = (1 as u64) << power
+
+            when found < high.low {
+                true -> limit | (limit -% 1)
+                false -> found
+            }
+        }
+
+        all & (0 -% items)
+    }
+
+    has_number(work: Work::Tables, value: u32, number: u64) = bool {
+        held = work.program.operations[value]
+
+        held.kind == Constant and held.constant == number
+    }
+
+    write_stage(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        plan: Plan,
+        loop_number: u32,
+        items: u32,
+        begin: State,
+    ) = State {
+        least = Wide::from_unsigned(items)
+        high = Wide::larger(Builder::high(work, plan.available), least)
+        available = Builder::narrowed(work, plan.available, least, high)
+        from_low = Builder::low(work, begin.from)
+        most = Wide::larger(Wide::subtract(high, from_low), least)
+        room = Builder::binary(work, Subtract, available, begin.from, least, most)
+        mask = Builder::number(work, mask_for(most, items))
+        part = Builder::binary(work, AndBits, room, mask, least, most)
+        end = Builder::binary(work, Add, part, begin.from, least, high)
+        runs_once = has_number(work, part, items) or most.low < Wide::add(least, least).low
+        work.vectors.loops[loop_number].items = items
+        work.vectors.loops[loop_number].is_once = runs_once
+        passes = VectorPasses::most(work, shape.counter, most, items)
+        work.vectors.loops[loop_number].most_passes = passes
+
+        work.vectors.loops[loop_number].is_single = (runs_once and
+            Builder::is_constant(work, begin.from))
+
+        first = add_operands(work, shape, plan, begin, end)
+        var operation: Program::Operation = Program::empty
+        operation.kind = VectorLoop
+        operation.first = first
+        operation.second = length(work.vectors.operands)
+        operation.constant = loop_number
+        made = Builder::emit(work, operation)
+
+        State { block = 0, from = end, totals = take_totals(work, made) }
+    }
+
+    add_operands(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        plan: Plan,
+        begin: State,
+        end: u32,
+    ) = u32 {
+        counter = work.program.operations[shape.counter]
+
+        for index in 0..(length(work.vectors.operands) - 1) {
+            given = work.vectors.operands[index]
+
+            made = when given.role {
+                EndOperand -> end
+                BeginOperand -> begin.from
+                CountOperand -> {
+                    low = Program::low_of(counter)
+                    high = Program::high_of(counter)
+                    Builder::binary(work, Add, plan.start, begin.from, low, high)
+                }
+                TotalOperand -> begin.totals[given.value & 7]
+                ValueOperand -> LanePlaces::outside(work, given.value)
+            }
+
+            work.vectors.operands[index].made = made
+        }
+
+        first: u32 = length(work.program.operands)
+
+        for operand in work.vectors.operands {
+            Bounded::append(work.program.operands, operand.made)
+        }
+
+        first
+    }
+
+    take_totals(change work: Work::Tables, made: u32) = [u32; 8] {
+        var totals: [u32; 8] = no_state.totals
+
+        for index in 1..length(work.vectors.carried) {
+            carried = work.vectors.carried[index - 1]
+            next = work.program.operations[carried.next]
+            var operation: Program::Operation = Program::empty
+            operation.kind = VectorTotal
+            operation.first = made
+            operation.second = carried.width
+            operation.constant = index - 1
+            operation.width = next.width
+            operation.negative = next.negative
+            operation.low = next.low
+            operation.high = next.high
+            operation.is_secret = next.is_secret
+            total = Builder::emit(work, operation)
+            totals[(index - 1) & 7] = total
+        }
+
+        totals
+    }
+
+    finish_stage(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        plan: Plan,
+        ended: State,
+        done: u32,
+        rest: u32,
+    ) = none {
+        least = Builder::low(work, ended.from)
+        most = Wide::larger(Builder::high(work, plan.whole), least)
+        whole = Builder::narrowed(work, plan.whole, least, most)
+        is_over = Builder::compare(work, Equal, ended.from, whole)
+        Builder::branch(work, is_over, done, rest)
+        start_in(work, done)
+
+        when Builder::is_reached(work) {
+            true -> none
+            false -> ret
+        }
+
+        for index in 1..length(work.vectors.carried) {
+            work.vectors.carried[index - 1].total = ended.totals[(index - 1) & 7]
+        }
+
+        for index in 1..length(work.vectors.leaving) {
+            value = work.vectors.leaving[index - 1]
+            final = LeavingValues::final_value(work, shape, value, plan.whole)
+            Bounded::append(work.vectors.finals, final)
+        }
+
+        Bounded::append(work.vectors.final_blocks, done)
+        Builder::jump(work, plan.blocks.after)
+    }
+
+    go_scalar(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        change plan: Plan,
+        block: u32,
+        given: State,
+    ) = none {
+        start_in(work, block)
+
+        when Builder::is_reached(work) {
+            true -> none
+            false -> ret
+        }
+
+        counter = work.program.operations[shape.counter]
+        var state: State = given
+        state.block = block
+
+        state.from = Builder::binary(
+            work,
+            Add,
+            given.from,
+            plan.start,
+            Program::low_of(counter),
+            Program::high_of(counter),
+        )
+
+        add_way(plan.scalar, state)
+        Builder::jump(work, shape.header)
+    }
+
+    write_no_second(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        change plan: Plan,
+        begin: State,
+        ended: State,
+    ) = none {
+        low = plan.blocks.low
+        rest = plan.blocks.first_rest
+        go_scalar(work, shape, plan, low, begin)
+        go_scalar(work, shape, plan, rest, ended)
+    }
+
+    go_inside(change work: Work::Tables, change plan: Plan, block: u32, given: State) = none {
+        start_in(work, block)
+
+        when Builder::is_reached(work) {
+            true -> none
+            false -> ret
+        }
+
+        var state: State = given
+        state.block = block
+        add_way(plan.inner, state)
+        Builder::jump(work, plan.blocks.second)
+    }
+
+    write_ways_in(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        change plan: Plan,
+        items: u32,
+        begin: State,
+        ended: State,
+    ) = none {
+        blocks = plan.blocks
+        start_in(work, blocks.low)
+
+        when Builder::is_reached(work) {
+            true -> enters(work, plan, items, blocks.from_low, blocks.skip)
+            false -> none
+        }
+
+        go_inside(work, plan, blocks.from_low, begin)
+        go_scalar(work, shape, plan, blocks.skip, begin)
+        start_in(work, blocks.first_rest)
+
+        when Builder::is_reached(work) {
+            true -> {
+                rest = room_left(work, plan, ended)
+                least = Builder::number(work, items)
+                enough = LoopEnds::compare(work, rest, least, false)
+                Builder::branch(work, enough, blocks.from_first, blocks.left)
+            }
+            false -> none
+        }
+
+        go_inside(work, plan, blocks.from_first, ended)
+        go_scalar(work, shape, plan, blocks.left, ended)
+    }
+
+    room_left(change work: Work::Tables, plan: Plan, ended: State) = u32 {
+        least = Builder::low(work, ended.from)
+        most = Wide::larger(Builder::high(work, plan.available), least)
+        available = Builder::narrowed(work, plan.available, least, most)
+        room = Wide::subtract(most, least)
+
+        Builder::binary(work, Subtract, available, ended.from, Wide::zero, room)
+    }
+
+    write_second(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        change plan: Plan,
+        loop_number: u32,
+        sizes: VectorChoice::Sizes,
+    ) = none {
+        blocks = plan.blocks
+        start_in(work, blocks.second)
+
+        when Builder::is_reached(work) {
+            true -> none
+            false -> ret
+        }
+
+        begin = when plan.inner.count {
+            1 -> plan.inner.list[0]
+            _ -> merged_state(work, shape, plan)
+        }
+
+        items = sizes.rest_items
+        ended = write_stage(work, shape, plan, loop_number, items, begin)
+        VectorPasses::cut_second(work, loop_number, sizes)
+        finish_stage(work, shape, plan, ended, blocks.second_done, blocks.second_rest)
+        go_scalar(work, shape, plan, blocks.second_rest, ended)
+    }
+
+    merged_state(change work: Work::Tables, shape: LoopShapes::CountedLoop, plan: Plan) = State {
+        var state: State = no_state
+        one = plan.inner.list[0]
+        two = plan.inner.list[1]
+        least = Wide::smaller(Builder::low(work, one.from), Builder::low(work, two.from))
+        most = Wide::larger(Builder::high(work, one.from), Builder::high(work, two.from))
+        var held: Program::Operation = Builder::ranged(Merge, least, most)
+        held.width = max([held.width, 4])
+        state.from = merge_two(work, held, (one.block, one.from), (two.block, two.from))
+
+        for index in 1..length(work.vectors.carried) {
+            number: u32 = (index - 1) as u32
+            place = number & 7
+            merge = work.program.operations[work.vectors.carried[index - 1].merge]
+            left = (one.block, one.totals[place])
+            right = (two.block, two.totals[place])
+            state.totals[place] = merge_two(work, merge, left, right)
+        }
+
+        _ = shape
+
+        state
+    }
+
+    merge_two(
+        change work: Work::Tables,
+        like: Program::Operation,
+        one: (u32, u32),
+        two: (u32, u32),
+    ) = u32 {
+        (one_block, one_value) = one
+        (two_block, two_value) = two
+        first: u32 = length(work.program.operands)
+
+        for operand in [one_block, one_value, two_block, two_value] {
+            Bounded::append(work.program.operands, operand)
+        }
+
+        merge_like(work, like, first, 2)
+    }
+
+    merge_like(change work: Work::Tables, like: Program::Operation, first: u32, count: u32) = u32 {
+        var operation: Program::Operation = Program::empty
+        operation.kind = Merge
+        operation.width = like.width
+        operation.negative = like.negative
+        operation.low = like.low
+        operation.high = like.high
+        operation.is_secret = like.is_secret
+        operation.first = first
+        operation.second = count
+
+        Builder::emit(work, operation)
+    }
+
+    change_merges(change work: Work::Tables, shape: LoopShapes::CountedLoop, plan: Plan) = none {
+        change_ways(work, shape, plan, shape.counter, 0)
+
+        for index in 1..length(work.vectors.carried) {
+            merge = work.vectors.carried[index - 1].merge
+            change_ways(work, shape, plan, merge, index as u32)
+        }
+    }
+
+    change_ways(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        plan: Plan,
+        merge: u32,
+        number: u32,
+    ) = none {
+        next = LoopShapes::way_value(work, merge, shape.latch)
+        first: u32 = length(work.program.operands)
+
+        for index in 0..3 {
+            state = plan.scalar.list[index]
+
+            when index < plan.scalar.count {
+                true -> {
+                    value = when number {
+                        0 -> state.from
+                        _ -> state.totals[(number -% 1) & 7]
+                    }
+
+                    Bounded::append(work.program.operands, state.block)
+                    Bounded::append(work.program.operands, value)
+                }
+                false -> none
+            }
+        }
+
+        Bounded::append(work.program.operands, shape.latch)
+        Bounded::append(work.program.operands, next)
+        work.program.operations[merge].first = first
+        work.program.operations[merge].second = plan.scalar.count +% 1
+    }
+
+    write_after(change work: Work::Tables, shape: LoopShapes::CountedLoop, blocks: Blocks) = none {
+        end = work.program.blocks[shape.test].last
+
+        when work.program.operations[end].second == shape.after {
+            true -> work.program.operations[end].second = blocks.leave
+            false -> work.program.operations[end].third = blocks.leave
+        }
+
+        work.program.blocks[blocks.leave].is_target = true
+        start_in(work, blocks.leave)
+        Builder::jump(work, blocks.after)
+        start_in(work, blocks.after)
+
+        for index in 1..length(work.vectors.leaving) {
+            joined = join(work, blocks, index - 1)
+            place = Shape::index_of(work, work.vectors.leaving[index - 1])
+            work.vectors.joined[place] = joined
+        }
+
+        LeavingValues::replace(work)
+        rename_ways(work, shape, blocks)
+        Builder::jump(work, shape.after)
+    }
+
+    join(change work: Work::Tables, blocks: Blocks, number: usize) = u32 {
+        value = work.vectors.leaving[number]
+        held = work.program.operations[value]
+        first: u32 = length(work.program.operands)
+        stages: u32 = length(work.vectors.final_blocks)
+
+        for stage in 1..stages {
+            place = ((stage - 1) *% length(work.vectors.leaving)) +% number
+            block = work.vectors.final_blocks[stage - 1]
+            final = work.vectors.finals[place]
+            Bounded::append(work.program.operands, block)
+            Bounded::append(work.program.operands, final)
+        }
+
+        Bounded::append(work.program.operands, blocks.leave)
+        Bounded::append(work.program.operands, value)
+
+        merge_like(work, held, first, stages +% 1)
+    }
+
+    rename_ways(change work: Work::Tables, shape: LoopShapes::CountedLoop, blocks: Blocks) = none {
+        _ = for _ in 0..100_000, reduce at: u32 = work.program.blocks[shape.after].first {
+            held = work.program.operations[at]
+
+            when at != 0 and held.kind == Merge {
+                true -> none
+                false -> ret
+            }
+
+            for index in 1..held.second {
+                place = held.first +% ((index -% 1) *% 2)
+
+                when work.program.operands[place] == shape.test {
+                    true -> work.program.operands[place] = blocks.after
+                    false -> none
+                }
+            }
+
+            held.next
+        }
+    }
+
+    link(
+        change work: Work::Tables,
+        shape: LoopShapes::CountedLoop,
+        blocks: Blocks,
+        setup: u32,
+    ) = none {
+        entry = work.program.blocks[shape.before].last
+        work.program.operations[entry].first = setup
+        work.program.blocks[setup].is_target = true
+        next = work.program.blocks[shape.before].next
+
+        chain = [
+            setup,
+            blocks.first,
+            blocks.first_done,
+            blocks.first_rest,
+            blocks.from_first,
+            blocks.low,
+            blocks.from_low,
+            blocks.second,
+            blocks.second_done,
+            blocks.skip,
+            blocks.left,
+            blocks.second_rest,
+        ]
+
+        var behind: u32 = shape.before
+
+        for block in chain {
+            work.program.blocks[behind].next = block
+            behind = block
+        }
+
+        work.program.blocks[behind].next = next
+        after_loop = work.program.blocks[shape.latch].next
+        work.program.blocks[shape.latch].next = blocks.leave
+        work.program.blocks[blocks.leave].next = blocks.after
+        work.program.blocks[blocks.after].next = after_loop
+        function = work.building.function
+
+        when work.program.functions[function].last_block == shape.latch {
+            true -> work.program.functions[function].last_block = blocks.after
+            false -> none
+        }
+    }
+}

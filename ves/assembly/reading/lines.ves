@@ -1,0 +1,365 @@
+module Assembly::Reading::Lines {
+    use Assembly::Reading::Forms
+    use Assembly::Reading::Matching
+    use Assembly::Reading::Orders
+    use Assembly::Reading::Output
+    use Assembly::Reading::Reasons
+    use Assembly::Reading::State
+    use Assembly::Reading::Table
+    use Assembly::Processors::ThumbWords
+    use Assembly::Reading::Touches
+    use Assembly::Reading::Values
+    use Assembly::Processors::X86Writing
+    use Diagnostics::Report
+    use SmallThumb::Selection::Allowed
+    use Source::Words
+    use Work
+
+    type Name: record {
+        word: u32
+        after: u32
+    }
+
+    register_bits(work: Work::Tables) = u32 {
+        when work.settings.machine {
+            ThumbMachine -> 4
+            _ -> 5
+        }
+    }
+
+    read_mnemonic(change work: Work::Tables, line: State::Line) = Name {
+        var spelling: Bounded<u8, 64> = Bounded()
+
+        end = for index in 0..8, reduce at: u32 = line.first {
+            token = work.tokens.list[at]
+            is_part = token.kind == Word or token.kind == Number
+
+            when at < line.last and is_part and token.count < 20 {
+                true -> none
+                false -> ret Name { word = 0, after = at }
+            }
+
+            for place in 1..token.count {
+                Bounded::append(spelling, work.files.bytes[(token.start +% place) -% 1])
+            }
+
+            next = work.tokens.list[at +% 1]
+
+            goes_on = (at +% 2 < line.last +% 1 and next.kind == Mark and
+                next.word == Words::mark_dot)
+
+            _ = index
+
+            when goes_on and length(spelling) < 40 {
+                true -> {
+                    Bounded::append(spelling, 0x2E)
+                    at +% 2
+                }
+                false -> {
+                    word = Words::add(work.words, spelling, 0, length(spelling) as u32)
+
+                    ret Name { word = word, after = at +% 1 }
+                }
+            }
+        }
+
+        Name { word = 0, after = end }
+    }
+
+    after_prefix(change work: Work::Tables, line: State::Line, name: Name) = Name {
+        work.assembly.prefix = 0
+        class = Words::add_text(work.words, "prefixes")
+
+        when Table::find_name(work, class, name.word) {
+            Some(number) -> {
+                work.assembly.prefix = number
+                var rest: State::Line = line
+                rest.first = name.after
+                read_mnemonic(work, rest)
+            }
+            Nothing -> name
+        }
+    }
+
+    prefix_fits(change work: Work::Tables, entry: State::Entry) = bool {
+        when work.assembly.prefix {
+            0 -> true
+            ^lock_prefix -> work.assembly.memory.is_memory and Touches::says(work, entry, "locks")
+            ^repeat_prefix -> Touches::says(work, entry, "repeats")
+            _ -> Touches::says(work, entry, "compares")
+        }
+    }
+
+    lock_prefix: u32 = 0xF0
+    repeat_prefix: u32 = 0xF3
+
+    read(change work: Work::Tables, index: usize, line: State::Line) = none {
+        when work.assembly.node == line.node {
+            true -> none
+            false -> {
+                work.assembly.node = line.node
+                Touches::read(work, line.node)
+            }
+        }
+
+        first = work.tokens.list[line.first]
+
+        when first.kind == Mark and first.word == Words::mark_dot {
+            true -> {
+                Orders::read(work, line)
+
+                ret
+            }
+            false -> none
+        }
+
+        whole_name = read_mnemonic(work, line)
+        name = after_prefix(work, line, whole_name)
+
+        when name.word {
+            0 -> {
+                Output::fail_at(work, 1203, line.first, " starts no instruction")
+
+                ret
+            }
+            _ -> none
+        }
+
+        Orders::settle_labels(work, true)
+        work.assembly.last_line = line.first
+        work.assembly.runs_on = true
+
+        is_choice = (work.settings.machine == ThumbMachine and
+            ThumbWords::read_choice(work, name.word, name.after, line.last))
+
+        when is_choice and work.settings.is_small {
+            true -> {
+                refuse_core(work, line, name)
+
+                ret
+            }
+            false -> none
+        }
+
+        when is_choice {
+            true -> {
+                Output::write_bits(work, work.assembly.fields[0], 2)
+
+                ret
+            }
+            false -> none
+        }
+
+        condition = ThumbWords::next_condition(work)
+        find_entry(work, index, line, name, condition)
+    } $ {
+        public
+    }
+
+    find_entry(
+        change work: Work::Tables,
+        index: usize,
+        line: State::Line,
+        name: Name,
+        condition: u8,
+    ) = none {
+        sized = when work.settings.machine {
+            ThumbMachine -> ThumbWords::split_width(work, name.word)
+            _ -> ThumbWords::Name { word = name.word, size = 0 }
+        }
+
+        word = when condition {
+            ^ThumbWords::always -> sized.word
+            _ -> ThumbWords::without_condition(work, sized.word, condition)
+        }
+
+        var is_known: bool = false
+        var is_beyond: bool = false
+
+        for number in line.least..(length(work.assembly.entries) - 1) {
+            entry = work.assembly.entries[number]
+
+            wanted = when condition {
+                ^ThumbWords::always -> entry.word
+                _ -> entry.inside
+            }
+
+            has_size = sized.size == 0 or entry.size == sized.size
+
+            when wanted == word and word != 0 and has_size {
+                true -> {
+                    is_known = true
+                    found = Matching::match(work, number as u32, name.after, line.last)
+
+                    fits = found.fits and prefix_fits(work, entry)
+                    is_here = not fits or is_on_core(work, entry, found)
+                    is_beyond = is_beyond or not is_here
+
+                    when fits and is_here {
+                        true -> {
+                            use_entry(work, index, line, number as u32, found, condition)
+
+                            ret
+                        }
+                        false -> none
+                    }
+                }
+                false -> none
+            }
+        }
+
+        when is_beyond {
+            true -> refuse_core(work, line, name)
+            false -> refuse(work, line, name, (is_known, condition))
+        }
+    }
+
+    is_on_core(work: Work::Tables, entry: State::Entry, found: Matching::Match) = bool {
+        _ = work.settings.is_small or ret true
+        bits_found = Matching::bits_of(work, entry, found, register_bits(work))
+
+        Allowed::is_allowed(bits_found, entry.size)
+    }
+
+    refuse_core(change work: Work::Tables, line: State::Line, name: Name) = none {
+        _ = not work.assembly.failed or ret
+        work.assembly.failed = true
+        work.messages.quiet = false
+        Report::at_token(work, 1203, line.first)
+        Report::word(work, name.word)
+        Report::add(work, " with these operands is an instruction this processor does not have")
+        Report::finish(work)
+    }
+
+    is_spelled(work: Work::Tables, word: u32) = bool {
+        spoken = Table::spoken(work, word)
+
+        (any(work.assembly.names, (name) -> name.word == spoken) or
+            any(work.assembly.pieces, (piece) -> piece.word == spoken))
+    }
+
+    refuse_name(change work: Work::Tables, line: State::Line, name: Name) = none {
+        for at in name.after..(line.last - 1) {
+            when Reasons::starts_note(work, at) {
+                true -> ret Reasons::refuse_note(work, at)
+                false -> none
+            }
+
+            token = work.tokens.list[at]
+            before = work.tokens.list[at -| 1]
+            stands_alone = token.kind == Word and before.word != Words::mark_path
+            is_new = stands_alone and not is_spelled(work, token.word)
+
+            when is_new and not Values::is_known(work, at) {
+                true -> {
+                    Output::fail_at(work, 201, at, " is no register, label or value here")
+
+                    ret
+                }
+                false -> none
+            }
+        }
+    }
+
+    refuse_operands(change work: Work::Tables, line: State::Line, name: Name) = none {
+        when work.assembly.failed {
+            true -> ret
+            false -> none
+        }
+
+        work.assembly.failed = true
+        work.messages.quiet = false
+        Report::at_token(work, 1203, line.first)
+        Report::word(work, name.word)
+        Report::add(work, " does not take what stands behind it here")
+        Forms::say(work, name.word)
+        Reasons::help_operands(work, line, name.word)
+        Report::finish(work)
+    }
+
+    refuse(change work: Work::Tables, line: State::Line, name: Name, found: (bool, u8)) = none {
+        (is_known, condition) = found
+
+        when is_known {
+            true -> refuse_name(work, line, name)
+            false -> none
+        }
+
+        when is_known {
+            true -> refuse_operands(work, line, name)
+            false -> when work.assembly.failed {
+                true -> ret
+                false -> {
+                    work.assembly.failed = true
+                    work.messages.quiet = false
+                    Report::at_token(work, 1203, line.first)
+                    Report::word(work, name.word)
+                    Reasons::explain_name(work, line, name.word, condition)
+                    Report::finish(work)
+                }
+            }
+        }
+    }
+
+    use_entry(
+        change work: Work::Tables,
+        index: usize,
+        line: State::Line,
+        number: u32,
+        found: Matching::Match,
+        condition: u8,
+    ) = none {
+        entry = work.assembly.entries[number]
+        work.assembly.lines[index].least = number
+
+        when entry.takes_chip and work.settings.ground == LinuxGround {
+            true -> {
+                Output::fail_at(work, 1203, line.first, " is not allowed in a Linux process")
+
+                ret
+            }
+            false -> none
+        }
+
+        is_inside = condition != ThumbWords::always and work.assembly.then_count != 0
+
+        when is_inside and Touches::jumps(work, entry, found) {
+            true -> {
+                Output::fail_at(work, 1203, line.first, " stands last in its IT block")
+
+                ret
+            }
+            false -> none
+        }
+
+        when work.assembly.writes_out {
+            true -> {
+                Touches::inspect(work, line, entry, found)
+                is_always = condition == ThumbWords::always
+
+                when is_always and Touches::leaves(work, entry, found) {
+                    true -> work.assembly.runs_on = false
+                    false -> none
+                }
+            }
+            false -> none
+        }
+
+        when work.settings.machine {
+            X86Machine -> {
+                X86Writing::write(work, entry, found)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when found.fixup.has_fixup and work.assembly.writes_out {
+            true -> Output::add_fixup(work, found.fixup.form, found.fixup.value, 0)
+            false -> none
+        }
+
+        bits_found = Matching::bits_of(work, entry, found, register_bits(work))
+        Output::write_bits(work, bits_found, entry.size)
+    }
+}

@@ -1,0 +1,189 @@
+@module """
+The keys for the records that one end sends (RFC 8446, 5.2, 5.3 and 7.3).
+"""
+module TLS::Traffic {
+    use Crypto::ChaCha20Poly1305
+    use Crypto::HKDF
+    use Crypto::Nonces
+    use Crypto::SHA256
+    use Crypto::Secrets
+    use TLS::Schedule
+
+    @type """
+    count is the number of the next record. If a fault set it back, a number would be used twice.
+    """
+    type Traffic: record {
+        root: HKDF::Root
+        key: ChaCha20Poly1305::Key
+        mask: secret [u8; 12]
+        count: u32
+    } $ {
+        public
+        sealed
+        linear
+        release forget
+    }
+
+    make(take root: HKDF::Root) = Traffic {
+        var bytes: Secrets::Held<u8, 32> = Secrets::Held { items = map(0..31, (_) -> 0) }
+        var mask: Secrets::Held<u8, 12> = Secrets::Held { items = map(0..11, (_) -> 0) }
+        Schedule::expand(root, "key", "", bytes.items)
+        Schedule::expand(root, "iv", "", mask.items)
+        key = ChaCha20Poly1305::make_key(bytes.items)
+
+        Traffic { root = root, key = key, mask = mask.items, count = 0 }
+    } $ {
+        public
+    }
+
+    @function """
+    Keys that stand where none are yet. They have no number left, so they seal and open nothing.
+    """
+    make_none() = Traffic {
+        Traffic {
+            root = HKDF::make_root(map(0..31, (_) -> 0)),
+            key = ChaCha20Poly1305::make_key(map(0..31, (_) -> 0)),
+            mask = map(0..11, (_) -> 0),
+            count = 0xFFFF_FFFF,
+        }
+    } $ {
+        public
+    }
+
+    forget(take traffic: Traffic) = none {
+        traffic.mask = map(0..11, (_) -> 0)
+        HKDF::forget(traffic.root)
+
+        ChaCha20Poly1305::forget(traffic.key)
+    } $ {
+        public
+    }
+
+    @function """
+    Erases the keys of one stage and takes those of the next.
+    """
+    replace(change traffic: Traffic, take root: HKDF::Root) = none {
+        forget(traffic)
+        traffic = make(root)
+    } $ {
+        public
+    }
+
+    @function """
+    Erases the keys of an end that has said its last word.
+    """
+    drop(change traffic: Traffic) = none {
+        forget(traffic)
+        traffic = make_none()
+    } $ {
+        public
+    }
+
+    @function """
+    Tells whether half of the numbers are used up, so new keys are due.
+    """
+    is_worn(traffic: Traffic) = bool {
+        traffic.count >= 0x8000_0000
+    } $ {
+        public
+    }
+
+    @function """
+    Goes on with the next keys after a KeyUpdate (RFC 8446, 7.2). Keys that were dropped stay so.
+    """
+    renew(change traffic: Traffic) = none {
+        when traffic.count {
+            0xFFFF_FFFF -> ret
+            _ -> none
+        }
+
+        root = Schedule::derive(traffic.root, "traffic upd", "")
+
+        replace(traffic, root)
+    } $ {
+        public
+    }
+
+    @function """
+    The code by which the end that sends these records proves that it has seen the same handshake.
+    """
+    make_proof(traffic: Traffic, digest: SHA256::Digest) = SHA256::Digest {
+        Schedule::make_proof(traffic.root, digest)
+    } $ {
+        public
+    }
+
+    is_proof(traffic: Traffic, digest: SHA256::Digest, given: [u8; 32]) = bool {
+        Schedule::is_proof(traffic.root, digest, given)
+    } $ {
+        public
+    }
+
+    make_nonce(traffic: Traffic) = [u8; 12] {
+        for index in 0..11, collect {
+            number: u8 = when index {
+                0..7 -> 0
+                _ -> wrap(traffic.count >> (88 - index * 8), u8)
+            }
+
+            declassify(traffic.mask[index] ^ number)
+        }
+    }
+
+    @function """
+    Uses up the number of a record before it seals or opens anything, so a fault can only lose one.
+    Gives Nothing when no number is left.
+    """
+    take_nonce(change traffic: Traffic) = Maybe<[u8; 12]> {
+        nonce = make_nonce(traffic)
+
+        when traffic.count {
+            0xFFFF_FFFF -> ret Nothing
+            _ -> none
+        }
+
+        Traffic { root, key, mask, count } = traffic
+        traffic = Traffic { root = root, key = key, mask = mask, count = count +% 1 }
+
+        Some(nonce)
+    }
+
+    @function """
+    Seals a record in place and gives its tag. Gives Nothing when no number is left.
+    """
+    seal(
+        change traffic: Traffic,
+        front: [u8; 5],
+        change bytes: secret [u8; ..16_385],
+    ) = Maybe<[u8; 16]> {
+        nonce = when take_nonce(traffic) {
+            Some(number) -> Nonces::make_from_protocol(number)
+            Nothing -> ret Nothing
+        }
+
+        sealed = ChaCha20Poly1305::seal(traffic.key, nonce, front, bytes)
+
+        Some(sealed.tag)
+    } $ {
+        public
+    }
+
+    @function """
+    Opens a record in place. Gives false for one that is false or damaged, which ends the stream.
+    """
+    open(
+        change traffic: Traffic,
+        front: [u8; 5],
+        change bytes: secret [u8; ..16_640],
+        tag: [u8; 16],
+    ) = bool {
+        seal = when take_nonce(traffic) {
+            Some(nonce) -> ChaCha20Poly1305::Seal { nonce = nonce, tag = tag }
+            Nothing -> ret false
+        }
+
+        ChaCha20Poly1305::open(traffic.key, seal, front, bytes)
+    } $ {
+        public
+    }
+}

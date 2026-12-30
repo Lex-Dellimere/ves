@@ -1,0 +1,274 @@
+module Assembly::Reading::Orders {
+    use Assembly::Reading::Output
+    use Assembly::Reading::State
+    use Assembly::Reading::Table
+    use Assembly::Reading::Values
+    use Source::Words
+    use Work
+
+    aligned: u32 = 100
+    most_align: u64 = 0x1_0000
+
+    load(change work: Work::Tables) = none {
+        work.assembly.align_word = Words::add_text(work.words, "balign")
+
+        Table::names(
+            work,
+            "orders",
+            "byte 1 hword 2 half 2 word 4 long 4 quad 8 xword 8 balign 100",
+        )
+    } $ {
+        public
+    }
+
+    read(change work: Work::Tables, line: State::Line) = none {
+        word = work.tokens.list[line.first +% 1].word
+        orders = Words::add_text(work.words, "orders")
+
+        size = when Table::find_name(work, orders, word) {
+            Some(found) -> found
+            Nothing -> {
+                Output::fail_at(work, 1203, line.first +% 1, " is no order the build knows")
+
+                ret
+            }
+        }
+
+        when size {
+            ^aligned -> none
+            _ -> {
+                stop_before_data(work)
+                settle_labels(work, false)
+            }
+        }
+
+        var reading: Values::Reading = Values::Reading {
+            at = line.first +% 2,
+            end = line.last,
+            is_good = true,
+            nested = 0,
+        }
+
+        for _ in 1..4096 {
+            value = Values::read(work, reading)
+            is_right = reading.is_good and fits(value, size)
+
+            when is_right {
+                true -> write_value(work, value, size)
+                false -> {
+                    refuse(work, line, reading.is_good, size)
+
+                    ret
+                }
+            }
+
+            when Values::is_mark(work, reading, Words::mark_comma) {
+                true -> reading.at = reading.at +% 1
+                false -> {
+                    when reading.at == line.last {
+                        true -> none
+                        false -> refuse(work, line, false, size)
+                    }
+
+                    ret
+                }
+            }
+        }
+    } $ {
+        public
+    }
+
+    refuse(change work: Work::Tables, line: State::Line, is_value: bool, size: u32) = none {
+        at = line.first +% 1
+
+        when (is_value, size == aligned) {
+            (true, true) -> Output::fail_at(work, 1203, at, " takes a power of two up to 65,536")
+            (true, false) -> Output::fail_at(work, 1203, at, " has no room for this value")
+            (false, _) -> Output::fail_at(work, 1203, at, " takes numbers and names")
+        }
+    }
+
+    is_power(value: u64) = bool {
+        value != 0 and (value & (value -% 1)) == 0 and value <= most_align
+    }
+
+    fits(value: State::Value, size: u32) = bool {
+        when value.form {
+            PlainNumber -> none
+            _ -> ret size == 4 or size == 8
+        }
+
+        when value.is_settled {
+            true -> none
+            false -> ret true
+        }
+
+        number = value.number
+
+        when size {
+            ^aligned -> is_power(number)
+            1 -> number < 0x100 or number >= 0xFFFF_FFFF_FFFF_FF80
+            2 -> number < 0x1_0000 or number >= 0xFFFF_FFFF_FFFF_8000
+            4 -> number < 0x1_0000_0000 or number >= 0xFFFF_FFFF_8000_0000
+            _ -> true
+        }
+    } $ {
+        public
+    }
+
+    stop_before_data(change work: Work::Tables) = none {
+        when work.assembly.writes_out and work.assembly.runs_on {
+            true -> Output::fail(
+                work,
+                1202,
+                work.assembly.last_line,
+                "the processor runs on from this instruction into bytes that are no instruction",
+            )
+            false -> none
+        }
+    } $ {
+        public
+    }
+
+    settle_labels(change work: Work::Tables, is_code: bool) = none {
+        count: u32 = length(work.assembly.labels)
+
+        for index in 1..count {
+            number = index -% 1
+
+            when work.assembly.labels[number].waits {
+                true -> {
+                    work.assembly.labels[number].waits = false
+
+                    when work.assembly.labels[number].is_code == is_code {
+                        true -> none
+                        false -> {
+                            work.assembly.labels[number].is_code = is_code
+                            work.assembly.has_moved = true
+                        }
+                    }
+                }
+                false -> none
+            }
+        }
+    } $ {
+        public
+    }
+
+    write_value(change work: Work::Tables, value: State::Value, size: u32) = none {
+        when size {
+            ^aligned -> {
+                align: u32 = clamp(value.number, u32)
+                work.assembly.align = max([work.assembly.align, align])
+                fill_code(work, align)
+
+                ret
+            }
+            _ -> none
+        }
+
+        when value.form {
+            PlainNumber -> Output::write_number(work, value.number, size)
+            _ -> {
+                when work.assembly.writes_out {
+                    true -> add_place(work, value, size)
+                    false -> none
+                }
+
+                Output::write_number(work, 0, size)
+            }
+        }
+    } $ {
+        public
+    }
+
+    add_place(change work: Work::Tables, value: State::Value, size: u32) = none {
+        var moved: State::Value = value
+
+        when value.form {
+            LabelPlace -> {
+                moved.form = FunctionPlace
+                moved.target = work.building.function
+            }
+            _ -> none
+        }
+
+        is_thumb = work.settings.machine == ThumbMachine
+
+        when moved.form == FunctionPlace and is_thumb and value.is_code {
+            true -> moved.number = moved.number | 1
+            false -> none
+        }
+
+        Output::add_fixup(work, State::word_form +% wrap(size, u8), moved, 0)
+    }
+
+    fill_to(change work: Work::Tables, align: u32) = none {
+        for _ in 1..align {
+            when work.assembly.place % max([align, 1]) {
+                0 -> ret
+                _ -> Output::write_byte(work, 0)
+            }
+        }
+    }
+
+    nothing(work: Work::Tables) = u64 {
+        when work.settings.machine {
+            ThumbMachine -> 0xBF00
+            RISCVMachine -> 0x13
+            Arm64Machine -> 0xD503_201F
+            _ -> 0x90
+        }
+    }
+
+    fill_code(change work: Work::Tables, align: u32) = none {
+        unit = Output::unit_bytes(work)
+
+        when work.assembly.place % max([unit, 1]) {
+            0 -> none
+            _ -> stop_before_data(work)
+        }
+
+        fill_to(work, min([unit, align]))
+
+        code = nothing(work)
+
+        for _ in 1..align {
+            when work.assembly.place % max([align, 1]) {
+                0 -> ret
+                _ -> Output::write_bits(work, code, unit)
+            }
+        }
+    }
+
+    place_pool(change work: Work::Tables) = none {
+        var place: u32 = work.assembly.place
+
+        for index in 1..length(work.assembly.literals) {
+            literal = work.assembly.literals[index -% 1]
+            size = max([literal.size, 1])
+            place = ((place +% size) -% 1) / size *% size
+
+            when literal.place == place {
+                true -> none
+                false -> work.assembly.has_moved = true
+            }
+
+            work.assembly.literals[index -% 1].place = place
+            work.assembly.align = max([work.assembly.align, size])
+            place = place +% size
+        }
+    } $ {
+        public
+    }
+
+    write_pool(change work: Work::Tables) = none {
+        for index in 1..length(work.assembly.literals) {
+            literal = work.assembly.literals[index -% 1]
+            fill_to(work, literal.size)
+            write_value(work, literal.value, literal.size)
+        }
+    } $ {
+        public
+    }
+}

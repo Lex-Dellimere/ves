@@ -1,0 +1,219 @@
+@module """
+Which segment a stream sends next.
+"""
+module Net::TCP::Sending {
+    use Net::IP
+    use Net::IP::Header
+    use Net::TCP
+    use Net::TCP::Hearing
+    use Net::TCP::Incoming
+    use Net::TCP::Outgoing
+    use Net::TCP::Ring
+    use Net::TCP::Segment
+    use Net::TCP::Timer
+    use Time
+
+    fronts: usize = Header::size + Segment::front_size
+
+    @function """
+    Fills a packet with the segment that is due for the stage of a stream. Gives false when there is
+    none, or the packet has no room for the smallest one.
+    """
+    send_next(
+        change stream: TCP::Stream<room>,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, size>,
+    ) = bool {
+        when size < Segment::least_room {
+            true -> ret false
+            false -> none
+        }
+
+        when stream.stage {
+            Closed -> ret false
+            Listening -> ret false
+            Cutting -> ret send_cut(stream, host, now, packet)
+            _ -> none
+        }
+
+        when keep_waiting(stream, now) {
+            true -> none
+            false -> ret false
+        }
+
+        is_unsent = Outgoing::count_sent(stream.outgoing) == 0
+        welcome = Segment::begins | Segment::answers
+
+        when stream.stage {
+            Joining -> is_unsent and send(stream, host, now, packet, Segment::begins, 0)
+            Answering -> is_unsent and send(stream, host, now, packet, welcome, 0)
+            Resting -> send_answer(stream, host, now, packet)
+            _ -> send_bytes(stream, host, now, packet) or send_answer(stream, host, now, packet)
+        }
+    } $ {
+        public
+    }
+
+    @function """
+    Goes back to the first byte without an answer when that is late. Gives false when the stream is
+    given up.
+    """
+    keep_waiting(change stream: TCP::Stream<room>, now: Time::Moment) = bool {
+        when Outgoing::is_late(stream.outgoing, now) {
+            true -> none
+            false -> ret true
+        }
+
+        when Timer::may_try(stream.outgoing.timer) {
+            true -> {
+                Outgoing::try_again(stream.outgoing, now)
+                true
+            }
+            false -> {
+                Hearing::stop(stream)
+                false
+            }
+        }
+    }
+
+    send_cut(
+        change stream: TCP::Stream<room>,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, size>,
+    ) = bool {
+        flags = Segment::resets | Segment::answers
+        is_sent = send(stream, host, now, packet, flags, 0)
+        stream.stage = Closed
+
+        is_sent
+    }
+
+    @function """
+    Sends the next bytes that the other end takes, or the end behind the last ones.
+    """
+    send_bytes(
+        change stream: TCP::Stream<room>,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, size>,
+    ) = bool {
+        sent = Outgoing::count_sent(stream.outgoing)
+        left: u32 = wrap(stream.outgoing.ring.count, u32) -| sent
+        fits: u32 = min([stream.outgoing.part, wrap(size -| fronts, u32)])
+        crowd = stream.outgoing.pace.crowd
+        open: u32 = min([stream.outgoing.window.size, crowd]) -| sent
+        count: u32 = min([left, fits, open])
+
+        when (left > 0, count > 0) {
+            (true, true) -> {
+                is_worth_it = count == fits or count == left or sent == 0
+
+                flags = when count == left {
+                    true -> Segment::answers | Segment::pushes
+                    false -> Segment::answers
+                }
+
+                is_worth_it and send(stream, host, now, packet, flags, count)
+            }
+            (true, false) -> {
+                asks = may_ask_for_room(stream, now)
+                asks and send(stream, host, now, packet, Segment::answers, 1)
+            }
+            (false, _) -> {
+                flags = Segment::ends | Segment::answers
+                may_send_end(stream) and send(stream, host, now, packet, flags, 0)
+            }
+        }
+    }
+
+    @function """
+    Tells whether it is time to ask an end that takes nothing with one byte (RFC 9293, 3.8.6.1).
+    """
+    may_ask_for_room(stream: TCP::Stream<room>, now: Time::Moment) = bool {
+        is_shut = stream.outgoing.window.size == 0
+        is_unsent = Outgoing::count_sent(stream.outgoing) == 0
+        has_asked = Outgoing::count_on_way(stream.outgoing) > 0
+        patience = stream.outgoing.pace.patience
+
+        (is_shut and is_unsent and
+            (has_asked or Timer::is_over(stream.outgoing.timer, now, patience)))
+    }
+
+    @function """
+    Tells whether all bytes have gone out, and the end behind them has not.
+    """
+    may_send_end(stream: TCP::Stream<room>) = bool {
+        sent = Outgoing::count_sent(stream.outgoing)
+        is_all = sent == wrap(stream.outgoing.ring.count, u32)
+
+        is_all and stream.outgoing.wants_end and not stream.outgoing.is_end_known
+    }
+
+    send_answer(
+        change stream: TCP::Stream<room>,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, size>,
+    ) = bool {
+        stream.incoming.owes_answer and send(stream, host, now, packet, Segment::answers, 0)
+    }
+
+    @function """
+    Fills a packet with a segment of count bytes from next on. A segment that takes no place has the
+    number behind all that was sent, or the other end would take it for an old one.
+    """
+    send(
+        change stream: TCP::Stream<room>,
+        change host: IP::Host,
+        now: Time::Moment,
+        change packet: Bounded<u8, size>,
+        flags: u8,
+        count: u32,
+    ) = bool {
+        places: u32 = count +| Segment::count_marks(flags)
+        window = Incoming::offer(stream.incoming, stream.outgoing.part)
+
+        number: u32 = when places {
+            0 -> stream.outgoing.highest
+            _ -> stream.outgoing.next
+        }
+
+        answer: u32 = when flags & Segment::answers {
+            0 -> 0
+            _ -> stream.incoming.expected
+        }
+
+        segment = Segment::Segment {
+            from_port = stream.own_port,
+            to_port = stream.port,
+            number = number,
+            answer = answer,
+            flags = flags,
+            window = window,
+            most = clamp(size -| fronts, Outgoing::Part),
+            first = 0,
+            count = count as usize,
+        }
+
+        sent = Outgoing::count_sent(stream.outgoing)
+        Segment::begin(host, packet, stream.address, segment)
+        Ring::copy_out(stream.outgoing.ring, sent as usize, count as usize, packet)
+        Segment::finish(host, packet, stream.address)
+        note_sent(stream, flags, places, now)
+
+        true
+    }
+
+    note_sent(change stream: TCP::Stream<room>, flags: u8, places: u32, now: Time::Moment) = none {
+        when flags & Segment::ends {
+            0 -> none
+            _ -> stream.outgoing.has_sent_end = true
+        }
+
+        stream.incoming.owes_answer = false
+
+        Outgoing::note_sent(stream.outgoing, places, now)
+    }
+}

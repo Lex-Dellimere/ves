@@ -1,0 +1,181 @@
+@module """
+Files on the ATA disk of a PC, with a cache of 64 blocks between the disk and its FAT volume. Each
+function works to the end of its job, so it suits a kernel that starts.
+
+What add writes may wait in the cache until save_all has finished. After Failed start the disk
+again. A volume has one open file, so save a file that you opened with FAT before add or read_all.
+"""
+module ATADisk::Files {
+    use ATADisk
+    use BlockCache
+    use BlockCache::Files
+    use FAT
+
+    @type """
+    A disk, its cache and its volume, 37,000 bytes. Zeroed memory is one that has not started.
+    """
+    type Storage: record {
+        disk: ATADisk::Disk
+        cache: BlockCache::Cache<64>
+        volume: FAT::Volume
+    } $ {
+        public
+    }
+
+    @function """
+    Does a job of the disk to its end, on the block that the cache points to.
+    """
+    finish_disk(change ports: IOPorts, change storage: Storage) = bool {
+        var heard: u16 = 0
+
+        for _ in 1..1_000_000_000 {
+            block = storage.cache.place
+
+            when ATADisk::take_step(storage.disk, storage.cache.blocks[block], heard) {
+                ReadByte(port) -> heard = validate(X86::inb(ports, port))
+                ReadWord(port) -> heard = validate(X86::inw(ports, port))
+                WriteByte((port, value)) -> X86::outb(ports, port, value)
+                WriteWord((port, value)) -> X86::outw(ports, port, value)
+                Over(answer) -> ret answer == Finished
+            }
+        }
+
+        false
+    }
+
+    @function """
+    Does the job that a function of FAT has begun on the volume, such as FAT::list, to its end.
+    """
+    finish(change ports: IOPorts, change storage: Storage) = FAT::Answer {
+        var is_done: bool = true
+
+        for _ in 1..10_000_000 {
+            when BlockCache::Files::take_step(storage.cache, storage.volume, is_done) {
+                Load(number) -> ATADisk::read(storage.disk, number)
+                Store(number) -> ATADisk::write(storage.disk, number)
+                Settle -> ATADisk::flush(storage.disk)
+                Over(answer) -> ret answer
+            }
+
+            is_done = finish_disk(ports, storage)
+        }
+
+        Failed
+    } $ {
+        public
+    }
+
+    @function """
+    Brings all that waits in the cache to the disk, and makes the disk keep it.
+    """
+    save_all(change ports: IOPorts, change storage: Storage) = bool {
+        BlockCache::flush(storage.cache)
+
+        var is_done: bool = true
+
+        for _ in 1..10_000 {
+            when BlockCache::take_step(storage.cache, is_done) {
+                Load(number) -> ATADisk::read(storage.disk, number)
+                Store(number) -> ATADisk::write(storage.disk, number)
+                Settle -> ATADisk::flush(storage.disk)
+                Over(answer) -> ret answer == Finished
+            }
+
+            is_done = finish_disk(ports, storage)
+        }
+
+        false
+    } $ {
+        public
+    }
+
+    @function """
+    Finds a disk and mounts its volume. channel is ATADisk::first_channel or second_channel, and
+    each has a first and a second disk. Gives Failed when no disk is there.
+    """
+    start(
+        change ports: IOPorts,
+        change storage: Storage,
+        channel: u16,
+        is_second: bool,
+    ) = FAT::Answer {
+        BlockCache::forget(storage.cache)
+        ATADisk::start(storage.disk, channel, is_second)
+        _ = finish_disk(ports, storage) or ret Failed
+
+        FAT::mount(storage.volume, clamp(storage.disk.blocks, u32))
+
+        finish(ports, storage)
+    } $ {
+        public
+    }
+
+    @function """
+    Puts bytes behind a file, which is made when it is not there, and closes it.
+    """
+    add(
+        change ports: IOPorts,
+        change storage: Storage,
+        path: [u8; ..255],
+        bytes: [u8; ..512],
+    ) = FAT::Answer {
+        FAT::open(storage.volume, path, ToAppend)
+
+        when finish(ports, storage) {
+            Finished -> FAT::append(storage.volume, bytes)
+            trouble -> ret trouble
+        }
+
+        when finish(ports, storage) {
+            Finished -> FAT::close(storage.volume)
+            trouble -> ret trouble
+        }
+
+        finish(ports, storage)
+    } $ {
+        public
+    }
+
+    @function """
+    Reads a whole file into a list, in place of what the list held. Gives NoRoom and an empty list
+    when the file is larger than the list.
+    """
+    read_all(
+        change ports: IOPorts,
+        change storage: Storage,
+        path: [u8; ..255],
+        change list: Bounded<u8, most>,
+    ) = FAT::Answer {
+        Bounded::clear(list)
+        FAT::open(storage.volume, path, ToRead)
+
+        when finish(ports, storage) {
+            Finished -> none
+            trouble -> ret trouble
+        }
+
+        when storage.volume.file.size as u64 > most as u64 {
+            true -> ret NoRoom
+            false -> none
+        }
+
+        for _ in 1..(most / 512 + 1) {
+            FAT::read(storage.volume)
+
+            when finish(ports, storage) {
+                Finished -> none
+                AtEnd -> ret Finished
+                trouble -> ret trouble
+            }
+
+            when length(list) + length(storage.volume.text) <= most {
+                true -> Bounded::append_all(list, storage.volume.text)
+                false -> ret Damaged
+            }
+        }
+
+        Finished
+    } $ {
+        public
+    }
+}

@@ -43,8 +43,3 @@ The print on the chip tells its revision, as RP2-B2 does. The data sheet of the 
 The drive `RPI-RP2` comes from the ROM of the chip and has no cure for the first one. If it does not appear, plug the board into another port.
 
 Both cures have run on the simulated chip, with a busy bus and with a hub that hangs the controller. A physical chip has not tried them yet.
-
-## Looking into a program
-
-- `ves live` reads and changes the values of a running program and holds it, all over the USB cable. An editor speaks with it, as section 25.2 of the reference tells.
-- `ves debug` and `ves trace` need a server that holds the core. The one for the simulated Pico is `tests/boards/simulator/gdb_server.lisp`, and no other one has been tried. Sections 25.1 and 25.6 tell how to start it.

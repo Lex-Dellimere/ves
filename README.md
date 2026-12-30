@@ -78,5 +78,4 @@ Change it to `0..3` and it prints all four.
 ## Licence
 
 [Apache 2.0](LICENSE). Two bits of the crypto come from BearSSL, and its licence is in
-[the notice](stdlib/crypto/NOTICE). `editors/tree-sitter-ves/src/tree_sitter` comes from tree-sitter,
-which is under [MIT](editors/tree-sitter-ves/src/tree_sitter/LICENSE).
+[the notice](stdlib/crypto/NOTICE).

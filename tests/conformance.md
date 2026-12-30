@@ -4010,7 +4010,7 @@ The file src/main.ves holds this.
 limit: u16 = 1000
 ```
 
-It builds, and ves debug prints each doc beside its item for h Sensors::Analog.
+It builds.
 
 ## build.ves
 

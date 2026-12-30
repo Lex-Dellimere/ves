@@ -67,8 +67,6 @@
                    (call-lisp "tests/double_unit/run.lisp"))
    (describe-suite "commands" 5 "^[0-9]+ of [0-9]+ commands answer"
                    (call-lisp "tests/run_commands.lisp"))
-   (describe-suite "parts" 5 "^[0-9]+ of [0-9]+ tries of the parts hold"
-                   (call-lisp "tests/run_parts.lisp"))
    (describe-suite "examples" 5 "^[0-9]+ of [0-9]+ examples hold"
                    (call-lisp "tests/run_examples.lisp"))
    (list-library-checks)
@@ -133,7 +131,7 @@
    (describe-suite "start" 2 "^[0-9]+ of [0-9]+ checks of the start"
                    (call-lisp "tests/boards/simulator/start_tests.lisp"))
    (describe-suite "on_a_board" 10 "^[0-9]+ of [0-9]+ parts hold"
-                   (call-lisp "tests/live/on_a_board.lisp"))))
+                   (call-lisp "tests/running/on_a_board.lisp"))))
 
 (defun list-tool-suites ()
   (list
@@ -156,8 +154,8 @@
    (describe-suite "ends" 5 "^[0-9]+ of [0-9]+ runs" (call-lisp "tests/tools/ends.lisp"))
    (describe-suite "long_loops" 5 "^[0-9]+ of [0-9]+ reports"
                    (call-lisp "tests/tools/long_loops.lisp"))
-   (describe-suite "translate" 15 "^[0-9]+ of [0-9]+ parts hold"
-                   (call-lisp "tests/translate/run.lisp"))))
+   (describe-suite "run" 10 "^[0-9]+ of [0-9]+ parts hold"
+                   (call-lisp "tests/running/run.lisp"))))
 
 (defun list-format-suites ()
   (list (describe-suite "same_programs" 10 "programs are the same after ves fmt"
@@ -166,28 +164,6 @@
 (defun list-test-suites ()
   (list (describe-suite "ves_test" 10 "^[0-9]+ of [0-9]+ cases of ves test hold"
                         (call-lisp "tests/tools/test/run.lisp"))))
-
-(defun list-editor-suites ()
-  (list (describe-suite "editors" 20 "^every check passes"
-                        (call-lisp "editors/check.lisp" "build/editor_files"))))
-
-(defun list-service-suites ()
-  (list (describe-suite "service" 25 "^[0-9]+ of [0-9]+ parts hold"
-                        (call-lisp "tests/serve/run.lisp"))))
-
-(defun describe-live-suite (name minutes wanted script &key (tries 1))
-  (describe-suite name minutes wanted
-                  (call-lisp (format nil "tests/live/~A.lisp" script))
-                  :tries tries))
-
-(defun list-debugger-suites ()
-  (list
-   (describe-live-suite "live" 15 "^[0-9]+ of [0-9]+ parts hold" "run")
-   (describe-live-suite "debug" 15 "^[0-9]+ of [0-9]+ parts hold" "debug" :tries 2)
-   (describe-live-suite "trace" 10 "^[0-9]+ of [0-9]+ parts hold" "trace")
-   (describe-live-suite "trace_on_a_board" 5 "^[0-9]+ of [0-9]+ parts hold" "trace_on_a_board")
-   (describe-live-suite "kept_builds" 10 "projects build with kept values" "kept_builds")
-   (describe-live-suite "kept_programs" 10 "programs pass" "kept_programs")))
 
 (defun list-machine-code-suites ()
   (list
@@ -242,9 +218,6 @@
     ((string= group "tools") (list-tool-suites))
     ((string= group "fmt") (list-format-suites))
     ((string= group "test") (list-test-suites))
-    ((string= group "editors") (list-editor-suites))
-    ((string= group "lsp") (list-service-suites))
-    ((string= group "debugger") (list-debugger-suites))
     ((string= group "machine_code") (list-machine-code-suites))
     ((string= group "library") (list-library-suites))
     ((string= group "crypto")

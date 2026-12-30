@@ -1488,7 +1488,7 @@ module Sensors::Analog {
 ```
 
 ADC and adc1 come from the chip module. That file is src/sensors/analog.ves, and it holds
-Sensors::Analog. An editor that uses ves serve shows the doc of a name with its signature.
+Sensors::Analog.
 
 ## Checks and tests
 
@@ -1674,15 +1674,12 @@ ves show ir --function severity
 ves show ir --reaction Link
 ves explain V0302
 ves fmt
-ves value limits.ves
-ves serve
 ```
 
 ves new makes a project that builds at once. ves check checks types and proofs and makes no code,
 ves build makes the program, and ves run also starts it. ves put copies it to a Pico 2, and ves
 listen shows the log of the board. ves show ir prints the code of a function
-with the type and range of each value. ves value prints the values of a file as JSON: where
-limits.ves holds limit: u16 = 1000, it prints {"limit":1000}. ves serve answers editors.
+with the type and range of each value.
 
 ves report prints where the flash, the RAM, the stack and the cycles go, and which checks the
 running program still makes. This is part of the report for Blinky, in a project

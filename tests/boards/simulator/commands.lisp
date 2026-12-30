@@ -9,7 +9,6 @@
 (defparameter *commands*
   '(("run-board" . board-run:run-board)
     ("run-pico" . board-run:run-pico)
-    ("serve-debugger" . debug-server:serve-debugger)
     ("run-joined" . joined-boards:run-joined)
     ("run-cable" . cable-run:run-cable)
     ("run-network" . network-run:run-network)

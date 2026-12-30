@@ -2,14 +2,13 @@
 
 ;; A case starts with a line "=== NAME: WANT" and holds src/main.ves. "--- PATH" adds a file.
 ;; WANT is one of: builds, stops CODE LINE, warns CODE LINE, prints TEXT, logs TEXT,
-;; faults CODE LINE, reports TEXT, omits TEXT, says TEXT, values JSON.
+;; faults CODE LINE, reports TEXT, omits TEXT, says TEXT.
 ;; logs reads standard error, where Log writes on Linux. On a board TEXT is the log.
 ;; In the lines of says, reports and omits one space stands for many.
 ;; "at LEVEL" sets the proof level, else Errors, and "for TARGET" the target or board.
 ;; VES is the compiler, JOBS the cases at a time, and -v prints every case with its messages.
 
 (load (merge-pathnames "../lisp/load.lisp" *load-truename*))
-(ves-loader:load-system "ves-base-texts/json")
 
 (defpackage :run-reference
   (:use :cl :ves-base :ves-base/patterns :ves-tests))
@@ -67,11 +66,6 @@
     (dolist (name (sort twice #'string<))
       (print-line "two cases have the name ~A" name))))
 
-(defun check-values (kase folder)
-  (make-result :kase kase
-               :wrong (judge-values folder (subseq (kase-want kase) 7))
-               :printed ""))
-
 (defun check-build (kase folder)
   (let ((outcome (run-program (list *compiler* folder) :seconds *seconds*)))
     (if (outcome-timed-out outcome)
@@ -98,9 +92,7 @@
   (let ((folder (join-path work (replace-text (kase-place kase) ":" "_"))))
     (write-project kase folder)
 
-    (if (starts-with "values " (kase-want kase))
-        (check-values kase folder)
-        (check-build kase folder))))
+    (check-build kase folder)))
 
 (defun report-stopped (kase fault)
   (make-result :kase kase

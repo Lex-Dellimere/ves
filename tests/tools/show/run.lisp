@@ -2,7 +2,7 @@
 
 (load (merge-pathnames "../../../lisp/load.lisp" *load-truename*))
 (ves-loader:load-system "ves-base-texts")
-(ves-loader:load-parts "../../live/checks" "shown" "name_checks" "ir_checks" "row_checks"
+(ves-loader:load-parts "../../running/checks" "shown" "name_checks" "ir_checks" "row_checks"
                        "stack_checks" "layout_checks" "tree_checks")
 
 (defpackage :run-show-tests

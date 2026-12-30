@@ -2,7 +2,7 @@
 
 (load (merge-pathnames "../../../lisp/load.lisp" *load-truename*))
 (ves-loader:load-system "ves-base-texts/json")
-(ves-loader:load-parts "../../live/checks" "projects" "refusals")
+(ves-loader:load-parts "../../running/checks" "projects" "refusals")
 
 (defpackage :run-new-tests
   (:use :cl :ves-base :new-projects :refusals))

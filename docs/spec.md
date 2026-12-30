@@ -161,9 +161,24 @@ beside them.
 
 ### 5.1 Parts
 
-![The steps of the compiler, from build.ves to the program file](compiler.png)
+```mermaid
+flowchart TD
+    files["build.ves, source files, library, board and chip"] --> read
+    read["1 and 2. Find the project, read each file and make its tree (project, source)"]
+    read --> names["3. Learn the names, run generators and journals (check, journals)"]
+    names -->|"new code"| read
+    names --> functions["4. Check each function and write its operations (check, prove, ir)"]
+    functions --> whole["5. Check the whole program and write the schedule (check)"]
+    whole --> code["6. Improve each function, write its instructions and check its timing
+    (improve, machine, x86, thumb, small_thumb, arm64, riscv, constant_time)"]
+    code --> archives["7. Add the C functions in use (archives)"]
+    archives --> figures["8. Count stack, bytes, cycles and energy, and check the limits (figures)"]
+    figures --> image["9. Give everything an address and write the program (image)"]
+```
 
-`compiler.uxf` is the source of the picture, for UMLet.
+The words in brackets are folders of `ves/`. An error in steps 1 to 5, in step 7 or in step 8 stops the
+build. `ves check` and `ves show` end after step 5, and `ves show stack` after step 8. `ves fmt` only
+reads the files.
 
 The checker works in one pass: it settles the types of an expression, asks the prover and writes the
 IR at once. Generic functions are checked once for each set of types that calls them.
@@ -179,7 +194,7 @@ One idea per file. The folders of `ves/` are:
 - `ir/`: operations, the builder, the verifier.
 - `improve/`: inlining, folding, joining, loops, memory.
 - `machine/`: registers, liveness and secrets, shared by all processors.
-- `x86/`, `thumb/`, `riscv/`, `arm64/`: one folder for each processor family.
+- `x86/`, `thumb/`, `small_thumb/`, `riscv/`, `arm64/`: one folder for each processor family.
 - `assembly/`: the tables of instructions and `asm` blocks.
 - `constant_time/`: the check that finished code takes no time that depends on a secret.
 - `figures/`: stack, bytes, cycles, energy and the report.
@@ -192,8 +207,8 @@ One idea per file. The folders of `ves/` are:
 - `base/`: wide numbers, floats, text and maps.
 
 `tools/` holds the commands: `command/` for `ves check`, `build` and `report`, `format/`, `show/`,
-`explain/`, `new/`, `test/`, `debug/`, `trace/`, `live/` with `ves run`, and `lsp/` for an editor.
-Nothing in `ves/` needs `tools/`.
+`explain/`, `new/`, `test/`, and `live/` for `ves run`, `ves put` and `ves listen`. Nothing in `ves/`
+needs `tools/`.
 
 `core/`, `stdlib/`, `targets/`, `chips/` and `boards/` stand beside `ves/`, and the compiler finds them from
 the place of its own program file.
@@ -869,40 +884,18 @@ V1201.
 - `ELF` is the only format a project may name. The build writes a UF2 file beside it for a chip
   whose module names a family. The ESP32-C6 needs a format of its own.
 
-**Item 67, commands.** Reference 25. Every command prints plain text, and `ves report` and
-`ves value` also JSON. Two builds of one source give equal files: nothing in an image depends on
+**Item 67, commands.** Reference 25. Every command prints plain text, and `ves report`
+also JSON. Two builds of one source give equal files: nothing in an image depends on
 time, path or the order of a hash.
 
 **Item 68, ves show.** Reference 25 and section 8. The command has five forms: `ir` prints the IR of
 a function, `ast` its tree, `rows` the tests of each row, `stack` the deepest way down and `layout`
 where each field lies. The machine code is not printed.
 
-**Item 69, debugging.** Reference 25.1 and 25.2. `tools/debug` holds a program of this computer
-through ptrace, and `ves debug` and `ves live` share it. A build with `keeps_values` leaves out the
-optimizer, gives every name a fixed place in the frame and writes the section `.ves.debug` with the
-files, types, values, functions, names, lines and statements. A step sets a trap on the first
-address of each statement of the function, and on the return address. For a board in QEMU the same
-engine speaks the protocol of GDB over a socket, and for a Pico 2 with the server that the person
-names. That was tried with the simulated Pico 2 only. A watched value is read from the memory of the
-running program, and from an emulator in a short hold. A new value goes in between two reactions,
-and so does a new build: `tools/debug/data/carrying.ves` copies the values of the reactors from the old
-program to the new one. On the USB cable of a Pico 2 the program answers by itself:
-`targets/FollowingRP2/host_link.ves` runs in the interrupt of the port, reads and changes memory
-for the host and holds the program there. Its requests stand between the lines of the log, each
-behind the byte 2 with a sum at its end.
+**Item 72, errors.** Section 9.
 
-**Items 70 and 71, traces and replay.** Reference 25.5. `tools/trace` holds the program at each of
-its system calls through ptrace. A Ves program on Linux has no shared library and does not read the
-clock page of the kernel, so these calls are all that it learns from outside. `ves trace` writes
-their answers as text. `ves replay` skips the call and puts the answer of the trace in its place.
-The engine of `ves debug` runs on the same calls, so a replay stops at lines too. A program for a
-board has no trace, and `ves test` does not run reactors from one.
-
-**Items 72 and 73, errors and the editor.** Section 9. The LSP runs the same front end and checker
-on each change, and reads generated code from `build/gen`.
-
-**Item 74, the report.** Reference 25. The report is one record written by the build. `ves report`
-and the language service read it.
+**Item 74, the report.** Reference 25. The report is one record written by the build, and
+`ves report` reads it.
 
 **Item 75, names.** Reference 2.1. A name is lower case with full words, and a type name has no
 underscore between letters. V0112.
@@ -1111,8 +1104,7 @@ Reference 28 lists the parts the compiler does not have. The order is:
 
 1. **Limits.** Power with sleep, cycles and deadlines on processors other than the Cortex-M4, and
    deadlines in a program that writes its flash.
-2. **Tools.** `ves show` for machine code, `ves costs`, `ves debug` for a program on a
-   board, `ves trace` and `ves replay` for a board, `ves import` and `ves export`.
+2. **Tools.** `ves show` for machine code, `ves costs`, `ves import` and `ves export`.
 3. **Support.** Logs whose text stays out of flash, C libraries, signed images and the bootloader,
    reactors on more than one core.
 4. **Speed and trust.** Vector loops on RISC-V and on Arm64 without Linux, the core type checker and

@@ -108,37 +108,13 @@ reactor Main {
         old limit: u16
     }")
 
-(defparameter *files-with-a-version*
-  '("editors/vscode/package.json"
-    "editors/tree-sitter-ves/package.json"
-    "editors/tree-sitter-ves/tree-sitter.json"))
-
 (defparameter *tree* (join-path (directory-namestring *load-truename*) ".."))
-
-(defun read-version ()
-  "The number that the compiler prints, such as 0.5.1."
-  (string-right-trim "," (second (split-words (read-printed (run-ves (list "version")))))))
-
-(defun check-versions (work)
-  "The files for editors and the part of the compiler name the version that it prints."
-  (declare (ignore work))
-
-  (let ((part (read-text (join-path *tree* "core/part.txt"))))
-    (if (string= part (format nil "ves ~A~%" (read-version)))
-        (count-good *tally*)
-        (count-bad *tally* (format nil "core/part.txt holds ~A" part))))
-
-  (let ((wanted (format nil "\"version\": ~S" (read-version))))
-    (dolist (file *files-with-a-version*)
-      (if (contains wanted (read-text (join-path *tree* file)))
-          (count-good *tally*)
-          (count-bad *tally* (format nil "~A does not hold ~A" file wanted))))))
 
 (defun check-words (work)
   (let ((spaced (join-path work "a folder"))
         (version (format nil "ves 0.5.1, build ~(~8,'0X~)"
                          (compute-checksum (read-bytes *compiler*)))))
-    (dolist (row '(("check" 1) ("build" 1) ("report" 1) ("run" 1) ("debug" 1) ("translate" 2)))
+    (dolist (row '(("check" 1) ("build" 1) ("report" 1) ("run" 1)))
       (destructuring-bind (command code) row
         (expect (format nil "~A with no folder" command) code
                 (format nil "There is no file and no folder at ~A/none." work)
@@ -147,8 +123,6 @@ reactor Main {
             :folder "/")
     (expect "a board that is none in front of the folder" 1 "the library has no board Nope."
             (list "build" "--board" "Nope" spaced))
-    (expect "serve without an editor" 1 "the input ended before an editor said hello"
-            (list "serve") :input "plain text")
     (expect "a misspelt command" 1
             "there is no command bild, and no folder of that name. Did you mean build?"
             (list "bild"))
@@ -326,7 +300,7 @@ build: Project = Project {
           (*tally* (make-tally)))
       (make-projects work)
 
-      (dolist (check (list #'check-folders #'check-words #'check-versions #'check-lines #'check-new
+      (dolist (check (list #'check-folders #'check-words #'check-lines #'check-new
                            #'check-show #'check-counts #'check-inside #'check-read-only
                            #'check-small-room #'check-journals #'check-energy))
         (funcall check work))

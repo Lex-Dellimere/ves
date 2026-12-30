@@ -50,7 +50,7 @@
 (defun write-board-project (folder)
   "It has the memories of the Feather, and names no board that there is."
   (write-project folder
-                 (replace-once (read-text (project-path "tests/live/projects/board/build.ves"))
+                 (replace-once (read-text (project-path "tests/running/projects/board/build.ves"))
                                "FeatherF405"
                                "Elsewhere")
                  *blink*))

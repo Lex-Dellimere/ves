@@ -239,8 +239,7 @@
 (defun has-joined-code (function)
   "Says whether a function has figures and no code of its own."
   (and (not (read-field function "in_image"))
-       (eql-to-true (read-field function "bytes" "value"))
-       (eql-to-true (read-field function "cycles" "value"))))
+       (eql-to-true (read-field function "bytes" "value"))))
 
 (defun eql-to-true (value)
   "Zero, null and false stand for nothing."

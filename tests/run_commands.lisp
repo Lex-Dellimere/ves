@@ -65,7 +65,7 @@
     (expect "where the program is" 0 (format nil "Made ~A/build/program" spaced)
             (list "build" spaced))
     (expect "a limit that check leaves out" 0
-            "1 limit on time, stack or size is tested by ves build only"
+            "1 limit on stack or size is tested by ves build only"
             (list "check" (join-path work "a limit")))
     (expect "nothing to lay out" 1 "there is no .ves file at"
             (list "fmt" (join-path work "empty")))
@@ -169,7 +169,6 @@ reactor Main {
 
 (defun check-show (work)
   (let ((checks (join-path work "checks")))
-    (expect "a planned command" 1 "the command import is not built yet" (list "import" "x.svd"))
     (expect "show with an unknown name" 1 "no function is called nosuch"
             (list "show" (join-path work "a folder") "nosuch"))
 
@@ -250,50 +249,6 @@ reactor Main {
     (expect "a program without a journal" 0 "This program has no journal."
             (list "journals" (join-path work "a folder")))))
 
-(defparameter *energy-project* "flash: Region = Region { start = 0x0800_0000, size = 1MiB }
-
-sram: Region = Region { start = 0x2000_0000, size = 112KiB }
-
-build: Project = Project {
-    entry = \"src/main.ves\",
-    board = FeatherF405,
-    regions = [flash, sram],
-    proof = Errors,
-    energy = \"measured.energy\",
-}
-")
-
-(defparameter *energy-program* "reactor Main {
-    var count: u32 = 0
-
-    on every 10ms {
-        count = count +% 1
-        Log::info(\"{count}\")
-    }
-
-    on every 1ms {
-        count = count +% 1
-    }
-}
-")
-
-(defun check-energy (work)
-  "The page names each reaction, also one with no figure, and a file for another clock."
-  (let ((folder (join-path work "energy"))
-        (measured (read-text (join-path *tree* "boards/stm32f405.energy"))))
-    (make-project folder *energy-program*)
-    (write-text (join-path folder "build.ves") *energy-project*)
-    (write-text (join-path folder "measured.energy") measured)
-    (expect "the energy of a reaction" 0 "uJ  Main on every 1ms" (list "report" folder))
-    (expect "a reaction without a figure" 0
-            "unknown  Main on every 10ms, since its cycles are unknown"
-            (list "report" folder))
-    (write-text (join-path folder "measured.energy")
-                (replace-text measured "16_000_000" "84_000_000"))
-    (expect "a file for another clock" 0
-            "the energy file measures at 84000 kHz, and the project runs at 16000 kHz"
-            (list "report" folder))))
-
 (defun main ()
   (with-work-folder (work)
     (let ((*compiler* (find-compiler))
@@ -302,7 +257,7 @@ build: Project = Project {
 
       (dolist (check (list #'check-folders #'check-words #'check-lines #'check-new
                            #'check-show #'check-counts #'check-inside #'check-read-only
-                           #'check-small-room #'check-journals #'check-energy))
+                           #'check-small-room #'check-journals))
         (funcall check work))
 
       (report-tally *tally* "commands answer as they should"))))

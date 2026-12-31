@@ -3,7 +3,7 @@
 (in-package :ves-tests)
 
 (defparameter *head*
-  "^=== (\\w+): (.*?)(?: at (Flow|Errors|Contracts|Timing))?(?: for (\\w+))?$")
+  "^=== (\\w+): (.*?)(?: at (Flow|Errors|Contracts))?(?: for ([A-Z]\\w*(?: [A-Z]\\w*)*))?$")
 
 (defparameter *linux*
   "build: Project = Project {
@@ -73,6 +73,18 @@ build: Project = Project {
 
              source)))))
 
+(defun split-targets (kase)
+  "One case for each target or board that the head line names."
+  (let ((targets (split-words (kase-target kase))))
+    (if (null (rest targets))
+        (list kase)
+        (loop for target in targets
+              for copy = (copy-kase kase)
+              do (setf (kase-target copy) target)
+                 (setf (kase-name copy) (format nil "~A_~A" (kase-name kase) target))
+                 (setf (kase-place copy) (format nil "~A_~A" (kase-place kase) target))
+              collect copy))))
+
 (defun read-cases (path file-name)
   (let ((cases nil)
         (into nil))
@@ -88,7 +100,7 @@ build: Project = Project {
                    (into
                     (push line (source-lines into)))))
 
-    (nreverse cases)))
+    (mapcan #'split-targets (nreverse cases))))
 
 (defun join-source (source)
   "The text of the file, with just one line end at its end."
@@ -101,19 +113,12 @@ build: Project = Project {
       (and (find-emulator target) t)))
 
 (defun make-board-build (target level root)
-  "The build.ves of the first listing of tests/conformance.md, for this target or board."
-  (let* ((document (read-text (join-path root "tests/conformance.md")))
-         (listing (second (split-text document "```")))
-         (text (format nil "~A~%" (string-trim '(#\Newline) listing))))
-    (setf text (if (starts-with "Cortex" target)
-                   (replace-matches " *silicon = .*\\n"
-                                    (replace-matches "board = \\w+"
-                                                     text
-                                                     (format nil "target = ~A" target))
-                                    "")
-                   (replace-matches "board = \\w+" text (format nil "board = ~A" target))))
-
-    (replace-text text "proof = Timing" (format nil "proof = ~A" level))))
+  "The standard build.ves of the tests, for this target or board."
+  (let ((text (read-text (join-path root "tests/lisp/board_build.ves")))
+        (field (if (starts-with "Cortex" target) "target" "board")))
+    (replace-text (replace-matches "board = \\w+" text (format nil "~A = ~A" field target))
+                  "proof = Contracts"
+                  (format nil "proof = ~A" level))))
 
 (defun make-case-build (target level root)
   "The build.ves of a case that brings none."

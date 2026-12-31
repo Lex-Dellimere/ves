@@ -104,7 +104,7 @@ rounding, in these units:
 `plus_one` has the bound of `natural` from 2^-7 up, and 1 unit more for x above 2^55. Below 2^-7 its relative error is
 under 2^-57. Sollya proves the polynomials of the first three functions, and the cuts are added up one by one. Some inputs need 58 bits, so the run over every input decides. Beside 1 the result is small and its last place
 is finer than these units suggest: the first full run found 3 wrong inputs there, 0x3F800006, 0x3F800014 and
-0x3F80001C. `hard/edges.txt` holds the 8,192 inputs around 1 since then.
+0x3F80001C. `hard/edges.txt` holds the inputs around them.
 
 ## Sine, cosine and tangent for f32
 

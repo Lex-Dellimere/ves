@@ -157,7 +157,6 @@
                ("ldrsw x3, .+8" "Encoder::load_beside(access(2, true, true)) | 0x43")
                ("ret" "Encoder::go_back")
                ("br x16" "Encoder::registers(Encoder::jump_to_register, 0, 16, 0)")
-               ("blr x16" "Encoder::registers(Encoder::call_register, 0, 16, 0)")
                ("svc #0" "Encoder::system_call")
                ("brk #0" "Encoder::stop")
                ("nop" "Encoder::nothing")

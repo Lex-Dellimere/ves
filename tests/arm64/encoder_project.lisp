@@ -87,16 +87,17 @@ reactor Main {
 
     (format stream "}~%")))
 
-(defun run-encoders (source scratch cases)
+(defparameter *encoder-files*
+  '("encoding/encoder.ves" "selection/immediates.ves" "lanes/lane_access.ves"
+    "lanes/lane_codes.ves" "lanes/lane_patterns.ves"))
+
+(defun run-encoders (scratch cases)
   "The words that the program prints, as texts."
-  (when (is-folder scratch)
-    (delete-folder scratch))
+  (dolist (folder '("encoding" "selection" "lanes"))
+    (make-folder (join-path scratch "src/arm64" folder)))
 
-  (make-folder (join-path scratch "src/arm64"))
-
-  (dolist (name '("encoder.ves" "immediates.ves" "lane_access.ves" "lane_codes.ves"
-                  "lane_patterns.ves"))
-    (copy-file (join-path source name) (join-path scratch "src/arm64" name)))
+  (dolist (name *encoder-files*)
+    (copy-file (project-path "ves/arm64" name) (join-path scratch "src/arm64" name)))
 
   (let ((parts (split-into-parts cases))
         (program (join-path scratch "build/program")))

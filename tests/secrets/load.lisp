@@ -3,9 +3,7 @@
 (load (merge-pathnames "../../lisp/load.lisp" *load-truename*))
 (require :sb-bsd-sockets)
 (ves-loader:load-system "ves-base-texts/patterns")
-(ves-loader:load-parts "../programs/random/shared/more_random"
-                       "../programs/random/shared/word_model"
-                       "../programs/random/shared/routines"
+(ves-loader:load-parts "parts/more_random" "parts/word_model" "parts/routines"
                        "parts/remote_core" "parts/user_core" "parts/rests" "parts/traces"
                        "parts/boards"
                        "parts/secret_projects" "parts/linux_programs" "parts/changed_compilers"

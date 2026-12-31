@@ -2,18 +2,17 @@
 
 This document says how the Ves compiler builds and enforces the language that
 [reference.md](reference.md) defines. The reference holds wherever two documents disagree.
-[learn-ves.md](learn-ves.md) shows each feature in use, and
-[conformance.md](../tests/conformance.md) holds the tests a finished compiler passes. Item numbers
-from 1 to 77 are explained in section 6 and principles P1 to P10 in section 3, and "reference 5.1"
-means section 5.1 of the reference.
+[learn-ves.md](learn-ves.md) shows each feature in use. The numbered items are explained in section
+6 and principles P1 to P10 in section 3, and "reference 5.1" means section 5.1 of the reference.
 
 Sections 1 to 5 say what the compiler is for and how it is put together. Section 6 goes through the
-items one by one. Sections 7 to 12 cover the prover, the IR, errors, the evaluator, the trusted core
-and what is left. Section 13 holds notes on the grammar, and section 14 the smaller choices.
+items one by one. Sections 7 to 12 cover the prover, the IR, errors, the evaluator, the checks of
+the compiler's own output and the targets. Section 13 holds notes on the grammar, and section 14 the
+smaller choices.
 
 ## 1. Decisions behind the compiler
 
-Seven decisions shape what the compiler builds. The full reasons are in the section named.
+Six decisions shape what the compiler builds. The full reasons are in the section named.
 
 1. **The language of the compiler's own source.** The new language could not express its own
    compiler. Five additions settle that: `depth N` for recursion through a tree, functions on
@@ -28,14 +27,10 @@ Seven decisions shape what the compiler builds. The full reasons are in the sect
    `migrate` block (item 46).
 4. **DMA from memory to a device.** `DMA::start` fills a buffer from a source. A second function
    sends one: `DMA::send(channel, buffer, target, count)` (item 44).
-5. **An interrupt with no `gap` at the Timing level.** With no least time between interrupts, one
-   line can keep the processor busy for ever, so no deadline figure below it has a bound. The build
-   enforces `gap` by keeping the line off until the gap has passed. Timing does not ask for one yet,
-   so a deadline below a line with no `gap` has to count as unknown (item 56).
-6. **The width of a register access, and flags cleared by another field.** Every device access is 32
+5. **The width of a register access, and flags cleared by another field.** Every device access is 32
    bits wide. On the STM32F405 a read of the USART's data register clears the received flag, which
    the data field says with `consume` and `after` (item 33).
-7. **Arrays of any length in the library.** An array type takes only a whole number as its length,
+6. **Arrays of any length in the library.** An array type takes only a whole number as its length,
    so `map`, `sum` and `Pool<T, n>` can't be declared in Ves. A small letter name in the length's
    place, declared nowhere, makes the function generic over the length, as `T` does for a type (item
    18).
@@ -44,9 +39,9 @@ Each sits behind one function or one table, so a different answer is a small cha
 
 ## 2. The claim
 
-`ves report` gives for each function its bytes of code, its worst case stack and its worst case
-cycles, and for the program the stack of the schedule and the interrupts, the energy and the checks
-left to run time. The build stops when a limit is broken, with the code of that limit.
+`ves report` gives for each function its bytes of code and its worst case stack, and for the program
+the stack of the schedule and the interrupts and the checks left to run time. The build stops when a
+limit is broken, with the code of that limit.
 
 Each stack figure carries a label:
 
@@ -73,8 +68,7 @@ through. Section 11 says what tests them.
   developer.
 - **P5, every `$` entry works.** Each entry has one function in the compiler that carries it out or
   checks it and answers whether it had an effect. The answer no gives V0422.
-- **P6, limits add up.** Stack, cycles, bytes and energy are sums over the closed call graph. Loops
-  multiply by a bound that comes from a type, a range or a `within` count.
+- **P6, limits add up.** Stack and bytes are sums over the closed call graph.
 - **P7, labels.** Section 2.
 - **P8, words.** The lexer's keyword list is one table, and a test holds it to reference 2.2. `asm`,
   `dma`, `var`, `ref`, `ret` and `extern` are the shorthand that the reference reserves.
@@ -121,7 +115,7 @@ this:
 - Move a value into another type: nothing when it fits, or `as`, `wrap`, `clamp`, `bits`.
 - Mark data from outside: `untrusted`. Accept it: `Layout::view`, or `validate` for a single value.
 - Mark a key: `secret`. Let a result out: `declassify`.
-- Describe bits in a register, a packet, a descriptor or a page table: `layout`.
+- Describe bits in a register, a packet or a descriptor: `layout`.
 - Name an address: `addr`, made by `ref`. Reach raw memory: a function of `Memory` with a `Region`.
 - Run an instruction: a function of the target's instruction module. Write several by hand: `asm` in
   a `naked` function. Keep a register free: `reserve`.
@@ -172,7 +166,7 @@ flowchart TD
     whole --> code["6. Improve each function, write its instructions and check its timing
     (improve, machine, x86, thumb, small_thumb, arm64, riscv, constant_time)"]
     code --> archives["7. Add the C functions in use (archives)"]
-    archives --> figures["8. Count stack, bytes, cycles and energy, and check the limits (figures)"]
+    archives --> figures["8. Count stack and bytes, and check the limits (figures)"]
     figures --> image["9. Give everything an address and write the program (image)"]
 ```
 
@@ -197,7 +191,7 @@ One idea per file. The folders of `ves/` are:
 - `x86/`, `thumb/`, `small_thumb/`, `riscv/`, `arm64/`: one folder for each processor family.
 - `assembly/`: the tables of instructions and `asm` blocks.
 - `constant_time/`: the check that finished code takes no time that depends on a secret.
-- `figures/`: stack, bytes, cycles, energy and the report.
+- `figures/`: stack, bytes and the report.
 - `image/`: layout of regions, ELF, UF2, vector table, startup rows.
 - `journals/`: the plan of the flash and the source of each journal's functions.
 - `archives/`: functions from C archives.
@@ -238,7 +232,7 @@ A compiler asks the language for five things that firmware seldom needs. Each is
 ## 6. The items
 
 Each item says how the compiler builds the rule, what the reference leaves open, and the codes that
-stop the build. A code marked proposed is not in reference 26, and section 9.2 lists it.
+stop the build. A code marked proposed is not in reference 25, and section 9.2 lists it.
 
 ### 6.1 Declarations
 
@@ -345,26 +339,19 @@ V0416, V0501, V1505.
   at the Errors level with V0417. V0412 covers only values the build sees.
 
 **Item 7, claims.** Reference 8. Each entry name has one record: where it may stand, its arguments,
-the function that carries it out, and the function that says whether it had an effect. V0420 to
-V0428.
+the function that carries it out, and the function that says whether it had an effect. V0421 to
+V0425.
 
 - "Deleting an entry never changes what the program computes" is false for `release`, `overrun`,
   `priority`, `pins`, `output`, `zeroed` and `region noinit`. What holds is narrower: deleting an
   entry never changes the result of a call with the same arguments.
-- A reaction takes the same limits as a function: cycles, stack, bytes and energy.
-- An entry that nothing carries out stops the build, so `unroll`, `tile`, `kernel` and `phase`
-  always do, and `vectorized` does on RISC-V and on Arm64 without Linux.
-- `overrun fault` in T2908 stands on a timer reaction whose deadline is shorter than its period, so
-  the overrun can't happen. It counts as having an effect, since it says what the reader may rely
-  on. So does `little` on a chip that is little endian.
+- A reaction takes the same limits as a function: stack and bytes.
+- An entry that nothing carries out stops the build, so `vectorized` does on RISC-V and on Arm64
+  without Linux. `little` counts as having an effect on a chip that is little endian, since it says
+  what the reader may rely on.
 - A reaction with no `priority` is less urgent than every reaction that has one. An interrupt
   reaction with no `overrun` keeps one trigger that arrives while it runs, as the interrupt
   controller does. A timer with none runs once for each period it missed.
-
-**Item 8, ves costs.** It is not built. The command is to build, read the figures of the report and
-write them into the `$` block of each function. Functions can be named to limit it to those.
-`--accept` replaces figures that grew. It writes through the formatter, so the change is one line
-for each figure.
 
 **Item 9, ghost values.** Reference 17. A ghost value exists for the checker and the prover. An
 expression that a ghost value reaches may only go into another ghost value, a rule or a check, and
@@ -411,8 +398,7 @@ names or `_` takes what the others leave, so it is left out of both questions. V
 - A guard changes nothing outside itself, does not send, wait or leave, and calls no function that
   does. The checker finds this in the operations of each function, through every call. V0305.
 
-**Item 14, lowering rows.** Rows become a chain of compares. The plan is to choose between that, a
-jump table and a table of results in flash by bytes and worst case cycles.
+**Item 14, lowering rows.** Rows become a chain of compares.
 
 **Item 15, patterns.** Reference 10. One function binds a pattern for rows, assignments, `for` and
 anonymous functions. A name bound inside a row carries the facts of the row. `..rest` of an array
@@ -565,8 +551,7 @@ it. V0902, V0903.
 
 **Item 34, placement.** Reference 13.4. A placement is a capability with an address, tested against
 the target's device map. A name moves a capability out of the chip module once, so `usart3` can't be
-owned after `Board::console` names it. No chip module holds errata by silicon revision yet, so
-`silicon` stops the build. V0906, V0909.
+owned after `Board::console` names it. V0906, V0909.
 
 **Item 35, addresses.** Reference 13.5. `addr` is a type with no arithmetic. A `Memory` function
 asks that the address and size lie inside its region. Where the build knows both it answers.
@@ -574,30 +559,19 @@ Otherwise the test stays in the program, at every proof level. V0906.
 
 - A function that wants the test at its caller writes `? Memory::holds(storage, body, size, align)`.
 - `Memory::read_bytes(region, address, size)` gives an array, so `size` must be known at build time.
-- The guide's `MMU::map(tables, 0xFFFF_8000_0000_0000, ...)` passes an address outside every region.
-  V0906 does not apply to a parameter of `MMU::map` that names a virtual address.
 
-**Item 36, chips and boards.** Reference 13.6. A chip module is written by hand. `ves import`, which
-is not built, is to read the SVD file and a naming table and write one. The build keeps a list of
-the devices a program reaches, and startup turns on their clocks, sets their pins and enables their
-lines. The report lists each write. `ves export`, which is not built, is to walk a layout's fields
-and write one decoder file for each host language, from the same record `Layout::view` uses.
+**Item 36, chips and boards.** Reference 13.6. A chip module is written by hand. The build keeps a
+list of the devices a program reaches, and startup turns on their clocks, sets their pins and
+enables their lines. The report lists each write.
 
-- SVD files leave out which DMA stream and channel serves which device. `dma1_stream1` with
-  `ref usart3.data` is right and `dma1_stream2` is not. The naming table must carry the map, and a
-  wrong pair stops the build with V1004.
-- Two reactors on the same bus both need `apb1_clock`, and V1503 lets only one own it. A clock is
-  read by `Clock::hertz` and never written, so the spec proposes that `owns` of a clock is shared.
-  That is not built.
-- Nothing names the `Core`, `IOPorts` or `DRAMController` value a reactor would own. The spec uses
-  `main_core`, `io_ports` and `dram_controller` from the target. Tests and examples have parameters
-  called `core`, so the target can't use that name.
+- The chip module names which DMA stream and channel serves which device. `dma1_stream1` with
+  `ref usart3.data` is right and `dma1_stream2` is not, and a wrong pair stops the build with V1004.
+- Two reactors on the same bus both need `apb1_clock`, and V1503 lets only one own it.
 - The build clears the pending bit of a pin's interrupt before the reaction runs, and after turning
   on a device's clock it reads the clock register back before it touches the device. ST's errata
   sheet for the chip asks for that delay.
 - A core target such as `CortexM4` has no clock rate, so its `Project` gives one, as
   `clock = 16_000_000`.
-- `ves import` must give the same file for the STM32F405 as the one written by hand.
 
 **Item 37, instructions.** Reference 19. Each instruction module is a table: name, parameters,
 result with its range, encoding, effect, capability, flags for privilege and data independent time,
@@ -620,7 +594,7 @@ in the target library: argument registers, result registers and the registers a 
 
 **Item 39, pools and the allocator.** Reference 14.1. A pool is an array and a bit for each item.
 The allocator keeps a list of free blocks inside its region, takes the first that fits and joins
-neighbours. Its worst case cycles come from the most blocks it can hold.
+neighbours.
 
 - `frames: Pool<Frame, 8> = Pool()` outside a reactor is a fixed value, so nothing can take from it.
   A pool belongs in a `var`.
@@ -644,10 +618,6 @@ which gives it a place. Inside `on start` it takes memory from an owned region a
 of a `Stack` parameter is not known, so the function that `CPU::on_stack` runs must fit on the
 smallest stack the program carves. V0424.
 
-**Item 43, virtual memory.** Reference 14.4. `MMU::map` checks the entry layout against the target
-and gives a region whose addresses are virtual. No target named in the reference has an MMU that a
-bare program can use, so this waits for a bare x86-64 or Cortex-A target.
-
 **Item 44, DMA.** Reference 15. A token holds the channel, the buffer and the count. Starting one
 needs the buffer by `take`. V1001 to V1003.
 
@@ -661,8 +631,7 @@ needs the buffer by `take`. V1001 to V1003.
   `var` deeply immutable. The guide's block, T2704 and T3903 build as written, since only a token
   can reach the bytes. The spec asks whether they should say `var`.
 
-**Item 45, regions.** Reference 24. A region is a start, a size and what the build placed in it. No
-target has DRAM, so `phase` stops every build with V0422.
+**Item 45, regions.** Reference 23. A region is a start, a size and what the build placed in it.
 
 - A reactor that owns `sram` or `flash` could write over the program. The capability covers the part
   of the region the build left free. The linker writes a table of the start and end of everything it
@@ -690,8 +659,6 @@ seals the copies. Until that seal is whole the old sector decides. V0429, V1801 
 - A sector with generation 0x00FF_FFFF is erased no more, so `prepare` gives `Worn` and a commit
   `Full` from then on. The lifetime counts no more erases than that.
 - `longest_erase` in the module `Flash` of a chip is compared with the period of the watchdog.
-- The brownout margin is the energy left when the supply falls to the level that stops the chip. The
-  build does not compare it with the energy of a write yet.
 - The fields of an older version stand inside the block:
 
 ```
@@ -733,8 +700,6 @@ reactions of that level, as RTIC does.
 - Reactions of one reactor never overlap. While one runs, the level is raised to the most urgent
   level among them. Shared atomic values use the same ceiling rule where the processor has no atomic
   instruction.
-- Response times are the sums of the reaction, everything more urgent that can arrive during it, and
-  the longest stretch at a raised level. V0427.
 
 **Item 50, commit and restart.** Reference 12 and 17. A reaction works on a copy of the variables it
 writes and copies them back at its end, then sends. A fault drops the copy and does this in order:
@@ -763,63 +728,44 @@ as T1901 expects.
 - A number made from two atomic values that one more urgent run changes together warns with V1516.
 - `atomic` takes the types the processor can read and write in one instruction.
 
-**Item 52, watchdog, cores and foreign rtos.** Reference 17 and 24. The build feeds the watchdog
-from a reaction of its own that reads one flag for each required reactor. A port between cores is a
-ring with one writer and one reader, whose two counters are atomic. With nothing ready the processor
-sleeps in the deepest mode that keeps every owned device running, from a table in the chip module.
+**Item 52, watchdog.** Reference 17 and 23. The build feeds the watchdog from a reaction of its own
+that reads one flag for each required reactor.
 
 - A reactor with no periodic reaction, such as `Link` in the guide, may never run in a quiet period,
   and the watchdog would reset the board. The build stops when a required reactor has no `on every`
   (V1606).
-- The grammar of `foreign rtos` is open.
 
 ### 6.12 Speed
 
-**Item 53, loops and kernels.** Reference 8 and 20. The vectorizer works on the IR of a `for` with a
-known step and no fault inside, and gives the operation that stopped it in V0421. A kernel's build
-has three parts: code for the GPU, the copies in and out, and the start and wait on the device.
-V1401.
+**Item 53, loops.** Reference 8. The vectorizer works on the IR of a `for` with a known step and no
+fault inside, and gives the operation that stopped it in V0421.
 
 - x86-64 has vector loops of 128, 256 or 512 bits, as `lanes` in `build.ves` says, and Arm64 under
   Linux has loops of 128 bits. Cortex-M4, M7 and M33 have loops of 32 bits, with the DSP instructions
-  that work on 4 bytes or 2 halves of a register. T1506 builds there: its sum of 64 `u16` values
-  takes 385 cycles, and 722 without them.
-- `usable_bytes` in the guide has `vectorized` over `u64` values and `cycles 400` for 128 entries,
-  which leaves about three cycles for each entry. The Cortex-M4 can do neither.
+  that work on 4 bytes or 2 halves of a register.
 
-**Item 54, lowering rules.** Each backend chooses its instructions in Ves code. The plan is to write
-each choice as a pair of IR patterns with a condition that an offline tool proves.
+**Item 54, lowering rules.** Each backend chooses its instructions in Ves code.
 
 **Item 55, the backend.** There are five: x86-64, Thumb for the Cortex-M4, M7 and M33, small Thumb
 for the Cortex-M0 and M0+, RISC-V with 32 and 64 bits, and Arm64. Each reads the same IR and shares
-the allocation of registers. Size or speed for one function has no
-entry in reference 8.
+the allocation of registers.
 
 ### 6.13 Limits, proofs and tests
 
-**Item 56, limits.** Reference 21.4. The STM32F405 has a table with the worst case cycles of each
-instruction and the wait states of its flash. The chip module names its core in `cortex`, and a core
-with no table, such as the Cortex-M33 of the RP2350, stops a limit on cycles with V0420. So does
-`target = CortexM4` with no `costs`, since nothing names the chip. Energy is cycles times the power
-of the state the core is in, plus a figure for each device access, from the board's energy file.
-V0420, V0424 to V0428.
+**Item 56, limits.** Reference 20.4. The build works out stack and bytes on every target. V0424,
+V0425.
 
 - `gap` is enforced. After an interrupt reaction starts, its line stays off until the gap has
-  passed, so the bound does not rest on the outside world. Timing does not ask for a `gap`.
-- A deadline counts from the trigger of a reaction to its end. The bound adds the reaction, every
-  reaction and interrupt that can run in that time, the interrupt of the clock, the longest stretch
-  in which interrupts are held and the start of the program. A line as urgent as the reaction or
-  more urgent has no bound without a `gap`, and neither has a program that writes its flash. V0427.
+  passed.
 
-**Item 57, checks.** Reference 21.3. A `check for every` over 1,048,576 combinations or fewer tries
+**Item 57, checks.** Reference 20.3. A `check for every` over 1,048,576 combinations or fewer tries
 them all. A larger one takes 100,000: the ends of each range in every mix of the names first, then
 samples from one fixed seed. The numbers sit in one file. V1703.
 
-**Item 58, proof levels.** Reference 21.4. A question that stays open stops the build with its own
-code when the level needs it answered. V1604 is for a level the target can't reach, as Timing on
-LinuxX86_64.
+**Item 58, proof levels.** Reference 20.4. A question that stays open stops the build with its own
+code when the level needs it answered.
 
-**Item 59, build time evaluation.** Reference 21.1. The evaluator runs the IR with the target's
+**Item 59, build time evaluation.** Reference 20.1. The evaluator runs the IR with the target's
 widths. Each value outside a function has a fuel limit of 200,000,000 operations. V0211, V1702,
 V1704, V1705.
 
@@ -828,73 +774,58 @@ V1704, V1705.
   a system call, an access of raw memory, a device or an atomic value, or an instruction with no
   `meaning`. A trace call, such as `Log::info`, does nothing at build time.
 
-**Item 60, generators.** Reference 21.2. Types and functions that no generator declares are settled
+**Item 60, generators.** Reference 20.2. Types and functions that no generator declares are settled
 first. Then each generator call runs in the evaluator, its expansion is written to `build/gen` as
 Ves text and read again by the parser, so the file on disk is what was built. The names it declares
 are arguments of the call, so other code can use them before the expansion exists. V1701.
 
-**Item 61, signed bounds.** Not built. The image writer is to put the bounds in the protected TLV
-area of an MCUboot image or in a SUIT parameter, inside the signed part. The Ves bootloader is to
-compare them with the limits of its own `build.ves` and refuse a larger image.
-`Image { signed = true }` names no key. The spec proposes a field `key` that holds the path of the
-public key, with the private key given to `ves build` from outside the project.
-
 ### 6.14 Firmware support and C
 
-**Item 62, logs.** Reference 25. A `Log` call writes its text and its values in decimal, on Linux to
+**Item 62, logs.** Reference 24. A `Log` call writes its text and its values in decimal, on Linux to
 standard error and on a chip through the module `LogPort`, which semihosting, a UART or USB can
-carry. The planned form gives each call a number, keeps the text in a section of the ELF file that
-the image leaves out, and sends the number and the raw bytes.
+carry.
 
 **Item 63, crash records.** Reference 12. A record has a fixed layout in the last 64 bytes of
 `noinit` with a CRC. It holds no general register, since one could hold part of a key.
 `Crashlog::send` takes a port that is in the state On.
 
-**Item 64, bootloaders.** Reference 24. Startup is made from `build.ves`: vector table, clocks,
+**Item 64, bootloaders.** Reference 23. Startup is made from `build.ves`: vector table, clocks,
 pins, first values, zeroed memory, `on start`. `Boot::entry` and `Boot::jump` start another image,
-and `Crypto::BootManifest` checks a signed description of one. The slots for two images and the
-choice between them are not built.
+and `Crypto::BootManifest` checks a signed description of one.
 
-**Item 65, C.** Reference 22. `ves/archives` reads the archives, on x86-64 and Thumb, and each
+**Item 65, C.** Reference 21. `ves/archives` reads the archives, on x86-64 and Thumb, and each
 section that a called function reaches becomes a value of the image. The numbers in an archive are
 untrusted: each one is checked before it is used, and a wrong one stops the build with V0807. A
 record passed to C is laid out by the target's C rules, with the padding written out by `ves show
-layout`. The build is to open an MPU region for the C code, its stack and the buffers lent to that
-call, and close it after. No parameter of a C function may be a capability. V0802, V0805, V0807,
+layout`. No parameter of a C function may be a capability. V0802, V0805, V0807,
 V1201.
 
-- A C import gives a stack figure and no cycles. At the Timing level a reaction that reaches a C
-  function has no bound, so the spec proposes `cycles N` beside `stack N`.
-- The field is `unprotected = [vendor_crc]`.
+- A C import gives a stack figure. The field for C code that runs with no guard is
+  `unprotected = [vendor_crc]`.
 
 ### 6.15 The project file and the commands
 
-**Item 66, build.ves.** Reference 24. V0210, V1601 to V1605.
+**Item 66, build.ves.** Reference 23. V0210, V1601 to V1605.
 
 - `Project` has fields that may be left out, and reference 5.2 stops a record with a field missing.
-  Its `regions` and `reactors` hold lists of any length, which no field type allows. So `Project`,
-  `Image`, `Watchdog` and `CoreAssignment` are built in, with their own table of required fields for
-  each kind of target.
-- A field that nothing carries out stops the build with V1605: `silicon`, a format other than `ELF`,
-  `signed = true` and a core other than 0.
-- An MCUboot image begins with its header, where the chip reads its vector table after a reset. Such
-  an image runs only behind a bootloader, and nothing says where the bootloader lies.
+  Its `regions` hold a list of any length, which no field type allows. So `Project`, `Image` and
+  `Watchdog` are built in, with their own table of required fields for each kind of target.
 - `public` on an item of the entry file has nothing to leave. It counts as having an effect, since
   three blocks of the guide write it.
 - `ELF` is the only format a project may name. The build writes a UF2 file beside it for a chip
-  whose module names a family. The ESP32-C6 needs a format of its own.
+  whose module names a family.
 
-**Item 67, commands.** Reference 25. Every command prints plain text, and `ves report`
+**Item 67, commands.** Reference 24. Every command prints plain text, and `ves report`
 also JSON. Two builds of one source give equal files: nothing in an image depends on
 time, path or the order of a hash.
 
-**Item 68, ves show.** Reference 25 and section 8. The command has five forms: `ir` prints the IR of
+**Item 68, ves show.** Reference 24 and section 8. The command has five forms: `ir` prints the IR of
 a function, `ast` its tree, `rows` the tests of each row, `stack` the deepest way down and `layout`
 where each field lies. The machine code is not printed.
 
 **Item 72, errors.** Section 9.
 
-**Item 74, the report.** Reference 25. The report is one record written by the build, and
+**Item 74, the report.** Reference 24. The report is one record written by the build, and
 `ves report` reads it.
 
 **Item 75, names.** Reference 2.1. A name is lower case with full words, and a type name has no
@@ -902,7 +833,7 @@ underscore between letters. V0112.
 
 **Item 76, what the compiler trusts.** Section 11.
 
-**Item 77, documentation.** Reference 23. The parser hangs a doc on the item below it and tests the
+**Item 77, documentation.** Reference 22. The parser hangs a doc on the item below it and tests the
 kind. V1301.
 
 - The tag and the opening quotes stand on one line, as in `@type """`.
@@ -974,7 +905,7 @@ printed.
 
 ## 9. Errors
 
-A message has the parts of reference 25: code, place, the line, a caret, one line for each value it
+A message has the parts of reference 24: code, place, the line, a caret, one line for each value it
 names with its range, the origin of the range and that line, then help lines with code below them. A range record inside
 the compiler carries its origin: a type, a rule, an operator with its operands, a row or a literal.
 So the message is printed from the record, and no message is written by hand twice. `ves explain`
@@ -1032,93 +963,27 @@ help: a type gives the range a name
 
 ### 9.2 The list of codes
 
-Reference 26 lists every code the compiler prints. V9001, V9002 and V9003 mark a fault
+Reference 25 lists every code the compiler prints. V9001, V9002 and V9003 mark a fault
 in the compiler itself.
 
 ## 10. The evaluator
 
 The evaluator reads the IR and runs it inside the compiler, with the widths of the target. It works
-out the values built at build time, `check` lines, generators and the plan of the wiring. The random
-programs of `tests/programs/random` compare a model of each program with the machine code of each
-target.
+out the values built at build time, `check` lines, generators and the plan of the wiring.
 
-## 11. The trusted core
+## 11. Checks of the compiler's own output
 
 These checks read the compiler's own output on each build: `IR::Verify` the IR and the registers,
 the second pass over the stack figures, and the time check the finished code of each function that
 holds a secret. Random programs test the rest, among them a hunt for claims that the prover accepts
 and that do not hold.
 
-The five parts below are the plan for a trusted core, and none of them is built. A wrong answer from
-one of them could make a false claim look proven. They are to be small, and not to use the parts
-they check.
+## 12. Targets
 
-1. **The core type checker.** It reads the core program: generics copied out, patterns turned into
-   plain tests, every mode, type and state written down. It works out the facts at each place
-   itself, so the prover can't hand it a fact that an assignment had ended. To prove: a program it
-   accepts has no operation without a result, uses each linear value once on each path, and reads no
-   value before it is written.
-2. **The certificate checker**, with the evaluator it runs for checks that try every value. It takes
-   the facts from the core type checker and the tree of numbers from the prover. For stack, cycles
-   and deadlines it takes the machine code's own frame sizes, calls and loops, and adds the figures
-   again. To prove: a claim it accepts holds for every value the facts allow.
-3. **The instruction meanings.** For each target, what each instruction does to registers and
-   memory, which take a time that depends on data, and the worst case cycles of each. To prove by
-   test: they agree with the Sail model where one exists and with silicon.
-4. **The translation validator.** It compares in two steps: the core program with the IR as it was
-   lowered, and that IR with the final machine code. The optimiser lies inside the second step. To
-   prove: when it accepts, the machine code gives the same results, the same device accesses in the
-   same order and the same faults.
-5. **The layout and link checker.** It reads the finished image. To prove: every address, vector,
-   region, stack limit and signed bound in it is the one the build worked out, and nothing overlaps.
-
-The lexer, the parser, the names, the generators and the copying of generics stay outside, and
-nothing in this list reads the source again. A mistake there builds a correct image of another
-program. `ves show ast` and the files in `build/gen` are there for a person to compare, and tests
-cover the rest. This limit is accepted, and the report states it.
-
-The check of secrets reads the final machine code after every optimisation, and nothing checks it.
-The plan makes it a job of the translation validator.
-
-The cycle and energy figures rest on tables, and no chip has been measured against them.
-
-**DO-178C.** The compiler's output is part of the software, so DO-330 treats it as a tool that could
-insert an error, and the tool level follows from the software level. For Level A, table A-7 asks for
-more verification where object code can't be traced to source. The certificates and the validator of
-the plan would be evidence for that, one function at a time, on each build. Each of the five parts
-needs requirements, a review of its code, tests against its requirements with full coverage, and for
-the parts proven by argument, the material DO-333 asks for.
-
-**IEC 61508.** Part 3 puts a compiler in class T3, a tool whose output can become part of the
-executable. It asks for a specification of the tool, an assessment of how far it is relied on and
-how it can fail, and evidence that it conforms to its specification. This document and the reference
-are the specification. The five parts are what the assessment covers, and the tests of
-`tests/conformance.md` with the random program tests are the evidence of conformance.
-
-What stands here about both standards comes from secondary sources. Ves claims no conformance to
-either.
-
-## 12. What is left
-
-Reference 28 lists the parts the compiler does not have. The order is:
-
-1. **Limits.** Power with sleep, cycles and deadlines on processors other than the Cortex-M4, and
-   deadlines in a program that writes its flash.
-2. **Tools.** `ves show` for machine code, `ves costs`, `ves import` and `ves export`.
-3. **Support.** Logs whose text stays out of flash, C libraries, signed images and the bootloader,
-   reactors on more than one core.
-4. **Speed and trust.** Vector loops on RISC-V and on Arm64 without Linux, the core type checker and
-   the translation validator, kernels when a target names a GPU.
-
-**Targets.** The compiler has LinuxX86_64, LinuxThumb, LinuxCortexM0, LinuxArm64, LinuxRISCV64,
+The compiler has LinuxX86_64, LinuxThumb, LinuxCortexM0, LinuxArm64, LinuxRISCV64,
 LinuxRISCV32, CortexM4, CortexM0, RV32IMAC, RV64IMAC, X86_64, the boards FeatherF405 with the
 STM32F405, Pico2 with the RP2350 and Pico with the RP2040, and three machines of QEMU: virt as
 QemuVirt and QemuVirt64, microbit as QemuMicrobit, and q35 as QemuPC, a PC that starts from UEFI.
-Next come the ESP32-C6, then the ESP32-C3, the nRF51, the STM32F100, the MPS2 and MPS3 boards, the
-Zynq, the Raspberry Pi 2 and 4, two AVR parts, and the PC under BIOS. After them come the DSP and
-vector extensions, Xtensa, the Cadence HiFi cores
-behind it and RV32E, TriCore, RX, RH850 and RL78, MSP430, dsPIC, C2000, ARC and Hexagon, the 8051,
-8 bit PIC, STM8, Holtek and Padauk, then PTX and SPIR-V.
 
 ## 13. Notes on the grammar
 

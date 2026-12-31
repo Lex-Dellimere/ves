@@ -5,7 +5,7 @@
 ;; faults CODE LINE, reports TEXT, omits TEXT, says TEXT.
 ;; logs reads standard error, where Log writes on Linux. On a board TEXT is the log.
 ;; In the lines of says, reports and omits one space stands for many.
-;; "at LEVEL" sets the proof level, else Errors, and "for TARGET" the target or board.
+;; "at LEVEL" sets the proof level, else Errors, and "for TARGET ..." the targets or boards.
 ;; VES is the compiler, JOBS the cases at a time, and -v prints every case with its messages.
 
 (load (merge-pathnames "../lisp/load.lisp" *load-truename*))

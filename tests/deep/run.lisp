@@ -3,9 +3,10 @@
 ;; want.txt holds what a program prints and its exit code, or "refused CODE PLACE".
 
 (load (merge-pathnames "../lisp/load.lisp" *load-truename*))
+(ves-loader:load-parts "repeats")
 
 (defpackage :run-deep
-  (:use :cl :ves-base :ves-tests))
+  (:use :cl :ves-base :ves-tests :repeats))
 
 (in-package :run-deep)
 
@@ -17,7 +18,8 @@
 (defun prepare-program (name folder)
   (let ((source (join-path *sources* name))
         (shared (join-path *sources* "shared")))
-    (copy-folder (join-path source "src") (join-path folder "src"))
+    (write-text (join-path folder "src/main.ves")
+                (write-repeats (read-text (join-path source "main.txt"))))
     (copy-file (join-path source "build.ves") (join-path folder "build.ves"))
 
     (dolist (file (list-files shared :pattern "*.ves"))

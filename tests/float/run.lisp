@@ -2,9 +2,8 @@
 
 (load (merge-pathnames "../../lisp/load.lisp" *load-truename*))
 
-(ves-loader:load-parts "formats" "exact" "native_exact" "fixed_cases" "decimals" "cases" "bench"
-                       "jobs" "parts/arithmetic" "parts/texts" "parts/ranges" "parts/library"
-                       "parts/fixed" "parts/native")
+(ves-loader:load-parts "formats" "exact" "native_exact" "fixed_cases" "cases" "bench" "jobs"
+                       "parts/library" "parts/fixed" "parts/native")
 
 (defpackage :float-tests
   (:use :cl :ves-base :float-bench))
@@ -12,13 +11,7 @@
 (in-package :float-tests)
 
 (defparameter *parts*
-  '(("hard" . float-arithmetic:check-hard)
-    ("unit" . float-arithmetic:check-unit)
-    ("exact" . float-arithmetic:check-exact)
-    ("decimal" . float-texts:check-decimals)
-    ("write" . float-texts:check-writing)
-    ("range" . float-ranges:check-ranges)
-    ("library" . float-library:check-library)
+  '(("library" . float-library:check-library)
     ("fixed" . float-fixed:check-fixed)
     ("native" . float-native:check-native)))
 
@@ -42,7 +35,7 @@
 
 (run-driver #'main
             :about "Tests the float modules. The part native compiles f32 and f64 for the target."
-            :words "parts: hard, unit, exact, decimal, write, range, library, fixed, native"
+            :words "parts: library, fixed, native"
             :options `(("--count N" :whole 1000000 "how many random cases for each job")
                        ("--seed N" :whole 0 "another number gives other random cases")
                        ("--compiler PATH" :text

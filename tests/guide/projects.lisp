@@ -19,7 +19,7 @@
   said)
 
 (defun read-standard-build ()
-  (second (find-match "(?s)```\\n(.*?)```" (read-text (project-path "tests/conformance.md")))))
+  (read-text (project-path "tests/lisp/board_build.ves")))
 
 (defun make-linux-build (level)
   (replace-text (read-text (project-path "tests/programs/shared/build.ves"))
@@ -33,7 +33,9 @@
         (when (string= project *core*)
           (setf text (replace-text text "board = FeatherF405" (format nil "target = ~A" *core*))))
 
-        (replace-text text "proof = Timing" (format nil "proof = ~A" (or level "Timing"))))))
+        (replace-text text
+                      "proof = Contracts"
+                      (format nil "proof = ~A" (or level "Contracts"))))))
 
 (defun copy-toolchain (folder)
   "A compiler with a library of its own, into which a listing of a board is written."

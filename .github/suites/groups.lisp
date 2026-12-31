@@ -77,16 +77,18 @@
   (list (describe-suite "reference" 15 "^[0-9]+ of [0-9]+ cases hold"
                         (call-lisp "tests/reference/run.lisp"))))
 
-(defun list-processor-suite (processor)
-  (describe-suite (format nil "programs_~A" processor)
+(defun describe-target-programs (target)
+  (describe-suite (format nil "programs_~A" target)
                   15
                   "^[0-9]+ of [0-9]+ programs pass"
                   (call-lisp "tests/run_programs.lisp")
-                  :environment (list (cons "TARGET" (format nil "Linux~A" processor)))))
+                  :environment (list (cons "TARGET" target))))
 
 (defun list-processor-suites ()
   (append
-   (mapcar #'list-processor-suite '("Arm64" "RISCV64" "RISCV32" "Thumb" "CortexM0"))
+   (mapcar #'describe-target-programs
+           '("LinuxArm64" "LinuxRISCV64" "LinuxRISCV32" "LinuxThumb" "LinuxCortexM0"
+             "QemuVirt64" "QemuPC"))
    (list (describe-suite "hosts" 10 "LinuxRISCV64 makes equal bytes"
                          (call-lisp "tests/run_hosts.lisp"))
          (describe-suite "rights" 5 "^[0-9]+ of [0-9]+ files have the right rights"
@@ -131,7 +133,11 @@
    (describe-suite "start" 2 "^[0-9]+ of [0-9]+ checks of the start"
                    (call-lisp "tests/boards/simulator/start_tests.lisp"))
    (describe-suite "on_a_board" 10 "^[0-9]+ of [0-9]+ parts hold"
-                   (call-lisp "tests/running/on_a_board.lisp"))))
+                   (call-lisp "tests/running/on_a_board.lisp"))
+   (describe-suite "microwave" 5 "^[0-9]+ of [0-9]+ claims about the microwave hold"
+                   (call-lisp "tests/appliance/cook.lisp"))
+   (describe-suite "usb_card" 5 "^[0-9]+ of [0-9]+ parts of the USB network card pass"
+                   (call-lisp "tests/boards/usb_card/run.lisp"))))
 
 (defun list-tool-suites ()
   (list
@@ -152,8 +158,6 @@
    (describe-suite "two_checks" 5 "^[0-9]+ of [0-9]+ tests"
                    (call-lisp "tests/tools/two_checks.lisp"))
    (describe-suite "ends" 5 "^[0-9]+ of [0-9]+ runs" (call-lisp "tests/tools/ends.lisp"))
-   (describe-suite "long_loops" 5 "^[0-9]+ of [0-9]+ reports"
-                   (call-lisp "tests/tools/long_loops.lisp"))
    (describe-suite "run" 10 "^[0-9]+ of [0-9]+ parts hold"
                    (call-lisp "tests/running/run.lisp"))))
 
@@ -161,9 +165,27 @@
   (list (describe-suite "same_programs" 10 "programs are the same after ves fmt"
                         (call-lisp "tests/format/same_programs.lisp"))))
 
+(defun describe-random-programs (name count)
+  "Programs made at random, whose output the test works out for itself."
+  (describe-suite name 5 "" (call-lisp (format nil "tests/tools/random/~A.lisp" name)
+                                     "--count" count)))
+
 (defun list-test-suites ()
   (list (describe-suite "ves_test" 10 "^[0-9]+ of [0-9]+ cases of ves test hold"
-                        (call-lisp "tests/tools/test/run.lisp"))))
+                        (call-lisp "tests/tools/test/run.lisp"))
+        (describe-suite "base" 5 "^[0-9]+ of [0-9]+ checks of the base pass"
+                        (call-lisp "lisp/tests/run_texts.lisp"))
+        (describe-suite "market_feed" 5 "so Ves and C agree"
+                        (call-lisp "tests/market_feed/compare.lisp" "1"))
+        (describe-suite "market_card" 5 "^every answer of the card holds the bytes"
+                        (call-lisp "tests/market_feed/card.lisp" "1"))
+        (describe-suite "closed_names" 5 " 0 open to projects by mistake"
+                        (call-lisp "tests/library/closed_names.lisp"))
+        (describe-random-programs "cases_over_paths" "20")
+        (describe-random-programs "loops_that_keep_numbers" "20")
+        (describe-random-programs "tests_read_twice" "20")
+        (describe-random-programs "values_between_rounds" "20")
+        (describe-random-programs "indexes_behind_loops" "50")))
 
 (defun list-machine-code-suites ()
   (list
@@ -172,6 +194,20 @@
                    (call-lisp "tests/run_assembly.lisp"))
    (describe-suite "counts" 5 "expressions take no more instructions than told"
                    (call-lisp "tests/run_counts.lisp"))
+   (describe-suite "readers" 5 "instructions read back" (call-lisp "tests/readers/run.lisp"))
+   (describe-suite "riscv_order" 5 "programs have every access in order"
+                   (call-lisp "tests/riscv_order.lisp"))
+   (describe-suite "boot_stage" 5 "^[0-9]+ of [0-9]+ things are right"
+                   (call-lisp "tests/small_thumb/check_boot_stage.lisp"))
+   (describe-suite "arm64_encodings" 5 "^[0-9]+ of [0-9]+ instructions are right"
+                   (call-lisp "tests/arm64/encodings.lisp"))
+   (describe-suite "arm64_effects" 5 "^[0-9]+ of [0-9]+ instructions are read right"
+                   (call-lisp "tests/arm64/lane_effects.lisp"))
+   (describe-suite "arm64_sums" 5 "^all sums are right"
+                   (call-lisp "tests/arm64/list_sums.lisp"))
+   (describe-suite "division" 5 ", 0 wrong$" (call-lisp "tests/division/run.lisp"))
+   (describe-suite "floats" 5 "^[0-9]+ cases, 0 wrong"
+                   (call-lisp "tests/float/run.lisp" "--count" "2000"))
    (describe-suite "secrets" 20 "places are clean$" (call-lisp "tests/secrets/run.lisp"))))
 
 (defun list-counted-suite (name minutes wanted command variable)
@@ -185,6 +221,8 @@
                    (call-lisp "tests/math/run.lisp" "--random" "5000"))
    (describe-suite "math_proof" 5 "build at the level Errors"
                    (call-lisp "tests/math/proof_public.lisp"))
+   (describe-suite "math_kernels" 5 "functions build at the level Errors"
+                   (call-lisp "tests/math/proof.lisp"))
    (describe-suite "math_fixed" 20 "^[0-9]+ of [0-9]+ runs give the right results"
                    (call-lisp "tests/math_fixed/run_fixed.lisp" "--random" "5000"))
    (list-counted-suite "text" 20 "runs have 0 wrong" (call-lisp "tests/text/run.lisp")
@@ -222,7 +260,7 @@
     ((string= group "library") (list-library-suites))
     ((string= group "crypto")
      (list-crypto-suites '("run" "proofs" "refusals" "boards" "faults" "counts" "examples"
-                           "updates" "erasing" "pico2_measure")
+                           "updates" "erasing" "pico2_measure" "chips")
                          15))
     ;; These step through the machine code with several secrets, one emulated instruction at a time.
     ((string= group "secret_paths")

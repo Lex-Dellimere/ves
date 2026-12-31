@@ -80,7 +80,7 @@
   ""))
 
 ("the stack of the fault handler left out"
- "sweep" "fault handler"
+ "sweep" "fault before"
  ("ves/thumb/selection/clearing.ves"
   "        clear_up_to(work, 2, 1, 2)
         clear_fault_stack(work, 1, 2)

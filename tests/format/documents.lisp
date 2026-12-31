@@ -1,4 +1,4 @@
-;;;; The programs that the guide and the conformance tests hold, as files with their texts.
+;;;; The programs that the guide holds, as files with their texts.
 
 (in-package :run-format)
 
@@ -184,60 +184,6 @@
 
     (nreverse examples)))
 
-(defun name-listed-file (words)
-  "The file that the words in front of a listing name, else src/main.ves."
-  (let ((names (mapcar #'second (find-matches "(src/[\\w/]+\\.ves|build\\.ves)" words))))
-    (cond ((not (and names (contains "holds" words))) "src/main.ves")
-          ((contains "src/main.ves holds this" words) (first (last names)))
-          (t (first names)))))
-
-(defun find-section (document head)
-  "The text under the heading ### HEAD, or NIL."
-  (let ((pattern (format nil "(?sm)^### ~A\\n(.*?)(?=^##|\\z)" (cl-ppcre:quote-meta-chars head))))
-    (second (find-match pattern document))))
-
-(defun find-earlier-file (examples name path)
-  (let ((example (find name examples :key #'example-name :test #'string=)))
-    (or (assoc path (example-files example) :test #'string=)
-        (error "~A has no file ~A" name path))))
-
-(defun make-test-example (head listings body standard earlier)
-  (let ((files (loop for listing in listings
-                     collect (cons (name-listed-file (listing-before listing))
-                                   (listing-source listing))))
-        (shared (find-match "The file (src/[\\w/]+\\.ves) is the file from (T\\d+)" body))
-        (level (find-match "proof = (\\w+) in build\\.ves" body)))
-    (when shared
-      (push (find-earlier-file earlier (third shared) (second shared)) files))
-
-    (unless (assoc "build.ves" files :test #'string=)
-      (setf files (append files
-                          (list (cons "build.ves"
-                                      (if level
-                                          (replace-text standard
-                                                        "proof = Timing"
-                                                        (format nil "proof = ~A" (second level)))
-                                          standard))))))
-
-    (make-example :name (first (split-words head)) :files files)))
-
 (defun list-examples ()
-  "The programs of the guide, then those of tests/conformance.md."
-  (let* ((path (project-path "tests/conformance.md"))
-         (document (read-text path))
-         (listings (read-listings path))
-         (standard (listing-source (first listings)))
-         (examples (list-guide-examples standard)))
-    (dolist (head (remove-duplicates (mapcar #'listing-head listings)
-                                     :test #'string=
-                                     :from-end t))
-      (let ((section (find-section document head)))
-        (when section
-          (let ((body (join-texts (split-words (replace-matches "(?s)```.*?```" section "")) " "))
-                (own (remove-if-not (lambda (one) (string= (listing-head one) head))
-                                    listings)))
-            (setf examples
-                  (append examples
-                          (list (make-test-example head own body standard examples))))))))
-
-    examples))
+  "The programs of the guide."
+  (list-guide-examples (read-text (project-path "tests/lisp/board_build.ves"))))

@@ -1,7 +1,7 @@
 ;;;; Sums over lists on Arm64: as vector loops, as plain loops, and as Common Lisp works them out.
 
-;; VES=<compiler> list_sums.lisp [FOLDER]. FOLDER keeps the programs. RUN runs them, qemu-aarch64
-;; when left out. SEED changes the items. PARTS names some parts only, such as PARTS=random,given.
+;; RUN names the program that runs them, qemu-aarch64 when left out. SEED changes the items. PARTS
+;; names some parts only, such as PARTS=random,given.
 
 (load (merge-pathnames "../../lisp/load.lisp" *load-truename*))
 
@@ -28,18 +28,10 @@
           (remove-if-not (lambda (part) (member (part-name part) names :test #'string=)) parts))
         parts)))
 
-(defun main (&key words)
-  (let* ((folder (if words
-                     (first words)
-                     (project-path "build/test_runs/list_sums")))
-         (keep (if (starts-with "/" folder)
-                   folder
-                   (join-path (sb-posix:getcwd) folder))))
-    (when (is-folder keep)
-      (delete-folder keep))
-
+(defun main ()
+  (with-work-folder (folder)
     (let* ((parts (choose-parts (list-parts)))
-           (failed (count-failed-programs parts keep)))
+           (failed (count-failed-programs parts folder)))
       (if (or (plusp failed) (null parts))
           (print-line "~D programs failed" failed)
           (print-line "all sums are right"))
@@ -47,5 +39,4 @@
       (if (and parts (zerop failed)) 0 1))))
 
 (run-driver #'main
-            :about "Compares sums over lists on Arm64 with what Common Lisp works out."
-            :words "[FOLDER]")
+            :about "Compares sums over lists on Arm64 with what Common Lisp works out.")

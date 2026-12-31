@@ -2,10 +2,9 @@
 
 This reference gives every rule of Ves 0.5 and the code of the message that a broken rule brings, as
 V0501. To see the language in use first, read [learn-ves.md](learn-ves.md). [spec.md](spec.md) says
-how the compiler enforces the rules, and [conformance.md](../tests/conformance.md) holds the
-documented tests. Where these documents disagree, this reference holds. A rule marked (may change) is not
-settled, and section 27 lists them all. Section 28 lists the open questions, and
-nothing in them is part of Ves yet.
+how the compiler enforces the rules. Where these documents disagree, this reference holds. A rule
+marked (may change) is not settled, and section 26 lists them all. Section 27 lists what the
+compiler does not have.
 
 These words come up before the section that explains them:
 
@@ -15,7 +14,7 @@ These words come up before the section that explains them:
 - A capability is a value that gives the right to use a device, a pin, a region or the core. Code
   without it can't reach the thing (section 7.4).
 - A region is a named stretch of memory, such as flash or sram, that build.ves declares (section
-  24).
+  23).
 - A layout says where each field lies in a register or a packet, bit by bit (section 13.1).
 - The chip module describes the devices and pins of a chip, and the library has it ready (section
   13.6).
@@ -25,7 +24,7 @@ These words come up before the section that explains them:
   14.2).
 - A fault is a check that fails while the program runs. It restarts the reactor (section 12).
 - The proof level in build.ves says which checks have to be proven when the program is built: Flow,
-  Errors, Contracts or Timing, from the least to the most (section 21.4).
+  Errors or Contracts, from the least to the most (section 20.4).
 
 The grammar uses this notation. A rule is written name = its parts. Text in double quotes is written
 as shown. a b means a then b, a | b means either, [ a ] means a or nothing, and { a } means a
@@ -34,7 +33,7 @@ repeated zero or more times. NL is the end of a line.
 ## 1. Files and modules
 
 A project is a folder holding build.ves and a folder src. build.ves holds the regions, the bounded
-allocator and the Project value (section 24). Its names are visible in every file. The field folders
+allocator and the Project value (section 23). Its names are visible in every file. The field folders
 of the Project value names other source folders than src.
 
 The entry file is the file that build.ves names as entry, usually src/main.ves. It holds no module
@@ -79,7 +78,7 @@ that build.ves picks is reached as Board in every file (section 13.6).
 ## 2. Lexical structure
 
 Source is UTF-8 text, and only text literals and doc text may hold characters outside ASCII. A line
-ends at a line feed. Ves has no comments; the four doc tags in section 23 are the only notes in
+ends at a line feed. Ves has no comments; the four doc tags in section 22 are the only notes in
 source.
 
 A statement or declaration ends at the end of its line. A line also continues while a parenthesis or
@@ -124,7 +123,7 @@ digits = digit { digit | "_" digit }
 decimal = digits "." digits [ power ] | digits power
 power = "e" [ "-" ] digits
 quantity = ( integer | decimal ) suffix
-suffix = "s" | "ms" | "us" | "KiB" | "MiB" | "uJ"
+suffix = "s" | "ms" | "us" | "KiB" | "MiB"
 text = '"' { character | "{" [ module_path "::" ] field_path "}" } '"'
 field_path = name { "." name }
 ```
@@ -133,7 +132,7 @@ An underscore may stand between digits to group them, as 4_000_000 and 0x4002_00
 not begin with a 0 before other digits, as 010 or 05ms does, since C reads 010 as 8 (V0102). 0,
 0x0A and 0.5 are right. A decimal literal has digits on both sides of the point and may end in a
 power of ten, as 1.5e-9 and 2e3. A minus sign before a literal is the negation operator. A quantity
-has no space between number and suffix: 500ms, 2KiB, 40uJ. A time is a whole number of nanoseconds
+has no space between number and suffix: 500ms, 2KiB. A time is a whole number of nanoseconds
 and a size a whole number of bytes, so 0.3KiB stops with V0102. A cycle count is a number followed
 by the word cycles, with a space: within 200 cycles, cycles 40.
 
@@ -556,7 +555,7 @@ Late. Fault is a record of code: u16 and line: u32. How a user gives their own r
 open question.
 
 These types need no module: Region, Core, Clock, Pin, DMAChannel, DMAToken, IOPorts, Stack,
-Allocator, Pool\<T, n>, Bounded\<T, n>, vector3, Transform\<From, To>, and the build.ves types in section 24. The chip
+Allocator, Pool\<T, n>, Bounded\<T, n>, vector3, Transform\<From, To>, and the build.ves types in section 23. The chip
 module gives the layouts of its devices, such as SPI and PWM. vector3 is an array of three fixed32,
 and Pool\<T, n> holds n dma buffers of the type T.
 
@@ -735,25 +734,20 @@ On functions:
   M7 or M33 for items of 8 and 16 bits. RISC-V and a Cortex-M0+ have none. On a target that has
   them, a function that nothing calls has no code, so the build looks only for a call of Log in its
   loops.
-- unroll N and tile N shape the loops. No target acts on them yet, so they stop with V0422.
-- kernel builds the function for a GPU (section 20).
 - decreases x names the parameter that falls on every recursive call, and depth N allows N calls at
   once (section 11.3).
-- cycles N, stack N, bytes N and energy N are limits (section 21.4).
+- stack N and bytes N are limits (section 20.4).
 - naked lets the body hold an asm block (section 19).
-- consteval makes the function run only at build time (section 21.1).
+- consteval makes the function run only at build time (section 20.1).
 - region name places the code in that region, as region iram. The build loads it in flash and copies
   it at boot. The region must be one the core runs code from, and may not be the one that holds the
   stack (V0423). The report names the functions and constants in flash that such a function still
   uses.
-- phase before_dram marks code that runs before DRAM is ready. No target has DRAM yet, so it stops
-  with V0422.
 
-On reactions and raw interrupts: priority N, deadline T, gap T (the least time between two
-interrupts), overrun drop, overrun latest or overrun fault, and the limits cycles, stack, bytes and
-energy.
+On reactions and raw interrupts: priority N, gap T (the least time between two interrupts), overrun
+drop, overrun latest or overrun fault, and the limits stack and bytes.
 
-On C functions: stack N, the figure of section 22, name "HAL_Delay", the name in C, and public.
+On C functions: stack N, the figure of section 21, name "HAL_Delay", the name in C, and public.
 
 On types:
 
@@ -1234,7 +1228,7 @@ chip with use Chips::RP2350, and holds pins and devices as a board of the librar
 V0915.
 
 left_edge and right_edge give the print beside the contacts on the edges of the board, with a space
-between two of them, for a drawing of the board (section 25). A contact leads to the pin of the chip
+between two of them, for a drawing of the board (section 24). A contact leads to the pin of the chip
 with the same name, as GP0 to gp0, and where the print differs the pin stands behind an equals sign:
 
 ```
@@ -1253,8 +1247,7 @@ target = LinuxX86_64 builds an x86-64 Linux program that runs as a process. It h
 module and no interrupt lines, so on interrupt and raw interrupts stop the build with V1506. The
 target gives stdout, a Stdout capability for the process's standard output, and the Linux module:
 Linux::write(out, byte) writes one byte, and Linux::exit(code) ends the process with that exit code
-and never returns. A process may run X86::crc32c, and X86::outb stops the build (section 19, not yet
-confirmed).
+and never returns. A process may run X86::crc32c, and X86::outb stops the build (section 19).
 
 The entrance is the on start of the reactors, first those of the entry file and then those of the
 modules in the order of their paths, as on every target, and on every runs on the process clock. A
@@ -1303,8 +1296,7 @@ build: Project = Project {
 }
 ```
 
-The kernel can stop a process at any time, so Timing can't be reached on LinuxX86_64 (V1604), and
-fields that only a chip uses, such as energy, power and watchdog, stop the build with V1605.
+A field that only a chip uses, such as watchdog, stops the build with V1605.
 
 LinuxThumb, LinuxCortexM0, LinuxArm64, LinuxRISCV64 and LinuxRISCV32 build the same programs for
 other processors. LinuxCortexM0 uses no instruction outside of ARMv6-M. Beside stdout a process has
@@ -1332,8 +1324,6 @@ there. The core has fewer instructions, so some things cost more:
   change parameter and stops the build with V0916. Copy it into a name first.
 - An asm block with an instruction that the core does not have stops the build with V1203. An
   archive of C code has to be built for ARMv6-M or ARMv6S-M, or it stops the build with V0807.
-- No table of cycles is known for the core, so limits on cycles, energy and deadlines stop the build
-  with V0420, V0426 and V0427. Limits on stack and size work.
 
 On the RP2040 a wait of N cycles counts with the timer SysTick, so a program there has no use of
 SysTick for itself. The first 256 bytes of the flash hold the boot stage that the chip's ROM loads,
@@ -1427,10 +1417,6 @@ takes and gives nothing on it, and the build proves that function's stack fits, 
 is the sum over the longest chain of calls and over the interrupts that can stand on top of each
 other. On a chip the stack lies below the values of the program and grows away from them, and the
 build stops with V1602 where the two do not fit their region.
-
-### 14.4 Virtual memory
-
-No target has page tables yet, so the MMU module does not exist.
 
 ## 15. DMA
 
@@ -1599,14 +1585,8 @@ uses itself stays with the program. On a chip without such alarms, and for a fou
 comes up to 9 microseconds early and waits for the exact time, and what is less urgent stands still
 meanwhile.
 
-deadline T is a limit on the time from the trigger of a reaction to its end. A timer is triggered
-when it is due, an interrupt when its line starts to wait, and an input when its sender commits the
-value. The build works out the longest time and stops with V0427 when it is over T or has no limit.
-Every interrupt that is as urgent as the reaction or more urgent needs a gap, and a timer or an
-input below the interrupts needs one on all of them. A trigger inside the gap of its own line waits
-for the end of the gap, so that deadline has to be longer than the gap, unless overrun drop forgets
-such a trigger. gap T keeps an interrupt line off when a trigger comes sooner than T allows. That
-trigger waits, and later ones in the same time join it.
+gap T keeps an interrupt line off when a trigger comes sooner than T allows. That trigger waits for
+the end of the gap, and later ones in the same time join it. With overrun drop it is forgotten.
 
 overrun says what happens to a trigger that arrives while its reaction still runs: drop skips it,
 latest keeps the newest, and fault restarts the reactor of that reaction with V1511. A reaction with
@@ -1844,14 +1824,9 @@ V1203, and so do operands an instruction does not take and a number that does no
 .byte, .hword, .word and .quad write numbers of 1, 2, 4 and 8 bytes, and .balign N goes on at the
 next address that N divides.
 
-## 20. The GPU
+## 20. Build time
 
-kernel in a $ block asks for a function on a GPU that Ves drives with no operating system. No target
-names such a GPU, so kernel stops the build with V1401, and nothing runs on the CPU in its place.
-
-## 21. Build time
-
-### 21.1 Pure evaluation
+### 20.1 Pure evaluation
 
 A pure function called with values known at build time runs at build time in the target's
 arithmetic, for at most 200,000,000 steps (V1702), and needs no mark. Every value outside a function
@@ -1864,7 +1839,7 @@ function that changes something, or reads the clock, an atomic value or anything
 itself, stops it with V1705, also when a function it calls does so. It suits lookup tables, baud
 divisors and clock settings, where a call at run time would be a mistake.
 
-### 21.2 Generators
+### 20.2 Generators
 
 ```
 generator = name "(" gparam { "," gparam } ")" "=" "code" block
@@ -1878,7 +1853,7 @@ it runs only at build time. Every name a generator declares comes from its calle
 layouts but changes no declaration, and each expansion is written to build/gen as a source file that
 messages name. Ves has no textual macros, reader macros or new syntax.
 
-### 21.3 Checks
+### 20.3 Checks
 
 ```
 check = "check" expr | "check" "for" "every" name ":" Type { "," name ":" Type } "{" expr "}"
@@ -1892,40 +1867,28 @@ Only a value that its type holds counts. One that breaks a rule and a tag that n
 passed over. Where a rule lets few values through, it looks at 1,048,576 and tries those that fit. A
 check that finds no value to try stops with V1703.
 
-### 21.4 Limits and proof levels
+### 20.4 Limits and proof levels
 
-cycles, stack, bytes and energy limits sit in $ blocks and are inferred where not written. A
-function or reaction over its limit stops the build: V0420 for cycles, V0424 for stack, V0425 for
-bytes, V0426 for energy, and V0427 for a deadline. Cycles add the longest time of each instruction
-on the longest way. The report labels them proven, untested where the function reaches a device,
-whose time no manual gives, or unknown. Energy comes from the board's energy file. The project power
-limit is compared with a core that never sleeps (V0428). Limits add up over the call graph.
+stack and bytes limits sit in $ blocks and are inferred where not written. A function or reaction
+over its limit stops the build, with V0424 for stack and V0425 for bytes. The stack of a function
+counts everything it calls.
 
-A limit the compiler can't work out on a target stops the build with the code of that limit, and the
-message says so. A Linux process gets 8 MB of stack, and a program that is known to need more stops
-with V0424 unless it calls Linux::raise_stack(). Stack and bytes are worked out on every target,
-cycles and energy on Cortex-M4 chips. For target = CortexM4 the field costs has to name the chip,
-since its flash sets the time. A deadline counts the reaction and everything that can run before it
-ends, as often as it can come in that time: other reactions, interrupts, the interrupt of the clock,
-the stretches in which interrupts are held, and the start of the program. The report lists each
-part. Every deadline rests on the times of device registers, so at the level Timing it needs costs =
-STM32F405. It leaves out the time a failed check takes, and it ends when a reaction calls a function
-that never returns, such as Bare::exit. A program that writes its flash can have no deadline yet.
+A limit the compiler can't work out stops the build with the code of that limit, and the message
+says so. A Linux process gets 8 MB of stack, and a program that is known to need more stops with
+V0424 unless it calls Linux::raise_stack().
 
 proof in build.ves sets the level the build must reach: Flow (no read before write, information
-flow), Errors (every index, divisor, shift, conversion and rule of a call proven), Contracts (every
-promise and every rule of a reactor proven as well) and Timing (every limit proven), each including
-the ones before.
+flow), Errors (every index, divisor, shift, conversion and rule of a call proven) and Contracts
+(every promise and every rule of a reactor proven as well), each including the ones before.
 
 These checks stay in the program at every level, and the report lists each one: an access to raw
 memory (V0906), the count of depth N (V0801), a buffer given to a pool (V0704), what a DMA transfer
 finds when it starts (V1004 to V1006) and ends (V1007), and an input that is full where overrun says
-fault (V1511). A build that can't reach its level stops with V1604. Tested never counts toward a
-level. The report labels each figure of a stack proven, checked or unknown. It is checked where it
+fault (V1511). Tested never counts toward a level. The report labels each figure of a stack proven, checked or unknown. It is checked where it
 rests on the figure of a C function, on that of a library function that calls an address, or on a
 count of depth N that a fault in another reaction can set back to 0.
 
-## 22. C
+## 21. C
 
 ```
 extern_c = "extern" "c" text "{" NL { c_function NL } "}"
@@ -2031,7 +1994,7 @@ In a program that holds a secret, each call of a C function clears every registe
 argument, and gives the kept ones back after it. C still reaches the memory of the program, as long
 as no MPU compartment is built.
 
-## 23. Documentation
+## 22. Documentation
 
 ```
 doc_tag = ( "@module" | "@type" | "@function" | "@doc" ) [ NL ] '"""' [ NL ] { line NL } '"""'
@@ -2042,7 +2005,7 @@ above anything else, such as a value, a placement, a reactor, a reaction, a regi
 field. A tag above the wrong kind of item stops the build with V1301. Docs hold prose, never tests.
 The text of a module may end with lines of code that show its use, each four spaces in.
 
-## 24. build.ves
+## 23. build.ves
 
 build.ves is written in Ves and replaces the linker script and startup code. It declares each region
 as a Region value, as sram: Region = Region { start = 0x2000_0000, size = 112KiB }, the bounded
@@ -2062,10 +2025,7 @@ allocator, and one Project value named build with these fields:
   the field is left out.
 - faults, the policy of section 12, which needs limit, within and then (V0210). ResetBoard needs a
   board (V1605).
-- energy, the energy file of the board, and power, the limit of section 21.4.
 - watchdog, as Watchdog { period = 50ms, requires = [Link] }. Without it the watchdog stays off.
-- cores, whose assignments may only name core 0.
-- costs, the chip whose table of cycles a core target uses, as costs = STM32F405.
 - lanes, the bits of a vector: 0 for no vector loops. On x86-64 it is 128 where it is left out, and
   256 or 512 for a processor that has them. On Arm64 under Linux it is 128 where it is left out. On
   a Cortex-M4, M7 or M33 it is 32 where it is left out: the DSP instructions work on the 4 bytes or
@@ -2077,10 +2037,9 @@ allocator, and one Project value named build with these fields:
   ves report belong to the code that was built.
 - unprotected, the C functions that run with nothing to keep them away from the rest of memory.
 
-A field the build can't carry out stops it with V1605: silicon, a format other than ELF, signed =
-true, a core other than 0 and lanes on a target with no vector loops. An unknown field stops the
-build with V0210, a field with the wrong kind of value, such as size = 112ms, with V0510, and a
-second Project with V0202. build.ves holds no module (V0205).
+A format other than ELF, and lanes on a target with no vector loops, stop the build with V1605. An
+unknown field stops it with V0210, a field with the wrong kind of value, such as size = 112ms, with
+V0510, and a second Project with V0202. build.ves holds no module (V0205).
 
 A region starts at a multiple of 8, holds at least one byte and ends within the addresses of the
 target. The code needs a memory the core runs code from, and the values and the allocator one that
@@ -2090,15 +2049,14 @@ with V1605. Regions must not overlap (V1601), the image and everything a region 
 may not reach past its end (V1611). One that starts elsewhere, such as in memory outside the chip,
 is taken as written. A region is a capability, and region name in a $ block names one.
 
-The build.ves types are Region, Allocator, Project, Image, Power, Watchdog, CoreAssignment and
-Restart, with the cases ELF, ResetBoard, Exit, Flow, Errors, Contracts and Timing, and the board and
-target names the library gives, such as FeatherF405, Pico2, Pico, QemuVirt, CortexM4, CortexM0,
-RV32IMAC and LinuxX86_64.
+The build.ves types are Region, Allocator, Project, Image, Watchdog and Restart, with the cases ELF,
+ResetBoard, Exit, Flow, Errors and Contracts, and the board and target names the library gives, such
+as FeatherF405, Pico2, Pico, QemuVirt, CortexM4, CortexM0, RV32IMAC and LinuxX86_64.
 
 The image is an ELF file. For a chip that starts from a USB drive the build writes a UF2 file beside
 it.
 
-## 25. Toolchain
+## 24. Toolchain
 
 A build never runs the program, and builds are reproducible bit for bit. Where a command takes a
 folder, leaving it out means the current one, or the nearest one above it that holds a build.ves. A
@@ -2185,9 +2143,7 @@ file of a project stands for its project.
   section 18 says.
 - ves report FOLDER prints the figures, and JSON with --json. For a project with an error that
   JSON is one object, whose list errors gives the code, file, line, message, notes and help of
-  each error. The text goes to standard error as well, and the exit code is 1. For a board whose
-  cycles are known, each function has a list loops with the line of each loop and the most rounds
-  that it runs, or null where the build knows no bound. target names the board or the target, and
+  each error. The text goes to standard error as well, and the exit code is 1. target names the board or the target, and
   clock gives the hertz of the core of a board. pins holds one entry for each pin that the build
   sets up, with its name, mode (output, input, analog or device), owner, file and line, and with
   level, edges, after_fault and device where the pin has them. owner_file and owner_line name the
@@ -2197,7 +2153,7 @@ file of a project stands for its project.
   it, and pin where it leads to a pin of the chip. The build often puts a reaction or a function
   into the code that calls it. Such a function of the project has a row too, with a list inside that
   names the functions that hold it. Its in_image is false when it has no code of its own, and its
-  bytes, stack and cycles are then those of the function compiled alone. ves report leaves the
+  bytes and stack are then those of the function compiled alone. ves report leaves the
   program of the last build as it is.
   The page ends with the places worth a look: checks that stay in the program, declassify, validate,
   calls to C, and each clamp of a whole number that can lose a value, with the values it loses.
@@ -2233,10 +2189,9 @@ Log::info("speed {speed}"), Log::warn and Log::error are allowed anywhere. On Li
 standard error. On a chip it goes to a debugger or an emulator that listens (semihosting), or to the
 port the chip module names for the log.
 
-The report lists bytes per function, value and module, stack and cycles per function with a label,
-the stack of the schedule and of the interrupts, energy with an unknown for each reaction whose
-cycles are unknown, what code in RAM still takes from flash,
-the checks left to run time, and every release call inserted, declassify, validate and C call.
+The report lists bytes per function, value and module, stack per function with a label, the stack of
+the schedule and of the interrupts, what code in RAM still takes from flash, the checks left to run
+time, and every release call inserted, declassify, validate and C call.
 
 Every error gives its code, the file and line, the cause in one sentence, a caret, and what each
 value it names can be. Where the range of a value comes from a type, a rule, an operator or a when
@@ -2262,7 +2217,7 @@ stdlib, targets and templates beside bin. It needs no other place, writes nothin
 started through a symbolic link. The programs of QEMU are separate: a build needs none of them, and
 a run says which one is missing.
 
-## 26. Error codes
+## 25. Error codes
 
 Every code below stops the build, except V0221, V0222, V0223, V0224, V0903 and V1516, which warn, and
 the codes that say at run time. An error about the end of a path, such as V0522, V0701 or V0702, points
@@ -2347,15 +2302,11 @@ Rules, promises and claims:
 - V0415 a ? on a function naming something other than a parameter.
 - V0416 a ! that does not name result.
 - V0417 a type's or record's rule not proven to hold, at Errors and above.
-- V0420 cycles over the limit, or a limit the target can't work out, as for V0426 and V0427.
 - V0421 vectorized where a loop gets no vector instructions.
 - V0422 a $ entry with no effect.
 - V0423 a $ entry where it is not allowed.
 - V0424 stack over the limit.
 - V0425 bytes over the limit.
-- V0426 energy over the limit.
-- V0427 a deadline not met.
-- V0428 the project's power limit exceeded.
 - V0429 a journal that wears out its flash within its lifetime.
 
 Numbers and modes:
@@ -2449,7 +2400,7 @@ DMA and information flow:
 - V1105 an untrusted value used as an address.
 - V1106 a secret in the text of a Log call.
 
-Registers, docs, GPU, reactors, project and build time:
+Registers, docs, reactors, project and build time:
 
 - V1201 a register that can't be kept free, or a C import beside a reserved one.
 - V1202 an asm block outside a naked function, a call to a naked function that takes or gives
@@ -2457,7 +2408,6 @@ Registers, docs, GPU, reactors, project and build time:
 - V1203 an instruction the target does not allow, such as X86::outb in a Linux process.
 - V1204 an instruction of an asm block that writes a register, or memory, touches does not name.
 - V1301 a doc tag above the wrong kind of item.
-- V1401 kernel on a target with no GPU.
 - V1501 a reaction that touches another reactor's state.
 - V1502 a raw interrupt that owns something, has a port, or touches more than atomic values and Log.
 - V1503 two owners of one capability or of one piece of memory, or of parts of one device that a
@@ -2483,7 +2433,6 @@ Registers, docs, GPU, reactors, project and build time:
 - V1601 two regions that overlap.
 - V1602 an image that does not fit its region.
 - V1603 an allocator that does not fit its region.
-- V1604 a build that does not reach its proof level.
 - V1605 a build.ves field the target does not take, such as board on LinuxX86_64, a region or an
   allocator that can't do what it is there for, or a limit in faults above 1024.
 - V1606 a watchdog that would reset the board, because a reactor it needs may not run in time or
@@ -2506,7 +2455,7 @@ Registers, docs, GPU, reactors, project and build time:
 - V1806 a journal, or a migrate block, that differs from the fields in journals.txt.
 - V9001 to V9003 a fault of the compiler itself, which no program should reach.
 
-## 27. Rules that may change
+## 26. Rules that may change
 
 These rules hold in this version and may still change:
 
@@ -2515,8 +2464,7 @@ These rules hold in this version and may still change:
   different signs stop the build.
 - A plain parameter is the read form, and copy is a mode beside change and take.
 - The Linux target is named LinuxX86_64 and gives stdout, Stdout, Linux::write, Linux::exit, the
-  region ram, the image format ELF and the fault case Exit; Log goes to standard error, and Timing
-  is not reached on it.
+  region ram, the image format ELF and the fault case Exit; Log goes to standard error.
 - The error codes V0212, V0213, V0509, V0523, V1203, V1506 and V1605.
 - A result that may need more than 64 bits stops the build, << drops the bits it shifts out of a
   typed number, and range cases never stand beside other cases.
@@ -2544,43 +2492,15 @@ These rules hold in this version and may still change:
 - Timers and inputs above an interrupt, with at most four such levels.
 - A limit nobody can work out, and a field or an entry the build can't carry out, stop the build.
 
-## 28. Open questions
+## 27. Limits of the compiler
 
-- when as the only branch, to be settled with a small comprehension test.
-- How a user gives their own reasons for Bad, since Bad carries only the library's Fault.
-- Whether an addr stored in a value, as buffer.start = ref samples, needs rules for how long the
-  value it points at lives.
-- Whether Ves has SIMD vector types; vector3 is a type for physical vectors.
-- Whether records, choices, layouts and $ blocks separate entries with commas; until settled, one
-  entry per line with nothing between.
-- Whether release giving parts back to their names covers real drivers, settled with the chip select
-  example.
-- The exact grammar of a layout field split into cases on a tag with when.
-- The exact grammar of validate on records and of foreign rtos, which runs ESP-IDF, Zephyr or lwIP
-  behind a port.
-- Whether a file may hold more than one module, or a module hold another in its braces; until
-  settled, one module per file, nested only by name.
-- Whether a type's own Type::name functions move into a module of the same name.
-- How build.ves names a reactor of a module, where two modules have one of the same name.
-- Pin settings beyond the mode, such as pull resistors and drive speed.
-- Clock tree settings, such as running the core from the crystal at full speed, and where they go.
-- Proposals that are not part of Ves: a standing DMA move such as samples = adc.data every timer,
-  build fences, and how DMA buffers meet the data cache beyond the clean and invalidate in section
-  15.
-
-These parts are planned, and the compiler does not have them:
-
-- Vector loops on RISC-V and on Arm64 without Linux, unroll, tile, GPU kernels, DRAM and page tables
-  with the MMU module.
-- Jump tables for the rows of a when, and in the report the cycles of each row and the effects of
-  each function.
-- ves import for SVD files, ves export and ves costs. Of ves test, the tests of reactors under simulated time and tests on a board.
-- MCUboot and SUIT images, signatures, signed bounds and the Ves bootloader.
-- Silicon revisions with their errata, and reactors on more than one core.
-- An MPU compartment for C, C archives on RISC-V and Arm64, floats and records by value in a call to
-  C, and functions of Ves that C calls.
-- Power with sleep, and cycles and deadlines on processors other than the Cortex-M4.
-- The reaction, the rule and its value, the reset reason and the last inputs in the crash record,
-  and sending it over BLE or MQTT.
-- Log texts that stay out of flash.
-- The ESP32-C6.
+- RISC-V has no vector loops, and Arm64 has them only under Linux.
+- Every reactor runs on core 0.
+- No target has page tables.
+- The image is an ELF file, with a UF2 file beside it for a board that starts from a USB drive. The
+  build signs nothing. A program checks a signed description of an image with Crypto::BootManifest.
+- C archives work on x86-64 and Thumb. A call to C passes no float and no record by value, and C
+  can't call a function of Ves. Nothing keeps the C code away from the rest of memory.
+- The compiler works out bytes and stack. It gives no figure for the time that code takes.
+- The texts of the log lie in flash.
+- ves test runs tests of functions on this computer. It runs no reactors and no board.

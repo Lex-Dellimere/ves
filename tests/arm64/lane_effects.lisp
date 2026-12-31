@@ -1,8 +1,7 @@
 ;;;; Checks what ConstantTime::Arm64Lanes says an instruction for lanes reads and writes.
 
-;; VES=<compiler> lane_effects.lisp SOURCE_FOLDER SCRATCH_FOLDER. SOURCE_FOLDER is
-;; ves/constant_time. The assembler makes each instruction from its text, and the registers in that
-;; text say what the reader has to answer.
+;; The assembler makes each instruction from its text, and the registers in that text say what the
+;; reader has to answer.
 
 (load (merge-pathnames "../../lisp/load.lisp" *load-truename*))
 
@@ -96,9 +95,10 @@ CALLS        Linux::exit(0)
           collect (loop for i below (min 4 (- (length whole) start))
                         sum (ash (aref whole (+ start i)) (* 8 i))))))
 
-(defun write-project (source scratch codes)
+(defun write-project (scratch codes)
   (dolist (name '("arm64_lanes.ves" "effects.ves"))
-    (copy-file (join-path source name) (join-path scratch "src/constant_time" name)))
+    (copy-file (project-path "ves/constant_time" name)
+               (join-path scratch "src/constant_time" name)))
 
   (write-text (join-path scratch "src/main.ves")
               (replace-text *program* "CALLS"
@@ -148,31 +148,22 @@ CALLS        Linux::exit(0)
 
     (if (and (plusp count) (null wrong)) 0 1)))
 
-(defun make-absolute (path)
-  (if (starts-with "/" path)
-      path
-      (join-path (sb-posix:getcwd) path)))
-
-(defun compare-effects (source scratch)
-  (when (is-folder scratch)
-    (delete-folder scratch))
-
+(defun compare-effects (scratch)
   (make-folder (join-path scratch "src/constant_time"))
 
   (let* ((known (list-texts *known-texts*))
          (unknown (list-texts *unknown-texts*))
          (codes (assemble-texts scratch (append known unknown))))
-    (write-project source scratch codes)
+    (write-project scratch codes)
 
     (let ((answers (read-answers scratch)))
       (if answers
           (check-answers known unknown answers)
           1))))
 
-(defun main (&key words)
-  (destructuring-bind (source scratch) words
-    (compare-effects (make-absolute source) (make-absolute scratch))))
+(defun main ()
+  (with-work-folder (folder)
+    (compare-effects folder)))
 
 (run-driver #'main
-            :about "Checks what the reader says of the registers of each instruction for lanes."
-            :words "SOURCE_FOLDER SCRATCH_FOLDER")
+            :about "Checks what the reader says of the registers of each instruction for lanes.")

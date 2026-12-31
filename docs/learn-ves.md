@@ -113,9 +113,9 @@ range, as Cold ? -40..-21 is. The build checks that range cases don’t overlap 
 cover the choice’s rule. A value of Celsius stays a plain number, as peak shows, and a when on it
 names its cases as rows. A case carries at most one value, written like a field with any rule
 inline, as Run: Speed under Packets, and a case that needs several values carries a record. Where the
-fields of a record have one type, of names it once, as record of u8 does under The GPU. A type
-may take types and build-time values in angle brackets, as Maybe\<T> and Pool\<Frame, 8>, while
-cases keep round brackets. Each set of parameters is built into its own copy of the code, so
+fields of a record have one type, of names it once, as in type RGB: record of u8. A
+type may take types and build-time values in angle brackets, as Maybe\<T> and Pool\<Frame, 8>,
+while cases keep round brackets. Each set of parameters is built into its own copy of the code, so
 generics cost nothing at run time.
 
 ```
@@ -342,12 +342,12 @@ vector lies in another frame than the rotation takes.
 ## Claims
 
 $ after a body holds every claim and duty about how that declaration is built, placed, reached or
-checked: public, vectorized, decreases, depth, cycles, stack, bytes, energy, naked, consteval and
-region on functions, public, align, region, linear, release, sealed, open and kept on types, public,
-zeroed, region, linear, little and the setting of a pin or a device on values, and priority, gap,
-overrun, deadline, cycles, stack, bytes and energy on reactions. The build proves or checks each one
-and stops if one fails, and an entry with no effect is an error. Deleting an entry never changes
-what a call with the same arguments computes.
+checked: public, vectorized, decreases, depth, stack, bytes, naked, consteval and region on
+functions, public, align, region, linear, release, sealed, open and kept on types, public, zeroed,
+region, linear, little and the setting of a pin or a device on values, and priority, gap, overrun,
+stack and bytes on reactions. The build proves or checks each one and stops if one fails, and an
+entry with no effect is an error. Deleting an entry never changes what a call with the same
+arguments computes.
 This goes on from the listing of Percent above.
 
 ```
@@ -356,7 +356,7 @@ scale(level: Percent, full: u16) = u16 ! 0..full {
 } $ {
     public
     region iram
-    cycles 40
+    bytes 32
     stack 8
 }
 ```
@@ -364,8 +364,7 @@ scale(level: Percent, full: u16) = u16 ! 0..full {
 region iram runs scale from RAM, away from flash wait states, and build.ves declares iram, as The
 project file shows. A project of ves new has no iram. Copy that line into its build.ves and put iram
 into the list regions. A change that takes scale over one of its limits stops the build, and ves
-report prints the figure of every function. Limits on cycles and energy need a Cortex-M4, whose
-times the build knows.
+report prints the figure of every function.
 
 ## Calls and function arguments
 
@@ -808,10 +807,9 @@ build: Project = Project {
 
 ves run starts the program, Log writes its lines to standard error, and then = Exit ends the process
 with exit code 1 when a reactor faults too often. Only instructions a user process may run are
-allowed, so X86::crc32c builds and X86::outb doesn’t. The kernel can stop a process at any time, so
-Timing can’t be reached, and fields that only a chip uses, such as power and watchdog, stop the
-build. LinuxThumb, LinuxCortexM0, LinuxArm64, LinuxRISCV64 and LinuxRISCV32 build the same program
-for other processors.
+allowed, so X86::crc32c builds and X86::outb doesn’t. A field that only a chip uses, such as
+watchdog, stops the build. LinuxThumb, LinuxCortexM0, LinuxArm64, LinuxRISCV64 and LinuxRISCV32
+build the same program for other processors.
 
 ## Packets
 
@@ -1004,29 +1002,6 @@ worker() = none {
 }
 ```
 
-## Virtual memory
-
-No target has page tables yet, so nothing maps memory. The types for them can be written: an entry
-is a layout, and align puts a table at the address the processor asks for.
-
-```
-type PageEntry: layout {
-    present: bool at bit 0
-    writable: bool at bit 1
-    user: bool at bit 2
-    frame: u64 at bit 12 width 40
-    no_execute: bool at bit 63
-}
-
-type PageTable: [PageEntry; 512] $ {
-    align 4096
-}
-
-type PageTables: [PageTable; 8] $ {
-    region sram
-}
-```
-
 ## DMA
 
 DMA::start moves the buffer into a token, and only wait or abort gives it back.
@@ -1143,7 +1118,7 @@ save_limit(change settings: Settings, change flash: Region, limit: Speed) = none
 Reactors and raw interrupts are the only concurrency. A reactor owns its state and capabilities, its
 reactions never overlap, and reactors share nothing but atomics and talk through ports.
 This goes on from the listings of start_usart, receive and Settings above.
-Its build.ves declares the region noinit and names the energy file, as The project file shows.
+Its build.ves declares the region noinit, as The project file shows.
 
 ```
 pulses: atomic u32 = 0
@@ -1212,9 +1187,7 @@ reactor Motor {
         pwm.compare = min([target, settings.limit]) / 4
     } $ {
         priority 5
-        cycles 4000
         stack 256
-        energy 3uJ
     }
 }
 
@@ -1232,23 +1205,6 @@ recovered. A reactor that faults more than the limit set in build.ves within its
 the policy named there. On every start, Link sends any crash record the last run left in noinit over
 usart1 and clears it, so records come back from boards in the field. A ghost value exists only for
 proofs and costs no bytes.
-
-deadline T is the longest time from the trigger of a reaction to its end. The build adds up all that
-can run before that end, such as other reactions and interrupts, and stops with V0427 when it is
-more than T. An interrupt needs a gap for this, or nothing limits how often it comes, and a program
-that writes its flash can have no deadline yet.
-
-```
-reactor Blink {
-    owns led: Pin = Board::led
-
-    on every 10ms {
-        GPIO::toggle(led)
-    } $ {
-        deadline 100us
-    }
-}
-```
 
 ## The time
 
@@ -1337,35 +1293,6 @@ reserve r10 keeps the compiler off r10 everywhere, and reserve r9 as frame_base 
 name. The asm block exists only in a naked function and lists what it touches. Inside it, stack_top
 names the Ves value above it, and Boot::startup is the startup code the build writes from build.ves.
 An instruction the target doesn’t allow stops the build, so a Linux program can’t use X86::outb.
-
-## The GPU
-
-kernel in a $ block asks for a function on a GPU that Ves drives with no operating system, where
-each item of the map in it runs as one GPU thread. No target names such a GPU, so to_grey stops the
-build with V1401 on line 16.
-
-```
-type RGB: record of u8 {
-    red
-    green
-    blue
-}
-
-grey(pixel: RGB) = u8 {
-    total: u16 = (pixel.red * 77) + (pixel.green * 150) + (pixel.blue * 29)
-
-    total >> 8
-}
-
-to_grey(image: [RGB; 307200]) = [u8; 307200] {
-    map(image, grey)
-} $ {
-    kernel
-}
-```
-
-to_grey turns a 640 by 480 camera frame grey. The weights in grey add up to 256, so total is at most
-65280 and fits a u16, and total >> 8 fits a u8.
 
 ## Build time and generators
 
@@ -1481,7 +1408,6 @@ module Sensors::Analog {
         }
     } $ {
         public
-        cycles 400
         stack 16
     }
 }
@@ -1594,9 +1520,7 @@ error[V0411]: ! 0..full is not proven for scale
 error[V0412]: Window { low = 30, high = 10 } breaks ? low <= high on line 4
 error[V0413]: midpoint(40, 20) breaks ? low <= high on line 1
 error[V0212]: settings takes its first value from storage, which Motor owns
-error[V0420]: scale can take 9 cycles, and its limit is 4
 error[V0421]: vectorized in the $ block of usable_bytes, but the loop calls Log::info on line 7
-error[V0422]: unroll has no effect on any target yet
 error[V0509]: reading +| offset mixes u16 and i8
 error[V0520]: speed is passed as change twice in one call
 error[V0523]: speed is passed as change and again as another argument
@@ -1618,7 +1542,6 @@ error[V1102]: this branches on a secret
 error[V1201]: nothing says that this C library leaves the reserved register alone
 error[V1203]: X86::outb is not allowed in a Linux process
 error[V1301]: @function sits above type Channel, which takes @type
-error[V1401]: to_grey has kernel in its $ block, but STM32F405 has no GPU
 error[V1506]: the target has no interrupt lines, so usart1 can't run on one
 error[V1605]: a project names a board or a target, and this one names both
 error[V1704]: limit_for runs only at build time, and here it is given a value known only at run time
@@ -1642,21 +1565,17 @@ build: Project = Project {
     board = FeatherF405,
     image = Image { format = ELF, region = flash },
     regions = [flash, sram, iram, noinit, ccm],
-    energy = "boards/stm32f405.energy",
-    costs = STM32F405,
-    power = Power { energy = 40uJ, period = 1ms },
-    proof = Timing,
+    proof = Contracts,
     faults = Restart { limit = 3, within = 1s, then = ResetBoard },
     watchdog = Watchdog { period = 50ms, requires = [Motor] },
-    cores = [CoreAssignment { index = 0, reactors = [Link, Motor] }],
 }
 ```
 
 board picks the board module, and its chip gives the target. Each region is a named capability that
 code owns or is passed, and scratch is the bounded allocator. faults restarts a reactor that breaks
 a rule, and a reactor that faults more than 3 times within 1s resets the board. proof sets how far
-the build must prove: Flow, Errors, Contracts or Timing, each including the ones before. Tested
-never counts toward a level.
+the build must prove: Flow, Errors or Contracts, each including the ones before. Tested never counts
+toward a level.
 
 ## Commands and the report
 
@@ -1681,23 +1600,20 @@ ves build makes the program, and ves run also starts it. ves put copies it to a 
 listen shows the log of the board. ves show ir prints the code of a function
 with the type and range of each value.
 
-ves report prints where the flash, the RAM, the stack and the cycles go, and which checks the
-running program still makes. This is part of the report for Blinky, in a project
-that ves new made for FeatherF405.
+ves report prints where the flash, the RAM and the stack go, and which checks the running program
+still makes. This is part of the report for Blinky, in a project that ves new made for FeatherF405.
 
 ```
 Memory
-     1368 of 1048576 bytes of flash for code, constants and first values
-       56 of 114688 bytes of sram for values
+     1736 of 1048576 bytes of flash for code, constants and first values
+      256 of 114688 bytes of sram for values
 
 Functions, largest first
-Cycles leave out the time of interrupts that arrive in between.
-An atomic change counts one more round for each interrupt line, cut once each.
-    bytes    stack              cycles
-      242       32  proven     unknown           the schedule
-      236       68  proven     unknown           Bare::take_exception
-       48       12  proven         270  untested Bare::turn_lines_off
-       38        0  proven          62  untested Bare::forget_fault
+    bytes    stack
+      366       60  proven   the schedule
+      236       76  proven   Bare::take_exception
+      112       20  proven   LogLines::send
+      100       68  proven   Bare::report_fault
 ```
 
 proven means that the figure is a worst case and holds. untested stands where a function reaches a

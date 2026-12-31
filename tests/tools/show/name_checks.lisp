@@ -9,7 +9,7 @@
 (defparameter *name-checks*
   '(takes-the-current-folder takes-a-name-with-its-module names-the-nearest-function
     leaves-out-names-with-few-letters-in-common tells-how-to-ask-for-a-reactor
-    names-every-question asks-for-a-name says-that-asm-is-not-built keeps-the-old-form
+    names-every-question asks-for-a-name keeps-the-old-form
     names-the-library-of-a-c-function))
 
 (defun takes-the-current-folder ()
@@ -42,10 +42,6 @@
 
 (defun asks-for-a-name ()
   (check-line "--function NAME or a reactor with --reaction NAME" (show-refused "ir" "basics")))
-
-(defun says-that-asm-is-not-built ()
-  (check-line "ves show asm is not built yet"
-              (show-refused "asm" "basics" "--function" "rise")))
 
 (defun keeps-the-old-form ()
   (let ((text (show "basics" "rise")))

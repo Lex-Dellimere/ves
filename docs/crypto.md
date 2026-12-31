@@ -27,8 +27,7 @@ Each of these programs is whole firmware without an operating system. The figure
 stack is the most that the program can use.
 
 - [oven_commands](../examples/crypto/oven_commands) takes sealed commands from a phone and refuses old ones, on a
-  Cortex-M4. 4,296 bytes of flash, 814 bytes of stack, and at most 25,615 cycles to check a command, which is 0.15 ms
-  at 168 MHz.
+  Cortex-M4. 4,296 bytes of flash and 814 bytes of stack.
 - [message_code](../examples/crypto/message_code) checks a code of HMAC-SHA-256. 3,776 bytes of flash and 919 of
   stack.
 - [signed_boot](../examples/crypto/signed_boot) is a loader with two slots and an Ed25519 check. 23,336 bytes of flash
@@ -44,9 +43,8 @@ stack is the most that the program can use.
 - [sealed_message](../examples/crypto/sealed_message) seals readings on a Pico 2 and keeps its numbers in flash.
   17,688 bytes of flash and 1,580 of stack. The functions of the library take 4,760 bytes of that flash.
 
-The limits stand in the code. In `oven_commands` the check of a command says `cycles 65_000` and `stack 512`, and the
-build stops when a change goes over one of them. Cycles are proven for a Cortex-M4. The limit holds at 168 MHz, where the
-flash makes the core wait. At 16 MHz the check takes 25,438 cycles.
+The limits stand in the code. In `oven_commands` the check of a command says `stack 512`, and the build stops when a
+change goes over it.
 
 `XTS` encrypts the sectors of a drive with a media key, and `KeyWrap` keeps that key in flash under a key of the
 device. Erase every copy of the 72 wrapped bytes, and every sector is lost at once.
@@ -352,8 +350,8 @@ For a protocol that counts time, such as MAVLink, `start_for_new_clock` starts a
 
 ## Tests
 
-`tests/crypto/all.lisp` runs published vectors on five targets, proofs, instruction paths, the addresses of loads and
-stores, secrets left in memory, firmware in QEMU, and boot code with one check taken out.
+The suites `crypto` and `secret_paths` run published vectors on five targets, proofs, instruction paths, the addresses
+of loads and stores, secrets left in memory, firmware in QEMU, and boot code with one check taken out.
 `tests/crypto/vectors/SOURCES.md` names the source of every vector. A proof means that the compiler found no index or
 range that could fail. It does not mean that the arithmetic is right for every input. The vectors and models test
 that.

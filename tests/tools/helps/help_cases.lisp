@@ -53,14 +53,10 @@
 ;;; Projects
 
 (defun write-settings (case)
-  "The build.ves of a program for a board is the first one in the conformance tests."
   (if (help-case-board case)
-      (let ((text (second (split-text (read-text (project-path "tests/conformance.md")) "```"))))
-        (replace-text (replace-matches "board = \\w+"
-                                       (format nil "~A~%" (string-trim '(#\Newline) text))
-                                       (format nil "board = ~A" (help-case-board case)))
-                      "proof = Timing"
-                      "proof = Contracts"))
+      (replace-matches "board = \\w+"
+                       (read-text (project-path "tests/lisp/board_build.ves"))
+                       (format nil "board = ~A" (help-case-board case)))
       (read-settings :proof "Contracts")))
 
 (defun needs-main (case body)

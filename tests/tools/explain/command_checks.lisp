@@ -115,8 +115,8 @@
 (defun read-code-section ()
   "The lines of the reference on error codes."
   (let* ((reference (read-text (project-path "docs/reference.md")))
-         (start (search "## 26. Error codes" reference))
-         (end (search "## 27." reference)))
+         (start (search "## 25. Error codes" reference))
+         (end (search "## 26." reference)))
     (split-lines (subseq reference start end))))
 
 (defun read-group-titles ()

@@ -1,4 +1,5 @@
-;;;; Builds and runs every program of tests/programs: run_programs.lisp [pattern of a name].
+;;;; Builds and runs every program of tests/programs and those that tests/operators writes:
+;;;; run_programs.lisp [pattern of a name].
 
 ;; VES is the compiler, TARGET the target in build.ves and RUN the command in front of a program.
 ;; CODE=Small builds the programs with that setting.
@@ -10,11 +11,14 @@
 
 (in-package :run-programs)
 
-(ves-loader:load-parts "lisp/bare_programs")
+(ves-loader:load-parts "lisp/bare_programs" "operators/package" "operators/integers"
+                       "operators/forms" "operators/program" "operators/pairs"
+                       "operators/divisions" "operators/constants" "operators/programs")
 
 (defparameter *sources* (project-path "tests/programs"))
 (defparameter *shared* (join-path *sources* "shared"))
-(defparameter *no-programs* '("shared" "random" "operators"))
+(defvar *written* nil
+  "The folder of the programs that tests/operators writes.")
 
 (defstruct setting
   compiler
@@ -23,11 +27,17 @@
   lines-shown
   work)
 
+(defun find-source (name)
+  (let ((stored (join-path *sources* name)))
+    (if (is-folder stored)
+        stored
+        (join-path *written* name))))
+
 (defun runs-on (name target)
   "A program with an only.txt runs on the targets that it names."
-  (let ((only (join-path *sources* name "only.txt")))
+  (let ((only (join-path (find-source name) "only.txt")))
     (cond ((bare-programs:is-bare target)
-           (bare-programs:runs-bare (join-path *sources* name)))
+           (bare-programs:runs-bare (find-source name)))
           ((is-file only)
            (member target (split-lines (read-text only)) :test #'string=))
           (t))))
@@ -46,8 +56,8 @@
         (remove-if (lambda (name) (member name wide :test #'string=)) names))))
 
 (defun list-programs (filter target)
-  (let* ((folders (remove-if (lambda (name) (member name *no-programs* :test #'string=))
-                             (list-folders *sources*)))
+  (let* ((folders (append (remove "shared" (list-folders *sources*) :test #'string=)
+                          (list-folders *written*)))
          (names (remove-if-not (lambda (name) (runs-on name target))
                                (choose-names folders filter))))
     (leave-out-wide names)))
@@ -58,7 +68,7 @@
     (copy-file (join-path *shared* "build.ves") build)
     (replace-in-file build "LinuxX86_64" target)
 
-    (copy-folder (join-path *sources* name) folder)
+    (copy-folder (find-source name) folder)
     (replace-in-file build "LinuxX86_64" target)
 
     (when (bare-programs:is-bare target)
@@ -79,7 +89,7 @@
 
 (defun run-once (name folder setting)
   "Writes printed.txt and errors.txt, and says whether the first is as expected."
-  (let* ((source (join-path *sources* name))
+  (let* ((source (find-source name))
          (words (append (setting-runner setting)
                         (list (join-path folder "build/program"))
                         (list-arguments source setting)))
@@ -110,7 +120,7 @@
     (or (first (split-lines text)) "")))
 
 (defun judge-runs (name folder setting)
-  (let* ((source (join-path *sources* name))
+  (let* ((source (find-source name))
          (right-try (find-right-try name folder setting))
          (errors (join-path folder "errors.txt"))
          (wanted-errors (join-path source "errors.txt")))
@@ -147,6 +157,9 @@
 
 (defun main (&key words)
   (with-work-folder (work)
+    (setf *written* (join-path work "operators"))
+    (operators:write-operator-programs *written*)
+
     (let* ((target (environment-text "TARGET" "LinuxX86_64"))
            (setting (make-setting
                      :compiler (find-compiler)
